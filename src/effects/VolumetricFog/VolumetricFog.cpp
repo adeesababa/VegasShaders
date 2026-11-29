@@ -159,6 +159,29 @@ void VolumetricFogEffect::UpdateConstants() {
 		Constants.Sun.x = (TheShaderManager->ShaderConst.fogData.y > Constants.Sun.w + 1.0f && range > 1.0f) ? 1.0f / range : 0.0f;
 	}
 
+	if (TheShaderManager->GameState.isExterior && nearFogEnabled && nearFogOpacity > 0.0001f) {
+		const float t = std::clamp((TheShaderManager->ShaderConst.SunAmount.x - 0.4f) / 0.4f, 0.0f, 1.0f);
+		const float night = 1.0f - t * t * (3.0f - 2.0f * t);
+		const float nightMul = 1.0f + (nearFogNightScale - 1.0f) * night;
+		float weatherT = 0.0f;
+		if (Tes->sky && clearFar > foggyFar + 1.0f) {
+			const float far_ = (std::max)(foggyFar, (std::min)(clearFar, Tes->sky->fogFarPlane));
+			weatherT = logf(clearFar / far_) / logf(clearFar / foggyFar);
+			weatherT = std::clamp(weatherT, 0.0f, 1.0f);
+			weatherT = weatherT * weatherT * (3.0f - 2.0f * weatherT);
+		}
+		if (game.isRainy) weatherT = (std::max)(weatherT, 0.65f);
+		else if (game.isCloudy) weatherT = (std::max)(weatherT, 0.25f);
+		const float weatherMul = nearFogClearScale + (nearFogFoggyScale - nearFogClearScale) * weatherT;
+		const float effOpacity = std::clamp(nearFogOpacity * nightMul * weatherMul, 0.0f, 0.85f);
+		Constants.Near = D3DXVECTOR4(effOpacity, nearFogStart, 1.0f / (std::max)(nearFogRange, 200.0f), nearFogHeightFalloff);
+		Constants.Near2 = D3DXVECTOR4(nearFogSunScatter, nearFogNoise, nearFogSaturation, 0.0f);
+	}
+	else {
+		Constants.Near = D3DXVECTOR4(0.0f, 0.0f, 0.0f, 0.0f);
+		Constants.Near2 = D3DXVECTOR4(0.0f, 0.0f, 0.0f, 0.0f);
+	}
+
 	// FogWall diagnostic, once per interior cell: what the indoor fade is built from (the clip as the camera's far plane, the sky's fog
 	// values the shaders get, and the world's fog property the game would have drawn with), 120 frames after arriving (settled values).
 	if (cell != fogWallCell) { fogWallCell = cell; fogWallFrames = 0; }
@@ -379,6 +402,24 @@ void VolumetricFogEffect::UpdateSettings(){
 		lampHazeShadowTemporal = lampF("LampHazeShadowTemporal", 0.8f, 0.0f, 0.95f);
 	}
 
+	{
+		SettingManager::Configuration::ConfigNode nearNode;
+		auto nearF = [&](const char* key, float fallback, float lo, float hi) {
+			return std::clamp(TheSettingManager->Config.FillNode(&nearNode, "Shaders.VolumetricFog.NearFog", key) ? nearNode.FloatValue : fallback, lo, hi);
+		};
+		nearFogEnabled = TheSettingManager->Config.FillNode(&nearNode, "Shaders.VolumetricFog.NearFog", "Enabled") && nearNode.BoolValue;
+		nearFogOpacity = nearF("Opacity", 0.18f, 0.0f, 0.85f);
+		nearFogStart = nearF("StartDistance", 250.0f, 0.0f, 10000.0f);
+		nearFogRange = nearF("Range", 4500.0f, 200.0f, 40000.0f);
+		nearFogHeightFalloff = nearF("HeightFalloff", 0.45f, 0.0f, 1.0f);
+		nearFogSunScatter = nearF("SunScatter", 0.45f, 0.0f, 2.0f);
+		nearFogNoise = nearF("NoiseStrength", 0.35f, 0.0f, 1.0f);
+		nearFogNightScale = nearF("NightScale", 0.65f, 0.0f, 2.0f);
+		nearFogClearScale = nearF("ClearWeatherScale", 0.15f, 0.0f, 1.0f);
+		nearFogFoggyScale = nearF("FoggyWeatherScale", 1.6f, 0.0f, 3.0f);
+		nearFogSaturation = nearF("Saturation", 0.85f, 0.0f, 2.0f);
+	}
+
 	// Own section (not Main/Interiors-switched via SettingCategory), so it gets its own settings-UI
 	// tab instead of crowding Main. Harmless to read unconditionally for interiors too -- the shader
 	// gates its actual effect on isExterior the same way it already does for MorningFogDip's
@@ -491,6 +532,8 @@ void VolumetricFogEffect::RegisterConstants(){
 		{ "TESR_VolumetricFogHeight", &Constants.LegacyHeight },
 		{ "TESR_VolumetricFogData", &Constants.LegacyData },
 		{ "TESR_VolumetricFogLamps", &Constants.Lamps },	// UNOFFICIAL 2026-11-03 LampHaze (SetLampHaze)
+		{ "TESR_VolumetricFogNear", &Constants.Near },
+		{ "TESR_VolumetricFogNear2", &Constants.Near2 },
 	};
 	for (const Binding& binding : bindings) TheShaderManager->RegisterConstant(binding.name, binding.value);
 }
@@ -1146,7 +1189,7 @@ namespace {
 		"TESR_VolumetricFogLow", "TESR_VolumetricFogHigh", "TESR_VolumetricFogSimple", "TESR_VolumetricFogBlend", "TESR_VolumetricFogHeight",
 		"TESR_VolumetricFogData",
 		"TESR_ShadowData", "TESR_WaterSettings", "TESR_AmbientOcclusionAOData", "TESR_AmbientOcclusionData",
-		"TESR_CameraData", "TESR_CameraPosition" };
+		"TESR_CameraData", "TESR_CameraPosition", "TESR_VolumetricFogNear", "TESR_VolumetricFogNear2" };
 	struct FogExtConstants {
 		D3DXMATRIX	Matrices[_countof(FogExtMatrixNames)];
 		D3DXVECTOR4	Vectors[_countof(FogExtVectorNames)];

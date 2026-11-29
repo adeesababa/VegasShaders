@@ -7,6 +7,11 @@ uniform float4 TESR_DebugVar;
 uniform float4 TESR_SkyData;
 uniform float4 TESR_ReciprocalResolution;
 uniform float4 TESR_CloudData;
+uniform float4 TESR_SunPosition;
+uniform float4 TESR_SunAmount;
+uniform row_major float4x4 TESR_InvProjectionTransform;
+uniform row_major float4x4 TESR_InvViewTransform;
+uniform float4 TESR_RenderScale;
 
 struct VtxAttrs {
     float2 f_tex_uv : TEXCOORD0;
@@ -64,7 +69,21 @@ VtxVaryings main(VtxAttrs pa) {
     float nn = noise(noise_scale * eye_dir);
     nn *= noise((TESR_GameTime.x * flicker_speed).xxx + noise_scale * eye_dir) * 2;
 
-    pr.f_color_0.a = (stars_c.a * loc_skytint.a) * pa.f_texcoord_2.x * TESR_SkyData.w ;//* (n * starsLuma + 1);
+    // Occlude stars behind the lunar disc without writing depth into INTZ (so VolumetricClouds stay in front of the moon).
+    // Use true camera world view ray against TESR_SunPosition (unquantized moon disc dir at night; TESR_SunDirection is
+    // quantized to 15 deg steps by SunSmoothing and can drift off the visual moon disc).
+    // Moon angular radius is ~5.8 deg (cos ~0.9949); mask cleanly to the exact limb with soft AA.
+    float moon_mask = 1.0f;
+    if (TESR_SunAmount.x < 0.5f && dot(TESR_SunPosition.xyz, TESR_SunPosition.xyz) > 0.01f) {
+        float2 s01 = (pa.f_position + 0.5f) * TESR_ReciprocalResolution.xy * TESR_RenderScale.zw;
+        float2 ndc = float2(s01.x * 2.0f - 1.0f, 1.0f - s01.y * 2.0f);
+        float4 view_p = mul(float4(ndc, 0.5f, 1.0f), TESR_InvProjectionTransform);
+        float3 world_dir = normalize(mul(float4(view_p.xyz / view_p.w, 0.0f), TESR_InvViewTransform).xyz);
+        float moon_cos = dot(world_dir, normalize(TESR_SunPosition.xyz));
+        moon_mask = smoothstep(0.99505f, 0.99470f, moon_cos);
+    }
+
+    pr.f_color_0.a = (stars_c.a * loc_skytint.a) * pa.f_texcoord_2.x * TESR_SkyData.w * moon_mask;
     stars_c.rgb = stars_c.rgb * (nn * 100 * stars_luma + 1) * loc_skytint.rgb;
     stars_c.rgb = delinearize(stars_c).rgb; //delinearise
     pr.f_color_0.rgb = stars_c.rgb;

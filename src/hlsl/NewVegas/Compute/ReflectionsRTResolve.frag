@@ -20,12 +20,13 @@ layout(location = 1) out vec4 o_spread;   // 2026-10-29: x the hit's distance sh
 // the camera is the back of what the screen shows there (a mirror sees a sphere's far side; within the depth tolerance near its outline
 // it took the front's colour). And MetalBounce (hit flag 256): the hit is smooth metal; its colour is the tint x what the helper's one
 // mirror ray from it met (bounce): the screen there, else that hit's estimate (normal: facing the bounce ray), or the sky along it.
-bool RtScreenShows(vec3 hitW, vec3 facing, bool facingKnown, out vec2 at) {
+bool RtScreenShows(vec3 hitW, vec3 facing, bool facingKnown, out vec2 at, out bool inView) {
     vec3 hitV = WorldToViewDir(hitW);   // camera-relative: a direction transform is the whole move
     at = ToScreen(hitV);
-    bool inView = hitV.z > nearZ && all(greaterThan(at, vec2(0.0))) && all(lessThan(at, cb.renderScale.xy));   // (2026-11-03: the drawn part)
+    inView = hitV.z > nearZ && all(greaterThan(at, vec2(0.0))) && all(lessThan(at, cb.renderScale.xy));   // (2026-11-03: the drawn part)
+    if (!inView) return false;
     if (facingKnown && dot(facing, -normalize(hitW)) < -0.15) return false;   // (a normal map may tilt the front a little away)
-    return inView && abs(readDepthLod(at) - hitV.z) < max(hitV.z * RtTolerance, 8.0) && !IsWeapon(at);
+    return abs(readDepthLod(at) - hitV.z) < max(hitV.z * RtTolerance, 8.0) && !IsWeapon(at);
 }
 void UnpackBounceNormalVis(float packedA, vec3 fallbackN, out vec3 n, out bool normalKnown, out float visible) {
     visible = packedA >= 0.0 ? 1.0 : 0.0;
@@ -58,7 +59,8 @@ vec3 RtBounceColour(vec3 hitW, vec4 hitData, vec4 shade, vec4 bounce, float roug
     float h2Visible;
     UnpackBounceNormalVis(shade.a, -d2, h2Normal, h2NormalKnown, h2Visible);
     vec2 at;
-    if (RtScreenShows(p2, h2Normal, h2NormalKnown, at)) {
+    bool unusedInView;
+    if (RtScreenShows(p2, h2Normal, h2NormalKnown, at, unusedInView)) {
         source = vec2(1.0, 0.0);
         return bounce.rgb * linearize(textureLod(sampler2D(t_rendered, LINEAR_S), at, 0.0).rgb);
     }
@@ -70,10 +72,9 @@ vec3 RtBounceColour(vec3 hitW, vec4 hitData, vec4 shade, vec4 bounce, float roug
 vec3 RtHitColour(vec3 hitW, vec4 hitData, vec4 shade, vec4 bounce, vec3 worldR, float roughness, out vec2 source) {
     uint hitFlags = uint(hitData.y + 0.5);
     if ((hitFlags & 256u) != 0u) return RtBounceColour(hitW, hitData, shade, bounce, roughness, source);
-    vec3 hitV = WorldToViewDir(hitW);
     vec2 at;
-    bool inView = hitV.z > nearZ && all(greaterThan(ToScreen(hitV), vec2(0.0))) && all(lessThan(ToScreen(hitV), cb.renderScale.xy));
-    if (RtScreenShows(hitW, OctDecode(hitData.zw), (hitFlags & 4u) != 0u, at)) {
+    bool inView;
+    if (RtScreenShows(hitW, OctDecode(hitData.zw), (hitFlags & 4u) != 0u, at, inView)) {
         source = vec2(1.0, 0.0);
         return linearize(textureLod(sampler2D(t_rendered, LINEAR_S), at, 0.0).rgb);
     }
@@ -256,8 +257,9 @@ void main() {
     // reaches the far shore and the LOD land; before, the far cliffs of og-lake came out as the sky panorama (they are past Distance).
     // (2026-11-05 rtfull-lake2: not with WaterSkipPlanar: the planar map is not drawn then and the water shader paints the horizon
     // colour there, so every missed ray (the sky, the far cliffs) turned the whole lake one flat pale colour: a miss takes the sky)
-    bool isWaterPx = WaterRtOn && !weaponRay && ViewToWorldDir(ViewNormal(pixelUV)).z > 0.75 &&
-        abs(cb.cameraPosition.z + surfaceW.z - cb.waterSettings.x) < max(2.0, ray.x * 0.002);
+    bool isWaterPx = WaterRtOn && !weaponRay &&
+        abs(cb.cameraPosition.z + surfaceW.z - cb.waterSettings.x) < max(2.0, ray.x * 0.002) &&
+        ViewToWorldDir(ViewNormal(pixelUV)).z > 0.75;
     bool waterMiss = isWaterPx && !WaterPlanarSkipped && rtOpen;
     vec4 grid = vec4(0.0), env = vec4(0.0);
     // UNOFFICIAL 2026-10-31 SkyPanorama: a ray that met nothing on its way out is the sky (or something past Distance in the haze):

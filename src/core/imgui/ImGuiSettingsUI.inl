@@ -506,6 +506,9 @@ static const char* InactiveReason(const char* section, const char* key) {
 			strcmp(key, "Enabled") != 0 && NumericSetting(sec.c_str(), "Enabled") == 0.0f)
 			return "Only used while this layer is enabled.";
 	}
+	if (sec.rfind("Shaders.BloodFluid.", 0) == 0 && sec != "Shaders.BloodFluid.Status" &&
+		NumericSetting("Shaders.BloodFluid.Status", "Enabled") == 0.0f)
+		return "Only used while BloodFluid is enabled.";
 
 	// Skin: ScreenSpace blur takes over from per-pixel Scattering; Main/Scattering apply outdoors, Interiors applies indoors
 	const bool isExt = TheShaderManager && TheShaderManager->GameState.isExterior;
@@ -804,10 +807,14 @@ static std::string& SessionValue(const char* section, const char* key, const cha
 }
 
 // A drag box that also takes the +/- keys while the mouse is over it. Returns whether the value changed.
-static bool DragWithStepKeys(const char* id, float* value, float speed, const char* format) {
-	bool changed = ImGui::DragFloat(id, value, speed, 0.0f, 0.0f, format);
+static bool DragWithStepKeys(const char* id, float* value, float speed, const char* format, float lo = 0.0f, float hi = 0.0f, bool limited = false) {
+	bool changed = limited
+		? ImGui::DragFloat(id, value, speed, lo, hi, format, ImGuiSliderFlags_AlwaysClamp)
+		: ImGui::DragFloat(id, value, speed, 0.0f, 0.0f, format);
+	if (changed && limited) *value = std::isfinite(*value) ? ImClamp(*value, lo, hi) : lo;
 	if (ImGui::IsItemHovered() && (gMenu.plusKey || gMenu.minusKey)) {
 		*value += gMenu.plusKey ? gMenu.step : -gMenu.step;
+		if (limited) *value = ImClamp(*value, lo, hi);
 		changed = true;
 	}
 	return changed;
@@ -859,18 +866,23 @@ static void RenderColorTriple(SettingManager::Configuration::ConfigNode& nodeR, 
 	const float gap = ImGui::GetStyle().ItemSpacing.x;
 	static const char* const kChannelIds[] = { "##r", "##g", "##b" };
 	static const char* const kChannelFormats[] = { "R %.4f", "G %.4f", "B %.4f" };
+	float maxChannelHi = 0.0f;
+	bool anyLimited = false;
 	for (int c = 0; c < 3; c++) {
 		if (c) ImGui::SameLine();
 		ImGui::SetNextItemWidth((rowW - gap * 2.0f) / 3.0f);
 		float stored = wheel.hue[c] * wheel.intensity;
-		if (DragWithStepKeys(kChannelIds[c], &stored, 0.001f, kChannelFormats[c]) && wheel.intensity > 0.0f) {
+		float lo = 0.0f, hi = 0.0f;
+		const bool chLimited = TheSettingManager->GetSettingRange(rgb[c]->Section, rgb[c]->Key, lo, hi);
+		if (chLimited) { maxChannelHi = anyLimited ? ImMax(maxChannelHi, hi) : hi; anyLimited = true; }
+		if (DragWithStepKeys(kChannelIds[c], &stored, 0.001f, kChannelFormats[c], lo, hi, chLimited) && wheel.intensity > 0.0f) {
 			wheel.hue[c] = stored / wheel.intensity;
 			edited = true;
 		}
 	}
 
 	ImGui::SetNextItemWidth(MenuWidgets::RowBegin("Intensity", 0.0f));
-	edited |= DragWithStepKeys("##intensity", &wheel.intensity, 0.01f, "%.4f");
+	edited |= DragWithStepKeys("##intensity", &wheel.intensity, 0.01f, "%.4f", 0.0f, anyLimited ? maxChannelHi : 1000.0f, anyLimited);
 
 	if (edited) {
 		for (int c = 0; c < 3; c++) TheSettingManager->SetSetting(rgb[c]->Section, rgb[c]->Key, wheel.hue[c] * wheel.intensity);
@@ -2152,6 +2164,45 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.WorldSurface.Waterline", "Strength", "Waterline strength", nullptr, "Dark capillary water wicking, glossy wet rims, mud, and algae just above water level." },
 	{ "Shaders.WorldSurface.Moss", "Enabled", "Enabled", nullptr, "Enables patchy green moss and lichen on shaded rocks, ruins, and damp stone outdoors." },
 	{ "Shaders.WorldSurface.Moss", "Strength", "Moss strength", nullptr, "Patchy green moss and lichen on shaded/upward rocks, ruins, and damp stone outdoors." },
+	// BloodFluid (Shaders.BloodFluid.*)
+	{ "Shaders.BloodFluid.Main", "BMovieMode", "B-Movie / Grindhouse mode", nullptr, "Cranks arterial geyser arcs, punchier crimson, sprawling mirror-wet pools, bigger wall blasts, and longer-lasting bootprints." },
+	{ "Shaders.BloodFluid.Main", "Strength", "Overall strength", nullptr, "Overall intensity of simulated blood pools and ground wetting." },
+	{ "Shaders.BloodFluid.Main", "PoolVolume", "Pool volume", nullptr, "Amount of blood spilled from fallen enemies and severed limbs." },
+	{ "Shaders.BloodFluid.Main", "SpreadSpeed", "Spread speed", nullptr, "How fast fresh blood creeps along slopes and uneven ground." },
+	{ "Shaders.BloodFluid.Main", "Viscosity", "Viscosity", nullptr, "Higher values make blood thicker, slower, and pin into smaller organic lobes." },
+	{ "Shaders.BloodFluid.Main", "DryTime", "Coagulation / dry time", nullptr, "Seconds before fresh glossy arterial blood clots and dries darker." },
+	{ "Shaders.BloodFluid.Main", "Meniscus", "Meniscus rim", nullptr, "Strength of the raised glossy fluid edge normal around blood pools." },
+	{ "Shaders.BloodFluid.Main", "DragSmears", "Ragdoll drag smears", nullptr, "Leave streaks along the floor while a ragdoll slides or tumbles." },
+	{ "Shaders.BloodFluid.Main", "DismemberBoost", "Severed limb spurt", nullptr, "Multiplier for extra arterial blood erupting from dismembered stumps." },
+	{ "Shaders.BloodFluid.Main", "Geysers", "Arterial geysers", nullptr, "Fire pulsing 3D arterial blood arcs from severed limbs and decapitations." },
+	{ "Shaders.BloodFluid.Main", "GeyserStrength", "Geyser pressure", nullptr, "Height, pressure, and thickness of 3D arterial geysers." },
+	{ "Shaders.BloodFluid.Main", "WallSplats", "Wall & ceiling blasts", nullptr, "Directional impact splatters on nearby walls and ceilings with animated gravity drips." },
+	{ "Shaders.BloodFluid.Main", "WallSplatSize", "Wall blast size", nullptr, "Radius, reach, and drip length of wall/ceiling splatters." },
+	{ "Shaders.BloodFluid.Main", "Footprints", "Bloody bootprints & wakes", nullptr, "Walking through wet pools pushes ripples and leaves alternating bloody bootprints." },
+	{ "Shaders.BloodFluid.Main", "GibBursts", "3D gib explosions & mist", nullptr, "Blasts ballistic crimson gore streaks and blood mist into the air on kills and dismemberments." },
+	{ "Shaders.BloodFluid.Main", "LensSplats", "Camera lens blood drops", nullptr, "Close-range kills and gibs splatter dripping wet crimson droplets onto your screen." },
+	{ "Shaders.BloodFluid.Main", "Distance", "Fade distance", nullptr, "World distance (game units) where blood fluid fades out." },
+	// GunFX (G-buffer)
+	{ "Shaders.GunFX.Main", "BarrelGlow", "Barrel thermal glow", nullptr, "PBR blackbody glow on metallic weapon barrels heated by sustained gunfire." },
+	{ "Shaders.GunFX.Main", "GlowMetalOnly", "Metallic barrel parts only", nullptr, "Gate thermal glow using G-buffer metallicity so wood stocks and leather grips stay cool." },
+	{ "Shaders.GunFX.Main", "HeatHaze", "Barrel heat shimmer", nullptr, "Convective air refraction rising from a hot barrel without wobbling foreground gun/hands." },
+	{ "Shaders.GunFX.Main", "MuzzleBlast", "Muzzle blast ripple", nullptr, "Brief concussion refraction pulse radiating from the muzzle on each shot." },
+	{ "Shaders.GunFX.Main", "VolumetricSmoke", "3D volumetric gunsmoke", nullptr, "HDR depth-tested 3D smoke lit by the sun, sky, and muzzle flash." },
+	{ "Shaders.GunFX.Main", "MuzzlePuff", "Muzzle puff", nullptr, "Volumetric smoke burst from the muzzle on each shot." },
+	{ "Shaders.GunFX.Main", "HeatSmoke", "Hot barrel smoke wisp", nullptr, "Rising plume of smoke from a hot barrel while firing." },
+	{ "Shaders.GunFX.Main", "AfterFireTrail", "After-fire barrel trail", nullptr, "Thin cigarette-like smoke wisp drifting off the barrel after you stop firing." },
+	{ "Shaders.GunFX.Main", "EjectionSmoke", "Ejection port smoke", nullptr, "Smoke puff from the chamber/ejection port, stronger when the weapon is hot." },
+	{ "Shaders.GunFX.Main", "RoomHaze", "Lingering gunsmoke haze", nullptr, "Drifting atmospheric smoke haze that builds up indoors across sustained fire." },
+	{ "Shaders.GunFX.Main", "BulletTunnels", "Bullet tunnels in haze", nullptr, "Fired bullets carve swirling turbulent voids through hanging gunsmoke haze." },
+	{ "Shaders.GunFX.Main", "FlashBounce", "Muzzle flash bounce lighting", nullptr, "Per-shot warm PBR illumination across gun metal, hands, and nearby walls/ground." },
+	{ "Shaders.GunFX.Main", "Sparks", "Powder embers & sparks", nullptr, "Hot burning powder embers launched forward with gravity and drag on gunfire." },
+	{ "Shaders.GunFX.Main", "EnergyWeapons", "Include energy weapons", nullptr, "Also run barrel glow, heat haze, and flash bounce on laser/plasma weapons." },
+	{ "Shaders.GunFX.Main", "HeatPerShot", "Heat per shot", nullptr, "Thermal energy deposited into the active weapon per shot." },
+	{ "Shaders.GunFX.Main", "CoolRate", "Barrel cooling rate", nullptr, "How quickly heated barrels cool back down after firing stops." },
+	{ "Shaders.GunFX.Main", "GlowStrength", "Barrel glow intensity", nullptr, "Brightness multiplier for incandescent blackbody barrel radiation." },
+	{ "Shaders.GunFX.Main", "SmokeDensity", "Smoke & haze density", nullptr, "Overall density and opacity multiplier for all volumetric gunsmoke and haze." },
+	{ "Shaders.GunFX.Main", "HazeStrength", "Heat haze & blast strength", nullptr, "Distortion strength of convective barrel shimmer and muzzle blast shockwaves." },
+	{ "Shaders.GunFX.Main", "FlashStrength", "Muzzle flash bounce intensity", nullptr, "Brightness of per-shot muzzle flash bounce lighting on gun, hands, and geometry." },
 };
 
 static const char* SimpleTip(const char* section, const char* key) {
@@ -2287,22 +2338,7 @@ static bool RenderScaleCombo(const char* section, float& val) {
 // the defaults' own comment, so the menu and the settings file say the same; the effects clamp what they read to the same numbers (the
 // ranges and the code's clamps were compared once: 0 differ). Only "[a-b]" counts; "[1, 2, 4, 8]" lists and plain text are left alone.
 static bool DocumentedRange(const std::string& description, float& lo, float& hi) {
-	if (description.size() < 5 || description[0] != '[') return false;
-	const char* p = description.c_str() + 1;
-	char* end = nullptr;
-	const float a = strtof(p, &end);
-	if (end == p) return false;
-	while (*end == ' ') end++;
-	if (*end != '-') return false;
-	p = ++end;
-	while (*p == ' ') p++;
-	const float b = strtof(p, &end);
-	if (end == p) return false;
-	while (*end == ' ') end++;
-	if (*end != ']' || !(b > a)) return false;
-	lo = a;
-	hi = b;
-	return true;
+	return SettingManager::Configuration::ParseDocumentedRange(description, lo, hi);
 }
 
 // UNOFFICIAL: float settings too large for the drag step every other float uses (0.001 a pixel), such as distances in game
@@ -2313,26 +2349,9 @@ static const std::unordered_map<std::string, FloatRange> kFloatSliders = {
 	{ "Shaders.ShadowsInteriors.Main.NearFade", { 0.0f, 128.0f, "%.0f" } },
 	{ "Shaders.ShadowsInteriors.Main.PlayerLampMargin", { 0.0f, 64.0f, "%.0f" } },
 	// UNOFFICIAL 2026-10-21 cloth indoors (core/ClothWind.h BeginFrame)
-	// 2026-11-16 GunFX's menu keys (gunfx-builtin; the Gun effects page)
-	{ "Main.GunFX.Puff.Scale", { 0.2f, 5.0f, "%.2f" } }, { "Main.GunFX.Puff.Opacity", { 0.0f, 0.3f, "%.3f" } },
-	{ "Main.GunFX.Puff.SmokeLife", { 0.2f, 5.0f, "%.2f" } }, { "Main.GunFX.Puff.MinInterval", { 0.0f, 1.0f, "%.2f" } },
-	{ "Main.GunFX.Wisp.Scale", { 0.5f, 6.0f, "%.2f" } }, { "Main.GunFX.Wisp.Opacity", { 0.0f, 0.5f, "%.3f" } },
-	{ "Main.GunFX.Wisp.SmokeLife", { 0.5f, 8.0f, "%.2f" } }, { "Main.GunFX.Wisp.HeatPerShot", { 0.05f, 3.0f, "%.2f" } },
-	{ "Main.GunFX.Wisp.CoolPerSecond", { 0.2f, 15.0f, "%.1f" } },
-	{ "Main.GunFX.Trail.Scale", { 0.5f, 6.0f, "%.2f" } }, { "Main.GunFX.Trail.Opacity", { 0.0f, 0.6f, "%.3f" } },
-	{ "Main.GunFX.Trail.SmokeLife", { 0.5f, 10.0f, "%.2f" } }, { "Main.GunFX.Trail.StartDelay", { 0.0f, 3.0f, "%.2f" } },
-	{ "Main.GunFX.Ejection.Scale", { 0.01f, 3.0f, "%.2f" } }, { "Main.GunFX.Ejection.HotScale", { 1.0f, 5.0f, "%.2f" } },
-	{ "Main.GunFX.Ejection.Opacity", { 0.0f, 0.3f, "%.3f" } }, { "Main.GunFX.Ejection.SmokeLife", { 0.2f, 5.0f, "%.2f" } },
-	{ "Main.GunFX.Glow.Radius", { 1.0f, 20.0f, "%.1f" } }, { "Main.GunFX.Glow.Length", { 0.0f, 40.0f, "%.1f" } },
-	{ "Main.GunFX.Glow.StartHeat", { 0.0f, 15.0f, "%.1f" } }, { "Main.GunFX.Glow.RiseSeconds", { 0.1f, 10.0f, "%.1f" } },
-	{ "Main.GunFX.Haze.StrengthPixels", { 0.0f, 8.0f, "%.1f" } }, { "Main.GunFX.Haze.HeightPixels", { 1.0f, 200.0f, "%.0f" } },
-	{ "Main.GunFX.Haze.StartHeat", { 0.0f, 15.0f, "%.1f" } },
-	{ "Main.GunFX.Blast.StrengthPixels", { 0.0f, 30.0f, "%.1f" } }, { "Main.GunFX.Blast.RadiusPixels", { 5.0f, 400.0f, "%.0f" } },
-	{ "Main.GunFX.Blast.Seconds", { 0.01f, 1.0f, "%.2f" } },
-	{ "Main.GunFX.Volume.DensityScale", { 0.5f, 12.0f, "%.2f" } }, { "Main.GunFX.Volume.SizeScale", { 0.05f, 1.0f, "%.2f" } },
-	{ "Main.GunFX.Volume.Brightness", { 0.2f, 3.0f, "%.2f" } }, { "Main.GunFX.Volume.Wind", { 0.0f, 120.0f, "%.0f" } },
-	{ "Main.GunFX.Volume.Haze", { 0.0f, 10.0f, "%.1f" } }, { "Main.GunFX.Volume.HazeLife", { 5.0f, 180.0f, "%.0f" } },
-	{ "Main.GunFX.Volume.HazeSize", { 20.0f, 300.0f, "%.0f" } },
+	{ "Shaders.GunFX.Main.HeatPerShot", { 0.0f, 3.0f, "%.2f" } }, { "Shaders.GunFX.Main.CoolRate", { 0.1f, 4.0f, "%.2f" } },
+	{ "Shaders.GunFX.Main.GlowStrength", { 0.0f, 3.0f, "%.2f" } }, { "Shaders.GunFX.Main.SmokeDensity", { 0.0f, 3.0f, "%.2f" } },
+	{ "Shaders.GunFX.Main.HazeStrength", { 0.0f, 3.0f, "%.2f" } }, { "Shaders.GunFX.Main.FlashStrength", { 0.0f, 3.0f, "%.2f" } },
 	{ "Shaders.Cloth.Interiors.Strength", { 0.0f, 2.0f, "%.2f" } },
 	{ "Shaders.Cloth.Interiors.WindIntensity", { 0.0f, 12.0f, "%.2f" } },
 	{ "Shaders.Cloth.Interiors.WindSpeed", { 0.0f, 400.0f, "%.0f" } },
@@ -2461,8 +2480,12 @@ static bool DrawFloatSetting(SettingRow& row, bool isShader) {
 	float lo = 0.0f, hi = 0.0f;
 	bool limited = false;
 	if (!modes) {
-		if (range != kFloatSliders.end()) { lo = range->second.Min; hi = range->second.Max; limited = true; }
-		else limited = DocumentedRange(node.Description, lo, hi);
+		limited = TheSettingManager->GetSettingRange(node.Section, node.Key, lo, hi);
+		if (!limited && range != kFloatSliders.end() && range->second.Max > range->second.Min) {
+			lo = range->second.Min;
+			hi = range->second.Max;
+			limited = true;
+		}
 	}
 	// UNOFFICIAL 2026-11-16: with the deferred renderer on, Gamma <= 1.0 reads as 2.2 (SettingForce::FloorF): show the value in
 	// effect, and the lower end starts above 1.0. Only an edit writes. NightGamma keeps its stored value (0 must stay reachable, and
@@ -2472,27 +2495,52 @@ static bool DrawFloatSetting(SettingRow& row, bool isShader) {
 		if (value <= 1.0f) value = 2.2f;
 		if (limited) lo = ImMax(lo, 1.01f);
 	}
-	if (limited) value = ImClamp(value, lo, hi);
+	if (limited) value = std::isfinite(value) ? ImClamp(value, lo, hi) : lo;
 
-	ImGui::SetNextItemWidth(row.controlW);
-	bool edited;
-	if (modes) edited = RenderScaleCombo(node.Section, value);
-	else if (range != kFloatSliders.end()) edited = ImGui::SliderFloat("##v", &value, lo, hi, range->second.Format, ImGuiSliderFlags_AlwaysClamp);
-	else if (limited) {
+	bool edited = false;
+	bool hovered = false;
+	auto sliderWithBox = [&](const char* fmt) {
+		const float numW = ImGui::GetFontSize() * 4.8f;
+		const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
+		if (row.controlW > numW + gap + 48.0f) {
+			ImGui::SetNextItemWidth(row.controlW - numW - gap);
+			edited |= ImGui::SliderFloat("##v", &value, lo, hi, "", ImGuiSliderFlags_AlwaysClamp);
+			hovered |= ImGui::IsItemHovered();
+			ImGui::SameLine(0.0f, gap);
+			ImGui::SetNextItemWidth(numW);
+			const float step = ImMax((hi - lo) * 0.002f, 0.001f);
+			edited |= ImGui::DragFloat("##num", &value, step, lo, hi, fmt, ImGuiSliderFlags_AlwaysClamp);
+			hovered |= ImGui::IsItemHovered();
+		} else {
+			ImGui::SetNextItemWidth(row.controlW);
+			edited |= ImGui::SliderFloat("##v", &value, lo, hi, fmt, ImGuiSliderFlags_AlwaysClamp);
+			hovered |= ImGui::IsItemHovered();
+		}
+	};
+	if (modes) {
+		ImGui::SetNextItemWidth(row.controlW);
+		edited = RenderScaleCombo(node.Section, value);
+		hovered = ImGui::IsItemHovered();
+	}
+	else if (range != kFloatSliders.end()) sliderWithBox(range->second.Format);
+	else if (limited && hi > lo) {
 		const float span = hi - lo;
-		const float speed = ImClamp(span * 0.002f, 0.001f, 5.0f);
 		const char* fmt = span >= 100.0f ? "%.1f" : span >= 10.0f ? "%.2f" : span >= 1.0f ? "%.3f" : "%.4f";
-		edited = ImGui::DragFloat("##v", &value, speed, lo, hi, fmt, ImGuiSliderFlags_AlwaysClamp);
+		sliderWithBox(fmt);
 	}
 	else {
+		ImGui::SetNextItemWidth(row.controlW);
 		const float mag = fabsf(value);
 		const float speed = ImClamp(mag * 0.005f, 0.002f, 2.0f);
 		const char* fmt = mag >= 100.0f ? "%.1f" : mag >= 10.0f ? "%.2f" : "%.3f";
 		edited = ImGui::DragFloat("##v", &value, speed, 0.0f, 0.0f, fmt);
+		hovered = ImGui::IsItemHovered();
 	}
-	if (edited) Store(node, value);
+	if (edited) {
+		if (limited) value = std::isfinite(value) ? ImClamp(value, lo, hi) : lo;
+		Store(node, value);
+	}
 
-	const bool hovered = ImGui::IsItemHovered();
 	if (hovered && !modes && (gMenu.plusKey || gMenu.minusKey)) {
 		value += gMenu.plusKey ? gMenu.step : -gMenu.step;
 		if (limited) value = ImClamp(value, lo, hi);
@@ -2517,30 +2565,66 @@ static bool DrawIntSetting(SettingRow& row) {
 	const int stored = atoi(node.Value);
 	int wanted = stored;
 	const Choices* choices = ChoicesFor(node.Section, node.Key);
+	bool hovered = false;
 	if (!choices && (stored == 0 || stored == 1) && IsOnOffInteger(node)) {
 		bool on = stored != 0;
 		if (MenuWidgets::Toggle("##v", &on)) wanted = on ? 1 : 0;
+		hovered = ImGui::IsItemHovered();
 	}
 	else if (choices) {
 		const int shown = ImClamp(stored, 0, choices->count - 1);
 		ImGui::SetNextItemWidth(row.controlW);
 		const int picked = NamePicker("##v", choices->names[shown], choices->names, choices->count, shown);
+		hovered = ImGui::IsItemHovered();
 		if (picked >= 0) wanted = picked;
-		if (ImGui::IsItemHovered() && (gMenu.plusKey || gMenu.minusKey))
+		if (hovered && (gMenu.plusKey || gMenu.minusKey))
 			wanted = ImClamp(shown + (gMenu.plusKey ? 1 : -1), 0, choices->count - 1);
 	}
 	else {
-		ImGui::SetNextItemWidth(row.controlW);
 		float lo = 0.0f, hi = 0.0f;
-		if (DocumentedRange(node.Description, lo, hi)) {	// UNOFFICIAL 2026-11-09: held to its documented limits, as the float rows
-			const int low = (int)lo, high = (int)hi;
-			int shown = ImClamp(stored, low, high);	// a value saved past a limit shows the limit it is read at; only an edit writes
-			ImGui::DragInt("##v", &shown, 1.0f, low, high, "%d", ImGuiSliderFlags_AlwaysClamp);
-			if (shown != ImClamp(stored, low, high)) wanted = shown;
+		if (TheSettingManager->GetSettingRange(node.Section, node.Key, lo, hi)) {	// UNOFFICIAL 2026-11-09: held to its documented limits, as the float rows
+			const int low = (int)std::lround(lo), high = (int)std::lround(hi);
+			if (high > low) {
+				int shown = ImClamp(stored, low, high);	// a value saved past a limit shows the limit it is read at; only an edit writes
+				bool edited = false;
+				const float numW = ImGui::GetFontSize() * 4.2f;
+				const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
+				if (row.controlW > numW + gap + 48.0f) {
+					ImGui::SetNextItemWidth(row.controlW - numW - gap);
+					edited |= ImGui::SliderInt("##v", &shown, low, high, "", ImGuiSliderFlags_AlwaysClamp);
+					hovered |= ImGui::IsItemHovered();
+					ImGui::SameLine(0.0f, gap);
+					ImGui::SetNextItemWidth(numW);
+					edited |= ImGui::DragInt("##num", &shown, 1.0f, low, high, "%d", ImGuiSliderFlags_AlwaysClamp);
+					hovered |= ImGui::IsItemHovered();
+				} else {
+					ImGui::SetNextItemWidth(row.controlW);
+					edited |= ImGui::SliderInt("##v", &shown, low, high, "%d", ImGuiSliderFlags_AlwaysClamp);
+					hovered |= ImGui::IsItemHovered();
+				}
+				if (edited) {
+					shown = ImClamp(shown, low, high);
+					if (shown != ImClamp(stored, low, high)) wanted = shown;
+				}
+				if (hovered && (gMenu.plusKey || gMenu.minusKey))
+					wanted = ImClamp(shown + (gMenu.plusKey ? 1 : -1), low, high);
+			}
+			else {
+				ImGui::SetNextItemWidth(row.controlW);
+				ImGui::DragInt("##v", &wanted, 1.0f);
+				hovered = ImGui::IsItemHovered();
+				if (hovered && (gMenu.plusKey || gMenu.minusKey))
+					wanted += (gMenu.plusKey ? 1 : -1);
+			}
 		}
-		else ImGui::DragInt("##v", &wanted, 1.0f);
+		else {
+			ImGui::SetNextItemWidth(row.controlW);
+			ImGui::DragInt("##v", &wanted, 1.0f);
+			hovered = ImGui::IsItemHovered();
+			if (hovered && (gMenu.plusKey || gMenu.minusKey))
+				wanted += (gMenu.plusKey ? 1 : -1);
+		}
 	}
-	const bool hovered = ImGui::IsItemHovered();
 	if (wanted != stored && ConfirmChange(node.Section, node.Key, std::to_string(wanted))) {	// (2026-11-05: conflicts ask first)
 		TheSettingManager->SetSetting(node.Section, node.Key, wanted);
 		TheSettingManager->LoadSettings();

@@ -22,5 +22,5 @@ Enabled = true                      # UNOFFICIAL (2026-11-24), live: enables pat
 Strength = 0.30                     # [0.0-2.0] UNOFFICIAL (2026-11-24), live: intensity of patchy moss and lichen outdoors.
 
 [_Shaders.WorldSurface.Status]
-Enabled = true                      # UNOFFICIAL (2026-11-24), live, needs DeferredRenderer at startup: overlays world-space micro-detail grain, Mojave crevice dust, exposed metal rust, waterline dampness/mud/algae, and mossy growth onto static world objects and terrain (skips characters, clothing, plants, trees, and grass).
+Enabled = false                     # UNOFFICIAL (2026-11-24), live, needs DeferredRenderer at startup: overlays world-space micro-detail grain, Mojave crevice dust, exposed metal rust, waterline dampness/mud/algae, and mossy growth onto static world objects and terrain (skips characters, clothing, plants, trees, and grass).
 

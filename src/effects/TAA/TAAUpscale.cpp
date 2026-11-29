@@ -283,6 +283,17 @@ bool TAAEffect::WorldDrawnSmall(UINT& renderWidth, UINT& renderHeight, D3DXVECTO
 	return true;
 }
 
+bool TAAEffect::SceneRenderRect(bool firstPerson, UINT targetW, UINT targetH, UINT& renderWidth, UINT& renderHeight) {
+	TAAEffect* taa = TheShaderManager ? TheShaderManager->Effects.TAA : nullptr;
+	const bool active = taa && (firstPerson ? taa->Up.Deferred : (taa->Up.Active || taa->Up.Deferred)) &&
+		taa->Up.RenderWidth > 0 && taa->Up.RenderHeight > 0;
+	if (!active || targetW != taa->Up.Width || targetH != taa->Up.Height) return false;
+	if (taa->Up.RenderWidth > targetW || taa->Up.RenderHeight > targetH) return false;
+	renderWidth = taa->Up.RenderWidth;
+	renderHeight = taa->Up.RenderHeight;
+	return true;
+}
+
 extern bool NvrFirstPersonNativeNow;	// UNOFFICIAL 2026-11-13 Hooks/Render.cpp FirstPersonNative: this first-person pass draws into a full-size layer
 bool IsInVanillaDoFDepthPass();			// UNOFFICIAL 2026-11-22 Hooks/Render.cpp: inside DepthOfField::DoDepth / Add1stPersonToDepthBuffer
 

@@ -154,6 +154,7 @@ namespace MaterialRules {
 			ClassSign = FindClass("sign");
 			ClassMatte = FindClass("matte");
 			ClassGlossy = FindClass("glossy");
+			ClassLeather = FindClass("leather");
 			return ok;
 		}
 
@@ -215,6 +216,11 @@ namespace MaterialRules {
 				if (sig.HasMaterial && sig.Glossiness > 0.0f && sig.Glossiness <= 14.0f &&
 					(base.Rule == 0 || bn == "building" || bn == "interior") && ClassMatte > 0)
 					return ret(ClassMatte, "low-gloss");
+			} else if (bn == "clothing" && sig.HasMaterial && sig.HasSpecular && sig.SpecularLuma >= 0.12f) {
+				if (sig.Glossiness >= 65.0f && ClassGlossy > 0)
+					return ret(ClassGlossy, "clothing-gloss");
+				if (sig.Glossiness >= 28.0f && ClassLeather > 0)
+					return ret(ClassLeather, "clothing-leather");
 			}
 			return ret(base.Rule, nullptr);
 		}
@@ -237,7 +243,7 @@ namespace MaterialRules {
 		std::vector<Word>						Keywords;
 		std::vector<Word>						PathWords;
 		std::vector<std::string>				Strips;
-		int ClassGlass = 0, ClassEnvMetal = 0, ClassPaintedMetal = 0, ClassSign = 0, ClassMatte = 0, ClassGlossy = 0;
+		int ClassGlass = 0, ClassEnvMetal = 0, ClassPaintedMetal = 0, ClassSign = 0, ClassMatte = 0, ClassGlossy = 0, ClassLeather = 0;
 
 		static int MatchWordList(const char* text, const std::vector<Word>& words) {
 			for (const Word& k : words) {

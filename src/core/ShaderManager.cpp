@@ -46,6 +46,7 @@
 #include "ShaderPrecompile.h"	// UNOFFICIAL 2026-11-16 fast-restart (LateInteriors: the workers' jobs still running)
 #include "LateInteriors.h"	// UNOFFICIAL 2026-11-16 fast-restart
 #include "Branding.h"
+#include "InstallCheck.h"
 #include "TestTools.h"
 #include <fstream>
 #include <unordered_map>	// UNOFFICIAL 2026-10-27 RenderScale v2 (RenderRect::RescaleRegistered)
@@ -101,12 +102,28 @@ static bool WriteCacheStampVerified(const std::string& path, const char* text) {
 	return true;
 }
 
-static size_t DeleteDirectoryTreeContents(const std::string& dir, const char* keepFileName) {
+struct ClearStats {
+	size_t cleared = 0;
+	size_t failed = 0;
+	std::string firstFailed;
+	DWORD firstErr = 0;
+};
+
+static ClearStats DeleteDirectoryTreeContents(const std::string& dir, const char* keepFileName) {
+	ClearStats stats;
 	std::vector<std::string> files;
 	std::vector<std::string> subdirs;
 	WIN32_FIND_DATAA entry = {};
 	const HANDLE search = FindFirstFileA((dir + "\\*").c_str(), &entry);
-	if (search == INVALID_HANDLE_VALUE) return 0;
+	if (search == INVALID_HANDLE_VALUE) {
+		const DWORD err = GetLastError();
+		if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+			stats.failed = 1;
+			stats.firstFailed = dir;
+			stats.firstErr = err;
+		}
+		return stats;
+	}
 	do {
 		const char* name = entry.cFileName;
 		if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
@@ -119,17 +136,45 @@ static size_t DeleteDirectoryTreeContents(const std::string& dir, const char* ke
 	} while (FindNextFileA(search, &entry));
 	FindClose(search);
 
-	size_t cleared = 0;
 	for (const std::string& file : files) {
 		SetFileAttributesA(file.c_str(), FILE_ATTRIBUTE_NORMAL);
-		if (DeleteFileA(file.c_str())) cleared++;
+		if (DeleteFileA(file.c_str())) {
+			stats.cleared++;
+		}
+		else {
+			if (stats.failed == 0) {
+				stats.firstFailed = file;
+				stats.firstErr = GetLastError();
+			}
+			stats.failed++;
+		}
 	}
 	for (const std::string& sub : subdirs) {
-		cleared += DeleteDirectoryTreeContents(sub, nullptr);
+		const ClearStats subStats = DeleteDirectoryTreeContents(sub, nullptr);
+		stats.cleared += subStats.cleared;
+		if (subStats.failed > 0) {
+			if (stats.failed == 0) {
+				stats.firstFailed = subStats.firstFailed;
+				stats.firstErr = subStats.firstErr;
+			}
+			stats.failed += subStats.failed;
+		}
 		SetFileAttributesA(sub.c_str(), FILE_ATTRIBUTE_NORMAL);
-		if (RemoveDirectoryA(sub.c_str())) cleared++;
+		if (RemoveDirectoryA(sub.c_str())) {
+			stats.cleared++;
+		}
+		else {
+			const DWORD err = GetLastError();
+			if (subStats.failed == 0 || err != ERROR_DIR_NOT_EMPTY) {
+				if (stats.failed == 0) {
+					stats.firstFailed = sub;
+					stats.firstErr = err;
+				}
+				stats.failed++;
+			}
+		}
 	}
-	return cleared;
+	return stats;
 }
 
 static std::string AbsoluteCacheDir(const char* baseDir) {
@@ -151,6 +196,7 @@ static void AutoClearStaleShaderCache() {
 	static const char* const kLegacyStampName = ".vs-build-stamp";
 	const std::string backupStampPath = Paths::PluginsDir() + "VegasShaders.cache.stamp";
 	const std::string backupPrev = ReadCacheStampTrimmed(backupStampPath);
+	bool allClean = true;
 
 	const std::string cacheDirs[2] = {
 		AbsoluteCacheDir(ShadersPath),
@@ -168,28 +214,41 @@ static void AutoClearStaleShaderCache() {
 		const std::string legacyPrev = prev.empty() ? ReadCacheStampTrimmed(legacyStampPath) : std::string();
 		if (legacyPrev == stamp) {
 			EnsureCacheFolders(cacheDir);
-			WriteCacheStampVerified(stampPath, stamp);
+			if (!WriteCacheStampVerified(stampPath, stamp)) allClean = false;
 			DeleteFileA(legacyStampPath.c_str());
 			continue;
 		}
-		if (backupPrev == stamp) {
-			EnsureCacheFolders(cacheDir);
-			WriteCacheStampVerified(stampPath, stamp);
-			Logger::Log("Shader cache: build %s already initialized (restored stamp in %s)", stamp, cacheDir.c_str());
+
+		const ClearStats stats = DeleteDirectoryTreeContents(cacheDir, kStampName);
+		const std::string& oldStamp = !prev.empty() ? prev : !legacyPrev.empty() ? legacyPrev : backupPrev;
+		if (stats.failed > 0) {
+			allClean = false;
+			if (GetFileAttributesA(stampPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+				SetFileAttributesA(stampPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+				DeleteFileA(stampPath.c_str());
+			}
+			if (GetFileAttributesA(legacyStampPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+				SetFileAttributesA(legacyStampPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+				DeleteFileA(legacyStampPath.c_str());
+			}
+			Logger::Log("[WARNING] Shader cache: new build detected (%s -> %s); cleared %zu entr%s in %s, but %zu failed (first: %s, err=%lu) -- stamp NOT updated",
+				oldStamp.empty() ? "none" : oldStamp.c_str(), stamp,
+				stats.cleared, stats.cleared == 1 ? "y" : "ies",
+				cacheDir.c_str(), stats.failed, stats.firstFailed.c_str(), stats.firstErr);
+			InstallCheck::Note(InstallCheck::Level::Warning, "shadercache",
+				"Could not auto-clear stale shader cache in " + cacheDir,
+				"Close the game and manually delete the Cache folder (" + cacheDir + ") so old compiled shaders do not cause visual glitches.");
 			continue;
 		}
-
-		const size_t cleared = DeleteDirectoryTreeContents(cacheDir, kStampName);
-		const std::string& oldStamp = !prev.empty() ? prev : !legacyPrev.empty() ? legacyPrev : backupPrev;
-		if (cleared > 0) {
+		if (stats.cleared > 0) {
 			Logger::Log("Shader cache: new build detected (%s -> %s); cleared %zu stale entr%s in %s",
-				oldStamp.empty() ? "none" : oldStamp.c_str(), stamp, cleared, cleared == 1 ? "y" : "ies", cacheDir.c_str());
+				oldStamp.empty() ? "none" : oldStamp.c_str(), stamp, stats.cleared, stats.cleared == 1 ? "y" : "ies", cacheDir.c_str());
 		}
 		EnsureCacheFolders(cacheDir);
-		WriteCacheStampVerified(stampPath, stamp);
+		if (!WriteCacheStampVerified(stampPath, stamp)) allClean = false;
 	}
 
-	if (backupPrev != stamp) {
+	if (allClean && backupPrev != stamp) {
 		EnsureCacheFolders(Paths::PluginsDir());
 		WriteCacheStampVerified(backupStampPath, stamp);
 	}
@@ -288,7 +347,6 @@ void ShaderManager::Initialize() {
 	EnrollEffect<VolumetricFogEffect>(sm, sm->Effects.VolumetricFog);
 	EnrollEffect<WaterLensEffect>(sm, sm->Effects.WaterLens);
 	EnrollEffect<WetWorldEffect>(sm, sm->Effects.WetWorld);
-	EnrollEffect<BarrelHazeEffect>(sm, sm->Effects.BarrelHaze);
 	EnrollEffect<HeatHazeEffect>(sm, sm->Effects.HeatHaze);
 	EnrollEffect<SandstormEffect>(sm, sm->Effects.Sandstorm);
 	EnrollEffect<VolumetricLightEffect>(sm, sm->Effects.VolumetricLight);
@@ -303,9 +361,6 @@ void ShaderManager::Initialize() {
 	EnrollEffect<WetnessReflectionsEffect>(sm, sm->Effects.WetnessReflections);	// UNOFFICIAL 2026-11-04 Wetness Effects
 	EnrollEffect<HudRaindropsEffect>(sm, sm->Effects.HudRaindrops);
 	EnrollEffect<VolumetricCloudsEffect>(sm, sm->Effects.VolumetricClouds);
-	sm->Effects.BarrelHaze->Enabled = sm->Effects.BarrelHaze->Effect != nullptr;
-	EnrollEffect<VolumetricSmokeEffect>(sm, sm->Effects.VolumetricSmoke);
-	sm->Effects.VolumetricSmoke->Enabled = sm->Effects.VolumetricSmoke->Effect != nullptr;
 	EnrollEffect<DitherBusterEffect>(sm, sm->Effects.DitherBuster);
 	EnrollEffect<SMAAEffect>(sm, sm->Effects.SMAA);
 	EnrollEffect<FXAAEffect>(sm, sm->Effects.FXAA);
@@ -480,6 +535,49 @@ void RenderRect::WholeViewport(IDirect3DDevice9* Device, D3DVIEWPORT9& Viewport)
 	if (got && ScreenShaped(desc.Width, desc.Height) && Viewport.Width == Width(desc.Width) && Viewport.Height == Height(desc.Height)) {
 		Viewport.Width = desc.Width;
 		Viewport.Height = desc.Height;
+	}
+}
+
+bool RenderRect::SceneRenderSize(bool firstPerson, bool nativeLayer, unsigned targetW, unsigned targetH, unsigned& outW, unsigned& outH) {
+	outW = targetW;
+	outH = targetH;
+	if (firstPerson && nativeLayer) return false;
+	UINT rw = targetW, rh = targetH;
+	if (TAAEffect::SceneRenderRect(firstPerson, targetW, targetH, rw, rh)) {
+		outW = rw;
+		outH = rh;
+		return true;
+	}
+	if (On && ScreenShaped(targetW, targetH)) {
+		outW = Width(targetW);
+		outH = Height(targetH);
+		return true;
+	}
+	return false;
+}
+
+void RenderRect::ResolveSceneViewport(IDirect3DDevice9* Device, bool firstPerson, bool nativeLayer, D3DVIEWPORT9& Viewport) {
+	Viewport = {};
+	if (!Device) return;
+	Device->GetViewport(&Viewport);
+	IDirect3DSurface9* rt0 = nullptr;
+	D3DSURFACE_DESC desc = {};
+	const bool got = SUCCEEDED(Device->GetRenderTarget(0, &rt0)) && rt0 && SUCCEEDED(rt0->GetDesc(&desc));
+	if (rt0) rt0->Release();
+	if (!got) return;
+	unsigned rw = desc.Width, rh = desc.Height;
+	if (SceneRenderSize(firstPerson, nativeLayer, desc.Width, desc.Height, rw, rh)) {
+		Viewport.X = 0;
+		Viewport.Y = 0;
+		Viewport.Width = rw;
+		Viewport.Height = rh;
+	} else if (Viewport.Width == 0 || Viewport.Height == 0) {
+		Viewport.X = 0;
+		Viewport.Y = 0;
+		Viewport.Width = desc.Width;
+		Viewport.Height = desc.Height;
+		Viewport.MinZ = 0.0f;
+		Viewport.MaxZ = 1.0f;
 	}
 }
 
@@ -2807,10 +2905,6 @@ bool ShaderManager::PostTonemapNeedsNormals() {
 }
 
 bool ShaderManager::PostTonemapNeedsViewModelDepth() {
-	VolumetricSmoke::SyncFrame();
-	if (Effects.VolumetricSmoke && Effects.VolumetricSmoke->Effect && Effects.VolumetricSmoke->ShouldRender() &&
-		TheSettingManager->GetSettingI("Main.GunFX.Main", "VolumetricSmokeTest") != 4)
-		return true;
 	auto renders = [](EffectRecord* e) { return e && e->Enabled && e->Effect && e->ShouldRender(); };
 	if (renders(Effects.Snow) && Effects.Snow->Technique() == 2) return true;
 	return false;
@@ -2821,7 +2915,7 @@ bool ShaderManager::PostUpscaleNeedsDepth(bool beforeLuma) {
 	if (PostTonemapNeedsNormals() || PostTonemapNeedsViewModelDepth()) return true;
 	auto renders = [](EffectRecord* e) { return e && e->Enabled && e->Effect && e->ShouldRender(); };
 	if (renders(Effects.Rain) || renders(Effects.Snow) || GpuParticles::Wanted() ||
-		renders(Effects.HeatHaze) || renders(Effects.BarrelHaze) || renders(Effects.DepthOfField) ||
+		renders(Effects.HeatHaze) || renders(Effects.DepthOfField) ||
 		renders(Effects.Bodycam))
 		return true;
 	if (renders(Effects.Sharpening) && Effects.Sharpening->Constants.Data.z > 0.0f) return true;
@@ -3009,7 +3103,6 @@ static void LogActiveSwitches(bool force) {
 void ShaderManager::RenderEffects(IDirect3DSurface9* RenderTarget) {
 	SharedDrawState::OwnPass ownPass;	// UNOFFICIAL 2026-11-11 (as RenderEffectsPreTonemapping: the effects' constants are their own)
 	SkyProjection::Join();	// UNOFFICIAL 2026-11-03 SkyOnWorker (as RenderEffectsPreTonemapping)
-	VolumetricSmoke::SyncFrame();   // the smoke is fetched once a frame (VolumetricSmoke::Fetch)
 	SessionLog::OnFrame();	// UNOFFICIAL 2026-11-01: heartbeat, cell / weather / loading lines, setting changes, the frame journal switch (SessionLog.h)
 	{	// UNOFFICIAL 2026-10-31 register-clash guard: the total once, 300 frames into the first loaded game (the startup shaders are in; core/RegisterClash.h)
 		static unsigned clashFrames = 0;

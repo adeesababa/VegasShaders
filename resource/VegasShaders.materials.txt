@@ -21,7 +21,7 @@
 # First match wins: file, final folder, keyword, folder, pathword, fallback folder, then live mesh/shader refinement.
 
 # ---- classes --------------------------------------------------------------------------------------------------------
-class gun           metal=mask  strength=1     rough=0.18-0.55 reflections=1.00 tint=1,0.1,0.1     authored=replace
+class gun           metal=mask  strength=0.72  rough=0.25-0.60 reflections=0.65 tint=1,0.1,0.1     authored=replace
 class blade         metal=mask  strength=1     rough=0.14-0.44 reflections=1.15 tint=1,0.4,0.4     authored=replace
 class fist          metal=guess strength=0.45  rough=0.38-0.78 reflections=0.75 tint=0.7,0.3,0.3
 class ordnance      metal=guess strength=0.65  rough=0.36-0.78 reflections=0.80 tint=0.8,0.5,0.2
@@ -31,7 +31,7 @@ class interior      metal=off                  rough=0.62-0.92 reflections=0.45 
 class interiormetal metal=guess strength=0.60  rough=0.32-0.82 reflections=0.75 tint=0.2,0.6,1
 class ground        metal=off                  rough=0.75-1.00 reflections=0.30 tint=0.55,0.4,0.2  authored=replace
 class plant         metal=off                  rough=0.68-1.00 reflections=0.30 tint=0.1,0.8,0.1   authored=replace sss=foliage
-class clothing      metal=off                  rough=0.72-0.98 reflections=0.25 tint=0.8,0.2,0.8   authored=replace sss=cloth
+class clothing      metal=off                  rough=0.72-0.98 reflections=0.25 tint=0.8,0.2,0.8   sss=cloth
 class armourmetal   metal=guess strength=0.80  rough=0.26-0.72 reflections=0.95 tint=0.5,0.2,1
 class robot         metal=guess strength=0.85  rough=0.24-0.66 reflections=0.95 tint=0,1,1
 class creature      metal=off                  rough=0.52-0.88 reflections=0.45 tint=0.9,0.6,0.5   sss=flesh
@@ -318,6 +318,12 @@ keyword book       soft          not=jukebox
 keyword leather    leather
 keyword suede      leather
 keyword hide       leather       not=hideout
+keyword boot       leather       not=reboot,bootstrap,bootleg,robot
+keyword shoe       leather       not=horseshoe
+keyword belt       leather       not=conveyor,fanbelt,ammo
+keyword holster    leather
+keyword satchel    leather
+keyword strap      leather       not=bootstrap
 keyword rubber     rubber
 keyword tire       rubber        not=entire,retire,attire,satire
 keyword hose       rubber        not=those,chose,whose

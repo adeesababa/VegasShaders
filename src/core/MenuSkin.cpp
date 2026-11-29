@@ -398,7 +398,7 @@ namespace {
 		float value = isOwn ? ImClamp(saved, lo, hi) : skinValue;
 		ImGui::SetNextItemWidth(ImGui::GetFontSize() * 11.0f);
 		if (!isOwn) ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * 0.6f);
-		if (ImGui::SliderFloat(label, &value, lo, hi, format)) StoreNumber(key, value);
+		if (ImGui::SliderFloat(label, &value, lo, hi, format, ImGuiSliderFlags_AlwaysClamp)) StoreNumber(key, ImClamp(value, lo, hi));
 		if (!isOwn) ImGui::PopStyleVar();
 		if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", help);
 		ImGui::PopID();

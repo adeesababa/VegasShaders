@@ -331,7 +331,7 @@ void ComputeWetFxFilm(vec2 uv, float depth, vec3 worldNormal) {
     } else {
         float puddle = max(rain, saturate(cb.wetFx.z * minAngle * cb.wetFx2.x * 0.5) * open * nearFactor);
         SurfaceWetGloss = saturate(puddle);
-        SurfaceWetRough = max(1.0 - SurfaceWetGloss, 0.05);
+        SurfaceWetRough = mix(1.0, max(WetRoughness, 0.02), SurfaceWetGloss);
     }
 }
 

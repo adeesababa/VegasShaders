@@ -1,0 +1,675 @@
+// UNOFFICIAL 2026-11-28 BloodFluid (core/BloodFluid.h): Stage 4 (Post-Lighting) — Runs AFTER
+// DeferredSun / DeferredLamps / FlashlightDeferred / DeferredSkin so lit HDR scene is finalized.
+// Renders:
+//   1. Multi-stream pulsing 3D arterial geysers (depth-tested against world + viewmodel!)
+//   2. 3D Brutal-Doom gib-explosion bursts (ballistic gore streaks + crimson mist cloud)
+//   3. Close-range dripping camera-lens blood splatters
+// Compile: glslangValidator -V --target-env vulkan1.1 -o BloodJets.spv BloodJets.comp
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : require
+#include "Common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform texture2D t_normals; // TESR_CapturedNormalsBuffer
+layout(set = 1, binding = 1) uniform texture2D t_depth;   // TESR_DeferredDepthLinear or TESR_DeferredDepth
+layout(set = 1, binding = 2) uniform texture3D t_noise;   // NoiseVolume.dds
+layout(set = 1, binding = 3, rgba16f) uniform image2D i_scene; // Final lit HDR scene RT0
+
+layout(push_constant) uniform Push {
+    uint pointSampler; // POINT, CLAMP
+    uint noiseSampler; // LINEAR, MIPMAP_LINEAR, WRAP
+    uint pad0;
+    uint pad1;
+} pc;
+
+struct GeyserInfo {
+    vec4 originAge; // xyz = stump world pos, w = age (s)
+    vec4 velPress;  // xyz = initial ballistic velocity, w = pressure scale
+    vec4 meta;      // x = gravity (-386), y = stream radius, z = heartbeat phase, w = head flag
+};
+
+struct BurstInfo {
+    vec4 originAge; // xyz = burst world pos, w = age (s)
+    vec4 dirPower;  // xyz = bias direction, w = power/radius scale
+    vec4 meta;      // x = duration (s), y = seed, z = gore chunk speed, w = mist intensity
+};
+
+struct LensDrop {
+    vec4 uvRad; // xy = normalized local viewport UV center, z = base radius, w = aspect (w/h)
+    vec4 meta;  // x = age (s), y = maxAge (s), z = seed, w = drip slide length (UV)
+};
+
+struct GibChunkInfo {
+    vec4 posRad;    // xyz = world pos, w = bounding radius
+    vec4 rotFade;   // xyz = euler rot radians, w = opacity fade (0..1)
+    vec4 scaleSeed; // xyz = semi-axes, w = abs is seed, negative means exposed bone tip
+};
+
+layout(set = 2, binding = 0, std140) uniform JetsUBO {
+    ivec4 viewport; // box.left, box.top, box.w, box.h
+    ivec4 counts;   // geyserCount, burstCount, lensCount, bMovieMode
+    ivec4 counts2;  // gibChunkCount, 0, 0, 0
+    vec4  cam[6];   // DeferredDepth::Frame[0..5]
+    vec4  world;    // xyz = camPos, w = isExterior
+    vec4  params;   // strength, fadeStart, fadeEnd, timeSec
+    vec4  sunDir;   // toSun.xyz, sunIntensity
+    vec4  sunColor; // linear sunCol.rgb, 0
+    vec4  gamma;    // gamma, 1/gamma, isLinear, depthMode
+    vec4  ambient;  // flat outdoor ambient, w = skyScale
+    vec4  skySH[9];
+    GeyserInfo   geysers[16];
+    BurstInfo    bursts[16];
+    LensDrop     lensDrops[24];
+    GibChunkInfo gibChunks[48];
+} cb;
+
+float DDViewZ(float device, float dd2w, float dd4w) {
+    float den = device - dd2w;
+    den = abs(den) < 1.0e-12 ? (dd4w < 0.0 ? -1.0e-12 : 1.0e-12) : den;
+    return dd4w / den;
+}
+
+vec3 DDRay(vec2 vpos) {
+    const vec2 local = (vpos - cb.cam[3].zw) * cb.cam[3].xy;
+    const vec2 ndc = vec2(local.x * 2.0 - 1.0, 1.0 - local.y * 2.0) - cb.cam[5].xy;
+    return cb.cam[2].xyz + cb.cam[0].xyz * (ndc.x * cb.cam[0].w) + cb.cam[1].xyz * (ndc.y * cb.cam[1].w);
+}
+
+bool ProjectWorld(vec3 W, out ivec2 outPx, out float outViewZ) {
+    const vec3 P = W - cb.world.xyz;
+    outViewZ = dot(P, cb.cam[2].xyz);
+    if (outViewZ <= 2.0) {
+        outPx = ivec2(-1);
+        return false;
+    }
+    const float ndcX = dot(P, cb.cam[0].xyz) / (outViewZ * cb.cam[0].w);
+    const float ndcY = dot(P, cb.cam[1].xyz) / (outViewZ * cb.cam[1].w);
+    const vec2 n = vec2(ndcX, ndcY) + cb.cam[5].xy;
+    const vec2 local = vec2(n.x * 0.5 + 0.5, 0.5 - n.y * 0.5);
+    const vec2 vpos = local / cb.cam[3].xy + cb.cam[3].zw;
+    outPx = ivec2(floor(vpos + 0.5));
+    return outPx.x >= cb.viewport.x && outPx.y >= cb.viewport.y &&
+           outPx.x < (cb.viewport.x + cb.viewport.z) && outPx.y < (cb.viewport.y + cb.viewport.w);
+}
+
+float SampleSceneViewZ(ivec2 px) {
+    float viewZ = 1.0e6;
+    const vec2 vpos = vec2(px);
+    const vec3 ray = DDRay(vpos);
+    const float rayInvLen = inversesqrt(max(dot(ray, ray), 1.0e-8));
+    if (cb.gamma.w > 0.5) {
+        const float rawDepth = textureLod(sampler2D(t_depth, NVR_SAMPLER(pc.pointSampler)), (vpos + 0.5) * cb.cam[5].zw, 0.0).x;
+        const float candZ = cb.gamma.w > 1.5 ? DDViewZ(rawDepth, cb.cam[2].w, cb.cam[4].w) : rawDepth;
+        if (candZ > 0.5 && candZ < 50000.0) viewZ = candZ;
+    } else {
+        const float nb = texelFetch(t_normals, px, 0).b;
+        if (nb > 0.5) viewZ = nb * rayInvLen;
+    }
+    return viewZ;
+}
+
+float Hash11(float p) {
+    p = fract(p * 0.1031);
+    p *= p + 33.33;
+    p *= p + p;
+    return fract(p);
+}
+
+void RaySegmentDist(vec3 O, vec3 D, vec3 A, vec3 B, out float outDistSq, out float outTRay, out vec3 outHitN) {
+    const vec3 AB = B - A;
+    const vec3 AO = O - A;
+    const float ab2 = max(dot(AB, AB), 1.0e-6);
+    const float dab = dot(D, AB);
+    const float dao = dot(D, AO);
+    const float abao = dot(AB, AO);
+    const float denom = max(ab2 - dab * dab, 1.0e-5);
+
+    const float u = clamp((abao - dab * dao) / denom, 0.0, 1.0);
+    const float t = max(dot(A + AB * u - O, D), 0.0);
+
+    const vec3 diff = (O + D * t) - (A + AB * u);
+    outDistSq = dot(diff, diff);
+    outTRay = t;
+    outHitN = outDistSq > 1.0e-8 ? (diff * inversesqrt(outDistSq)) : -D;
+}
+
+void TraceArc(vec3 O_jet, vec3 V_jet, float grav, float baseR, float tAge, float phase, float press, bool withDroplets,
+              vec3 rayDir, inout float bestRayT, inout float bestAlpha, inout vec3 bestN, inout float bestThick) {
+    const int kSteps = 22;
+    const float dtSeg = 0.92 / float(kSteps);
+    vec3 pPrev = O_jet;
+
+    ivec2 cPx0;
+    float prevViewZ = 0.0;
+    bool prevBehind = false;
+    if (ProjectWorld(O_jet, cPx0, prevViewZ)) {
+        prevBehind = (prevViewZ > SampleSceneViewZ(cPx0) + 2.0);
+    }
+
+    for (int k = 1; k <= kSteps; k++) {
+        const float s = float(k) * dtSeg;
+        const vec3 pCur = O_jet + V_jet * s + vec3(0.0, 0.0, 0.5 * grav * s * s);
+
+        bool hitStop = false;
+        vec3 pSegEnd = pCur;
+        ivec2 cPx;
+        float curViewZ;
+        if (ProjectWorld(pCur, cPx, curViewZ)) {
+            const float surfZ = SampleSceneViewZ(cPx);
+            if (curViewZ > surfZ + 2.0) {
+                if (k >= 5 && !prevBehind && (curViewZ - surfZ) < 26.0) {
+                    const float fracHit = saturate((surfZ - prevViewZ) / max(curViewZ - prevViewZ, 1.0e-3));
+                    pSegEnd = mix(pPrev, pCur, fracHit);
+                    hitStop = true;
+                }
+                prevBehind = true;
+            } else {
+                prevBehind = false;
+            }
+            prevViewZ = curViewZ;
+        } else {
+            prevBehind = false;
+        }
+
+        const float waveArg = (tAge - s * 0.62) * 11.8 + phase;
+        const float beat = max(0.0, sin(waveArg));
+        const float pulse = 0.42 + 0.85 * (beat * beat * beat);
+        const float segR = baseR * mix(0.65, 1.75, saturate(s * 1.15)) * pulse * press;
+
+        float d2, tHit;
+        vec3 nHit;
+        RaySegmentDist(cb.world.xyz, rayDir, pPrev, pSegEnd, d2, tHit, nHit);
+
+        if (tHit > 2.0 && tHit < bestRayT && d2 < (segR * 1.45) * (segR * 1.45)) {
+            const float breakup = mix(1.0, smoothstep(0.08, 0.48, beat + 0.38 * sin(s * 38.0 + phase * 3.0)), saturate((s - 0.14) * 1.4));
+            const float effR = segR * breakup;
+            if (effR > 0.16) {
+                const float dist = sqrt(d2);
+                const float cov = 1.0 - smoothstep(effR * 0.65, effR * 1.02, dist);
+                if (cov > 0.02) {
+                    bestRayT = tHit;
+                    bestAlpha = max(bestAlpha, cov * 0.99);
+                    bestN = nHit;
+                    bestThick = mix(1.5, 0.85, s);
+                }
+            }
+        }
+
+        if (hitStop) {
+            // Impact splatter rosette right where stream hits mesh/terrain
+            for (int sp = 0; sp < 4; sp++) {
+                const float angSp = float(sp) * 1.5708 + phase + tAge * 4.0;
+                const vec3 spPos = pSegEnd + vec3(cos(angSp) * 2.6, sin(angSp) * 2.6, 1.8) * max(press, 0.6);
+                const float spR = baseR * 0.72 * press;
+                const vec3 toSp = spPos - cb.world.xyz;
+                const float tSp = dot(toSp, rayDir);
+                if (tSp > 2.0 && tSp < bestRayT) {
+                    const vec3 diffSp = (cb.world.xyz + rayDir * tSp) - spPos;
+                    const float sd2 = dot(diffSp, diffSp);
+                    if (sd2 < spR * spR) {
+                        const float covSp = 1.0 - smoothstep(spR * 0.45, spR * 0.98, sqrt(sd2));
+                        bestRayT = tSp;
+                        bestAlpha = max(bestAlpha, covSp * 0.94);
+                        bestN = normalize(diffSp);
+                        bestThick = 0.80;
+                    }
+                }
+            }
+            break;
+        }
+
+        if (withDroplets && k >= 4 && (k % 2 == 0)) {
+            const float r0 = Hash11(float(k) * 13.7 + phase * 5.1) - 0.5;
+            const float r1 = Hash11(float(k) * 29.3 + phase * 9.7) - 0.5;
+            const vec3 dropPos = mix(pPrev, pCur, 0.5) + vec3(r0, r1, r0 * 0.7) * (12.0 * s * pulse);
+            const float dropR = baseR * (0.50 + 0.48 * beat) * press;
+            const vec3 toDrop = dropPos - cb.world.xyz;
+            const float tD = dot(toDrop, rayDir);
+            if (tD > 2.0 && tD < bestRayT) {
+                const vec3 diffD = (cb.world.xyz + rayDir * tD) - dropPos;
+                const float dd2 = dot(diffD, diffD);
+                if (dd2 < dropR * dropR) {
+                    const float covD = 1.0 - smoothstep(dropR * 0.58, dropR * 0.98, sqrt(dd2));
+                    bestRayT = tD;
+                    bestAlpha = max(bestAlpha, covD * 0.96);
+                    bestN = normalize(diffD);
+                    bestThick = 0.75;
+                }
+            }
+        }
+
+        pPrev = pCur;
+    }
+}
+
+vec3 ShadeCrimsonLiquid(vec3 N, vec3 rayDir, float thick, bool bMovie) {
+    const vec3 toSun = normalize(cb.sunDir.xyz + vec3(0.0, 0.0, 1.0e-5));
+    const vec3 sunCol = cb.sunColor.rgb * cb.sunDir.w;
+    const vec3 shE = cb.skySH[0].rgb + cb.skySH[1].rgb * N.y + cb.skySH[2].rgb * N.z + cb.skySH[3].rgb * N.x;
+    const vec3 skyAmb = cb.ambient.rgb + pow(max(shE, vec3(0.0)), vec3(cb.gamma.x * 0.5)) * cb.ambient.w;
+    const vec3 ambSafe = max(skyAmb, vec3(0.04, 0.035, 0.035));
+
+    const vec3 V = -rayDir;
+    const float ndl = saturate(dot(N, toSun) * 0.65 + 0.35);
+    const float backLit = pow(saturate(dot(rayDir, toSun)), 2.2);
+
+    // Horror-coded dark venous/oxblood crimson (matches dark blood decals under bright sunlight & high gamma)
+    const vec3 arterialAlbedo = bMovie ? vec3(0.016, 0.00045, 0.00026) : vec3(0.012, 0.00035, 0.00020);
+    const vec3 sssGlow = (bMovie ? vec3(0.048, 0.0012, 0.00035) : vec3(0.032, 0.0008, 0.00025)) * (sunCol + ambSafe * 0.9) * backLit;
+    const vec3 diffuseLit = arterialAlbedo * (ambSafe * 0.85 + sunCol * ndl) + sssGlow;
+
+    // Tight wet specular glint with restrained red-tinted Fresnel rim (no white washout)
+    const vec3 H = normalize(toSun + V);
+    const float specSun = pow(saturate(dot(N, H)), 220.0) * 0.38;
+    const float fres = 0.015 + 0.14 * pow(1.0 - saturate(dot(N, V)), 5.0);
+    const vec3 envSheen = (ambSafe * vec3(0.22, 0.02, 0.012)) * fres;
+    return diffuseLit + sunCol * specSun + envSheen * clamp(thick, 0.5, 1.3);
+}
+
+mat3 EulerMat(vec3 r) {
+    const float cx = cos(r.x), sx = sin(r.x);
+    const float cy = cos(r.y), sy = sin(r.y);
+    const float cz = cos(r.z), sz = sin(r.z);
+    return mat3(
+        cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx,
+        sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx,
+        -sy,     cy * sx,                cy * cx
+    );
+}
+
+vec3 ShadeGibMeat(vec3 N, vec3 rayDir, float boneMask, bool bMovie) {
+    const vec3 toSun = normalize(cb.sunDir.xyz + vec3(0.0, 0.0, 1.0e-5));
+    const vec3 sunCol = cb.sunColor.rgb * cb.sunDir.w;
+    const vec3 shE = cb.skySH[0].rgb + cb.skySH[1].rgb * N.y + cb.skySH[2].rgb * N.z + cb.skySH[3].rgb * N.x;
+    const vec3 skyAmb = cb.ambient.rgb + pow(max(shE, vec3(0.0)), vec3(cb.gamma.x * 0.5)) * cb.ambient.w;
+    const vec3 ambSafe = max(skyAmb, vec3(0.04, 0.035, 0.035));
+
+    const vec3 V = -rayDir;
+    const float ndl = saturate(dot(N, toSun) * 0.72 + 0.28);
+    const vec3 meatAlb = bMovie ? vec3(0.020, 0.0018, 0.0012) : vec3(0.015, 0.0014, 0.0010);
+    const vec3 boneAlb = vec3(0.24, 0.19, 0.14);
+    const vec3 alb = mix(meatAlb, boneAlb, saturate(boneMask));
+    const vec3 H = normalize(toSun + V);
+    const float wetSpec = pow(saturate(dot(N, H)), 140.0) * mix(0.45, 0.18, saturate(boneMask));
+    const float fres = 0.02 + 0.16 * pow(1.0 - saturate(dot(N, V)), 4.5);
+    return alb * (ambSafe * 0.85 + sunCol * ndl) + sunCol * wetSpec + (ambSafe * vec3(0.28, 0.04, 0.02)) * fres;
+}
+
+void main() {
+    const ivec2 localPx = ivec2(gl_GlobalInvocationID.xy);
+    if (localPx.x >= cb.viewport.z || localPx.y >= cb.viewport.w) return;
+    const ivec2 px = cb.viewport.xy + localPx;
+
+    const vec2 vpos = vec2(px);
+    const vec3 ray = DDRay(vpos);
+    const float rayInvLen = inversesqrt(max(dot(ray, ray), 1.0e-8));
+    const vec3 rayDir = ray * rayInvLen;
+
+    // Reconstruct true depth buffer first (respects 1st-person viewmodel & world walls/actors)
+    float viewZ = 1.0e6;
+    if (cb.gamma.w > 0.5) {
+        const float rawDepth = textureLod(sampler2D(t_depth, NVR_SAMPLER(pc.pointSampler)), (vpos + 0.5) * cb.cam[5].zw, 0.0).x;
+        const float candZ = cb.gamma.w > 1.5 ? DDViewZ(rawDepth, cb.cam[2].w, cb.cam[4].w) : rawDepth;
+        if (candZ > 0.5 && candZ < 50000.0) viewZ = candZ;
+    } else {
+        const vec4 normals = texelFetch(t_normals, px, 0);
+        if (normals.b > 0.5) viewZ = normals.b * rayInvLen;
+    }
+    const float sceneDist = viewZ / rayInvLen;
+
+    const float fadeStart = cb.params.y;
+    const float fadeEnd = cb.params.z;
+    const bool bMovie = cb.counts.w > 0;
+    const float kGravity = -386.0;
+
+    float bestRayT = sceneDist;
+    float bestAlpha = 0.0;
+    vec3 bestN = vec3(0.0, 0.0, 1.0);
+    float bestThick = 1.0;
+
+    // 1. Multi-Stream Pulsing 3D Arterial Geysers
+    const int geyserCount = cb.counts.x;
+    for (int i = 0; i < geyserCount; i++) {
+        const GeyserInfo g = cb.geysers[i];
+        const vec3 O_jet = g.originAge.xyz;
+        const vec3 V_jet = g.velPress.xyz;
+        const float grav = g.meta.x;
+
+        const vec3 arcMid = O_jet + V_jet * 0.45 + vec3(0.0, 0.0, 0.5 * grav * 0.20);
+        const vec3 toMid = arcMid - cb.world.xyz;
+        const float tProj = dot(toMid, rayDir);
+        if (tProj < -260.0 || (tProj - 280.0) > bestRayT) continue;
+        const vec3 perpMid = toMid - rayDir * max(tProj, 0.0);
+        const float boundR = max(length(V_jet) * 0.78, 175.0);
+        if (dot(perpMid, perpMid) > boundR * boundR) continue;
+
+        // Primary main stream
+        TraceArc(O_jet, V_jet, grav, g.meta.y, g.originAge.w, g.meta.z, g.velPress.w, true, rayDir, bestRayT, bestAlpha, bestN, bestThick);
+
+        // Two fanned secondary spray streams (creates dramatic multi-jet Brutal Doom fountain)
+        const vec3 upRef = abs(V_jet.z) < length(V_jet) * 0.92 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+        const vec3 side0 = normalize(cross(V_jet, upRef));
+        const vec3 side1 = normalize(cross(V_jet, side0));
+        const vec3 V_sub1 = V_jet * 0.88 + side0 * (length(V_jet) * 0.22);
+        const vec3 V_sub2 = V_jet * 0.82 - side0 * (length(V_jet) * 0.16) + side1 * (length(V_jet) * 0.18);
+        TraceArc(O_jet, V_sub1, grav, g.meta.y * 0.62, g.originAge.w, g.meta.z + 1.4, g.velPress.w * 0.9, false, rayDir, bestRayT, bestAlpha, bestN, bestThick);
+        TraceArc(O_jet, V_sub2, grav, g.meta.y * 0.55, g.originAge.w, g.meta.z + 3.1, g.velPress.w * 0.85, false, rayDir, bestRayT, bestAlpha, bestN, bestThick);
+    }
+
+    // 2. 3D Brutal Doom Gib-Explosion Bursts (Ballistic Gore Globs, Total-Gib Blood Blobs & Crimson Mist)
+    float mistAlpha = 0.0;
+    float mistDist = sceneDist;
+    const int burstCount = cb.counts.y;
+    for (int i = 0; i < burstCount; i++) {
+        const BurstInfo b = cb.bursts[i];
+        const bool isBlobBurst = b.dirPower.w < 0.0;
+        const float pScale = abs(b.dirPower.w);
+        const vec3 toB = b.originAge.xyz - cb.world.xyz;
+        const float tMid = dot(toB, rayDir);
+        const float age = b.originAge.w;
+        const float maxR = pScale * (isBlobBurst ? (1.0 + age * 2.4) : (1.0 + age * 1.4)) + (isBlobBurst ? 280.0 : 120.0);
+        if (tMid < -maxR || (tMid - maxR) > bestRayT) continue;
+        const vec3 perpB = toB - rayDir * max(tMid, 0.0);
+        if (dot(perpB, perpB) > maxR * maxR) continue;
+
+        const float lifeFrac = saturate(age / max(b.meta.x, 0.1));
+        const float speedBase = b.meta.z;
+
+        // Fast ballistic flying blood streaks/chunks (44 omnidirectional globs for total gibs, 20 streaks for normal kills)
+        const int nStreaks = isBlobBurst ? 44 : 20;
+        for (int k = 0; k < nStreaks; k++) {
+            const float fk = float(k);
+            vec3 dir;
+            if (isBlobBurst) {
+                const float ang = Hash11(b.meta.y + fk * 17.3) * 6.28318;
+                const float elev = 0.18 + 1.27 * Hash11(b.meta.y + fk * 41.1);
+                dir = normalize(vec3(cos(ang), sin(ang), elev));
+            } else {
+                const float rx = Hash11(b.meta.y + fk * 11.3) - 0.5;
+                const float ry = Hash11(b.meta.y + fk * 23.7) - 0.5;
+                const float rz = Hash11(b.meta.y + fk * 41.1);
+                dir = normalize(vec3(rx * 2.0, ry * 2.0, rz * 1.6 + 0.15) + b.dirPower.xyz * 0.55);
+            }
+            const float szU = Hash11(b.meta.y + fk * 71.3);
+            float spdScale;
+            float baseGlobR;
+            float trailSec;
+            float headMult;
+            if (isBlobBurst) {
+                if (szU < 0.55) {
+                    const float t = szU / 0.55;
+                    baseGlobR = mix(0.38, 0.95, t);
+                    spdScale = mix(0.78, 1.45, Hash11(b.meta.y + fk * 57.9));
+                    trailSec = 0.032;
+                    headMult = mix(1.18, 1.35, t);
+                } else if (szU < 0.85) {
+                    const float t = (szU - 0.55) / 0.30;
+                    baseGlobR = mix(1.05, 2.25, t);
+                    spdScale = mix(0.50, 1.05, Hash11(b.meta.y + fk * 57.9));
+                    trailSec = 0.052;
+                    headMult = mix(1.35, 1.55, t);
+                } else {
+                    const float t = (szU - 0.85) / 0.15;
+                    baseGlobR = mix(2.50, 4.40, t);
+                    spdScale = mix(0.34, 0.76, Hash11(b.meta.y + fk * 57.9));
+                    trailSec = 0.070;
+                    headMult = mix(1.55, 1.78, t);
+                }
+            } else {
+                baseGlobR = 0.85 + 1.35 * szU;
+                spdScale = 0.45 + 0.85 * Hash11(b.meta.y + fk * 57.9);
+                trailSec = 0.038;
+                headMult = 1.0;
+            }
+            const float spd = speedBase * spdScale;
+            const vec3 vel0 = dir * spd;
+
+            const vec3 P_end = b.originAge.xyz + vel0 * age + vec3(0.0, 0.0, 0.5 * kGravity * age * age);
+            const float ageTrail = max(0.0, age - trailSec);
+            const vec3 P_start = b.originAge.xyz + vel0 * ageTrail + vec3(0.0, 0.0, 0.5 * kGravity * ageTrail * ageTrail);
+
+            const float chunkR = isBlobBurst
+                ? baseGlobR * pScale * (1.0 - lifeFrac * 0.42)
+                : baseGlobR * pScale * (1.0 - lifeFrac * 0.65);
+
+            if (isBlobBurst) {
+                // Chunky glossy 3D droplet head at P_end
+                const float headR = chunkR * headMult;
+                const vec3 toHead = P_end - cb.world.xyz;
+                const float tH = dot(toHead, rayDir);
+                if (tH > 2.0 && tH < bestRayT) {
+                    const vec3 diffH = (cb.world.xyz + rayDir * tH) - P_end;
+                    const float hd2 = dot(diffH, diffH);
+                    if (hd2 < headR * headR) {
+                        const float covH = 1.0 - smoothstep(headR * 0.48, headR * 0.98, sqrt(hd2));
+                        const float nearFadeH = smoothstep(22.0, 62.0, tH);
+                        if (covH * nearFadeH > 0.02) {
+                            bestRayT = tH;
+                            bestAlpha = max(bestAlpha, covH * (1.0 - lifeFrac * 0.30) * nearFadeH);
+                            bestN = normalize(diffH);
+                            bestThick = 1.45;
+                        }
+                    }
+                }
+            }
+
+            float d2, tHit;
+            vec3 nHit;
+            RaySegmentDist(cb.world.xyz, rayDir, P_start, P_end, d2, tHit, nHit);
+            if (tHit > 2.0 && tHit < bestRayT && d2 < chunkR * chunkR) {
+                const float cov = 1.0 - smoothstep(chunkR * 0.40, chunkR, sqrt(d2));
+                const float nearFade = smoothstep(22.0, 62.0, tHit);
+                if (cov * nearFade > 0.02) {
+                    bestRayT = tHit;
+                    bestAlpha = max(bestAlpha, cov * (1.0 - lifeFrac * (isBlobBurst ? 0.30 : 0.35)) * nearFade);
+                    bestN = nHit;
+                    bestThick = isBlobBurst ? 1.45 : 1.25;
+                }
+            }
+        }
+
+        // Brief crimson impact puff (fades near camera so close-range kills never blind the view)
+        if (age < 0.42 && tMid > 24.0 && tMid < sceneDist && b.meta.w > 0.01) {
+            const float mistR = mix(14.0, 42.0, saturate(age / 0.38)) * pScale;
+            const vec3 hitP = cb.world.xyz + rayDir * tMid;
+            const float rFrac = length(hitP - b.originAge.xyz) / max(mistR, 1.0);
+            if (rFrac < 1.0) {
+                const float nM = textureLod(sampler3D(t_noise, NVR_SAMPLER(pc.noiseSampler)), hitP * 0.025 + vec3(0.0, 0.0, -age * 0.5), 0.0).g;
+                const float radial = pow(1.0 - rFrac, 1.8) * smoothstep(0.25, 0.78, nM);
+                const float mistNear = smoothstep(28.0, 75.0, tMid);
+                const float mCov = radial * (1.0 - smoothstep(0.08, 0.42, age)) * b.meta.w * 0.42 * mistNear;
+                if (mCov > mistAlpha) {
+                    mistAlpha = mCov;
+                    mistDist = tMid;
+                }
+            }
+        }
+    }
+
+    const int lensCount = cb.counts.z;
+    const int gibCount = cb.counts2.x;
+
+    // 2B. Temporary 3D Bouncing Lumpy Gore Gib Chunks
+    float bestGibT = bestRayT;
+    float bestGibAlpha = 0.0;
+    vec3 bestGibN = vec3(0.0, 0.0, 1.0);
+    float bestGibBone = 0.0;
+    for (int i = 0; i < gibCount; i++) {
+        const GibChunkInfo gc = cb.gibChunks[i];
+        const float fade = gc.rotFade.w;
+        if (fade <= 0.01) continue;
+
+        const bool isSettled = gc.posRad.w < 0.0;
+        const float boundRad = abs(gc.posRad.w);
+        if (isSettled) {
+            ivec2 probePx;
+            float probeViewZ;
+            if (ProjectWorld(gc.posRad.xyz - vec3(0.0, 0.0, boundRad * 2.5 + 8.0), probePx, probeViewZ)) {
+                if (probeViewZ + 18.0 < SampleSceneViewZ(probePx)) continue;
+            }
+        }
+
+        const vec3 toC = gc.posRad.xyz - cb.world.xyz;
+        const float maxR = boundRad * 1.25;
+        const float tProj = dot(toC, rayDir);
+        if (tProj < 2.0 || (tProj - maxR) > bestGibT) continue;
+        const vec3 perpC = toC - rayDir * tProj;
+        if (dot(perpC, perpC) > maxR * maxR) continue;
+
+        const mat3 R = EulerMat(gc.rotFade.xyz);
+        const vec3 invS = 1.0 / max(gc.scaleSeed.xyz, vec3(0.4));
+        const vec3 roL = (transpose(R) * (cb.world.xyz - gc.posRad.xyz)) * invS;
+        const vec3 rdL = (transpose(R) * rayDir) * invS;
+
+        const float a = dot(rdL, rdL);
+        const float b = dot(roL, rdL);
+        const float c = dot(roL, roL) - 1.0;
+        const float disc = b * b - a * c;
+        if (disc <= 0.0) continue;
+
+        const float tHit = (-b - sqrt(disc)) / max(a, 1.0e-6);
+        if (tHit <= 2.0 || tHit >= bestGibT) continue;
+
+        const vec3 hitL = roL + rdL * tHit;
+        const vec3 nL = normalize(hitL);
+        const float seedAbs = abs(gc.scaleSeed.w);
+        const float lump = textureLod(sampler3D(t_noise, NVR_SAMPLER(pc.noiseSampler)), hitL * 0.55 + vec3(seedAbs), 0.0).g;
+        const float graze = sqrt(max(0.0, disc)) / max(a * 0.85, 0.1);
+        const float effCov = smoothstep(0.04, 0.28, graze - (0.5 - lump) * 0.35);
+        if (effCov <= 0.02) continue;
+
+        const vec3 bumpN = normalize(nL + vec3(lump - 0.5, sin(hitL.y * 6.0 + seedAbs) * 0.25, cos(hitL.z * 6.0 - seedAbs) * 0.25) * 0.65);
+        bestGibT = tHit;
+        bestGibAlpha = effCov * fade;
+        bestGibN = normalize(R * (bumpN * invS));
+        bestGibBone = (gc.scaleSeed.w < 0.0) ? smoothstep(0.45, 0.72, nL.x) * (1.0 - smoothstep(0.18, 0.42, length(nL.yz))) : 0.0;
+    }
+
+    if (bestAlpha <= 0.01 && mistAlpha <= 0.01 && bestGibAlpha <= 0.01 && lensCount <= 0) return;
+
+    vec4 scene = imageLoad(i_scene, px);
+    vec3 sLin = cb.gamma.z > 0.5 ? max(scene.rgb, vec3(0.0)) : pow(max(scene.rgb, vec3(0.0)), vec3(cb.gamma.x));
+
+    // Composite crimson blood mist behind 3D gore streaks
+    if (mistAlpha > 0.01) {
+        const float mFade = (1.0 - smoothstep(fadeStart, fadeEnd, mistDist)) * saturate(cb.params.x);
+        const vec3 mistCol = bMovie ? vec3(0.024, 0.0008, 0.0003) : vec3(0.018, 0.0006, 0.00025);
+        const vec3 ambScale = max(cb.ambient.rgb + cb.sunColor.rgb * 0.35, vec3(0.12));
+        sLin = mix(sLin, mistCol * ambScale, saturate(mistAlpha * mFade));
+    }
+
+    // Composite 3D liquid geysers & flying gore streaks
+    if (bestAlpha > 0.01) {
+        const float distFade = 1.0 - smoothstep(fadeStart, fadeEnd, bestRayT);
+        const float aJet = saturate(bestAlpha * distFade * saturate(cb.params.x));
+        if (aJet > 0.01) {
+            const vec3 jetLin = ShadeCrimsonLiquid(bestN, rayDir, bestThick, bMovie);
+            sLin = mix(sLin, jetLin, saturate(aJet * mix(0.92, 0.99, bestThick * 0.4)));
+        }
+    }
+
+    // Composite 3D bouncing gore gib chunks (and allow chunks closer than jets to occlude cleanly)
+    if (bestGibAlpha > 0.01) {
+        const float distFadeG = 1.0 - smoothstep(fadeStart, fadeEnd, bestGibT);
+        const float aGib = saturate(bestGibAlpha * distFadeG * saturate(cb.params.x));
+        if (aGib > 0.01) {
+            const vec3 gibLin = ShadeGibMeat(bestGibN, rayDir, bestGibBone, bMovie);
+            sLin = mix(sLin, gibLin, aGib);
+        }
+    }
+
+    // 3. Close-Range Dripping Camera-Lens Blood Splatters (scene-lit beads + faint wet slide film)
+    if (lensCount > 0) {
+        const vec2 localUv = (vpos - cb.cam[3].zw) * cb.cam[3].xy;
+        float beadThick = 0.0;
+        float beadAge = 0.0;
+        vec2 beadGrad = vec2(0.0);
+        float trailThick = 0.0;
+
+        for (int i = 0; i < lensCount; i++) {
+            const LensDrop d = cb.lensDrops[i];
+            const float life = saturate(d.meta.x / max(d.meta.y, 0.5));
+            const float slideY = d.meta.w * pow(life, 0.85);
+            const vec2 origin = d.uvRad.xy;
+            const vec2 center = origin + vec2(0.0, slideY);
+            vec2 dv = localUv - center;
+            dv.x *= d.uvRad.w; // aspect-correct circle in screen space
+
+            const float rBase = max(d.uvRad.z, 0.004);
+            if (abs(localUv.x - origin.x) * d.uvRad.w > rBase * 3.2 || localUv.y < origin.y - rBase * 2.8 || localUv.y > center.y + rBase * 2.8) continue;
+
+            // Smooth glossy round bead with subtle organic wobble
+            const float nEdge = textureLod(sampler3D(t_noise, NVR_SAMPLER(pc.noiseSampler)), vec3(dv * 10.0 + d.meta.z, d.meta.z), 0.0).g;
+            const float effR = rBase * mix(0.92, 1.08, nEdge);
+            const float fadeOut = 1.0 - smoothstep(0.68, 1.0, life);
+            const float dropDist = length(dv);
+
+            if (dropDist < effR) {
+                const float normR = dropDist / max(effR, 1e-4);
+                const float dom = sqrt(max(0.0, 1.0 - normR * normR));
+                const float thick = dom * fadeOut;
+                if (thick > beadThick) {
+                    beadThick = thick;
+                    beadAge = life;
+                    beadGrad = -normalize(dv + vec2(1e-5)) * normR;
+                }
+            }
+
+            // Two tiny stationary satellite micro-dots near impact origin
+            for (int m = 0; m < 2; m++) {
+                const float angM = Hash11(d.meta.z + float(m) * 19.7) * 6.28318;
+                const float radM = (1.15 + 1.15 * Hash11(d.meta.z + float(m) * 37.3)) * rBase;
+                const vec2 satOffset = vec2(cos(angM), sin(angM)) * radM;
+                vec2 sdv = localUv - origin;
+                sdv.x *= d.uvRad.w;
+                sdv -= satOffset;
+                const float satR = rBase * (m == 0 ? 0.26 : 0.17);
+                const float sd = length(sdv);
+                if (sd < satR) {
+                    const float normS = sd / max(satR, 1e-4);
+                    const float sThick = sqrt(max(0.0, 1.0 - normS * normS)) * 0.80 * fadeOut;
+                    if (sThick > beadThick) {
+                        beadThick = sThick;
+                        beadAge = life;
+                        beadGrad = -normalize(sdv + vec2(1e-5)) * normS;
+                    }
+                }
+            }
+
+            // Faint translucent wet slide film left above the sliding droplet (no sharp candle tip!)
+            if (slideY > 0.002 && localUv.y >= origin.y && localUv.y <= center.y) {
+                const float tY = saturate((center.y - localUv.y) / max(slideY, 1e-4));
+                const float trailR = 0.22 * rBase * mix(0.90, 0.55, tY);
+                const float dX = abs(dv.x);
+                if (dX < trailR) {
+                    const float normT = dX / max(trailR, 1e-4);
+                    const float topSoft = smoothstep(0.0, 0.18, 1.0 - tY);
+                    const float film = sqrt(max(0.0, 1.0 - normT * normT)) * 0.24 * topSoft * (1.0 - 0.35 * tY) * fadeOut;
+                    trailThick = max(trailThick, film);
+                }
+            }
+        }
+
+        if (trailThick > 0.01) {
+            const float opFilm = smoothstep(0.01, 0.20, trailThick) * saturate(cb.params.x);
+            const vec3 filmCol = sLin * exp(-vec3(1.2, 7.5, 11.0) * (trailThick * 2.0));
+            sLin = mix(sLin, filmCol, opFilm * 0.45);
+        }
+
+        if (beadThick > 0.02) {
+            const float op = smoothstep(0.02, 0.25, beadThick) * saturate(cb.params.x);
+            const vec3 beer = exp(-vec3(2.4, 18.0, 26.0) * (beadThick * 2.4));
+            const vec3 lensLight = clamp(cb.ambient.rgb + cb.sunColor.rgb * cb.sunDir.w * 0.45, vec3(0.045), vec3(1.15));
+            const vec3 deepLens = (bMovie ? vec3(0.055, 0.0016, 0.0004) : vec3(0.042, 0.0012, 0.0003)) * lensLight;
+            const float lightLum = max(lensLight.r, max(lensLight.g, lensLight.b));
+            const float rimSpec = pow(saturate(dot(normalize(vec3(beadGrad, 0.55)), normalize(vec3(-0.4, -0.6, 0.7)))), 54.0) * 0.24 * lightLum * (1.0 - beadAge * 0.7);
+            const vec3 dropCol = sLin * beer * 0.50 + deepLens * (1.0 - beer) + vec3(0.85, 0.25, 0.18) * rimSpec;
+            sLin = mix(sLin, dropCol, op * 0.90);
+        }
+    }
+
+    const vec3 outScene = cb.gamma.z > 0.5 ? sLin : pow(max(sLin, vec3(0.0)), vec3(cb.gamma.y));
+    imageStore(i_scene, px, vec4(outScene, scene.a));
+}

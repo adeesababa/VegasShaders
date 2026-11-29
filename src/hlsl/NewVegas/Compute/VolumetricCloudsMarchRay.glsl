@@ -82,6 +82,10 @@ vec4 MarchRay(vec3 dir, float jitter, float stepScale, bool fixedExit, bool towe
     float lightRise = max(light.z, 0.1);
 
     vec3 wind = vec3(cb.wind.xy, 0.0);
+    // cosT and Forward are invariant along the ray: precompute the 3-octave Henyey-Greenstein phase weights once.
+    const float ph0 = 0.5 * (Phase(cosT, Forward) + Phase(cosT, -0.3));
+    const float ph1 = 0.25 * (Phase(cosT, Forward * 0.5) + Phase(cosT, -0.15));
+    const float ph2 = 0.125 * (Phase(cosT, Forward * 0.25) + Phase(cosT, -0.075));
     vec3 scattered = vec3(0.0);
     float transmittance = 1.0;
     float depthSum = 0.0, depthWeight = 0.0;
@@ -123,13 +127,10 @@ vec4 MarchRay(vec3 dir, float jitter, float stepScale, bool fixedExit, bool towe
             }
             // (Towering) light scatters on through a storm: from half way up the ordinary layer the sun's way in counts for less.
             if (towers) opticalDepth *= 1.0 - 0.8 * Towering * saturate((h * InvTowerShare - 0.5) / 1.5);
-            vec3 sunLight = vec3(0.0);
-            float a = 1.0, b = 1.0, c = 1.0;
-            for (int k = 0; k < 3; k++) {
-                float g = Forward * c;
-                sunLight += b * exp(-Extinction * opticalDepth * a) * mix(Phase(cosT, g), Phase(cosT, -0.3 * c), 0.5);
-                a *= 0.25; b *= 0.5; c *= 0.5;
-            }
+            float e2 = exp(-Extinction * opticalDepth * 0.0625);
+            float e1 = e2 * e2; e1 *= e1;
+            float e0 = e1 * e1; e0 *= e0;
+            vec3 sunLight = vec3(e0 * ph0 + e1 * ph1 + e2 * ph2);
             float powder = 1.0 - exp(-2.0 * Extinction * density * 40.0);
             float hb = towers ? h * InvTowerShare : h;   // Towering: the height in the ordinary layer (above 1 up a tower)
             vec3 ambient = mix(ambientBottom, ambientTop, saturate(hb));

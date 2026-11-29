@@ -48,6 +48,8 @@ namespace ViewModelMotion {
 	inline IDirect3DSurface9* SceneTarget = nullptr;
 	inline bool TrackProj = false;
 	inline IDirect3DSurface9* ProjTarget = nullptr;
+	inline bool NativeLayer = false;
+	inline UINT ProjW = 0, ProjH = 0;
 	inline bool InvProjSwapped = false;
 	inline D3DXMATRIX SavedWorldInvProj;
 	inline bool InvViewSwapped = false;
@@ -139,7 +141,20 @@ namespace ViewModelMotion {
 			f.Bottom += sy;
 			JitterApplied = true;
 		}
-		OriginalDoSetCameraData(This, kWorldLoc, kWorldDir, kWorldUp, kWorldRight, &f, kPort);
+		NiViewport scaledPort;
+		const NiViewport* usePort = kPort;
+		if (kPort && fabsf(kPort->l) < 1e-4f && fabsf(kPort->r - 1.0f) < 1e-4f && fabsf(kPort->t - 1.0f) < 1e-4f && fabsf(kPort->b) < 1e-4f) {
+			unsigned rw = 0, rh = 0;
+			if (RenderRect::SceneRenderSize(true, NativeLayer, ProjW, ProjH, rw, rh) && (rw < ProjW || rh < ProjH)) {
+				scaledPort = *kPort;
+				scaledPort.l = 0.0f;
+				scaledPort.r = ((float)rw + 0.25f) / (float)ProjW;
+				scaledPort.t = 1.0f;
+				scaledPort.b = 1.0f - ((float)rh + 0.25f) / (float)ProjH;
+				usePort = &scaledPort;
+			}
+		}
+		OriginalDoSetCameraData(This, kWorldLoc, kWorldDir, kWorldUp, kWorldRight, &f, usePort);
 
 		const float p11 = fabsf(This->projMatrix._11);
 		if (p11 > 1.0e-5f && TheFrameRateManager)
@@ -238,6 +253,8 @@ namespace ViewModelMotion {
 		TrackProj = false;
 		InvProjSwapped = false;
 		InvViewSwapped = false;
+		NativeLayer = false;
+		ProjW = ProjH = 0;
 		if (SceneTarget) { SceneTarget->Release(); SceneTarget = nullptr; }
 		if (ProjTarget) { ProjTarget->Release(); ProjTarget = nullptr; }
 		if (Failed || !TheFrameRateManager) return;
@@ -273,6 +290,8 @@ namespace ViewModelMotion {
 		TrackProj = false;
 		InvProjSwapped = false;
 		InvViewSwapped = false;
+		NativeLayer = false;
+		ProjW = ProjH = 0;
 		if (SceneTarget) { SceneTarget->Release(); SceneTarget = nullptr; }
 		if (ProjTarget) { ProjTarget->Release(); ProjTarget = nullptr; }
 
@@ -280,7 +299,15 @@ namespace ViewModelMotion {
 			!InterfaceManager->IsPipBoyOpen() && !TheShaderManager->GameState.PipBoyIsOn && !TheShaderManager->GameState.OverlayIsOn) {
 			SavedWorldInvProj = TheRenderManager->InvProjMatrix;
 			SavedWorldInvView = TheRenderManager->InvViewMatrix;
-			if (SUCCEEDED(d->GetRenderTarget(0, &ProjTarget)) && ProjTarget) TrackProj = true;
+			if (SUCCEEDED(d->GetRenderTarget(0, &ProjTarget)) && ProjTarget) {
+				D3DSURFACE_DESC pDesc = {};
+				if (SUCCEEDED(ProjTarget->GetDesc(&pDesc))) {
+					ProjW = pDesc.Width;
+					ProjH = pDesc.Height;
+				}
+				NativeLayer = nativeLayer;
+				TrackProj = true;
+			}
 		}
 
 		if (Failed || !HooksInstalled || !d || !wantCapture || nativeLayer) return;

@@ -432,8 +432,10 @@ float3 terrainBlendObject(float2 uv, float3 landPos, float landViewDepth, float3
 // ddx/ddy (taken at the top level); normal: the land's normal.
 TerrainBlendGap terrainBlendGap(float2 screenPos, float3 landPos, float landViewDepth, float3 dPx, float3 dPy, float dZx, float dZy, float3 eye, float3 normal) {
     TerrainBlendGap gap;
+    gap.covered = -1.0f;
     gap.width = 0.0f;
     gap.tangent = 0.0f;
+    [branch] if (TESR_TerrainBlendData.x <= 0.0f) return gap;
     float2 texel = TESR_TerrainBlendExtra.xy;
     float2 uv = (screenPos + 0.5f) * texel;
     float3 o = terrainBlendObject(uv, landPos, landViewDepth, eye);
@@ -446,19 +448,20 @@ TerrainBlendGap terrainBlendGap(float2 screenPos, float3 landPos, float landView
     float tolerance = 1.0f + landViewDepth * 0.001f;
     float blendDistance = 1.0f / TESR_TerrainBlendData.y;
     float limit = blendDistance * 4.0f * max(1.0f, TESR_TerrainBlendShape.z);
-    [branch] if (TESR_TerrainBlendData.x > 0.0f && gap.covered > -tolerance && gap.covered < limit) {
+    [branch] if (gap.covered > -tolerance && gap.covered < limit) {
         gap.covered = max(gap.covered, 0.0f);
         float3 oR = terrainBlendObject(uv + float2(texel.x, 0.0f), landPos + dPx, landViewDepth + dZx, eye);
         float3 oL = terrainBlendObject(uv - float2(texel.x, 0.0f), landPos - dPx, landViewDepth - dZx, eye);
         float3 oD = terrainBlendObject(uv + float2(0.0f, texel.y), landPos + dPy, landViewDepth + dZy, eye);
         float3 oU = terrainBlendObject(uv - float2(0.0f, texel.y), landPos - dPy, landViewDepth - dZy, eye);
         float3 eR = oR - o, eL = o - oL, eD = oD - o, eU = o - oU;
-        float3 ex = length(eR) < length(eL) ? eR : eL;   // the side without a jump
-        float3 ey = length(eD) < length(eU) ? eD : eU;
+        float lenR = length(eR), lenL = length(eL), lenD = length(eD), lenU = length(eU);
+        float3 ex = lenR < lenL ? eR : eL;   // the side without a jump
+        float3 ey = lenD < lenU ? eD : eU;
         // Both sides of an axis where neither jumps (within 2x of each other): at a crease the sides lie on different
         // faces, so every pairing is tried and the flattest kept.
-        float3 ex2 = (length(eR) < 2.0f * length(eL) && length(eL) < 2.0f * length(eR)) ? (length(eR) < length(eL) ? eL : eR) : ex;
-        float3 ey2 = (length(eD) < 2.0f * length(eU) && length(eU) < 2.0f * length(eD)) ? (length(eD) < length(eU) ? eU : eD) : ey;
+        float3 ex2 = (lenR < 2.0f * lenL && lenL < 2.0f * lenR) ? (lenR < lenL ? eL : eR) : ex;
+        float3 ey2 = (lenD < 2.0f * lenU && lenU < 2.0f * lenD) ? (lenD < lenU ? eU : eD) : ey;
         float3 facet = normalize(cross(dPx, dPy));
         float3 n1 = normalize(cross(ex, ey)), n2 = normalize(cross(ex2, ey)), n3 = normalize(cross(ex, ey2)), n4 = normalize(cross(ex2, ey2));
         float sineFacet = min(min(length(cross(n1, facet)), length(cross(n2, facet))), min(length(cross(n3, facet)), length(cross(n4, facet))));
@@ -690,6 +693,9 @@ PS_OUTPUT main(PS_INPUT pin) {
     float3 sunTS = mul(tbnMat, SunDir.xyz);
     float sunMul = 1.0;
     [branch] if (parallax) sunMul = getParallaxShadowMultipler(viewDist, offsetUV, gradX, gradY, sunTS, texLayers, blendW, hStat, BaseMap);
+    #if TERRAIN_VARIATION
+        sunMul = lerp(sunMul, 1.0f, varFade);
+    #endif
     const float crackShadow = sunMul;	// UNOFFICIAL 2026-11-12 ShadowBounce: the self-shadow alone, before the cast shadows fold in
 
     // Forward sun shadows. Folded into sunMul, which getSunLighting

@@ -22,6 +22,8 @@ layout(set = 1, binding = 13) uniform texture2D t_albedo;            // NVR_ALAl
 #ifdef NVR_GI_APPLY
 layout(set = 1, binding = 14) uniform texture2D t_gi;                // NVR_AmbientLightHistory (this frame's)
 layout(set = 1, binding = 15) uniform texture2D t_shadingNormals;    // NVR_ALShadingNormals (DeferredBumpedNormals; cb.alBump.x)
+#else
+layout(set = 1, binding = 14) uniform texture2D t_shadingNormals;    // NVR_ALShadingNormals (DeferredBumpedNormals; cb.alBump.x)
 #endif
 
 layout(location = 0) out vec4 o_color;
@@ -152,7 +154,16 @@ vec4 Apply(vec2 uv, bool sky) {
     vec3 gridBounce = vec3(0.0);
     if (cb.gridData.x > 0.0) {
         vec3 cameraRelative = viewModel ? vec3(0.0) : toWorld(uv) * depth;
-        vec3 normal = normalize(GetWorldNormalLod(t_normals, ruv));
+        vec3 smoothNormal = normalize(GetWorldNormalLod(t_normals, ruv));
+        vec3 normal = smoothNormal;
+        if (cb.alBump.x > 0.5) {
+            vec3 rawBumped = GetWorldNormalLod(t_shadingNormals, ruv);
+            float bLen2 = dot(rawBumped, rawBumped);
+            if (bLen2 > 0.25) {
+                vec3 bumpedNormal = rawBumped * inversesqrt(bLen2);
+                normal = normalize(mix(smoothNormal, bumpedNormal, 0.70));
+            }
+        }
         gridBounce = GridBounce(t_gridAccum, t_gridAccumColor, cameraRelative, normal) * (cb.gridData.x * ao);
     }
     if (DebugView > 8.5) return delinearize(vec4(DebugView < 9.5 ? gridBounce : albedo, 1.0));
@@ -181,23 +192,27 @@ vec4 Apply(vec2 uv, bool sky) {
     }
 #ifdef NVR_GI_APPLY
     if (!viewModel) {
-        vec3 c0 = linearize(pointLod(t_source, ruv).rgb);
-        vec3 localSum = c0;
-        float localWeight = 1.0;
-        for (int i = 0; i < 4; i++) {
-            vec2 o = vec2((i & 1) != 0 ? 4.0 : -4.0, (i & 2) != 0 ? 4.0 : -4.0) * px;
-            vec2 tap = clamp(ruv + o, minFullUV, maxFullUV);
-            float w = step(abs(readDepthLod(t_depth, tap) - depth), max(depth * 0.02, 1.0));
-            localSum += linearize(pointLod(t_source, tap).rgb) * w;
-            localWeight += w;
+        vec4 a = cb.alFlags.z > 0.5 ? pointLod(t_albedo, ruv) : vec4(0.0);
+        vec3 bounceAlbedo;
+        if (a.a > 0.5) {
+            bounceAlbedo = clamp(a.rgb, vec3(0.0), vec3(0.85));
+        } else {
+            vec3 c0 = linearize(pointLod(t_source, ruv).rgb);
+            vec3 localSum = c0;
+            float localWeight = 1.0;
+            for (int i = 0; i < 4; i++) {
+                vec2 o = vec2((i & 1) != 0 ? 4.0 : -4.0, (i & 2) != 0 ? 4.0 : -4.0) * px;
+                vec2 tap = clamp(ruv + o, minFullUV, maxFullUV);
+                float w = step(abs(readDepthLod(t_depth, tap) - depth), max(depth * 0.02, 1.0));
+                localSum += linearize(pointLod(t_source, tap).rgb) * w;
+                localWeight += w;
+            }
+            vec3 localLin = localSum / localWeight;
+            float shade = shadedLuma / max(luma(c0), 1.0e-4);
+            float detail = clamp(luma(c0) / max(luma(localLin), 1.0e-4), 0.0, 2.0);
+            bounceAlbedo = SurfaceColourCap(localLin * shade, FallbackCap()) * detail;
         }
-        vec3 localLin = localSum / localWeight;
-        float shade = shadedLuma / max(luma(c0), 1.0e-4);
-        float detail = clamp(luma(c0) / max(luma(localLin), 1.0e-4), 0.0, 2.0);
-        vec3 guess = SurfaceColourCap(localLin * shade, FallbackCap()) * detail;
-        vec4 a = pointLod(t_albedo, ruv);
-        float hasAlbedo = step(0.5, cb.alFlags.z) * step(0.5, a.a);
-        lin += giLight * mix(guess, clamp(a.rgb, vec3(0.0), vec3(0.85)), hasAlbedo);
+        lin += giLight * bounceAlbedo;
     }
 #endif
     return delinearize(vec4(lin, color.a));

@@ -27,7 +27,9 @@ VtxVaryings main(VtxAttrs va) {
     vr.f_position = mul(ModelViewProj, va.f_position).xyww;
     
     #ifdef REVERSED_DEPTH
-        vr.f_position.z *= 0.000050008f; // invert depth
+        // Keep INTZ at 0.0 (pure sky) so VolumetricClouds always pass in front of the moon on 24-bit D24S8.
+        // Star occlusion behind the lunar disc is handled depth-free in SKYSHORIZFADE.pso.hlsl.
+        vr.f_position.z = 0.0f;
     #else
         vr.f_position.z *= 0.999949992f; // place in front of the sky to avoid Z fighting
     #endif

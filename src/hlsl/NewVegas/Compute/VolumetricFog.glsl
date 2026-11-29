@@ -86,6 +86,8 @@ layout(set = 2, binding = 0, std140) uniform Constants {
     vec4 aoData;                   // TESR_AmbientOcclusionData
     vec4 cameraData;               // TESR_CameraData
     vec4 cameraPosition;           // TESR_CameraPosition
+    vec4 fogNear;                  // TESR_VolumetricFogNear
+    vec4 fogNear2;                 // TESR_VolumetricFogNear2
     vec4 skyIrradiance[9];         // TESR_SkyIrradiance
     vec4 skyIrradianceGame[9];     // TESR_SkyIrradianceGame
     // UNOFFICIAL 2026-10-26 (VolumetricFog.cpp FogExtLinearNames): these colours linearized once a draw on the CPU, as the D3D9
@@ -681,6 +683,35 @@ float getLegacyHeightFog(float dist, float falloff, vec3 worldPos, float heightO
     return fog * (length(eyeVector) / max(dist, 0.0001));
 }
 
+void ApplyNearFog(inout vec3 fogMul, inout vec3 fogAdd, vec3 eyeVector, vec3 eyeDirection, float dist, float isSkyDome,
+                  float noiseVal, float shadowVisibility, float isDayTimeFog, float nightFactor,
+                  vec3 ambientColor, vec3 weatherColor) {
+    if (cb.fogNear.x <= 0.0001 || isSkyDome > 0.5) return;
+    float nearDist = max(0.0, dist - cb.fogNear.y);
+    float tNorm = nearDist * cb.fogNear.z;
+    float nearT = (1.0 - exp(-2.5 * tNorm)) * hlslSmoothstep(0.0, 0.08, tNorm);
+    float heightRel = max(0.0, eyeVector.z);
+    float nearHeightScale = mix(1.0, exp(-heightRel / mix(2600.0, 550.0, cb.fogNear.w)), cb.fogNear.w);
+    float nearNoise = mix(1.0, mix(0.65, 1.35, noiseVal), cb.fogNear2.y);
+    float nearAlpha = saturate(cb.fogNear.x * nearT * nearHeightScale * nearNoise) * (1.0 - isSkyDome);
+    if (nearAlpha <= 1.0e-5) return;
+
+    vec3 baseNearCol = mix(ambientColor, weatherColor, 0.45);
+    float baseLum = luma(baseNearCol);
+    baseNearCol = max(mix(vec3(baseLum), baseNearCol, cb.fogNear2.z), vec3(0.0));
+    baseNearCol *= mix(vec3(1.0), NightTint, nightFactor);
+
+    float sunCos = dot(eyeDirection, cb.sunPosition.xyz);
+    float g = 0.55;
+    float hg = (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * sunCos, 0.05), 1.5);
+    float sunElev = hlslSmoothstep(0.02, 0.25, cb.sunPosition.z);
+    vec3 nearSunCol = cb.sunColorLin.rgb * (0.14 * hg * sunElev * isDayTimeFog * shadowVisibility * cb.fogNear2.x * max(cb.sunsetColor.w, 0.0));
+    vec3 nearColor = baseNearCol + nearSunCol;
+
+    fogMul *= (1.0 - nearAlpha);
+    fogAdd = fogAdd * (1.0 - nearAlpha) + nearColor * nearAlpha;
+}
+
 void LegacyFogTerms(vec2 coord, out vec3 fogMul, out vec3 fogAdd, out float nightAmountOut, bool interior) {
     vec4 pureFogColor = cb.fogColorLin;
 
@@ -763,6 +794,11 @@ void LegacyFogTerms(vec2 coord, out vec3 fogMul, out vec3 fogAdd, out float nigh
 
     fogMul = mix(vec3(1.0), fogMul, LegacyFogAmount);
     fogAdd *= LegacyFogAmount;
+    if (LegacyIsExterior > 0.5 && cb.fogNear.x > 0.0001) {
+        float legSkyDome = float(depth / farZ >= 0.9961);
+        float legNight = 1.0 - isDayTime;
+        ApplyNearFog(fogMul, fogAdd, eyeVector, eyeDirection, dist, legSkyDome, 0.5, 1.0, isDayTimeFog, legNight, skyColor.rgb, pureFogColor.rgb * max(cb.sunsetColor.w, 0.0));
+    }
     nightAmountOut = LegacyFogAmount;
 }
 
@@ -972,6 +1008,9 @@ void ModernFogTerms(vec2 coord, out vec3 fogMul, out vec3 fogAdd, out float nigh
         vec3 haze = mix(pureFogColor.rgb, fogColor(ambientSkyColor, pureFogColor, strength, FogSkyColorCoeff, vec4(0.0), FogSaturation).rgb * mix(vec3(1.0), NightTint, nightFactor), isExterior);
         fogMul *= 1.0 - topUp;
         fogAdd = mix(fogAdd, haze, topUp);
+    }
+    if (isExterior > 0.5 && cb.fogNear.x > 0.0001) {
+        ApplyNearFog(fogMul, fogAdd, eyeVector, eyeDirection, dist, isSkyDome, noiseVal, shadowVisibility, isDayTimeFog, nightFactor, ambientColor, weatherColor);
     }
 }
 

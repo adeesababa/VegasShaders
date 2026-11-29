@@ -1,11 +1,12 @@
 // The gun's real shape for GunFX's volumetric smoke: a map of how far every point around the gun is from its surface
 // (a signed distance field), built once from the gun model's own triangles, in the model's own space. The smoke looks
 // itself up in it to flow round the actual gun (its sights, magazine, scope, bipod) instead of a plain tube.
-// Standalone (no game code), so the same code is tested offline (work\gunshape_test.cpp).
+// Standalone (no game code).
 #pragma once
-#include <vector>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
 struct GunShape {
 	float lo[3] = {};          // the grid's corner (model space)
@@ -195,7 +196,7 @@ inline bool GunShape::Build(const float* tris, int count, float voxelSize, float
 
 inline float GunShape::Sample(const float* p, float* normal) const {
 	normal[0] = normal[1] = normal[2] = 0.0f;
-	if (d.empty() || !std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) return 1e3f;	// (2026-11-17: a NaN point indexed far outside the map)
+	if (d.empty() || !std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) return 1e3f;
 	const int n[3] = { nx, ny, nz };
 	float g[3], ext[3], f[3];
 	int i[3];

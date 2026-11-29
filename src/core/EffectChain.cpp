@@ -175,6 +175,7 @@
 #include "RtPathTrace.h"	// UNOFFICIAL 2026-11-02 the reference path tracer
 #include "Upscaler.h"	// UNOFFICIAL 2026-10-30 DLSS Ray Reconstruction
 #include "DistantLandProto.h"
+#include "GunFX.h"
 #include "EffectChain.h"
 
 // Defined in effects\ShadowsExterior.cpp (declared in ShaderManager.cpp as well).
@@ -1111,6 +1112,15 @@ void ShaderManager::PreStep_Sandstorm(ChainContext& ctx) {
 	}
 }
 
+void ShaderManager::PreStep_GunFX(ChainContext& ctx) {
+	IDirect3DDevice9* Device = ctx.Device;
+	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
+	IDirect3DSurface9* image = Chain.IsActive() ? TheTextureManager->RenderedSurface : RenderTarget;
+	IDirect3DBaseTexture9* depthTex = Effects.CombineDepth ? Effects.CombineDepth->Textures.CombinedDepthTexture : nullptr;
+	GunFX::ApplyPreTonemapVolume(Device, image, depthTex);
+	Device->SetRenderTarget(0, RenderTarget);
+}
+
 void ShaderManager::PreStep_GodRays(ChainContext& ctx) {
 	static GpuTimer godRaysTimer("God rays");
 	IDirect3DDevice9* Device = ctx.Device;
@@ -1275,7 +1285,7 @@ void ShaderManager::PostStep_FinalEffect(ChainContext& ctx) {
 	// tests are the ones EffectRecord::Render applies. A wrong guess is repaired in FrameChain::Owns.
 	{
 		EffectRecord* const order[] = {
-			Effects.Rain, Effects.Snow, Effects.BloomLegacy, Effects.HeatHaze, Effects.VolumetricSmoke, Effects.BarrelHaze, Effects.Coloring, Effects.LUT, Effects.DepthOfField,
+			Effects.Rain, Effects.Snow, Effects.BloomLegacy, Effects.HeatHaze, Effects.Coloring, Effects.LUT, Effects.DepthOfField,
 			Effects.MotionBlur, Effects.WaterLens, Effects.LowHF, Effects.DitherBuster,
 			Effects.SMAA, Effects.FXAA, Effects.Sharpening, Effects.Cinema, Effects.ImageAdjust, Effects.Bodycam, Effects.Dream, Effects.SkyDither, Effects.Debug,
 			TheCoverMap };	// UNOFFICIAL 2026-10-27: the cover map's debug view (PersistentDebugView), last
@@ -1333,19 +1343,6 @@ void ShaderManager::PostStep_HeatHaze(ChainContext& ctx) {
 		GpuProfileScope gpu(heatHazeTimer, Device);
 		{ Effects.HeatHaze->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(Effects.HeatHaze); }
 	}
-}
-
-void ShaderManager::PostStep_VolumetricSmoke(ChainContext& ctx) {
-	IDirect3DDevice9* Device = ctx.Device;
-	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
-	// GunFX: volumetric smoke first, then the heat haze distorts the result.
-	{ Effects.VolumetricSmoke->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, nullptr); PixelInspector::AfterFrame(Effects.VolumetricSmoke); }
-}
-
-void ShaderManager::PostStep_BarrelHaze(ChainContext& ctx) {
-	IDirect3DDevice9* Device = ctx.Device;
-	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
-	{ Effects.BarrelHaze->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, nullptr); PixelInspector::AfterFrame(Effects.BarrelHaze); }
 }
 
 void ShaderManager::PostStep_ColoringLUT(ChainContext& ctx) {
@@ -1599,6 +1596,7 @@ static const EffectChain::Step PreTonemapSteps[] = {
 	{ "DustMotes", EffectChain::PreTonemap, &ShaderManager::PreStep_DustMotes },
 #endif
 	{ "Sandstorm", EffectChain::PreTonemap, &ShaderManager::PreStep_Sandstorm },
+	{ "GunFX", EffectChain::PreTonemap, &ShaderManager::PreStep_GunFX },
 	{ "GodRays", EffectChain::PreTonemap, &ShaderManager::PreStep_GodRays },
 	{ "SunGlare", EffectChain::PreTonemap, &ShaderManager::PreStep_SunGlare },
 	{ "RayReconstruction", EffectChain::PreTonemap, &ShaderManager::PreStep_RayReconstruction },
@@ -1615,8 +1613,6 @@ static const EffectChain::Step PostTonemapSteps[] = {
 	{ "TAA", EffectChain::PostTonemap, &ShaderManager::PostStep_TAA },
 	{ "WeatherAndLegacyBloom", EffectChain::PostTonemap, &ShaderManager::PostStep_WeatherAndLegacyBloom },
 	{ "HeatHaze", EffectChain::PostTonemap, &ShaderManager::PostStep_HeatHaze },
-	{ "VolumetricSmoke", EffectChain::PostTonemap, &ShaderManager::PostStep_VolumetricSmoke },
-	{ "BarrelHaze", EffectChain::PostTonemap, &ShaderManager::PostStep_BarrelHaze },
 	{ "ColoringLUT", EffectChain::PostTonemap, &ShaderManager::PostStep_ColoringLUT },
 	{ "DepthOfField", EffectChain::PostTonemap, &ShaderManager::PostStep_DepthOfField },
 	{ "MotionBlur", EffectChain::PostTonemap, &ShaderManager::PostStep_MotionBlur },

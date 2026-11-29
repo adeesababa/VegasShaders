@@ -38,16 +38,19 @@ float DustNoise(float2 p) {
 // albedo: the surface colour as it goes into the lighting; worldNormal: its world-space normal (z up); cameraRelative: the pixel's
 // camera-relative world position; valid: the position came from this build's vertex shader.
 float3 DustCoverDraw(float3 albedo, float3 worldNormal, float3 cameraRelative, bool valid) {
-    [branch] if (TESR_DustData.x <= 0.0f || !valid) return albedo;
+    [branch] if (TESR_DustData.x <= 0.0f || !valid || worldNormal.z <= TESR_DustData.z) return albedo;
     const float up = smoothstep(TESR_DustData.z, TESR_DustData.w, worldNormal.z);
-    [branch] if (up <= 0.0f) return albedo;
-    const float2 w = (cameraRelative.xy + TESR_DustOrigin.xy) * TESR_DustData.y;
-    float noise = DustNoise(w) * 0.7f + DustNoise(w * 4.3f + 11.7f) * 0.3f;
-    // UNOFFICIAL 2026-11-12 Variation (TESR_DustOrigin.w; the owner: "the dust should be patchy and inconsistent"): every upward face got
-    // the same patch pattern at the same strength, so it read as one even coat. A much larger pattern (about five patches across) scales
-    // it from 0.3 to 1.5, so whole rocks and roofs differ: some nearly clean, some well dusted. 0 = as before.
-    noise *= lerp(1.0f, lerp(0.3f, 1.5f, DustNoise(w * 0.19f + 5.3f)), TESR_DustOrigin.w);
-    const float patches = lerp(1.0f, saturate(noise * 2.4f - 0.7f), TESR_DustColor.w);
+    float patches = 1.0f;
+    [branch] if (TESR_DustColor.w > 0.0f) {
+        const float2 w = (cameraRelative.xy + TESR_DustOrigin.xy) * TESR_DustData.y;
+        float noise = DustNoise(w) * 0.7f + DustNoise(w * 4.3f + 11.7f) * 0.3f;
+        // UNOFFICIAL 2026-11-12 Variation (TESR_DustOrigin.w; the owner: "the dust should be patchy and inconsistent"): every upward face got
+        // the same patch pattern at the same strength, so it read as one even coat. A much larger pattern (about five patches across) scales
+        // it from 0.3 to 1.5, so whole rocks and roofs differ: some nearly clean, some well dusted. 0 = as before.
+        if (TESR_DustOrigin.w > 0.0f)
+            noise *= lerp(1.0f, lerp(0.3f, 1.5f, DustNoise(w * 0.19f + 5.3f)), TESR_DustOrigin.w);
+        patches = lerp(1.0f, saturate(noise * 2.4f - 0.7f), TESR_DustColor.w);
+    }
     const float cover = saturate(up * patches * TESR_DustData.x);
     // a third of the texture's own light and dark kept under the dust (a coat, not paint)
     const float detail = luma(albedo) / max(luma(TESR_DustColor.rgb), 1e-3f);

@@ -729,7 +729,8 @@ PS_OUTPUT main(PS_INPUT pin)
     gx = ddx(pin.texc.xy);
     gy = ddy(pin.texc.xy);
     
-    float2 offsetUV = getParallaxCoords(viewDist, pin.texc.xy, gx, gy, viewDir.xyz, HeightMap);
+    float2 offsetUV = pin.texc.xy;
+    [branch] if (TESR_ParallaxData.x > 0.0f) offsetUV = getParallaxCoords(viewDist, pin.texc.xy, gx, gy, viewDir.xyz, HeightMap);
     // UNOFFICIAL 2026-11-04: rain drops (includes/HudRain.hlsl), placed on the surface itself: the relief flattened under them.
     HudRain(pin.texc.xy, pin.shadowWorldPos.xyz, PAR_WP_PRESENT(pin.shadowWorldPos.w));
     offsetUV = lerp(offsetUV, pin.texc.xy, hudRainStrength) + hudRainOffset;
@@ -773,7 +774,8 @@ PS_OUTPUT main(PS_INPUT pin)
     #endif
     
     #ifdef PAR_LIT
-        const float parSelfShadow = getParallaxShadowMultipler(viewDist, offsetUV, gx, gy, normalize(pin.lightDir.xyz), HeightMap);
+        float parSelfShadow = 1.0f;
+        [branch] if (TESR_ParallaxData.x > 0.0f) parSelfShadow = getParallaxShadowMultipler(viewDist, offsetUV, gx, gy, normalize(pin.lightDir.xyz), HeightMap);
         sunAndProj *= parSelfShadow;	// (2026-11-16 fd-sunvis: named, the lighting-free record records it for DeferredSun)
     #endif
 

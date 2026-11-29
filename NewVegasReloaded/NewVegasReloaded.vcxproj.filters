@@ -322,6 +322,12 @@
     <ClInclude Include="..\src\core\DxvkCompute.h">
       <Filter>Core</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\core\GunFX.h">
+      <Filter>Core</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\core\GunShape.h">
+      <Filter>Core</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\core\HiZ.h">
       <Filter>Core</Filter>
     </ClInclude>
@@ -350,6 +356,9 @@
       <Filter>Core</Filter>
     </ClInclude>
     <ClInclude Include="..\src\core\ShaderCollection.h">
+      <Filter>Core</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\core\HookConflict.h">
       <Filter>Core</Filter>
     </ClInclude>
     <ClInclude Include="..\src\core\ShaderManager.h">
@@ -433,9 +442,6 @@
       <Filter>Effects</Filter>
     </ClCompile>
     <ClCompile Include="..\src\effects\AmbientLight\AmbientLight.cpp">
-      <Filter>Effects</Filter>
-    </ClCompile>
-    <ClCompile Include="..\src\effects\BarrelHaze\BarrelHaze.cpp">
       <Filter>Effects</Filter>
     </ClCompile>
     <ClCompile Include="..\src\effects\BloomLegacy\BloomLegacy.cpp">
@@ -673,6 +679,9 @@
       <Filter>Core</Filter>
     </ClCompile>
     <ClCompile Include="..\src\core\ShaderCollection.cpp">
+      <Filter>Core</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\core\HookConflict.cpp">
       <Filter>Core</Filter>
     </ClCompile>
     <ClCompile Include="..\src\core\ShaderManager.cpp">

@@ -94,14 +94,16 @@ float ParticleVolumetricShadow(float3 P, float radius, bool isBillboard) {
     const float2 uvHi = quad + 0.5f - 0.5f * texW;
     const float depth = ls.z - 0.0005f;
     const float uvRad = isBillboard ? clamp(max(radius, 24.0f) * 0.6f, 16.0f, 64.0f) / max(4.0f * cascadeRad, 1.0f) : 2.5f * texW;
-    static const float2 kVolTaps[5] = {
-        float2(0.0f, 0.0f), float2(1.0f, 0.4f), float2(-1.0f, -0.4f), float2(-0.4f, 1.0f), float2(0.4f, -1.0f)
+    static const float2 kVolTaps[9] = {
+        float2(0.0f, 0.0f),
+        float2(0.5f, 0.2f), float2(-0.5f, -0.2f), float2(-0.2f, 0.5f), float2(0.2f, -0.5f),
+        float2(1.0f, 0.4f), float2(-1.0f, -0.4f), float2(-0.4f, 1.0f), float2(0.4f, -1.0f)
     };
     float lit = 0.0f;
-    [unroll] for (int i = 0; i < 5; i++) {
+    [unroll] for (int i = 0; i < 9; i++) {
         lit += depth <= tex2Dlod(TESR_ShadowAtlas, float4(clamp(uv + kVolTaps[i] * uvRad, uvLo, uvHi), 0.0f, 0.0f)).x ? 1.0f : 0.0f;
     }
-    float sh = lerp(lit * 0.2f, 1.0f, saturate(TESR_ShadowFade.x));
+    float sh = lerp(lit * (1.0f / 9.0f), 1.0f, saturate(TESR_ShadowFade.x));
 #if SHADOW_CLOUD_SAMPLE
     [branch] if (NVR_CloudSun.w > 0.0f) sh *= CloudSunAt(P);
 #endif

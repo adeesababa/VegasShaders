@@ -110,8 +110,12 @@ bool EffectRecord::LoadEffect() {
 		logMessages(messages, sourcePath.c_str());
 	}
 	else {
-		bool stale = !EffectCompiler47::CacheFresh(preprocessedPath.c_str(), source);	// UNOFFICIAL 2026-10-29 (was CheckPreprocessResult)
-		if ((stale || !FileExists(compiledPath.c_str())) && SeedFromShipped(preprocessedPath.c_str(), compiledPath.c_str(), EffectCompiler47::CacheText(source))) stale = false;	// UNOFFICIAL 2026-11-10 shipped cache
+		const std::string cacheText = EffectCompiler47::CacheText(source);
+		bool fresh = ShaderProgram::CheckCacheEntry(preprocessedPath.c_str(), compiledPath.c_str(), cacheText, false, nullptr);
+		if (!fresh && SeedFromShipped(preprocessedPath.c_str(), compiledPath.c_str(), cacheText, false)) {	// UNOFFICIAL 2026-11-10 shipped cache
+			fresh = ShaderProgram::CheckCacheEntry(preprocessedPath.c_str(), compiledPath.c_str(), cacheText, false, nullptr);
+		}
+		bool stale = !fresh;
 		const bool hasBinary = FileExists(compiledPath.c_str());
 
 		// Cached binary: load it as it is.
@@ -168,16 +172,9 @@ bool EffectRecord::LoadEffect() {
 			}
 
 			if (binary) {
-				std::ofstream binaryFile(compiledPath, std::ios::out | std::ios::binary);
-				binaryFile.write((const char*)binary->GetBufferPointer(), binary->GetBufferSize());
-				binaryFile.flush();
-				binaryFile.close();
-
-				std::ofstream preprocessFile(preprocessedPath, std::ios::out | std::ios::binary);
-				const std::string portable = EffectCompiler47::CacheText(source);	// UNOFFICIAL: see PortableSource (2026-10-29: + the compiler)
-				preprocessFile.write(portable.data(), portable.size());
-				preprocessFile.flush();
-				preprocessFile.close();
+				if (!ShaderProgram::WriteCachePair(compiledPath, binary->GetBufferPointer(), binary->GetBufferSize(), preprocessedPath, cacheText)) {
+					Logger::Log("[WARNING] Effect cache: failed to write verified cache pair for %s", compiledPath.c_str());
+				}
 
 				Logger::Log("Effect compiled: %s%s", preprocessedPath.c_str(), viaNew ? " (d3dcompiler_47)" : "");
 				EffectStatus::ShaderLoaded(EffectStatus::Compiled);	// UNOFFICIAL 2026-11-01

@@ -74,6 +74,7 @@ namespace DeferredFirstPerson {
 	inline double AimHoldUntil = 0.0;		// real-time hold past IsAiming() dropping during firing or ADS zoom-out interpolation
 	inline unsigned DiagLines = 0;
 	inline D3DXVECTOR4 Frame[6] = {};	// the first-person camera in Includes/DeferredDepth.hlsl's DD layout (End)
+	inline UInt32 FrameValidFrame = 0xFFFFFFFFu;
 	inline IDirect3DTexture9* LightTex = nullptr;  inline IDirect3DSurface9* LightSurf = nullptr;
 	inline IDirect3DTexture9* FrameTex = nullptr;  inline IDirect3DSurface9* FrameSurf = nullptr;
 	inline D3DSURFACE_DESC LightMade = {}, FrameMade = {};
@@ -158,6 +159,7 @@ namespace DeferredFirstPerson {
 	inline void BeginFrame() {
 		if (NativeLayerActive) { CapturedNormals::PopVmNativeGBuffer(); NativeLayerActive = false; }
 		Decided = false;
+		FrameValidFrame = 0xFFFFFFFFu;
 		GearWeather::BeginFrame(WantedAtStartup() && !Failed && DeferredRenderer::Live);
 		if (!WantedAtStartup() || !GpuTimer::Enabled) { StatFrames = 0; return; }
 		if (++StatFrames < 240) return;
@@ -195,6 +197,7 @@ namespace DeferredFirstPerson {
 	inline void Begin(IDirect3DDevice9* d, NiCamera* camera, bool viewModelMap, bool nativeLayer = false) {
 		if (NativeLayerActive) { CapturedNormals::PopVmNativeGBuffer(); NativeLayerActive = false; }
 		Decided = Open = false;
+		FrameValidFrame = 0xFFFFFFFFu;
 		CapturedNormals::VmDeferred = false;
 		MapMade = viewModelMap;
 		if (!WantedAtStartup() || Failed || !DeferredRenderer::Live || !d) return;
@@ -280,8 +283,8 @@ namespace DeferredFirstPerson {
 				State->Capture();
 				const RECT screen = { 0, 0, (LONG)t.Width, (LONG)t.Height };
 				Quad(d, screen, t.Width, t.Height, 0.0f, D3DCMP_ALWAYS, D3DCMP_ALWAYS, 0, 0xFF, GearWeather::kIdMask | GearWeather::kMark, D3DSTENCILOP_REPLACE, D3DSTENCILOP_REPLACE, 0, NullPS);
-				d->SetViewport(&vp);
 				State->Apply();
+				d->SetViewport(&vp);
 				if (PassSums::AfterStateBlock) PassSums::AfterStateBlock(d);
 			}
 			if (rt) rt->Release();
@@ -429,7 +432,7 @@ namespace DeferredFirstPerson {
 		DeferredRenderer::ViewModelRoot = nullptr;
 		DeferredRenderer::AtSpanEnd(d);	// a deferred record still bound goes back to its forward one (later draws light their own lamps)
 		DeferredSkin::DrawnThisSpan = false;	// (the hands' skin is not the next world span's: DeferredSkinBlur fills from the world's span only)
-		if (DeferredLamps::DeferredBindsThisSpan == 0 && DeferredSun::LightFreeBindsThisSpan == 0) { StatNoBinds++; return; }
+		if (DeferredLamps::DeferredBindsThisSpan == 0 && DeferredSun::LightFreeBindsThisSpan == 0) { Decided = false; StatNoBinds++; return; }
 		IDirect3DSurface9* target = nullptr;
 		IDirect3DSurface9* depth = nullptr;
 		d->GetRenderTarget(0, &target);
@@ -438,16 +441,22 @@ namespace DeferredFirstPerson {
 		if (!target || !depth || FAILED(target->GetDesc(&t)) || (!State && FAILED(d->CreateStateBlock(D3DSBT_ALL, &State)))) {
 			if (target) target->Release(); if (depth) depth->Release();
 			DeferredLamps::DeferredBindsThisSpan = 0; DeferredSun::LightFreeBindsThisSpan = DeferredSun::OlderBindsThisSpan = 0;
+			Decided = false;
 			return;
 		}
-		D3DVIEWPORT9 vp = {}; d->GetViewport(&vp);
+		D3DVIEWPORT9 vp = {}; RenderRect::ResolveSceneViewport(d, true, NativeLayerActive, vp);
 		float proj[2] = {};
 		const char* why = MakeFrame(vp, t.Width, t.Height, proj);
 		RECT box = {}; bool any = false;
 		if (!why) {	// the parts' screen box: GearWeather's copies only (the light passes, their clear and the resolve go by the stencil mark)
+			const LONG vpL = (std::max)(0L, (LONG)vp.X);
+			const LONG vpT = (std::max)(0L, (LONG)vp.Y);
+			const LONG vpR = (std::min)((LONG)t.Width, (LONG)(vp.X + vp.Width));
+			const LONG vpB = (std::min)((LONG)t.Height, (LONG)(vp.Y + vp.Height));
 			Spheres(Player->firstPersonNiNode, box, any, 0);
-			GearWeather::ClipTo(box, t.Width, t.Height);
-			if (!any || box.right <= box.left || box.bottom <= box.top) box = { 0, 0, (LONG)t.Width, (LONG)t.Height };
+			box.left = (std::max)(box.left, vpL); box.top = (std::max)(box.top, vpT);
+			box.right = (std::min)(box.right, vpR); box.bottom = (std::min)(box.bottom, vpB);
+			if (!any || box.right <= box.left || box.bottom <= box.top) box = { vpL, vpT, vpR, vpB };
 		}
 		if (!why && (!Ensure(d, LightTex, LightSurf, LightMade, t.Width, t.Height, D3DFMT_A16B16G16R16F, "the light target") ||
 			!Ensure(d, FrameTex, FrameSurf, FrameMade, t.Width, t.Height, t.Format, "the frame's copy"))) why = "a target could not be made";
@@ -458,9 +467,11 @@ namespace DeferredFirstPerson {
 			Latched = why; LatchedUntil = (UInt32)TheFrameRateManager->FrameNumber + 300;
 			target->Release(); depth->Release();
 			DeferredLamps::DeferredBindsThisSpan = 0; DeferredSun::LightFreeBindsThisSpan = DeferredSun::OlderBindsThisSpan = 0;
+			Decided = false;
 			return;
 		}
 		Note(nullptr);
+		FrameValidFrame = TheFrameRateManager ? (UInt32)TheFrameRateManager->FrameNumber : 0u;
 		StatPasses++;
 		// UNOFFICIAL 2026-11-15 the diagnostic line (the first 4 deferred frames, then every 3600th): everything a dark or wrong gun would be
 		// explained by from a bench log alone
@@ -512,6 +523,7 @@ namespace DeferredFirstPerson {
 		d->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_KEEP); d->SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP); d->SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
 		d->SetRenderState(D3DRS_TWOSIDEDSTENCILMODE, FALSE);
 		DeferredSun::Vm.on = DeferredLamps::Vm.on = true;
+		DeferredSun::Vm.nativeLayer = DeferredLamps::Vm.nativeLayer = NativeLayerActive;
 		DeferredSun::Vm.depthTex = vmDepth;
 		DeferredLamps::Vm.depthTex = vmDepth;
 		// (fd-batch8 merge) SSS v2's skin highlight target (DeferredLamps::SkinSpecSurface) belongs to the world's passes, which used it already
@@ -529,14 +541,17 @@ namespace DeferredFirstPerson {
 			const D3DXVECTOR4& world = TheRenderManager->CameraPosition;
 			fv.shift = D3DXVECTOR3(Eye.x - Offset.x - world.x, Eye.y - Offset.y - world.y, Eye.z - Offset.z - world.z);
 			fv.depthTex = vmDepth;
+			fv.nativeLayer = NativeLayerActive;
 			fv.on = true;
 			FlashlightDeferred::Apply(d);
 			fv.on = false;
+			fv.nativeLayer = false;
 			fv.depthTex = nullptr;
 		}
 		DeferredLamps::SkinSpecSurface = skinSpec;
 		DeferredSun::Vm.depthTex = nullptr;
 		DeferredLamps::Vm.depthTex = nullptr;
+		DeferredSun::Vm.nativeLayer = DeferredLamps::Vm.nativeLayer = false;
 		DeferredSun::Vm.on = DeferredLamps::Vm.on = false;
 		{	// 4. the resolve over the frame (its copy over the box: a target is not read while bound)
 			static GpuTimer resolveTimer("First person: deferred resolve");
@@ -583,8 +598,8 @@ namespace DeferredFirstPerson {
 		d->SetRenderTarget(0, target);
 		for (DWORD i = 1; i < 4; i++) if (extra[i - 1]) { d->SetRenderTarget(i, extra[i - 1]); extra[i - 1]->Release(); }
 		d->SetDepthStencilSurface(depth);
-		d->SetViewport(&vp);
 		State->Apply();
+		d->SetViewport(&vp);
 		if (PassSums::AfterStateBlock) PassSums::AfterStateBlock(d);	// (the lean hooks re-read the device's state, as WeaponMask / SkyCoverage)
 		target->Release(); depth->Release();
 		DeferredLamps::DeferredBindsThisSpan = 0; DeferredSun::LightFreeBindsThisSpan = DeferredSun::OlderBindsThisSpan = 0;

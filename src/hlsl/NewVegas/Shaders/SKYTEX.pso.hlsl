@@ -179,14 +179,22 @@ VtxVaryings main(VtxAttrs pa) {
     sun.f_col = GetSunColor(sun.f_height, TESR_SkyData.x, TESR_SunAmount.x, TESR_SunColor.rgb, TESR_SunsetColor.rgb);
 
     float clouds_power = Params.x;
-    float4 layer_a = linearize(tex2D(TexMap, pa.f_tex_uv.xy));
+    float4 tex_a = tex2D(TexMap, pa.f_tex_uv.xy);
+    float4 layer_a = linearize(tex_a);
     float4 layer_b = linearize(tex2D(TexMapBlend, pa.f_tex_blend_uv.xy));
     float4 layer_mix = lerp(layer_a, layer_b, clouds_power); // weather transition
 
     float4 loc_picked = (weight(layer_a.xyz) == 0.0 ? layer_b : (weight(layer_b.xyz) == 0.0 ? layer_a : layer_mix)); // select either weather or blend
     loc_picked.a = layer_mix.a;
 
-    if (pa.f_color_1.r){ // early out if this texture is sun/moon*
+    // Moon star-occlusion mask (SKYMM.vso sets f_color_1 = (0, 0, 1, 1)):
+    // Discard completely so SKYMM.vso never writes black color over the sky dome or depth into INTZ.
+    // Star occlusion behind the lunar disc is handled depth-free in SKYSHORIZFADE.pso.hlsl.
+    if (pa.f_color_1.b > 0.5) {
+        clip(-1);
+        pr.f_color_0 = float4(0.0, 0.0, 0.0, 0.0);
+        return pr;
+    } else if (pa.f_color_1.r){ // early out if this texture is sun/moon*
         pr.f_color_0 = ShadeSun(sun, loc_picked, loc_vcol);
         return pr;
     } else {

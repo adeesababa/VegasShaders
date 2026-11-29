@@ -539,7 +539,7 @@ public:
 class Actor : public MobileObject {	// 0x1B4 bytes
 public:
 	enum ActorVal {	// actor value codes
-		kActorVal_Health = 16, kActorVal_Stamina = 22,
+		kActorVal_ActionPoints = 12, kActorVal_Health = 16, kActorVal_Stamina = 22,
 	};
 
 	UInt32				pad88[3];		// magic caster

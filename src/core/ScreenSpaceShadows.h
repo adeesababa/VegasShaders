@@ -111,7 +111,7 @@ namespace ScreenSpaceShadows {
 		if (D3DXVec4LengthSq(&view) < 0.25f || !_finite(clip.x) || !_finite(clip.y) || !_finite(clip.z) || !_finite(clip.w)) return false;
 
 		D3DVIEWPORT9 vp = {};
-		Device->GetViewport(&vp);
+		RenderRect::ResolveSceneViewport(Device, false, false, vp);
 		const UINT w = (vp.Width > 0 && vp.Height > 0) ? vp.Width : RenderRect::Width(TheRenderManager->width);
 		const UINT h = (vp.Width > 0 && vp.Height > 0) ? vp.Height : RenderRect::Height(TheRenderManager->height);
 		const int size[2] = { (int)w, (int)h }, minBounds[2] = { 0, 0 };

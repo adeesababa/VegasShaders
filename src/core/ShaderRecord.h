@@ -53,9 +53,14 @@ public:
 	static bool				FileExists(const char* FilePath);
 	static bool				CheckPreprocessResult(const char* CachedPath, ID3DXBuffer* Source);
 	static std::string		PortableSource(ID3DXBuffer* Source);
+	static uint64_t			HashBinary(const void* Data, size_t Size);
+	static std::string		FormatSidecarWithHash(const std::string& SourceText, const void* BinData, size_t BinSize);
+	static bool				ParseSidecarHash(const std::string& Cached, std::string& OutSourceText, uint64_t& OutHash, size_t& OutSize);
+	static bool				WriteCachePair(const std::string& BinaryPath, const void* BinData, size_t BinSize, const std::string& PreprocessedPath, const std::string& SourceText);
+	static bool				CheckCacheEntry(const char* PreprocessedPath, const char* BinaryPath, const std::string& ExpectedText, bool RequireShaderShape = false, ID3DXBuffer** OutBinary = nullptr);
 	// UNOFFICIAL 2026-11-10 shipped shader cache (ShaderRecord.cpp): a stale or missing cache entry is filled from the release's own
 	// read-only copy (...\CacheShipped\) when that one was made from exactly this source. True = the cache entry is now fresh.
-	static bool				SeedFromShipped(const char* PreprocessedPath, const char* CompiledPath, const std::string& Text);
+	static bool				SeedFromShipped(const char* PreprocessedPath, const char* CompiledPath, const std::string& Text, bool RequireShaderShape = false);
 	static long				ShippedSeeds();
 	// UNOFFICIAL 2026-11-16: makes every missing level of a folder path (CreateDirectoryA makes only the last one).
 	static void				CreateFolders(const std::string& Path);

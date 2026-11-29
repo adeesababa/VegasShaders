@@ -84,6 +84,7 @@ public:
 	// (what LowResJitterUV gives once the frame waits for its upscale; a pixel of the small frame lies on the unjittered ray through
 	// uv + this). RenderRect is not on yet at that point (it begins with the effects). False: the outputs are untouched.
 	static bool			WorldDrawnSmall(UINT& renderWidth, UINT& renderHeight, D3DXVECTOR2& jitterUV);
+	static bool			SceneRenderRect(bool firstPerson, UINT targetW, UINT targetH, UINT& renderWidth, UINT& renderHeight);
 	static void			NoteWorldDraw(bool firstPerson = false);	// RenderPassStandard/SkinnedHook, world (and v2: first-person) passes: counts which viewport they drew with (a check)
 	static void			NoteDoFDepthDraw();
 	static D3DXVECTOR4	RenderScaleConstant;		// TESR_RenderScale: xy = render size / screen size while the low-resolution world draws, else 1

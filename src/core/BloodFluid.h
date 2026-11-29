@@ -1,0 +1,2566 @@
+#pragma once
+
+// UNOFFICIAL 2026-11-28 BloodFluid: Greenfield FP32 Vulkan Compute viscous blood fluid simulation
+// + Deferred G-buffer injection + Post-lighting 3D Brutal-Doom gore jets/bursts/lens splatters:
+//   - Compute\BloodCapture.spv : static/terrain G-buffer height capture (classes 1 & 4 only)
+//   - Compute\BloodSim.spv     : 3-substep equilibrium-clamped FP32 thin-film PDE + wakes
+//   - Compute\BloodApply.spv   : pre-lighting G-buffer surface blood (pools, walls/drips, bootprints)
+//   - Compute\BloodJets.spv    : post-lighting 3D multi-stream arterial geysers, gib bursts & lens drops
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <unordered_map>
+#include <vector>
+#include "GpuProfiler.h"
+#include "CapturedNormals.h"
+#include "DeferredDepth.h"
+#include "DeferredRenderer.h"
+#include "DxvkCompute.h"
+#include "LinearScene.h"
+#include "RenderRect.h"
+#include "RtLightUnits.h"
+#include "ShelvedEffects.h"
+
+namespace BloodFluid {
+
+	inline constexpr int kMaxPatches = 16;
+	inline constexpr int kMaxEmitters = 48;
+	inline constexpr int kMaxWakes = 8;
+	inline constexpr int kMaxGeysers = 16;
+	inline constexpr int kMaxBursts = 16;
+	inline constexpr int kMaxSplats = 64;
+	inline constexpr int kMaxFootprints = 64;
+	inline constexpr int kMaxStoredSplats = 256;
+	inline constexpr int kMaxStoredFootprints = 256;
+	inline constexpr int kMaxLensDrops = 24;
+	inline constexpr int kMaxGibChunks = 48;
+	inline constexpr int kTileSize = 128;
+	inline constexpr int kAtlasDim = 512; // 4x4 grid of 128x128 tiles
+	inline constexpr float kTexelSize = 1.75f; // ~224x224 world units per patch
+	inline constexpr float kGravityZ = -386.0f;
+	inline constexpr UInt32 kProcessListsAddr = 0x011E0E80;
+
+	// G-buffer/sim GPU resources
+	inline IDirect3DDevice9* CreatedDevice = nullptr;
+	inline ID3D9NvrExtPipeline* CapturePipe = nullptr;
+	inline ID3D9NvrExtPipeline* SimPipe = nullptr;
+	inline ID3D9NvrExtPipeline* ApplyPipe = nullptr;
+	inline ID3D9NvrExtPipeline* JetsPipe = nullptr;
+	inline ID3D9NvrExtBuffer* CaptureUbo = nullptr;
+	inline ID3D9NvrExtBuffer* SimUbo = nullptr;
+	inline ID3D9NvrExtBuffer* ApplyUbo = nullptr;
+	inline ID3D9NvrExtBuffer* JetsUbo = nullptr;
+	inline IDirect3DTexture9* FluidTex[2] = {};
+	inline IDirect3DTexture9* GroundTex[2] = {};
+	inline IDirect3DTexture9* DummyRt0Tex = nullptr;
+	inline IDirect3DSurface9* DummyRt0Surf = nullptr;
+	inline int FluidIdx = 0;
+	inline int GroundIdx = 0;
+	inline bool InitTried = false;
+	inline bool InitFailed = false;
+
+	// std140 UBO structures matching BloodCapture.comp, BloodSim.comp, BloodApply.comp, BloodJets.comp
+	struct GpuPatchInfo {
+		float origin[4]; // ox, oy, originZ, texelSize
+		float meta[4];   // slopeX, slopeY, flags (bit0 = clear), atlas slot (0..15)
+	};
+	static_assert(sizeof(GpuPatchInfo) == 32, "GpuPatchInfo std140 mismatch");
+
+	struct GpuEmitter {
+		float posRad[4];  // wx, wy, wz, radius
+		float velRate[4]; // vx, vy, deposit rate, atlas slot
+	};
+	static_assert(sizeof(GpuEmitter) == 32, "GpuEmitter std140 mismatch");
+
+	struct GpuWake {
+		float posRad[4]; // wx, wy, wz, radius
+		float velStr[4]; // vx, vy, splash strength, atlas slot
+	};
+	static_assert(sizeof(GpuWake) == 32, "GpuWake std140 mismatch");
+
+	struct GpuGeyser {
+		float originAge[4]; // xyz = stump world pos, w = age (s)
+		float velPress[4];  // xyz = initial ballistic velocity, w = pressure scale
+		float meta[4];      // gravity, streamRadius, heartbeat phase, head flag
+	};
+	static_assert(sizeof(GpuGeyser) == 48, "GpuGeyser std140 mismatch");
+
+	struct GpuBurst {
+		float originAge[4]; // xyz = burst world pos, w = age (s)
+		float dirPower[4];  // xyz = bias direction, w = power/radius scale
+		float meta[4];      // duration (s), seed, gore chunk speed, mist intensity
+	};
+	static_assert(sizeof(GpuBurst) == 48, "GpuBurst std140 mismatch");
+
+	struct GpuSplat {
+		float originRad[4]; // xyz = blast origin, w = cone end radius
+		float dirReach[4];  // xyz = normalized blast dir, w = max reach
+		float ageMeta[4];   // age, seed, strength, maxDripLength
+	};
+	static_assert(sizeof(GpuSplat) == 48, "GpuSplat std140 mismatch");
+
+	struct GpuFootprint {
+		float posYaw[4]; // xyz = world foot center, w = yaw radians
+		float meta[4];   // wetness, age, side (-1/+1), scale
+	};
+	static_assert(sizeof(GpuFootprint) == 32, "GpuFootprint std140 mismatch");
+
+	struct GpuLensDrop {
+		float uvRad[4]; // u, v, radius, aspect
+		float meta[4];  // age, maxAge, seed, dripLen
+	};
+	static_assert(sizeof(GpuLensDrop) == 32, "GpuLensDrop std140 mismatch");
+
+	struct GpuGibChunk {
+		float posRad[4];    // world x, y, z, bounding radius
+		float rotFade[4];   // euler rot x, y, z, opacity fade (0..1)
+		float scaleSeed[4]; // semi-axes x, y, z, abs=seed (<0 exposes bone tip)
+	};
+	static_assert(sizeof(GpuGibChunk) == 48, "GpuGibChunk std140 mismatch");
+
+	struct CapturePush {
+		UINT pointSampler;
+		UINT pad0, pad1, pad2;
+	};
+	struct CaptureConstants {
+		int   viewport[4];
+		int   counts[4]; // x = activeCount, y = geyserCount, z = bMovieMode, w = 0
+		float cam[6][4];
+		float world[4];  // xyz = camPos, w = depthMode
+		float simDt[4];  // x = dt, y = poolVol, z = 0, w = 0
+		GpuPatchInfo patches[kMaxPatches];
+		GpuGeyser    geysers[kMaxGeysers];
+	};
+	static_assert(sizeof(CaptureConstants) == 1440, "CaptureConstants layout mismatch");
+
+	struct SimConstants {
+		float simParams[4];  // dtSub, spreadSpeed, viscosity, dryTime
+		float simParams2[4]; // pinStrength, heightScale, activeCount, emitterCount
+		float simParams3[4]; // wakeCount, bMovieMode, 0, 0
+		GpuPatchInfo patches[kMaxPatches];
+		GpuEmitter emitters[kMaxEmitters];
+		GpuWake wakes[kMaxWakes];
+	};
+	static_assert(sizeof(SimConstants) == 2352, "SimConstants layout mismatch");
+
+	struct ApplyPush {
+		UINT pointSampler;
+		UINT linearSampler;
+		UINT noiseSampler;
+		UINT pad0;
+	};
+	struct ApplyConstants {
+		int   viewport[4];
+		int   texSize[4];  // w, h, activePatchCount, debugView
+		int   counts2[4];  // 0, splatCount, footprintCount, bMovieMode
+		float cam[6][4];
+		float world[4];    // xyz = camPos, w = isExterior
+		float params[4];   // strength, meniscus, fadeStart, fadeEnd
+		float params2[4];  // dryTime, timeSec, wallSplatScale, 0
+		float gamma[4];    // gamma, 1/gamma, isLinear, depthMode
+		float ambient[4];
+		float skySH[9][4];
+		GpuPatchInfo patches[kMaxPatches];
+		GpuSplat     splats[kMaxSplats];
+		GpuFootprint footprints[kMaxFootprints];
+	};
+	static_assert(sizeof(ApplyConstants) == 6000, "ApplyConstants layout mismatch");
+
+	struct JetsPush {
+		UINT pointSampler;
+		UINT noiseSampler;
+		UINT pad0;
+		UINT pad1;
+	};
+	struct JetsConstants {
+		int   viewport[4];
+		int   counts[4];   // geyserCount, burstCount, lensCount, bMovieMode
+		int   counts2[4];  // gibChunkCount, 0, 0, 0
+		float cam[6][4];
+		float world[4];    // camPos.xyz, isExterior
+		float params[4];   // strength, fadeStart, fadeEnd, timeSec
+		float sunDir[4];   // toSun.xyz, sunIntensity
+		float sunColor[4]; // sunCol.rgb, 0
+		float gamma[4];    // gamma, 1/gamma, isLinear, depthMode
+		float ambient[4];
+		float skySH[9][4];
+		GpuGeyser   geysers[kMaxGeysers];
+		GpuBurst    bursts[kMaxBursts];
+		GpuLensDrop lensDrops[kMaxLensDrops];
+		GpuGibChunk gibChunks[kMaxGibChunks];
+	};
+	static_assert(sizeof(JetsConstants) == 4992, "JetsConstants layout mismatch");
+
+	// Patch slot state (indexed 0..15; slot i occupies tile (i&3, i>>2) in the 512x512 atlases)
+	struct PatchSlot {
+		bool   active = false;
+		bool   needsClear = false;
+		UInt32 spaceKey = 0;
+		float  ox = 0.0f, oy = 0.0f, originZ = 0.0f;
+		float  slopeX = 0.0f, slopeY = 0.0f;
+		double bornAt = 0.0;
+		double lastEmitAt = 0.0;
+		double lastSeenAt = 0.0;
+	};
+	inline PatchSlot Patches[kMaxPatches] = {};
+
+	struct GeyserState {
+		bool   active = false;
+		UInt32 refID = 0;
+		int    limbIdx = 0;
+		bool   isHead = false;
+		double startAt = 0.0;
+		double duration = 11.0;
+		float  origin[3] = {};
+		float  groundZ = 0.0f;
+		float  groundSlope[2] = {};
+		float  dir[3] = {};
+		float  launchSpeed = 160.0f;
+		float  phase = 0.0f;
+		int    patchSlot = -1;
+	};
+
+	struct BurstState {
+		double startAt = 0.0;
+		double duration = 0.95;
+		float  origin[3] = {};
+		float  dir[3] = {};
+		float  power = 1.0f;
+		float  speed = 210.0f;
+		float  mist = 1.0f;
+		float  seed = 0.0f;
+	};
+
+	struct GibChunkState {
+		double bornAt = 0.0;
+		double settledAt = -1.0;
+		float  stayDur = 5.5f;
+		float  pos[3] = {};
+		float  vel[3] = {};
+		float  rot[3] = {};
+		float  angVel[3] = {};
+		float  scale[3] = {};
+		float  groundZ = 0.0f;
+		float  slopeX = 0.0f, slopeY = 0.0f;
+		float  refX = 0.0f, refY = 0.0f;
+		float  seed = 0.0f;
+		int    bounces = 0;
+		bool   hasBone = false;
+		UInt32 spaceKey = 0;
+	};
+
+	struct BloodBlobState {
+		float  pos[3] = {};
+		float  vel[3] = {};
+		float  groundZ = 0.0f;
+		float  slopeX = 0.0f, slopeY = 0.0f;
+		float  refX = 0.0f, refY = 0.0f;
+		float  radius = 7.0f;
+		float  volume = 0.65f;
+		float  seed = 0.0f;
+		bool   spatterOnly = false;
+		bool   addSpatter = true;
+		UInt32 spaceKey = 0;
+		double bornAt = 0.0;
+	};
+
+	struct LensDropState {
+		double bornAt = 0.0;
+		double maxAge = 4.5;
+		float  u = 0.5f, v = 0.5f, rad = 0.02f;
+		float  seed = 0.0f;
+		float  dripLen = 0.12f;
+	};
+
+	struct SplatState {
+		double bornAt = 0.0;
+		UInt32 spaceKey = 0;
+		float  origin[3] = {};
+		float  dir[3] = {};
+		float  radius = 40.0f;
+		float  reach = 110.0f;
+		float  seed = 0.0f;
+		float  strength = 1.0f;
+		float  maxDrip = 75.0f;
+	};
+
+	struct FootprintState {
+		double bornAt = 0.0;
+		UInt32 spaceKey = 0;
+		float  pos[3] = {};
+		float  yaw = 0.0f;
+		float  wetness = 0.0f;
+		float  side = 1.0f;
+		float  scale = 1.0f;
+	};
+
+	struct WetZone {
+		float  x = 0.0f, y = 0.0f, z = 0.0f;
+		float  radius = 28.0f;
+		double expireAt = 0.0;
+		int    patchSlot = -1;
+		UInt32 spaceKey = 0;
+	};
+
+	struct WalkerState {
+		double seenAt = 0.0;
+		float  lastPos[3] = {};
+		bool   hasLast = false;
+		float  wetBoots = 0.0f;
+		float  stepAccum = 0.0f;
+		float  nextSide = 1.0f;
+		float  lastYaw = 0.0f;
+	};
+
+	// Actor & skeleton state
+	struct RawActor {
+		UInt32 refID = 0;
+		UInt32 lifeState = 0;
+		bool   bleeds = false;
+		bool   hasBody = false;
+		float  worldPos[3] = {};
+		float  boundCenter[3] = {};
+		float  spine[3] = {};
+		float  boundRadius = 0.0f;
+		float  minZ = 1e30f;
+		float  groundZ = 0.0f;
+		float  groundSlope[2] = {};
+		UInt16 dismembered = 0;
+		float  partPos[16][3] = {};
+		float  partAxis[16][3] = {};
+		bool   partFound[16] = {};
+	};
+
+	struct WalkCache {
+		float center[3] = {};
+		float radius = 0.0f;
+		UInt16 dismembered = 0;
+		double time = -1e9;
+		RawActor result;
+	};
+
+	struct BodyState {
+		bool   seenAlive = false;
+		bool   bleedArmed = false;
+		bool   deathBurstDone = false;
+		bool   totalGibDone = false;
+		double deadAt = -1.0;
+		double seenAt = 0.0;
+		int    patchSlot = -1;
+		float  lastPos[3] = {};
+		float  smoothVel[2] = {};
+		bool   hasLastPos = false;
+		UInt16 dismemberMask = 0;
+		double limbCutAt[16] = {};
+	};
+
+	inline std::unordered_map<UInt32, WalkCache> Walks;
+	inline std::unordered_map<UInt32, BodyState> Bodies;
+	inline std::unordered_map<UInt32, WalkerState> Walkers;
+	inline std::vector<GeyserState> Geysers;
+	inline std::vector<BurstState> Bursts;
+	inline std::vector<GibChunkState> GibChunks;
+	inline std::vector<BloodBlobState> BloodBlobs;
+	inline std::vector<LensDropState> LensDrops;
+	inline std::vector<SplatState> Splats;
+	inline std::vector<FootprintState> Footprints;
+	inline std::vector<WetZone> WetZones;
+	inline size_t SplatWriteCursor = 0;
+	inline size_t FootprintWriteCursor = 0;
+	inline size_t LensWriteCursor = 0;
+	inline size_t GibWriteCursor = 0;
+
+	// Per-frame handoff from Apply() (pre-lighting) to ApplyJets() (post-lighting)
+	struct PendingJetsFrame {
+		bool valid = false;
+		bool isExterior = false;
+		bool bMovie = false;
+		float strength = 1.0f;
+		float maxDist = 1800.0f;
+		float depthMode = 0.0f;
+		float timeSec = 0.0f;
+		float camPos[3] = {};
+		RECT  box = {};
+		UINT  texW = 0, texH = 0;
+		D3DXVECTOR4 camFrame[6] = {};
+		float sunDir[4] = {};
+		float sunColor[4] = {};
+		float ambient[4] = {};
+		float skySH[9][4] = {};
+		IDirect3DBaseTexture9* depthBind = nullptr;
+		std::vector<GpuGeyser>   geysers;
+		std::vector<GpuBurst>    bursts;
+		std::vector<GpuGibChunk> gibChunks;
+		std::vector<GpuLensDrop> lensDrops;
+	};
+	inline PendingJetsFrame PendingJets;
+
+	inline double SimClock = 0.0;
+	inline double LastRealClock = -1.0;
+	inline double LastPruneClock = -1.0;
+	inline UInt32 LastSpaceKey = 0;
+	inline bool HasSpaceKey = false;
+	inline bool LastExterior = false;
+	inline bool HasLastCam = false;
+	inline float LastCamPos[3] = {};
+
+	// Intact parent stump bone still attached to the ragdoll torso for each FNV dismemberment bit.
+	// Note: bit indices map 1:1 with BSExtraData kExtraData_DismemberedLimbs flags.
+	inline const char* const kStumpNode[16] = {
+		nullptr,
+		"Bip01 Neck",        // 1:  Head1
+		"Bip01 Neck",        // 2:  Head2
+		"Bip01 L Clavicle",  // 3:  L UpperArm
+		"Bip01 L UpperArm",  // 4:  L Forearm
+		"Bip01 R Clavicle",  // 5:  R UpperArm
+		"Bip01 R UpperArm",  // 6:  R Forearm
+		"Bip01 Pelvis",      // 7:  L Thigh
+		"Bip01 L Thigh",     // 8:  L Calf
+		"Bip01 L Calf",      // 9:  L Foot
+		"Bip01 Pelvis",      // 10: R Thigh
+		"Bip01 R Thigh",     // 11: R Calf
+		"Bip01 R Calf",      // 12: R Foot
+		"Bip01 Neck",        // 13: Brain
+		nullptr, nullptr
+	};
+
+	// Distal offset (world units) along the intact stump bone axis to reach the open cut wound.
+	inline constexpr float kStumpDistal[16] = {
+		0.0f, 6.5f, 6.5f, 7.5f, 14.5f, 7.5f, 14.5f, 6.5f, 18.5f, 16.5f, 6.5f, 18.5f, 16.5f, 6.5f, 0.0f, 0.0f
+	};
+
+	// Anatomical limb chain group (0=Head, 1=L-Arm, 2=R-Arm, 3=L-Leg, 4=R-Leg) for deduplication.
+	inline constexpr int kLimbGroup[16] = {
+		-1, 0, 0, 1, 1, 2, 2, 3, 3, 3, 4, 4, 4, 0, -1, -1
+	};
+
+	inline UInt16 CanonicalDismemberMask(UInt16 rawMask) {
+		UInt16 m = rawMask & 0x3FFEu; // clear bits 0, 14, 15
+		// Collapse Head1 / Head2 / Brain onto single neck bit (1)
+		if (m & ((1u << 1) | (1u << 2) | (1u << 13))) {
+			m = (m & (UInt16)~((1u << 2) | (1u << 13))) | (1u << 1);
+		}
+		// Keep most proximal cut per limb chain
+		if (m & (1u << 3)) m &= (UInt16)~(1u << 4);
+		if (m & (1u << 5)) m &= (UInt16)~(1u << 6);
+		if (m & (1u << 7)) m &= (UInt16)~((1u << 8) | (1u << 9));
+		else if (m & (1u << 8)) m &= (UInt16)~(1u << 9);
+		if (m & (1u << 10)) m &= (UInt16)~((1u << 11) | (1u << 12));
+		else if (m & (1u << 11)) m &= (UInt16)~(1u << 12);
+		return m;
+	}
+
+	inline bool IsTotallyGibbed(UInt16 rawMask, UInt16 fullCanonMask) {
+		if ((rawMask & 1u) != 0) return true; // torso / full-body Bloody Mess explosion
+		int groups = 0;
+		if (fullCanonMask & (1u << 1)) groups++;
+		if (fullCanonMask & ((1u << 3) | (1u << 4))) groups++;
+		if (fullCanonMask & ((1u << 5) | (1u << 6))) groups++;
+		if (fullCanonMask & ((1u << 7) | (1u << 8) | (1u << 9))) groups++;
+		if (fullCanonMask & ((1u << 10) | (1u << 11) | (1u << 12))) groups++;
+		return groups >= 3;
+	}
+
+	inline float Hash01(UInt32 x) {
+		x ^= x >> 16; x *= 0x7feb352du;
+		x ^= x >> 15; x *= 0x846ca68bu;
+		x ^= x >> 16;
+		return (float)(x & 0xFFFFFFu) / 16777216.0f;
+	}
+
+	// Two-pass ridge-regularized lower-bone plane fit for initial seed height & slope
+	inline void GroundUnderBones(const float (*bones)[3], const bool* isBone, int count, const float* centre, float minZ, float* outGround) {
+		outGround[0] = minZ - 1.5f;
+		outGround[1] = 0.0f;
+		outGround[2] = 0.0f;
+		int boneCount = 0;
+		for (int i = 0; i < count; i++) if (isBone[i]) boneCount++;
+		if (boneCount < 6) return;
+
+		float slope[2] = { 0.0f, 0.0f };
+		bool use[160] = {};
+		for (int i = 0; i < count && i < 160; i++) use[i] = isBone[i];
+
+		for (int pass = 0; pass < 2; pass++) {
+			double n = 0.0, mx = 0.0, my = 0.0, mz = 0.0;
+			for (int i = 0; i < count && i < 160; i++) {
+				if (!use[i]) continue;
+				n += 1.0;
+				mx += bones[i][0] - centre[0];
+				my += bones[i][1] - centre[1];
+				mz += bones[i][2];
+			}
+			if (n < 4.0) break;
+			mx /= n; my /= n; mz /= n;
+
+			double sxx = 0.0, sxy = 0.0, syy = 0.0, sxz = 0.0, syz = 0.0;
+			for (int i = 0; i < count && i < 160; i++) {
+				if (!use[i]) continue;
+				const double x = (bones[i][0] - centre[0]) - mx;
+				const double y = (bones[i][1] - centre[1]) - my;
+				const double z = bones[i][2] - mz;
+				sxx += x * x; sxy += x * y; syy += y * y;
+				sxz += x * z; syz += y * z;
+			}
+			const double ridge = n * 100.0;
+			sxx += ridge; syy += ridge;
+			const double det = sxx * syy - sxy * sxy;
+			if (!(det > 1e-6)) break;
+
+			slope[0] = (float)((sxz * syy - syz * sxy) / det);
+			slope[1] = (float)((syz * sxx - sxz * sxy) / det);
+			const float steep = sqrtf(slope[0] * slope[0] + slope[1] * slope[1]);
+			if (steep > 0.6f) {
+				slope[0] *= 0.6f / steep;
+				slope[1] *= 0.6f / steep;
+			}
+			if (pass > 0) break;
+
+			const float level = (float)mz - slope[0] * (float)mx - slope[1] * (float)my;
+			for (int i = 0; i < count && i < 160; i++) {
+				use[i] = isBone[i] && (bones[i][2] - (level + slope[0] * (bones[i][0] - centre[0]) + slope[1] * (bones[i][1] - centre[1]))) <= 0.0f;
+			}
+		}
+
+		float lowest = 1e30f;
+		for (int i = 0; i < count && i < 160; i++) {
+			const float d = bones[i][2] - slope[0] * (bones[i][0] - centre[0]) - slope[1] * (bones[i][1] - centre[1]);
+			if (d < lowest) lowest = d;
+		}
+		if (!(lowest < 1e29f)) return;
+		outGround[0] = lowest - 1.5f;
+		outGround[1] = slope[0];
+		outGround[2] = slope[1];
+	}
+
+	inline int WalkNodes(NiAVObject* root, float& minZ, float* outSpine, float* outGround, const float* bound, float reach, RawActor* parts) {
+		NiAVObject* stack[128];
+		int top = 0, seen = 0, nodes = 0, pointCount = 0;
+		float sum[3] = {}, spine[3] = {}, spine2[3] = {}, neck[3] = {}, pelvis[3] = {}, lClav[3] = {}, rClav[3] = {};
+		float spine2Rot[3][3] = {};
+		bool haveSpine = false, haveSpine2 = false, haveSpine2Exact = false;
+		bool haveNeck = false, haveNeckExact = false;
+		bool havePelvis = false, havePelvisExact = false;
+		bool haveLClav = false, haveRClav = false;
+		float stumpPos[16][3] = {};
+		float stumpRot[16][3][3] = {};
+		bool partExact[16] = {};
+		bool partFallback[16] = {};
+		float points[160][3] = {};
+		bool isBone[160] = {};
+		const UInt16 canonCut = parts ? CanonicalDismemberMask(parts->dismembered) : 0;
+
+		stack[top++] = root;
+		while (top > 0 && seen < 512) {
+			NiAVObject* obj = stack[--top];
+			if (!obj) continue;
+			seen++;
+			const NiPoint3& at = obj->m_worldTransform.pos;
+			const float dx = at.x - bound[0], dy = at.y - bound[1], dz = at.z - bound[2];
+			const bool inReach = (dx * dx + dy * dy + dz * dz) <= reach * reach;
+			if (inReach && at.z < minZ) minZ = at.z;
+
+			NiNode* node = obj->IsNiNode();
+			if (inReach && pointCount < 160) {
+				points[pointCount][0] = at.x;
+				points[pointCount][1] = at.y;
+				points[pointCount][2] = at.z;
+				isBone[pointCount++] = (node != nullptr && obj != root);
+			}
+			if (!node) continue;
+
+			const char* name = obj->m_pcName;
+			if (obj != root && inReach) {
+				sum[0] += at.x; sum[1] += at.y; sum[2] += at.z;
+				nodes++;
+				if (!haveSpine && name && strstr(name, "Spine")) {
+					spine[0] = at.x; spine[1] = at.y; spine[2] = at.z;
+					haveSpine = true;
+				}
+			}
+
+			// Collect intact torso calibration anchors & stump matrices across human & creature skeletons
+			if (obj != root && name && name[0]) {
+				const bool exactS2 = strcmp(name, "Bip01 Spine2") == 0;
+				if (exactS2 || (!haveSpine2Exact && strstr(name, "Spine2")) || (!haveSpine2 && strstr(name, "Spine1"))) {
+					spine2[0] = at.x; spine2[1] = at.y; spine2[2] = at.z;
+					memcpy(spine2Rot, obj->m_worldTransform.rot.data, sizeof(spine2Rot));
+					haveSpine2 = true;
+					if (exactS2 || strstr(name, "Spine2")) haveSpine2Exact = true;
+				}
+				const bool exactNeck = strcmp(name, "Bip01 Neck") == 0;
+				if (exactNeck || (!haveNeckExact && strstr(name, "Neck"))) {
+					neck[0] = at.x; neck[1] = at.y; neck[2] = at.z;
+					haveNeck = true;
+					if (exactNeck) haveNeckExact = true;
+				}
+				const bool exactPelvis = strcmp(name, "Bip01 Pelvis") == 0;
+				if (exactPelvis || (!havePelvisExact && strstr(name, "Pelvis"))) {
+					pelvis[0] = at.x; pelvis[1] = at.y; pelvis[2] = at.z;
+					havePelvis = true;
+					if (exactPelvis) havePelvisExact = true;
+				}
+				if ((!haveLClav && (strcmp(name, "Bip01 L Clavicle") == 0 || strstr(name, "L Clavicle")))) {
+					lClav[0] = at.x; lClav[1] = at.y; lClav[2] = at.z;
+					haveLClav = true;
+				}
+				if ((!haveRClav && (strcmp(name, "Bip01 R Clavicle") == 0 || strstr(name, "R Clavicle")))) {
+					rClav[0] = at.x; rClav[1] = at.y; rClav[2] = at.z;
+					haveRClav = true;
+				}
+				if (parts && canonCut != 0) {
+					for (int k = 0; k < 16; k++) {
+						if (!(canonCut & (1u << k)) || !kStumpNode[k]) continue;
+						const bool exact = (strcmp(name, kStumpNode[k]) == 0);
+						const char* token = (strncmp(kStumpNode[k], "Bip01 ", 6) == 0) ? (kStumpNode[k] + 6) : kStumpNode[k];
+						if (exact || (!partExact[k] && !parts->partFound[k] && strstr(name, token))) {
+							stumpPos[k][0] = at.x; stumpPos[k][1] = at.y; stumpPos[k][2] = at.z;
+							memcpy(stumpRot[k], obj->m_worldTransform.rot.data, sizeof(stumpRot[k]));
+							parts->partFound[k] = true;
+							if (exact) partExact[k] = true;
+						}
+					}
+				}
+			}
+
+			for (UInt32 i = 0; i < node->m_children.end && top < 128; i++) {
+				if (node->m_children.data[i]) stack[top++] = node->m_children.data[i];
+			}
+		}
+
+		if (haveSpine) {
+			outSpine[0] = spine[0]; outSpine[1] = spine[1]; outSpine[2] = spine[2];
+		} else if (nodes > 0) {
+			outSpine[0] = sum[0] / (float)nodes;
+			outSpine[1] = sum[1] / (float)nodes;
+			outSpine[2] = sum[2] / (float)nodes;
+		}
+
+		if (parts && canonCut != 0) {
+			// Self-calibrate distal bone matrix column & sign dynamically against Spine2 -> Neck
+			int bestCol = 0;
+			float bestSign = 1.0f;
+			if (haveSpine2 && haveNeck) {
+				float nx = neck[0] - spine2[0], ny = neck[1] - spine2[1], nz = neck[2] - spine2[2];
+				const float nLen = sqrtf(nx * nx + ny * ny + nz * nz);
+				if (nLen > 0.5f) {
+					nx /= nLen; ny /= nLen; nz /= nLen;
+					float bestDot = -1.0f;
+					for (int c = 0; c < 3; c++) {
+						const float d = spine2Rot[0][c] * nx + spine2Rot[1][c] * ny + spine2Rot[2][c] * nz;
+						if (fabsf(d) > bestDot) {
+							bestDot = fabsf(d);
+							bestCol = c;
+							bestSign = d >= 0.0f ? 1.0f : -1.0f;
+						}
+					}
+				}
+			}
+
+			// Fallback anchor for creature skeletons or mods (e.g. LiveDismember) with detached/renamed stump bones
+			for (int k = 0; k < 16; k++) {
+				if (!(canonCut & (1u << k)) || parts->partFound[k]) continue;
+				if (k == 1) {
+					if (haveNeck) {
+						stumpPos[1][0] = neck[0]; stumpPos[1][1] = neck[1]; stumpPos[1][2] = neck[2];
+					} else if (haveSpine2) {
+						stumpPos[1][0] = spine2[0]; stumpPos[1][1] = spine2[1]; stumpPos[1][2] = spine2[2];
+					} else {
+						stumpPos[1][0] = outSpine[0]; stumpPos[1][1] = outSpine[1]; stumpPos[1][2] = outSpine[2] + 8.0f;
+					}
+				} else if (k >= 7 && k <= 12 && havePelvis) {
+					stumpPos[k][0] = pelvis[0]; stumpPos[k][1] = pelvis[1]; stumpPos[k][2] = pelvis[2];
+				} else if (k >= 3 && k <= 6 && haveSpine2) {
+					stumpPos[k][0] = spine2[0]; stumpPos[k][1] = spine2[1]; stumpPos[k][2] = spine2[2];
+				} else {
+					stumpPos[k][0] = outSpine[0]; stumpPos[k][1] = outSpine[1]; stumpPos[k][2] = outSpine[2] + 4.0f;
+				}
+				parts->partFound[k] = true;
+				partFallback[k] = true;
+			}
+
+			for (int k = 0; k < 16; k++) {
+				if (!parts->partFound[k]) continue;
+				float dx = 0.0f, dy = 0.0f, dz = 1.0f;
+				float px = stumpPos[k][0], py = stumpPos[k][1], pz = stumpPos[k][2];
+
+				if (k == 1) {
+					if (haveNeck && haveSpine2) {
+						dx = neck[0] - spine2[0]; dy = neck[1] - spine2[1]; dz = neck[2] - spine2[2];
+					} else if (haveNeck && !partFallback[1]) {
+						dx = bestSign * stumpRot[1][0][bestCol];
+						dy = bestSign * stumpRot[1][1][bestCol];
+						dz = bestSign * stumpRot[1][2][bestCol];
+					} else if (haveSpine2) {
+						dx = spine2[0] - outSpine[0]; dy = spine2[1] - outSpine[1]; dz = spine2[2] - outSpine[2];
+					}
+					const float dLen = sqrtf(dx * dx + dy * dy + dz * dz + 1e-4f);
+					if (dLen > 0.05f) { dx /= dLen; dy /= dLen; dz /= dLen; }
+					else { dx = 0.0f; dy = 0.0f; dz = 1.0f; }
+					const float off = haveNeck ? 5.0f : 6.5f;
+					px += dx * off; py += dy * off; pz += dz * off;
+				} else if ((k == 3 || k == 5) && haveSpine2 && !partFallback[k]) {
+					dx = px - spine2[0]; dy = py - spine2[1]; dz = pz - spine2[2];
+					const float dLen = sqrtf(dx * dx + dy * dy + dz * dz + 1e-4f);
+					dx /= dLen; dy /= dLen; dz /= dLen;
+					px += dx * 6.5f; py += dy * 6.5f; pz += dz * 6.5f;
+				} else if ((k == 7 || k == 10) && havePelvis) {
+					float downX = pelvis[0] - outSpine[0], downY = pelvis[1] - outSpine[1], downZ = pelvis[2] - outSpine[2];
+					const float dLen = sqrtf(downX * downX + downY * downY + downZ * downZ + 1e-4f);
+					downX /= dLen; downY /= dLen; downZ /= dLen;
+					float leftX = 0.0f, leftY = 0.0f, leftZ = 0.0f;
+					if (haveLClav && haveRClav) {
+						leftX = lClav[0] - rClav[0]; leftY = lClav[1] - rClav[1]; leftZ = lClav[2] - rClav[2];
+						const float lLen = sqrtf(leftX * leftX + leftY * leftY + leftZ * leftZ + 1e-4f);
+						leftX /= lLen; leftY /= lLen; leftZ /= lLen;
+					}
+					const float side = (k == 7) ? 1.0f : -1.0f;
+					dx = downX + leftX * (side * 0.28f);
+					dy = downY + leftY * (side * 0.28f);
+					dz = downZ + leftZ * (side * 0.28f);
+					const float invD = 1.0f / sqrtf(dx * dx + dy * dy + dz * dz + 1e-4f);
+					dx *= invD; dy *= invD; dz *= invD;
+					px = pelvis[0] + leftX * (side * 6.0f) + downX * 4.5f;
+					py = pelvis[1] + leftY * (side * 6.0f) + downY * 4.5f;
+					pz = pelvis[2] + leftZ * (side * 6.0f) + downZ * 4.5f;
+				} else if (partFallback[k]) {
+					dx = 0.0f; dy = 0.0f; dz = 1.0f;
+				} else {
+					dx = bestSign * stumpRot[k][0][bestCol];
+					dy = bestSign * stumpRot[k][1][bestCol];
+					dz = bestSign * stumpRot[k][2][bestCol];
+					const float dLen = sqrtf(dx * dx + dy * dy + dz * dz + 1e-4f);
+					dx /= dLen; dy /= dLen; dz /= dLen;
+					px += dx * kStumpDistal[k];
+					py += dy * kStumpDistal[k];
+					pz += dz * kStumpDistal[k];
+				}
+
+				parts->partPos[k][0] = px; parts->partPos[k][1] = py; parts->partPos[k][2] = pz;
+				parts->partAxis[k][0] = dx; parts->partAxis[k][1] = dy; parts->partAxis[k][2] = dz;
+			}
+		}
+
+		GroundUnderBones(points, isBone, pointCount, outSpine, minZ, outGround);
+		return nodes ? seen : 0;
+	}
+
+	inline int ReadActors(RawActor* out, int maxActors, double now) {
+		if (now - LastPruneClock > 10.0) {
+			LastPruneClock = now;
+			for (auto it = Walks.begin(); it != Walks.end();) {
+				if (now - it->second.time > 10.0) it = Walks.erase(it);
+				else ++it;
+			}
+		}
+
+		int n = 0;
+		__try {
+			UInt8* lists = (UInt8*)kProcessListsAddr;
+			Actor** data = *(Actor***)(lists + 0x08);
+			if (!data) return 0;
+
+			for (int level = 0; level < 2; level++) {
+				const UInt32 begin = *(UInt32*)(lists + 0x14 + level * 4);
+				const UInt32 end = *(UInt32*)(lists + 0x24 + level * 4);
+				if (end < begin || end - begin > 4096) continue;
+
+				for (UInt32 i = begin; i < end && n < maxActors; i++) {
+					Actor* actor = data[i];
+					if (!actor || (TESObjectREFR*)actor == (TESObjectREFR*)Player) continue;
+
+					RawActor& a = out[n];
+					a = RawActor{};
+					a.refID = actor->refID;
+					a.lifeState = actor->lifeState;
+					a.worldPos[0] = actor->pos.x;
+					a.worldPos[1] = actor->pos.y;
+					a.worldPos[2] = actor->pos.z;
+					a.bleeds = true;
+
+					TESForm* base = actor->baseForm;
+					if (base && base->formType == TESForm::kFormType_Creature && *((UInt8*)base + 0x12C) == 6) a.bleeds = false; // robot
+					if ((actor->flags & 0x800) != 0) a.bleeds = false; // disabled
+
+					if ((a.lifeState == 1 || a.lifeState == 2) && a.bleeds) {
+						NiNode* root = actor->GetNode();
+						if (root && root->m_kWorldBound) {
+							const NiBound* bound = root->m_kWorldBound;
+							const float boundAt[3] = { bound->Center.x, bound->Center.y, bound->Center.z };
+							a.boundCenter[0] = boundAt[0]; a.boundCenter[1] = boundAt[1]; a.boundCenter[2] = boundAt[2];
+							a.spine[0] = boundAt[0]; a.spine[1] = boundAt[1]; a.spine[2] = boundAt[2];
+							a.boundRadius = bound->Radius;
+
+							if (BSExtraData* cut = actor->extraDataList.GetExtraData(BSExtraData::ExtraDataType::kExtraData_DismemberedLimbs))
+								a.dismembered = *(UInt16*)((UInt8*)cut + 0x0C);
+
+							bool hasActiveGeyser = false;
+							for (const auto& g : Geysers) {
+								if (g.refID == a.refID) { hasActiveGeyser = true; break; }
+							}
+							WalkCache* cached = nullptr;
+							if (!hasActiveGeyser) {
+								auto it = Walks.find(a.refID);
+								if (it != Walks.end()) {
+									WalkCache& w = it->second;
+									const float dx = w.center[0] - boundAt[0], dy = w.center[1] - boundAt[1], dz = w.center[2] - boundAt[2];
+									if (w.dismembered == a.dismembered && (dx * dx + dy * dy + dz * dz) < 0.25f &&
+										fabsf(w.radius - bound->Radius) < 0.5f && (now - w.time) < 0.25) {
+										cached = &w;
+									}
+								}
+							}
+							if (cached) {
+								const UInt32 refID = a.refID, life = a.lifeState;
+								const float wp[3] = { a.worldPos[0], a.worldPos[1], a.worldPos[2] };
+								a = cached->result;
+								a.refID = refID;
+								a.lifeState = life;
+								a.worldPos[0] = wp[0]; a.worldPos[1] = wp[1]; a.worldPos[2] = wp[2];
+							} else {
+								float ground[3] = {};
+								a.hasBody = WalkNodes(root, a.minZ, a.spine, ground, boundAt, bound->Radius * 1.5f + 16.0f, a.dismembered ? &a : nullptr) > 4
+									&& a.boundRadius > 1.0f && a.minZ < 1e29f && a.minZ >(boundAt[2] - bound->Radius * 1.5f - 16.0f);
+								a.groundZ = ground[0];
+								a.groundSlope[0] = ground[1];
+								a.groundSlope[1] = ground[2];
+
+								WalkCache& w = Walks[a.refID];
+								w.center[0] = boundAt[0]; w.center[1] = boundAt[1]; w.center[2] = boundAt[2];
+								w.radius = bound->Radius;
+								w.dismembered = a.dismembered;
+								w.time = now;
+								w.result = a;
+							}
+						}
+					}
+					n++;
+				}
+			}
+		} __except (EXCEPTION_EXECUTE_HANDLER) {}
+		return n;
+	}
+
+	inline bool ReadPlayerPos(float* outPos, float& outYaw) {
+		__try {
+			if (Player) {
+				outPos[0] = Player->pos.x;
+				outPos[1] = Player->pos.y;
+				outPos[2] = Player->pos.z;
+				outYaw = -Player->rot.z;
+				return true;
+			}
+		} __except (EXCEPTION_EXECUTE_HANDLER) {}
+		return false;
+	}
+
+	inline UInt32 ReadSpaceKey(bool isExterior) {
+		__try {
+			if (Player && Player->parentCell) {
+				if (Player->parentCell->IsInterior()) return Player->parentCell->refID;
+				return Player->parentCell->worldSpace ? Player->parentCell->worldSpace->refID : 0x0000003Cu;
+			}
+		} __except (EXCEPTION_EXECUTE_HANDLER) {}
+		return isExterior ? 0x0000003Cu : 0xFFFFFFFFu;
+	}
+
+	inline void ClearTransientFx() {
+		Walks.clear();
+		Geysers.clear();
+		Bursts.clear();
+		GibChunks.clear();
+		BloodBlobs.clear();
+		LensDrops.clear();
+		PendingJets.valid = false;
+	}
+
+	inline void ResetSimulation() {
+		for (int i = 0; i < kMaxPatches; i++) Patches[i] = PatchSlot{};
+		Bodies.clear();
+		Walks.clear();
+		Walkers.clear();
+		Geysers.clear();
+		Bursts.clear();
+		GibChunks.clear();
+		BloodBlobs.clear();
+		LensDrops.clear();
+		Splats.clear();
+		Footprints.clear();
+		WetZones.clear();
+		SplatWriteCursor = 0;
+		FootprintWriteCursor = 0;
+		LensWriteCursor = 0;
+		GibWriteCursor = 0;
+		PendingJets.valid = false;
+	}
+
+	inline int AllocatePatch(float centerX, float centerY, float groundZ, float slopeX, float slopeY, UInt32 spaceKey, double now, const float* camPos) {
+		int bestSlot = -1;
+		for (int i = 0; i < kMaxPatches; i++) {
+			if (!Patches[i].active) { bestSlot = i; break; }
+		}
+		if (bestSlot < 0) {
+			double bestScore = -1e30;
+			for (int i = 0; i < kMaxPatches; i++) {
+				const PatchSlot& p = Patches[i];
+				const float cx = p.ox + 0.5f * kTileSize * kTexelSize;
+				const float cy = p.oy + 0.5f * kTileSize * kTexelSize;
+				const float dx = cx - camPos[0], dy = cy - camPos[1];
+				const float dist = sqrtf(dx * dx + dy * dy);
+				const double quietAge = now - p.lastEmitAt;
+				const double otherSpaceBonus = (p.spaceKey != spaceKey) ? 100000.0 : 0.0;
+				const double score = otherSpaceBonus + quietAge * 25.0 + (double)dist;
+				if (score > bestScore) { bestScore = score; bestSlot = i; }
+			}
+		}
+		if (bestSlot < 0) return -1;
+
+		const float halfSpan = 0.5f * (float)kTileSize * kTexelSize;
+		PatchSlot& s = Patches[bestSlot];
+		s.active = true;
+		s.needsClear = true;
+		s.spaceKey = spaceKey;
+		s.ox = floorf((centerX - halfSpan) / kTexelSize) * kTexelSize;
+		s.oy = floorf((centerY - halfSpan) / kTexelSize) * kTexelSize;
+		s.originZ = groundZ;
+		s.slopeX = slopeX;
+		s.slopeY = slopeY;
+		s.bornAt = now;
+		s.lastEmitAt = now;
+		s.lastSeenAt = now;
+		return bestSlot;
+	}
+
+	inline bool PointInsidePatchSafe(const PatchSlot& p, float wx, float wy, float marginTexels) {
+		if (!p.active) return false;
+		const float minX = p.ox + marginTexels * kTexelSize;
+		const float maxX = p.ox + ((float)kTileSize - marginTexels) * kTexelSize;
+		const float minY = p.oy + marginTexels * kTexelSize;
+		const float maxY = p.oy + ((float)kTileSize - marginTexels) * kTexelSize;
+		return wx >= minX && wx <= maxX && wy >= minY && wy <= maxY;
+	}
+
+	inline int FindOrAllocPatchAt(float wx, float wy, float groundZ, float slopeX, float slopeY, float margin, UInt32 spaceKey, double now, const float* camPos) {
+		for (int i = 0; i < kMaxPatches; i++) {
+			if (Patches[i].spaceKey == spaceKey && PointInsidePatchSafe(Patches[i], wx, wy, margin) && fabsf(groundZ - Patches[i].originZ) < 58.0f) {
+				return i;
+			}
+		}
+		return AllocatePatch(wx, wy, groundZ, slopeX, slopeY, spaceKey, now, camPos);
+	}
+
+	inline void AddWetZone(float x, float y, float z, float radius, double expireAt, int patchSlot, UInt32 spaceKey) {
+		for (WetZone& wz : WetZones) {
+			if (wz.spaceKey != spaceKey) continue;
+			const float dx = wz.x - x, dy = wz.y - y;
+			if ((dx * dx + dy * dy) < 28.0f * 28.0f && fabsf(wz.z - z) < 24.0f) {
+				wz.radius = (std::max)(wz.radius, radius);
+				wz.expireAt = (std::max)(wz.expireAt, expireAt);
+				return;
+			}
+		}
+		if (WetZones.size() >= 96) {
+			size_t oldest = 0;
+			for (size_t i = 1; i < WetZones.size(); i++) if (WetZones[i].expireAt < WetZones[oldest].expireAt) oldest = i;
+			WetZones.erase(WetZones.begin() + (ptrdiff_t)oldest);
+		}
+		WetZones.push_back({ x, y, z, radius, expireAt, patchSlot, spaceKey });
+	}
+
+	inline void PushSplat(const SplatState& s) {
+		if (Splats.size() < (size_t)kMaxStoredSplats) {
+			Splats.push_back(s);
+		} else {
+			Splats[SplatWriteCursor % kMaxStoredSplats] = s;
+			SplatWriteCursor++;
+		}
+	}
+
+	inline void PushFootprint(const FootprintState& fp) {
+		if (Footprints.size() < (size_t)kMaxStoredFootprints) {
+			Footprints.push_back(fp);
+		} else {
+			Footprints[FootprintWriteCursor % kMaxStoredFootprints] = fp;
+			FootprintWriteCursor++;
+		}
+	}
+
+	inline void PushLensDrop(const LensDropState& ld) {
+		if (LensDrops.size() < (size_t)kMaxLensDrops) {
+			LensDrops.push_back(ld);
+		} else {
+			LensDrops[LensWriteCursor % kMaxLensDrops] = ld;
+			LensWriteCursor++;
+		}
+	}
+
+	inline void PushGibChunk(const GibChunkState& gc) {
+		if (GibChunks.size() < (size_t)kMaxGibChunks) {
+			GibChunks.push_back(gc);
+		} else {
+			GibChunks[GibWriteCursor % kMaxGibChunks] = gc;
+			GibWriteCursor++;
+		}
+	}
+
+	inline void SpawnLensDroplets(const float* origin, const float* playerPos, UInt32 seedBase, int dropCount, bool bMovie, double now) {
+		const float dx = origin[0] - playerPos[0], dy = origin[1] - playerPos[1], dz = origin[2] - playerPos[2];
+		const float dist = sqrtf(dx * dx + dy * dy + dz * dz + 1e-4f);
+		const float lensReach = bMovie ? 440.0f : 275.0f;
+		if (dist >= lensReach) return;
+
+		const float prox = 1.0f - (dist / lensReach);
+		for (int i = 0; i < dropCount; i++) {
+			const float ang = Hash01(seedBase * 7u + i * 97u) * 6.28318f;
+			const float ring = 0.27f + 0.21f * Hash01(seedBase * 13u + i * 61u);
+			LensDropState ld = {};
+			ld.bornAt = now;
+			ld.maxAge = (3.8f + 2.6f * Hash01(seedBase + i * 43u)) * (bMovie ? 1.3f : 1.0f);
+			ld.u = std::clamp(0.5f + cosf(ang) * ring * 1.15f, 0.05f, 0.95f);
+			ld.v = std::clamp(0.5f + sinf(ang) * ring * 0.95f, 0.06f, 0.86f);
+			ld.rad = (0.007f + 0.008f * Hash01(seedBase + i * 31u)) * (0.72f + 0.35f * prox) * (bMovie ? 1.12f : 0.95f);
+			ld.seed = Hash01(seedBase + i * 151u) * 50.0f;
+			ld.dripLen = (0.04f + 0.07f * Hash01(seedBase + i * 83u)) * (bMovie ? 1.20f : 1.0f);
+			PushLensDrop(ld);
+		}
+	}
+
+	inline void SpawnGibBurstAndLens(const float* origin, float groundZ, float slopeX, float slopeY, UInt32 spaceKey,
+		const float* playerPos, float power, bool dismembered, UInt32 seedBase, bool burstsOn, bool lensOn, bool bMovie, double now) {
+
+		float awayX = origin[0] - playerPos[0];
+		float awayY = origin[1] - playerPos[1];
+		float awayZ = origin[2] - playerPos[2];
+		const float distSq = awayX * awayX + awayY * awayY + awayZ * awayZ;
+		const float dist = sqrtf(distSq + 1e-4f);
+
+		if (burstsOn && Bursts.size() < (size_t)kMaxBursts) {
+			BurstState bs = {};
+			bs.startAt = now;
+			bs.duration = (dismembered ? 1.05 : 0.78) * (bMovie ? 1.25 : 1.0);
+			bs.origin[0] = origin[0];
+			bs.origin[1] = origin[1];
+			bs.origin[2] = origin[2] + 10.0f;
+			bs.dir[0] = awayX / dist;
+			bs.dir[1] = awayY / dist;
+			bs.dir[2] = 0.28f;
+			bs.power = power * (bMovie ? 1.38f : 1.0f);
+			bs.speed = (dismembered ? 245.0f : 185.0f) * (bMovie ? 1.25f : 1.0f);
+			bs.mist = (dismembered ? 1.15f : 0.75f) * (bMovie ? 1.25f : 1.0f);
+			bs.seed = Hash01(seedBase * 19u + 7u) * 200.0f;
+			Bursts.push_back(bs);
+		}
+
+		// Extra crisp decal-style ground spatters thrown around regular combat dismemberments/kills
+		if (burstsOn) {
+			const int floorSpats = dismembered ? (bMovie ? 3 : 2) : 1;
+			for (int i = 0; i < floorSpats; i++) {
+				const UInt32 h = seedBase * 67u + (UInt32)i * 157u;
+				const float ang = Hash01(h + 1u) * 6.28318f;
+				const float rOff = 14.0f + 34.0f * Hash01(h + 2u);
+				SplatState fs = {};
+				fs.bornAt = now;
+				fs.spaceKey = spaceKey;
+				fs.origin[0] = origin[0] + cosf(ang) * rOff;
+				fs.origin[1] = origin[1] + sinf(ang) * rOff;
+				fs.origin[2] = groundZ + slopeX * (fs.origin[0] - origin[0]) + slopeY * (fs.origin[1] - origin[1]);
+				fs.dir[0] = cosf(ang); fs.dir[1] = sinf(ang); fs.dir[2] = 0.0f;
+				fs.radius = (11.0f + 14.0f * Hash01(h + 3u)) * (bMovie ? 1.25f : 1.0f);
+				fs.reach = 1.25f + 0.95f * Hash01(h + 4u);
+				fs.seed = Hash01(h + 5u) * 200.0f;
+				fs.strength = 1.05f + 0.35f * Hash01(h + 6u);
+				fs.maxDrip = -1.0f; // floor spatter sentinel
+				PushSplat(fs);
+			}
+		}
+
+		// Extra temporary 3D tumbling gore meat/bone chunks that bounce on the floor & fade after landing
+		if (burstsOn && dismembered) {
+			const int chunkCount = bMovie ? 12 : 7;
+			for (int i = 0; i < chunkCount; i++) {
+				const UInt32 h = seedBase * 73u + (UInt32)i * 193u;
+				const float ang = Hash01(h + 1u) * 6.28318f;
+				const float spd = (95.0f + 135.0f * Hash01(h + 2u)) * (bMovie ? 1.20f : 1.0f);
+				const float up = 135.0f + 150.0f * Hash01(h + 3u);
+				GibChunkState gc = {};
+				gc.bornAt = now;
+				gc.settledAt = -1.0;
+				gc.stayDur = 1.4f + 1.2f * Hash01(h + 4u);
+				gc.pos[0] = origin[0] + cosf(ang) * 6.0f;
+				gc.pos[1] = origin[1] + sinf(ang) * 6.0f;
+				gc.pos[2] = origin[2] + 12.0f + 10.0f * Hash01(h + 5u);
+				gc.vel[0] = cosf(ang) * spd + (awayX / dist) * 45.0f;
+				gc.vel[1] = sinf(ang) * spd + (awayY / dist) * 45.0f;
+				gc.vel[2] = up;
+				gc.rot[0] = Hash01(h + 6u) * 6.28f;
+				gc.rot[1] = Hash01(h + 7u) * 6.28f;
+				gc.rot[2] = Hash01(h + 8u) * 6.28f;
+				gc.angVel[0] = (Hash01(h + 9u) - 0.5f) * 18.0f;
+				gc.angVel[1] = (Hash01(h + 10u) - 0.5f) * 18.0f;
+				gc.angVel[2] = (Hash01(h + 11u) - 0.5f) * 18.0f;
+				const float sz = 2.0f + 1.8f * Hash01(h + 12u);
+				gc.scale[0] = sz * (1.0f + 0.55f * Hash01(h + 13u));
+				gc.scale[1] = sz * (0.70f + 0.40f * Hash01(h + 14u));
+				gc.scale[2] = sz * (0.55f + 0.35f * Hash01(h + 15u));
+				gc.groundZ = groundZ;
+				gc.slopeX = slopeX;
+				gc.slopeY = slopeY;
+				gc.refX = origin[0];
+				gc.refY = origin[1];
+				gc.seed = 1.0f + Hash01(h + 16u) * 90.0f;
+				gc.hasBone = (i % 3 == 0);
+				gc.spaceKey = spaceKey;
+				PushGibChunk(gc);
+			}
+		}
+
+		// Close-range impact lens droplets (Brutal Doom visor splatter, biased toward outer visor ring)
+		if (lensOn) {
+			SpawnLensDroplets(origin, playerPos, seedBase, dismembered ? (bMovie ? 6 : 4) : (bMovie ? 3 : 2), bMovie, now);
+		}
+	}
+
+	inline void SpawnWallBlasts(const float* origin, const float* playerPos, float strength, float sizeScale, float bMovieScale, UInt32 seedBase, bool dismembered, UInt32 spaceKey, double now) {
+		float awayX = origin[0] - playerPos[0];
+		float awayY = origin[1] - playerPos[1];
+		float len = sqrtf(awayX * awayX + awayY * awayY);
+		if (len < 1.0f) {
+			const float a = Hash01(seedBase) * 6.28318f;
+			awayX = cosf(a); awayY = sinf(a);
+		} else {
+			awayX /= len; awayY /= len;
+		}
+
+		const int count = dismembered ? (bMovieScale > 1.2f ? 4 : 3) : (bMovieScale > 1.2f ? 2 : 1);
+		for (int i = 0; i < count; i++) {
+			SplatState s = {};
+			s.bornAt = now;
+			s.spaceKey = spaceKey;
+			s.origin[0] = origin[0];
+			s.origin[1] = origin[1];
+			s.origin[2] = origin[2] + (i == 1 ? 20.0f : 6.0f);
+
+			const float yawOff = (Hash01(seedBase + i * 71u) - 0.5f) * (i == 0 ? 0.55f : 2.9f);
+			const float c = cosf(yawOff), sn = sinf(yawOff);
+			float dx = awayX * c - awayY * sn;
+			float dy = awayX * sn + awayY * c;
+			float dz = (i == 2) ? (0.75f + 0.4f * Hash01(seedBase + 99u)) : (-0.12f + 0.42f * Hash01(seedBase + i * 37u));
+			const float invL = 1.0f / sqrtf(dx * dx + dy * dy + dz * dz + 1e-6f);
+			s.dir[0] = dx * invL; s.dir[1] = dy * invL; s.dir[2] = dz * invL;
+
+			s.radius = (48.0f + 28.0f * Hash01(seedBase + i * 19u)) * sizeScale * bMovieScale;
+			s.reach = (135.0f + 65.0f * Hash01(seedBase + i * 23u)) * sizeScale * (0.90f + 0.30f * bMovieScale);
+			s.seed = Hash01(seedBase + i * 113u) * 100.0f;
+			s.strength = strength * (i == 0 ? 1.15f : 0.92f) * (0.95f + 0.25f * bMovieScale);
+			s.maxDrip = (64.0f + 66.0f * Hash01(seedBase + i * 53u)) * sizeScale * bMovieScale;
+			PushSplat(s);
+		}
+	}
+
+	inline void SpawnTotalGibExplosion(const float* origin, float groundZ, float slopeX, float slopeY, UInt32 spaceKey,
+		const float* playerPos, float wallSplatScale, bool wallSplatsOn, bool burstsOn, bool lensOn, bool bMovie, UInt32 seedBase, double now) {
+
+		const float baseZ = (std::max)(origin[2], groundZ + 12.0f);
+
+		// Two overlapping 360-degree chunky blood-blob burst waves (negative power signals blob mode in BloodJets.comp)
+		if (burstsOn) {
+			for (int wave = 0; wave < 2 && Bursts.size() < (size_t)kMaxBursts; wave++) {
+				BurstState bs = {};
+				bs.startAt = now;
+				bs.duration = (wave == 0 ? (bMovie ? 1.95 : 1.55) : (bMovie ? 2.10 : 1.70));
+				bs.origin[0] = origin[0];
+				bs.origin[1] = origin[1];
+				bs.origin[2] = baseZ + (wave == 0 ? 10.0f : 6.0f);
+				bs.dir[0] = 0.0f;
+				bs.dir[1] = 0.0f;
+				bs.dir[2] = 0.35f;
+				bs.power = -(wave == 0 ? (bMovie ? 2.15f : 1.65f) : (bMovie ? 2.45f : 1.95f));
+				bs.speed = (wave == 0 ? (bMovie ? 340.0f : 290.0f) : (bMovie ? 235.0f : 195.0f));
+				bs.mist = (wave == 0) ? (bMovie ? 1.55f : 1.25f) : 0.0f;
+				bs.seed = Hash01(seedBase * 29u + (UInt32)wave * 97u + 13u) * 200.0f;
+				Bursts.push_back(bs);
+			}
+
+			// Omnidirectional bouncing meat & bone chunks
+			const int chunkCount = bMovie ? 20 : 14;
+			for (int i = 0; i < chunkCount; i++) {
+				const UInt32 h = seedBase * 89u + (UInt32)i * 211u;
+				const float ang = ((float)i + 0.75f * Hash01(h + 1u)) * (6.28318f / (float)chunkCount);
+				const float spd = (105.0f + 180.0f * Hash01(h + 2u)) * (bMovie ? 1.22f : 1.0f);
+				const float up = 155.0f + 180.0f * Hash01(h + 3u);
+				GibChunkState gc = {};
+				gc.bornAt = now;
+				gc.settledAt = -1.0;
+				gc.stayDur = 1.4f + 1.2f * Hash01(h + 4u);
+				gc.pos[0] = origin[0] + cosf(ang) * 7.0f;
+				gc.pos[1] = origin[1] + sinf(ang) * 7.0f;
+				gc.pos[2] = baseZ + 8.0f * Hash01(h + 5u);
+				gc.vel[0] = cosf(ang) * spd;
+				gc.vel[1] = sinf(ang) * spd;
+				gc.vel[2] = up;
+				gc.rot[0] = Hash01(h + 6u) * 6.28f;
+				gc.rot[1] = Hash01(h + 7u) * 6.28f;
+				gc.rot[2] = Hash01(h + 8u) * 6.28f;
+				gc.angVel[0] = (Hash01(h + 9u) - 0.5f) * 20.0f;
+				gc.angVel[1] = (Hash01(h + 10u) - 0.5f) * 20.0f;
+				gc.angVel[2] = (Hash01(h + 11u) - 0.5f) * 20.0f;
+				const float sz = 2.1f + 2.0f * Hash01(h + 12u);
+				gc.scale[0] = sz * (1.0f + 0.6f * Hash01(h + 13u));
+				gc.scale[1] = sz * (0.72f + 0.42f * Hash01(h + 14u));
+				gc.scale[2] = sz * (0.55f + 0.38f * Hash01(h + 15u));
+				gc.groundZ = groundZ;
+				gc.slopeX = slopeX;
+				gc.slopeY = slopeY;
+				gc.refX = origin[0];
+				gc.refY = origin[1];
+				gc.seed = 1.0f + Hash01(h + 16u) * 90.0f;
+				gc.hasBone = (i % 3 == 0);
+				gc.spaceKey = spaceKey;
+				PushGibChunk(gc);
+			}
+
+			// Ballistic blood blobs tracked on CPU: skewed 3-tier sizes landing as crisp ground spatters & irregular pools
+			const int blobCount = bMovie ? 28 : 18;
+			for (int i = 0; i < blobCount; i++) {
+				if (BloodBlobs.size() >= 96) BloodBlobs.erase(BloodBlobs.begin());
+				const UInt32 h = seedBase * 137u + (UInt32)i * 251u;
+				const float ang = ((float)i + 0.85f * Hash01(h + 1u)) * (6.28318f / (float)blobCount);
+				const float szU = Hash01(h + 5u);
+				float blobRad, blobVol, spdMin, spdSpan, upMin, upSpan;
+				bool spatterOnly = false;
+				bool addSpatter = true;
+				if (szU < 0.48f) {
+					const float t = szU / 0.48f;
+					blobRad = 2.8f + 2.7f * t;
+					blobVol = 0.22f + 0.20f * t;
+					spdMin = 135.0f; spdSpan = 175.0f;
+					upMin = 135.0f; upSpan = 175.0f;
+					spatterOnly = true;
+				} else if (szU < 0.82f) {
+					const float t = (szU - 0.48f) / 0.34f;
+					blobRad = 6.0f + 5.0f * t;
+					blobVol = 0.48f + 0.37f * t;
+					spdMin = 95.0f; spdSpan = 145.0f;
+					upMin = 115.0f; upSpan = 160.0f;
+					spatterOnly = (Hash01(h + 7u) < 0.45f);
+				} else {
+					const float t = (szU - 0.82f) / 0.18f;
+					blobRad = 12.0f + 6.5f * t;
+					blobVol = 0.90f + 0.55f * t;
+					spdMin = 60.0f; spdSpan = 110.0f;
+					upMin = 85.0f; upSpan = 130.0f;
+					spatterOnly = false;
+				}
+				const float spd = (spdMin + spdSpan * Hash01(h + 2u)) * (bMovie ? 1.18f : 1.0f);
+				const float up = upMin + upSpan * Hash01(h + 3u);
+				BloodBlobState bb = {};
+				bb.pos[0] = origin[0] + cosf(ang) * 5.0f;
+				bb.pos[1] = origin[1] + sinf(ang) * 5.0f;
+				bb.pos[2] = baseZ + 6.0f * Hash01(h + 4u);
+				bb.vel[0] = cosf(ang) * spd;
+				bb.vel[1] = sinf(ang) * spd;
+				bb.vel[2] = up;
+				bb.groundZ = groundZ;
+				bb.slopeX = slopeX;
+				bb.slopeY = slopeY;
+				bb.refX = origin[0];
+				bb.refY = origin[1];
+				bb.radius = blobRad * (bMovie ? 1.20f : 1.0f);
+				bb.volume = blobVol * (bMovie ? 1.25f : 1.0f);
+				bb.seed = Hash01(h + 8u) * 200.0f;
+				bb.spatterOnly = spatterOnly;
+				bb.addSpatter = addSpatter;
+				bb.spaceKey = spaceKey;
+				bb.bornAt = now;
+				BloodBlobs.push_back(bb);
+			}
+		}
+
+		// Omnidirectional 360-degree wall & rock splatters
+		if (wallSplatsOn) {
+			const int splatCount = bMovie ? 6 : 5;
+			const float bMovieScale = bMovie ? 1.45f : 1.0f;
+			for (int i = 0; i < splatCount; i++) {
+				const UInt32 h = seedBase * 59u + (UInt32)i * 179u;
+				const float ang = ((float)i + 0.45f * (Hash01(h + 1u) - 0.5f)) * (6.28318f / (float)splatCount);
+				const float dz = 0.05f + 0.50f * Hash01(h + 2u);
+				float dx = cosf(ang), dy = sinf(ang);
+				const float invL = 1.0f / sqrtf(dx * dx + dy * dy + dz * dz + 1e-6f);
+				SplatState s = {};
+				s.bornAt = now;
+				s.spaceKey = spaceKey;
+				s.origin[0] = origin[0];
+				s.origin[1] = origin[1];
+				s.origin[2] = baseZ + 6.0f * Hash01(h + 3u);
+				s.dir[0] = dx * invL; s.dir[1] = dy * invL; s.dir[2] = dz * invL;
+				s.radius = (52.0f + 30.0f * Hash01(h + 4u)) * wallSplatScale * bMovieScale;
+				s.reach = (145.0f + 70.0f * Hash01(h + 5u)) * wallSplatScale * (0.90f + 0.30f * bMovieScale);
+				s.seed = Hash01(h + 6u) * 100.0f;
+				s.strength = 1.22f * (0.95f + 0.25f * bMovieScale);
+				s.maxDrip = (68.0f + 68.0f * Hash01(h + 7u)) * wallSplatScale * bMovieScale;
+				PushSplat(s);
+			}
+		}
+
+		if (lensOn) {
+			SpawnLensDroplets(origin, playerPos, seedBase ^ 0x9E3779B9u, bMovie ? 7 : 5, bMovie, now);
+		}
+	}
+
+	inline void TrackWalker(UInt32 refID, const float* pos, float defaultYaw, float walkScale, float maxDistSq, const float* camPos,
+		UInt32 spaceKey, double now, float dt, float dryTime, bool bMovie, std::vector<GpuWake>& outWakes, bool enableFootprints) {
+
+		const float cdx = pos[0] - camPos[0], cdy = pos[1] - camPos[1], cdz = pos[2] - camPos[2];
+		if ((cdx * cdx + cdy * cdy + cdz * cdz) > maxDistSq) return;
+
+		WalkerState& w = Walkers[refID];
+		w.seenAt = now;
+
+		float distXY = 0.0f, yaw = defaultYaw, vx = 0.0f, vy = 0.0f;
+		if (w.hasLast) {
+			const float dx = pos[0] - w.lastPos[0], dy = pos[1] - w.lastPos[1], dz = pos[2] - w.lastPos[2];
+			distXY = sqrtf(dx * dx + dy * dy);
+			if (distXY > 80.0f || fabsf(dz) > 64.0f) {
+				w.lastPos[0] = pos[0]; w.lastPos[1] = pos[1]; w.lastPos[2] = pos[2];
+				return;
+			}
+			if (distXY > 0.35f) {
+				yaw = atan2f(dy, dx);
+				w.lastYaw = yaw;
+				if (dt > 1e-4f) {
+					vx = dx / dt;
+					vy = dy / dt;
+				}
+			} else {
+				yaw = w.lastYaw;
+			}
+		} else {
+			w.lastYaw = defaultYaw;
+		}
+		w.lastPos[0] = pos[0]; w.lastPos[1] = pos[1]; w.lastPos[2] = pos[2];
+		w.hasLast = true;
+
+		int inPatchSlot = -1;
+		bool inWetBlood = false;
+		for (const WetZone& wz : WetZones) {
+			if (wz.spaceKey != spaceKey || now >= wz.expireAt) continue;
+			const float dx = pos[0] - wz.x, dy = pos[1] - wz.y;
+			if ((dx * dx + dy * dy) <= wz.radius * wz.radius && fabsf(pos[2] - wz.z) < 28.0f) {
+				inWetBlood = true;
+				inPatchSlot = wz.patchSlot;
+				break;
+			}
+		}
+
+		if (inWetBlood) {
+			w.wetBoots = 1.0f;
+			if (inPatchSlot >= 0 && Patches[inPatchSlot].active && Patches[inPatchSlot].spaceKey == spaceKey &&
+				distXY > 0.5f && (int)outWakes.size() < kMaxWakes) {
+				GpuWake wk = {};
+				wk.posRad[0] = pos[0];
+				wk.posRad[1] = pos[1];
+				wk.posRad[2] = pos[2];
+				wk.posRad[3] = 16.0f * walkScale;
+				wk.velStr[0] = std::clamp(vx * 0.25f, -24.0f, 24.0f);
+				wk.velStr[1] = std::clamp(vy * 0.25f, -24.0f, 24.0f);
+				wk.velStr[2] = std::clamp(distXY / (std::max)(dt * 120.0f, 1.0f), 0.35f, 1.6f);
+				wk.velStr[3] = (float)inPatchSlot;
+				outWakes.push_back(wk);
+			}
+		}
+
+		if (!enableFootprints || w.wetBoots <= 0.08f) return;
+
+		w.stepAccum += distXY;
+		const float stepLen = 44.0f * walkScale;
+		if (w.stepAccum >= stepLen) {
+			w.stepAccum = fmodf(w.stepAccum, stepLen);
+			const float rightX = sinf(yaw);
+			const float rightY = -cosf(yaw);
+			FootprintState fp = {};
+			fp.bornAt = now;
+			fp.spaceKey = spaceKey;
+			fp.pos[0] = pos[0] + rightX * (w.nextSide * 7.2f * walkScale);
+			fp.pos[1] = pos[1] + rightY * (w.nextSide * 7.2f * walkScale);
+			fp.pos[2] = pos[2];
+			fp.yaw = yaw;
+			fp.wetness = w.wetBoots;
+			fp.side = w.nextSide;
+			fp.scale = walkScale;
+			PushFootprint(fp);
+
+			w.nextSide = -w.nextSide;
+			if (!inWetBlood) w.wetBoots *= (bMovie ? 0.90f : 0.84f);
+		}
+	}
+
+	inline void ComputeStumpDir(const RawActor& a, int limbIdx, bool isHead, float outDir[3]) {
+		// Trust WalkNodes' self-calibrated bone axis 100% (no spine override when limbs fold)
+		float bx = a.partAxis[limbIdx][0];
+		float by = a.partAxis[limbIdx][1];
+		float bz = a.partAxis[limbIdx][2];
+		const float len = sqrtf(bx * bx + by * by + bz * bz);
+		if (len > 0.1f) {
+			bx /= len; by /= len; bz /= len;
+		} else {
+			bx = a.partPos[limbIdx][0] - a.spine[0];
+			by = a.partPos[limbIdx][1] - a.spine[1];
+			bz = a.partPos[limbIdx][2] - a.spine[2];
+			const float sLen = sqrtf(bx * bx + by * by + bz * bz + 1e-4f);
+			bx /= sLen; by /= sLen; bz /= sLen;
+		}
+
+		// Clear upward arterial arch so prone ragdolls spray visibly above floor/torso depth
+		bz += (isHead ? 0.58f : 0.42f);
+		const float minUp = isHead ? 0.36f : 0.24f;
+		if (bz < minUp) bz = minUp;
+		const float inv = 1.0f / sqrtf(bx * bx + by * by + bz * bz + 1e-6f);
+		outDir[0] = bx * inv;
+		outDir[1] = by * inv;
+		outDir[2] = bz * inv;
+	}
+
+	inline void UpdateSimulation(double now, float dt, const float* camPos, const float* camFwd, bool isExterior, float maxDist,
+		std::vector<int>& outActiveSlots, std::vector<GpuEmitter>& outEmitters, std::vector<GpuWake>& outWakes,
+		std::vector<GpuGeyser>& outGeysers, std::vector<GpuBurst>& outBursts, std::vector<GpuSplat>& outSplats,
+		std::vector<GpuFootprint>& outFootprints, std::vector<GpuLensDrop>& outLensDrops,
+		std::vector<GpuGibChunk>& outGibChunks, bool& outBMovie, float& outPoolVol) {
+
+		outActiveSlots.clear();
+		outEmitters.clear();
+		outWakes.clear();
+		outGeysers.clear();
+		outBursts.clear();
+		outSplats.clear();
+		outFootprints.clear();
+		outLensDrops.clear();
+		outGibChunks.clear();
+
+		const UInt32 curSpaceKey = ReadSpaceKey(isExterior);
+		if (HasLastCam) {
+			const float dx = camPos[0] - LastCamPos[0], dy = camPos[1] - LastCamPos[1], dz = camPos[2] - LastCamPos[2];
+			const float jumpSq = dx * dx + dy * dy + dz * dz;
+			if ((HasSpaceKey && curSpaceKey != LastSpaceKey) || isExterior != LastExterior || jumpSq > 2500.0f * 2500.0f) {
+				// Preserve settled pools/splats/footprints/corpses across cell transitions & fast travel
+				ClearTransientFx();
+			}
+		}
+		LastSpaceKey = curSpaceKey;
+		HasSpaceKey = true;
+		LastExterior = isExterior;
+		LastCamPos[0] = camPos[0]; LastCamPos[1] = camPos[1]; LastCamPos[2] = camPos[2];
+		HasLastCam = true;
+
+		outBMovie = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "BMovieMode") != 0;
+		const float bMovieMult = outBMovie ? 1.85f : 1.0f;
+
+		const float poolVol = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "PoolVolume"), 0.1f, 4.0f) * bMovieMult;
+		outPoolVol = poolVol;
+		const float dryTime = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "DryTime"), 15.0f, 300.0f);
+		const bool dragSmears = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "DragSmears") != 0;
+		const float dismemberBoost = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "DismemberBoost"), 0.0f, 4.0f) * bMovieMult;
+		const bool geysersOn = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "Geysers") != 0;
+		const float geyserStr = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "GeyserStrength"), 0.0f, 3.0f) * (outBMovie ? 1.45f : 1.0f);
+		const bool wallSplatsOn = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "WallSplats") != 0;
+		const float wallSplatScale = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "WallSplatSize"), 0.2f, 3.0f);
+		const bool footprintsOn = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "Footprints") != 0;
+		const bool gibBurstsOn = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "GibBursts") != 0;
+		const bool lensSplatsOn = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "LensSplats") != 0;
+
+		float playerPos[3] = { camPos[0], camPos[1], camPos[2] };
+		float playerYaw = 0.0f;
+		const bool havePlayer = ReadPlayerPos(playerPos, playerYaw);
+
+		RawActor actors[96];
+		const int count = ReadActors(actors, 96, now);
+
+		std::unordered_map<UInt32, const RawActor*> actorById;
+		actorById.reserve((size_t)count);
+		for (int i = 0; i < count; i++) actorById[actors[i].refID] = &actors[i];
+
+		const float maxDistSq = maxDist * maxDist;
+
+		for (int i = 0; i < count; i++) {
+			const RawActor& a = actors[i];
+			BodyState& b = Bodies[a.refID];
+			b.seenAt = now;
+
+			if (a.lifeState == 0) {
+				b.seenAlive = true;
+				b.deadAt = -1.0;
+				b.hasLastPos = false;
+				b.deathBurstDone = false;
+				b.totalGibDone = false;
+				b.patchSlot = -1;
+				b.dismemberMask = CanonicalDismemberMask(a.dismembered);
+
+				if (!WetZones.empty()) {
+					TrackWalker(a.refID, a.worldPos, 0.0f, 0.95f, maxDistSq, camPos, curSpaceKey, now, dt, dryTime, outBMovie, outWakes, footprintsOn);
+				}
+				continue;
+			}
+
+			if (!a.bleeds || !a.hasBody) continue;
+
+			const UInt16 canonMask = CanonicalDismemberMask(a.dismembered);
+			const bool totalGib = IsTotallyGibbed(a.dismembered, (UInt16)(canonMask | b.dismemberMask));
+			if (totalGib) {
+				for (auto git = Geysers.begin(); git != Geysers.end();) {
+					if (git->refID == a.refID) git = Geysers.erase(git);
+					else ++git;
+				}
+			}
+
+			const UInt16 newCuts = canonMask & (UInt16)~b.dismemberMask;
+			if (totalGib) {
+				if (!b.totalGibDone) {
+					b.totalGibDone = true;
+					b.dismemberMask |= canonMask;
+					b.bleedArmed = true;
+					b.deathBurstDone = true;
+					SpawnTotalGibExplosion(a.spine, a.groundZ, a.groundSlope[0], a.groundSlope[1], curSpaceKey,
+						playerPos, wallSplatScale, wallSplatsOn, gibBurstsOn, lensSplatsOn, outBMovie, a.refID ^ (UInt32)a.dismembered, now);
+				} else if (newCuts != 0) {
+					b.dismemberMask |= canonMask;
+				}
+			} else if (newCuts != 0) {
+				for (int k = 0; k < 16; k++) {
+					if (!(newCuts & (1u << k))) continue;
+					b.limbCutAt[k] = now;
+
+					if (geysersOn && geyserStr > 0.05f) {
+						const int grp = kLimbGroup[k];
+						for (auto git = Geysers.begin(); git != Geysers.end();) {
+							if (git->refID == a.refID && kLimbGroup[git->limbIdx] == grp) git = Geysers.erase(git);
+							else ++git;
+						}
+						if (Geysers.size() < (size_t)kMaxGeysers) {
+							const bool isHead = (grp == 0);
+
+							GeyserState gs = {};
+							gs.active = true;
+							gs.refID = a.refID;
+							gs.limbIdx = k;
+							gs.isHead = isHead;
+							gs.startAt = now;
+							gs.duration = outBMovie ? 15.0 : 10.0;
+							if (a.partFound[k]) {
+								gs.origin[0] = a.partPos[k][0];
+								gs.origin[1] = a.partPos[k][1];
+								gs.origin[2] = (std::max)(a.partPos[k][2], a.groundZ + 6.0f);
+							} else {
+								gs.origin[0] = a.spine[0];
+								gs.origin[1] = a.spine[1];
+								gs.origin[2] = (std::max)(a.spine[2] + 8.0f, a.groundZ + 6.0f);
+							}
+							gs.groundZ = a.groundZ;
+							gs.groundSlope[0] = a.groundSlope[0];
+							gs.groundSlope[1] = a.groundSlope[1];
+							ComputeStumpDir(a, k, isHead, gs.dir);
+							gs.launchSpeed = (isHead ? 225.0f : 170.0f) * geyserStr * (0.88f + 0.24f * Hash01(a.refID + (UInt32)k));
+							gs.phase = Hash01(a.refID * 131u + (UInt32)k * 17u) * 6.28318f;
+							gs.patchSlot = -1;
+							Geysers.push_back(gs);
+						}
+					}
+				}
+				b.dismemberMask |= canonMask;
+				b.bleedArmed = true;
+
+				if (wallSplatsOn) {
+					SpawnWallBlasts(a.spine, playerPos, 1.20f, wallSplatScale, outBMovie ? 1.45f : 1.0f, a.refID ^ (UInt32)newCuts, true, curSpaceKey, now);
+				}
+				SpawnGibBurstAndLens(a.spine, a.groundZ, a.groundSlope[0], a.groundSlope[1], curSpaceKey, playerPos, 1.55f, true, a.refID ^ (UInt32)newCuts, gibBurstsOn, lensSplatsOn, outBMovie, now);
+			}
+
+			if (!b.bleedArmed && b.seenAlive) b.bleedArmed = true;
+			if (!b.bleedArmed) continue;
+
+			if (b.deadAt < 0.0) b.deadAt = now;
+			const float deadAge = (float)(now - b.deadAt);
+
+			if (b.seenAlive && !b.deathBurstDone) {
+				b.deathBurstDone = true;
+				if (wallSplatsOn) {
+					SpawnWallBlasts(a.spine, playerPos, 1.0f, wallSplatScale, outBMovie ? 1.35f : 1.0f, a.refID, false, curSpaceKey, now);
+				}
+				if (newCuts == 0) {
+					SpawnGibBurstAndLens(a.spine, a.groundZ, a.groundSlope[0], a.groundSlope[1], curSpaceKey, playerPos, 1.0f, false, a.refID, gibBurstsOn, lensSplatsOn, outBMovie, now);
+				}
+			}
+
+			const float cx = a.spine[0] - camPos[0], cy = a.spine[1] - camPos[1], cz = a.spine[2] - camPos[2];
+			if ((cx * cx + cy * cy + cz * cz) > maxDistSq) continue;
+
+			float speedXY = 0.0f, dirX = 0.0f, dirY = 0.0f;
+			if (b.hasLastPos && dt > 1e-4f && dt < 0.5f) {
+				const float instVx = (a.spine[0] - b.lastPos[0]) / dt;
+				const float instVy = (a.spine[1] - b.lastPos[1]) / dt;
+				const float alpha = 1.0f - expf(-12.0f * dt);
+				b.smoothVel[0] += (instVx - b.smoothVel[0]) * alpha;
+				b.smoothVel[1] += (instVy - b.smoothVel[1]) * alpha;
+				speedXY = sqrtf(b.smoothVel[0] * b.smoothVel[0] + b.smoothVel[1] * b.smoothVel[1]);
+				if (speedXY > 1e-3f) { dirX = b.smoothVel[0] / speedXY; dirY = b.smoothVel[1] / speedXY; }
+			}
+			b.lastPos[0] = a.spine[0]; b.lastPos[1] = a.spine[1]; b.lastPos[2] = a.spine[2];
+			b.hasLastPos = true;
+
+			bool anyLimbBleeding = false;
+			if (dismemberBoost > 0.01f && !totalGib) {
+				for (int k = 0; k < 16; k++) {
+					if ((b.dismemberMask & (1u << k)) && a.partFound[k] && b.limbCutAt[k] > 0.0 && (now - b.limbCutAt[k]) < 24.0) {
+						anyLimbBleeding = true;
+						break;
+					}
+				}
+			}
+			const bool bodyBleeding = b.seenAlive && (deadAge < 34.0f);
+			if (!bodyBleeding && !anyLimbBleeding) continue;
+
+			bool needNewPatch = (b.patchSlot < 0 || !Patches[b.patchSlot].active || Patches[b.patchSlot].spaceKey != curSpaceKey);
+			if (!needNewPatch) {
+				const PatchSlot& cur = Patches[b.patchSlot];
+				if (!PointInsidePatchSafe(cur, a.spine[0], a.spine[1], 18.0f) || fabsf(a.groundZ - cur.originZ) > 58.0f) {
+					needNewPatch = true;
+				}
+			}
+			if (needNewPatch) {
+				b.patchSlot = AllocatePatch(a.spine[0], a.spine[1], a.groundZ, a.groundSlope[0], a.groundSlope[1], curSpaceKey, now, camPos);
+			}
+			if (b.patchSlot < 0) continue;
+
+			Patches[b.patchSlot].lastEmitAt = now;
+			AddWetZone(a.spine[0], a.spine[1], a.groundZ, outBMovie ? 46.0f : 34.0f, now + dryTime * 0.85, b.patchSlot, curSpaceKey);
+
+			const float heightAboveFloor = (std::max)(0.0f, a.spine[2] - a.groundZ);
+			const float groundProx = std::clamp(1.0f - (std::max)(0.0f, heightAboveFloor - 20.0f) / 36.0f, 0.08f, 1.0f);
+
+			if (bodyBleeding && (int)outEmitters.size() < kMaxEmitters) {
+				const float curve = 0.65f * expf(-deadAge / 4.8f) + 0.20f * expf(-deadAge / 19.0f);
+				const float bodyRate = 0.68f * poolVol * curve * groundProx;
+				if (bodyRate > 0.002f) {
+					GpuEmitter e = {};
+					e.posRad[0] = a.spine[0];
+					e.posRad[1] = a.spine[1];
+					e.posRad[2] = a.groundZ;
+					e.posRad[3] = 7.6f * std::clamp(a.boundRadius / 48.0f, 0.8f, 1.5f);
+					e.velRate[2] = bodyRate;
+					e.velRate[3] = (float)b.patchSlot;
+					outEmitters.push_back(e);
+				}
+
+				if (dragSmears && speedXY > 12.0f && heightAboveFloor < 34.0f && (int)outEmitters.size() < kMaxEmitters) {
+					const float clampedSpd = (std::min)(speedXY, 140.0f);
+					const float dragVelMag = (std::min)(clampedSpd * 0.25f, 20.0f);
+					const float smearRate = (0.34f + 0.30f * (clampedSpd / 140.0f)) * poolVol * expf(-deadAge / 22.0f);
+					GpuEmitter e = {};
+					e.posRad[0] = a.spine[0];
+					e.posRad[1] = a.spine[1];
+					e.posRad[2] = a.groundZ;
+					e.posRad[3] = 5.2f;
+					e.velRate[0] = dirX * dragVelMag;
+					e.velRate[1] = dirY * dragVelMag;
+					e.velRate[2] = smearRate;
+					e.velRate[3] = (float)b.patchSlot;
+					outEmitters.push_back(e);
+				}
+			}
+
+			if (anyLimbBleeding) {
+				for (int k = 0; k < 16 && (int)outEmitters.size() < kMaxEmitters; k++) {
+					if (!(b.dismemberMask & (1u << k)) || !a.partFound[k] || b.limbCutAt[k] <= 0.0) continue;
+					const float cutAge = (float)(now - b.limbCutAt[k]);
+					if (cutAge >= 24.0f) continue;
+
+					const float sx = a.partPos[k][0], sy = a.partPos[k][1], sz = a.partPos[k][2];
+					const float stumpAbove = (std::max)(0.0f, sz - a.groundZ);
+					const float stumpProx = std::clamp(1.0f - (std::max)(0.0f, stumpAbove - 18.0f) / 34.0f, 0.12f, 1.0f);
+					const float stumpRate = 0.48f * dismemberBoost * poolVol * expf(-cutAge / 7.2f) * stumpProx;
+					if (stumpRate <= 0.002f) continue;
+
+					int targetSlot = b.patchSlot;
+					if (Patches[targetSlot].spaceKey != curSpaceKey || !PointInsidePatchSafe(Patches[targetSlot], sx, sy, 10.0f)) {
+						targetSlot = FindOrAllocPatchAt(sx, sy, a.groundZ, a.groundSlope[0], a.groundSlope[1], 10.0f, curSpaceKey, now, camPos);
+					}
+					if (targetSlot < 0) continue;
+					Patches[targetSlot].lastEmitAt = now;
+					AddWetZone(sx, sy, a.groundZ, outBMovie ? 40.0f : 28.0f, now + dryTime * 0.85, targetSlot, curSpaceKey);
+
+					GpuEmitter e = {};
+					e.posRad[0] = sx;
+					e.posRad[1] = sy;
+					e.posRad[2] = a.groundZ;
+					e.posRad[3] = 4.8f;
+					e.velRate[0] = dirX * 6.0f;
+					e.velRate[1] = dirY * 6.0f;
+					e.velRate[2] = stumpRate;
+					e.velRate[3] = (float)targetSlot;
+					outEmitters.push_back(e);
+				}
+			}
+		}
+
+		if (havePlayer && (!WetZones.empty() || Walkers.count(0x14))) {
+			TrackWalker(0x14u, playerPos, playerYaw, 1.0f, maxDistSq, camPos, curSpaceKey, now, dt, dryTime, outBMovie, outWakes, footprintsOn);
+		}
+
+		// Update active 3D pulsing arterial geysers & feed floor landing patches
+		for (auto it = Geysers.begin(); it != Geysers.end();) {
+			const double ageD = now - it->startAt;
+			if (!geysersOn || geyserStr <= 0.05f || ageD >= it->duration || ageD < 0.0) {
+				it = Geysers.erase(it);
+				continue;
+			}
+			const float age = (float)ageD;
+			const float lifeFrac = (float)(ageD / it->duration);
+			const float pressDecay = powf(1.0f - lifeFrac, 0.72f);
+
+			auto aIt = actorById.find(it->refID);
+			if (aIt != actorById.end() && aIt->second->partFound[it->limbIdx]) {
+				const RawActor& act = *aIt->second;
+				it->origin[0] = act.partPos[it->limbIdx][0];
+				it->origin[1] = act.partPos[it->limbIdx][1];
+				it->origin[2] = (std::max)(act.partPos[it->limbIdx][2], act.groundZ + 6.0f);
+				it->groundZ = act.groundZ;
+				it->groundSlope[0] = act.groundSlope[0];
+				it->groundSlope[1] = act.groundSlope[1];
+
+				float targetDir[3];
+				ComputeStumpDir(act, it->limbIdx, it->isHead, targetDir);
+				const float blend = (dt > 0.0f && dt < 0.25f) ? (1.0f - expf(-16.0f * dt)) : 1.0f;
+				float nx = it->dir[0] + (targetDir[0] - it->dir[0]) * blend;
+				float ny = it->dir[1] + (targetDir[1] - it->dir[1]) * blend;
+				float nz = it->dir[2] + (targetDir[2] - it->dir[2]) * blend;
+				const float invD = 1.0f / sqrtf(nx * nx + ny * ny + nz * nz + 1e-6f);
+				it->dir[0] = nx * invD;
+				it->dir[1] = ny * invD;
+				it->dir[2] = nz * invD;
+			}
+
+			const float sway = sinf(age * 4.5f + it->phase) * 0.14f;
+			const float curSpeed = it->launchSpeed * (0.45f + 0.55f * pressDecay);
+			const float vx = (it->dir[0] + sway * it->dir[1]) * curSpeed;
+			const float vy = (it->dir[1] - sway * it->dir[0]) * curSpeed;
+			const float vz = it->dir[2] * curSpeed;
+
+			GpuGeyser gg = {};
+			gg.originAge[0] = it->origin[0];
+			gg.originAge[1] = it->origin[1];
+			gg.originAge[2] = it->origin[2];
+			gg.originAge[3] = age;
+			gg.velPress[0] = vx;
+			gg.velPress[1] = vy;
+			gg.velPress[2] = vz;
+			gg.velPress[3] = (0.38f + 0.62f * pressDecay) * geyserStr;
+			gg.meta[0] = kGravityZ;
+			gg.meta[1] = (it->isHead ? 1.95f : 1.40f) * (outBMovie ? 1.35f : 1.0f);
+			gg.meta[2] = it->phase;
+			gg.meta[3] = it->isHead ? 1.0f : 0.0f;
+			if ((int)outGeysers.size() < kMaxGeysers) outGeysers.push_back(gg);
+
+			const float dz0 = it->origin[2] - it->groundZ;
+			const float disc = vz * vz - 2.0f * kGravityZ * dz0;
+			if (disc > 0.0f) {
+				const float tLand = std::clamp((-vz - sqrtf(disc)) / kGravityZ, 0.08f, 1.4f);
+				const float hitX = it->origin[0] + vx * tLand;
+				const float hitY = it->origin[1] + vy * tLand;
+				const float hitZ = it->groundZ + it->groundSlope[0] * (hitX - it->origin[0]) + it->groundSlope[1] * (hitY - it->origin[1]);
+
+				int slot = it->patchSlot;
+				if (slot < 0 || Patches[slot].spaceKey != curSpaceKey || !PointInsidePatchSafe(Patches[slot], hitX, hitY, 10.0f)) {
+					slot = FindOrAllocPatchAt(hitX, hitY, hitZ, it->groundSlope[0], it->groundSlope[1], 10.0f, curSpaceKey, now, camPos);
+					it->patchSlot = slot;
+				}
+				if (slot >= 0) {
+					Patches[slot].lastEmitAt = now;
+					AddWetZone(hitX, hitY, hitZ, 28.0f, now + dryTime * 0.85, slot, curSpaceKey);
+					const bool inViewFront = camFwd &&
+						((it->origin[0] - camPos[0]) * camFwd[0] + (it->origin[1] - camPos[1]) * camFwd[1] + (it->origin[2] - camPos[2]) * camFwd[2]) > 0.0f;
+					// Only use CPU planar landing emitter when geyser is behind camera; otherwise BloodCapture.comp pools at exact 3D depth hit
+					if (!inViewFront && (int)outEmitters.size() < kMaxEmitters) {
+						const float beat = (std::max)(0.0f, sinf(age * 11.8f + it->phase));
+						const float jetRate = 0.62f * poolVol * pressDecay * (0.28f + 0.85f * beat * beat);
+						if (jetRate > 0.005f) {
+							GpuEmitter e = {};
+							e.posRad[0] = hitX;
+							e.posRad[1] = hitY;
+							e.posRad[2] = hitZ;
+							e.posRad[3] = outBMovie ? 9.0f : 6.6f;
+							e.velRate[0] = std::clamp(vx * 0.14f, -14.0f, 14.0f);
+							e.velRate[1] = std::clamp(vy * 0.14f, -14.0f, 14.0f);
+							e.velRate[2] = jetRate;
+							e.velRate[3] = (float)slot;
+							outEmitters.push_back(e);
+						}
+					}
+				}
+			}
+
+			++it;
+		}
+
+		// Update Brutal-Doom gib-explosion bursts
+		for (auto it = Bursts.begin(); it != Bursts.end();) {
+			const float age = (float)(now - it->startAt);
+			if (!gibBurstsOn || age < 0.0f || age >= it->duration) {
+				it = Bursts.erase(it);
+				continue;
+			}
+			GpuBurst gb = {};
+			gb.originAge[0] = it->origin[0]; gb.originAge[1] = it->origin[1]; gb.originAge[2] = it->origin[2]; gb.originAge[3] = age;
+			gb.dirPower[0] = it->dir[0]; gb.dirPower[1] = it->dir[1]; gb.dirPower[2] = it->dir[2]; gb.dirPower[3] = it->power;
+			gb.meta[0] = (float)it->duration; gb.meta[1] = it->seed; gb.meta[2] = it->speed; gb.meta[3] = it->mist;
+			if ((int)outBursts.size() < kMaxBursts) outBursts.push_back(gb);
+			++it;
+		}
+
+		// Step temporary 3D bouncing gore gib chunks and fade them shortly after landing
+		for (auto it = GibChunks.begin(); it != GibChunks.end();) {
+			if (!gibBurstsOn || it->spaceKey != curSpaceKey || now < it->bornAt) {
+				it = GibChunks.erase(it);
+				continue;
+			}
+			if (dt > 1e-4f && dt < 0.25f) {
+				if (it->settledAt < 0.0) {
+					it->vel[2] += kGravityZ * dt;
+					it->pos[0] += it->vel[0] * dt;
+					it->pos[1] += it->vel[1] * dt;
+					it->pos[2] += it->vel[2] * dt;
+					it->rot[0] += it->angVel[0] * dt;
+					it->rot[1] += it->angVel[1] * dt;
+					it->rot[2] += it->angVel[2] * dt;
+
+					const float slopeOff = std::clamp(it->slopeX * (it->pos[0] - it->refX) + it->slopeY * (it->pos[1] - it->refY), -18.0f, 10.0f);
+					const float floorZ = it->groundZ + slopeOff + it->scale[2] * 0.65f;
+					if (it->pos[2] <= floorZ && it->vel[2] < 0.0f) {
+						it->pos[2] = floorZ;
+						it->bounces++;
+						if ((int)outEmitters.size() < kMaxEmitters) {
+							const int slot = FindOrAllocPatchAt(it->pos[0], it->pos[1], it->pos[2], it->slopeX, it->slopeY, 6.0f, curSpaceKey, now, camPos);
+							if (slot >= 0) {
+								Patches[slot].lastEmitAt = now;
+								GpuEmitter ge = {};
+								ge.posRad[0] = it->pos[0]; ge.posRad[1] = it->pos[1]; ge.posRad[2] = it->pos[2];
+								ge.posRad[3] = 5.5f;
+								ge.velRate[0] = std::clamp(it->vel[0] * 0.1f, -10.0f, 10.0f);
+								ge.velRate[1] = std::clamp(it->vel[1] * 0.1f, -10.0f, 10.0f);
+								ge.velRate[2] = 0.22f * poolVol;
+								ge.velRate[3] = (float)slot;
+								outEmitters.push_back(ge);
+							}
+						}
+						if (it->bounces >= 2 || fabsf(it->vel[2]) < 55.0f) {
+							it->vel[0] = it->vel[1] = it->vel[2] = 0.0f;
+							it->angVel[0] = it->angVel[1] = it->angVel[2] = 0.0f;
+							it->settledAt = now;
+						} else {
+							it->vel[0] *= 0.48f;
+							it->vel[1] *= 0.48f;
+							it->vel[2] = -it->vel[2] * 0.32f;
+							it->angVel[0] *= 0.45f; it->angVel[1] *= 0.45f; it->angVel[2] *= 0.45f;
+						}
+					}
+				}
+			}
+			// Retire unsettled chunks thrown off cliffs or past lifetime instead of freezing them in mid-air
+			if (it->settledAt < 0.0 && (now - it->bornAt) > 2.8) {
+				it = GibChunks.erase(it);
+				continue;
+			}
+
+			float fade = 1.0f;
+			if (it->settledAt >= 0.0) {
+				const float settleAge = (float)(now - it->settledAt);
+				if (settleAge >= it->stayDur + 0.9f) {
+					it = GibChunks.erase(it);
+					continue;
+				}
+				if (settleAge > it->stayDur) {
+					fade = std::clamp(1.0f - (settleAge - it->stayDur) / 0.9f, 0.0f, 1.0f);
+				}
+			}
+
+			if ((int)outGibChunks.size() < kMaxGibChunks) {
+				GpuGibChunk gg = {};
+				gg.posRad[0] = it->pos[0]; gg.posRad[1] = it->pos[1]; gg.posRad[2] = it->pos[2];
+				const float rad = (std::max)(it->scale[0], (std::max)(it->scale[1], it->scale[2]));
+				gg.posRad[3] = (it->settledAt >= 0.0) ? -rad : rad;
+				gg.rotFade[0] = it->rot[0]; gg.rotFade[1] = it->rot[1]; gg.rotFade[2] = it->rot[2]; gg.rotFade[3] = fade;
+				gg.scaleSeed[0] = it->scale[0]; gg.scaleSeed[1] = it->scale[1]; gg.scaleSeed[2] = it->scale[2];
+				gg.scaleSeed[3] = it->hasBone ? -it->seed : it->seed;
+				outGibChunks.push_back(gg);
+			}
+			++it;
+		}
+
+		// Step ballistic total-gib blood blobs and splat fluid puddles where each blob strikes the ground
+		for (auto it = BloodBlobs.begin(); it != BloodBlobs.end();) {
+			if (!gibBurstsOn || it->spaceKey != curSpaceKey || now < it->bornAt || (now - it->bornAt) > 3.5) {
+				it = BloodBlobs.erase(it);
+				continue;
+			}
+			if (dt > 1e-4f && dt < 0.25f) {
+				it->vel[2] += kGravityZ * dt;
+				it->pos[0] += it->vel[0] * dt;
+				it->pos[1] += it->vel[1] * dt;
+				it->pos[2] += it->vel[2] * dt;
+				const float slopeOff = std::clamp(it->slopeX * (it->pos[0] - it->refX) + it->slopeY * (it->pos[1] - it->refY), -18.0f, 10.0f);
+				const float floorZ = it->groundZ + slopeOff;
+				if (it->pos[2] <= floorZ && it->vel[2] < 0.0f) {
+					if (it->addSpatter) {
+						const float hSpd = sqrtf(it->vel[0] * it->vel[0] + it->vel[1] * it->vel[1]);
+						SplatState fs = {};
+						fs.bornAt = now;
+						fs.spaceKey = curSpaceKey;
+						fs.origin[0] = it->pos[0];
+						fs.origin[1] = it->pos[1];
+						fs.origin[2] = floorZ;
+						if (hSpd > 2.0f) {
+							fs.dir[0] = it->vel[0] / hSpd;
+							fs.dir[1] = it->vel[1] / hSpd;
+						} else {
+							const float ra = Hash01((UInt32)(it->seed * 173.0f)) * 6.28318f;
+							fs.dir[0] = cosf(ra); fs.dir[1] = sinf(ra);
+						}
+						fs.dir[2] = 0.0f;
+						const float rScale = outBMovie ? 1.15f : 1.0f;
+						fs.radius = (it->spatterOnly ? it->radius * 2.25f : it->radius * 1.95f) * rScale;
+						fs.reach = std::clamp(1.05f + hSpd / (fabsf(it->vel[2]) + 60.0f) * 1.15f, 1.05f, 2.55f);
+						fs.seed = it->seed;
+						fs.strength = it->spatterOnly ? 1.25f : 1.10f;
+						fs.maxDrip = -1.0f; // floor spatter sentinel
+						PushSplat(fs);
+					}
+					if (!it->spatterOnly) {
+						const int slot = FindOrAllocPatchAt(it->pos[0], it->pos[1], floorZ, it->slopeX, it->slopeY, 8.0f, curSpaceKey, now, camPos);
+						if (slot >= 0) {
+							Patches[slot].lastEmitAt = now;
+							AddWetZone(it->pos[0], it->pos[1], floorZ, it->radius * 2.5f, now + dryTime * 0.85, slot, curSpaceKey);
+							if ((int)outEmitters.size() < kMaxEmitters) {
+								GpuEmitter be = {};
+								be.posRad[0] = it->pos[0]; be.posRad[1] = it->pos[1]; be.posRad[2] = floorZ;
+								be.posRad[3] = it->radius;
+								be.velRate[0] = std::clamp(it->vel[0] * 0.14f, -18.0f, 18.0f);
+								be.velRate[1] = std::clamp(it->vel[1] * 0.14f, -18.0f, 18.0f);
+								be.velRate[2] = it->volume * poolVol;
+								be.velRate[3] = (float)slot;
+								outEmitters.push_back(be);
+							}
+						}
+					}
+					it = BloodBlobs.erase(it);
+					continue;
+				}
+			}
+			++it;
+		}
+
+		// Update dripping camera-lens droplets
+		for (auto it = LensDrops.begin(); it != LensDrops.end();) {
+			const float age = (float)(now - it->bornAt);
+			if (!lensSplatsOn || age < 0.0f || age >= it->maxAge) {
+				it = LensDrops.erase(it);
+				continue;
+			}
+			GpuLensDrop gl = {};
+			gl.uvRad[0] = it->u; gl.uvRad[1] = it->v; gl.uvRad[2] = it->rad; gl.uvRad[3] = 1.7777f;
+			gl.meta[0] = age; gl.meta[1] = (float)it->maxAge; gl.meta[2] = it->seed; gl.meta[3] = it->dripLen;
+			if ((int)outLensDrops.size() < kMaxLensDrops) outLensDrops.push_back(gl);
+			++it;
+		}
+
+		for (auto it = Splats.begin(); it != Splats.end();) {
+			const bool isFloorSplat = it->maxDrip < -0.5f;
+			if (isFloorSplat ? !gibBurstsOn : !wallSplatsOn) {
+				it = Splats.erase(it);
+				continue;
+			}
+			if (it->spaceKey == curSpaceKey && (int)outSplats.size() < kMaxSplats) {
+				const float dx = it->origin[0] - camPos[0], dy = it->origin[1] - camPos[1];
+				if ((dx * dx + dy * dy) <= (maxDist + 260.0f) * (maxDist + 260.0f)) {
+					GpuSplat gs = {};
+					gs.originRad[0] = it->origin[0]; gs.originRad[1] = it->origin[1]; gs.originRad[2] = it->origin[2]; gs.originRad[3] = it->radius;
+					gs.dirReach[0] = it->dir[0]; gs.dirReach[1] = it->dir[1]; gs.dirReach[2] = it->dir[2]; gs.dirReach[3] = it->reach;
+					gs.ageMeta[0] = (float)(now - it->bornAt); gs.ageMeta[1] = it->seed; gs.ageMeta[2] = it->strength; gs.ageMeta[3] = it->maxDrip;
+					outSplats.push_back(gs);
+				}
+			}
+			++it;
+		}
+
+		for (auto it = Footprints.begin(); it != Footprints.end();) {
+			if (!footprintsOn) {
+				it = Footprints.erase(it);
+				continue;
+			}
+			if (it->spaceKey == curSpaceKey && (int)outFootprints.size() < kMaxFootprints) {
+				const float dx = it->pos[0] - camPos[0], dy = it->pos[1] - camPos[1];
+				if ((dx * dx + dy * dy) <= (maxDist + 260.0f) * (maxDist + 260.0f)) {
+					GpuFootprint gf = {};
+					gf.posYaw[0] = it->pos[0]; gf.posYaw[1] = it->pos[1]; gf.posYaw[2] = it->pos[2]; gf.posYaw[3] = it->yaw;
+					gf.meta[0] = it->wetness; gf.meta[1] = (float)(now - it->bornAt); gf.meta[2] = it->side; gf.meta[3] = it->scale;
+					outFootprints.push_back(gf);
+				}
+			}
+			++it;
+		}
+
+		for (int i = 0; i < kMaxPatches; i++) {
+			PatchSlot& p = Patches[i];
+			if (!p.active || p.spaceKey != curSpaceKey) continue;
+			const float cx = p.ox + 0.5f * kTileSize * kTexelSize;
+			const float cy = p.oy + 0.5f * kTileSize * kTexelSize;
+			const float dx = cx - camPos[0], dy = cy - camPos[1];
+			if ((dx * dx + dy * dy) > (maxDist + 260.0f) * (maxDist + 260.0f)) continue;
+			p.lastSeenAt = now;
+			outActiveSlots.push_back(i);
+		}
+
+		for (auto it = WetZones.begin(); it != WetZones.end();) {
+			if (it->spaceKey == curSpaceKey && now >= it->expireAt) it = WetZones.erase(it);
+			else ++it;
+		}
+		while (Bodies.size() > 256) {
+			auto oldest = Bodies.begin();
+			for (auto it = Bodies.begin(); it != Bodies.end(); ++it) {
+				if (it->second.seenAt < oldest->second.seenAt) oldest = it;
+			}
+			Bodies.erase(oldest);
+		}
+		for (auto it = Walkers.begin(); it != Walkers.end();) {
+			if (now - it->second.seenAt > 30.0) it = Walkers.erase(it);
+			else ++it;
+		}
+	}
+
+	inline void ReleaseResources() {
+		DxvkCompute::Drop(CapturePipe);
+		DxvkCompute::Drop(SimPipe);
+		DxvkCompute::Drop(ApplyPipe);
+		DxvkCompute::Drop(JetsPipe);
+		DxvkCompute::Drop(CaptureUbo);
+		DxvkCompute::Drop(SimUbo);
+		DxvkCompute::Drop(ApplyUbo);
+		DxvkCompute::Drop(JetsUbo);
+		for (int i = 0; i < 2; i++) {
+			if (FluidTex[i]) { FluidTex[i]->Release(); FluidTex[i] = nullptr; }
+			if (GroundTex[i]) { GroundTex[i]->Release(); GroundTex[i] = nullptr; }
+		}
+		if (DummyRt0Surf) { DummyRt0Surf->Release(); DummyRt0Surf = nullptr; }
+		if (DummyRt0Tex) { DummyRt0Tex->Release(); DummyRt0Tex = nullptr; }
+		CreatedDevice = nullptr;
+	}
+
+	inline bool EnsureResources(IDirect3DDevice9* d) {
+		if (InitFailed) return false;
+		if (CreatedDevice && CreatedDevice != d) {
+			ReleaseResources();
+			ResetSimulation();
+			InitTried = false;
+		}
+		if (!DxvkCompute::PassesOnRect() || !DxvkCompute::Available()) return false;
+
+		if (!CapturePipe) {
+			if (InitTried) return false;
+			InitTried = true;
+
+			if (!DxvkCompute::HasSpirv("BloodCapture") || !DxvkCompute::HasSpirv("BloodSim") ||
+				!DxvkCompute::HasSpirv("BloodApply") || !DxvkCompute::HasSpirv("BloodJets")) {
+				InitFailed = true;
+				Logger::Log("[WARNING] UNOFFICIAL BloodFluid: missing Compute\\Blood{Capture,Sim,Apply,Jets}.spv; disabled");
+				return false;
+			}
+
+			static const NVR_EXT_BINDING_DESC kCapBindings[] = {
+				{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE,  0, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_normals
+				{ 1, 1, NVR_EXT_BIND_SAMPLED_IMAGE,  1, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_depth
+				{ 1, 2, NVR_EXT_BIND_SAMPLED_IMAGE,  2, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_material
+				{ 1, 3, NVR_EXT_BIND_SAMPLED_IMAGE,  3, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_albedo
+				{ 1, 4, NVR_EXT_BIND_STORAGE_IMAGE,  4, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_groundIn
+				{ 1, 5, NVR_EXT_BIND_STORAGE_IMAGE,  5, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_groundOut
+				{ 1, 6, NVR_EXT_BIND_STORAGE_IMAGE,  6, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_fluidOut
+				{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 }, // CaptureUBO
+				{ 0, 0, NVR_EXT_BIND_SAMPLER,        0, NVR_EXT_VIEW_2D, FALSE, 0 }, // pointSampler
+			};
+			static const NVR_EXT_BINDING_DESC kSimBindings[] = {
+				{ 1, 0, NVR_EXT_BIND_STORAGE_IMAGE,  0, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_fluidIn
+				{ 1, 1, NVR_EXT_BIND_STORAGE_IMAGE,  1, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_fluidOut
+				{ 1, 2, NVR_EXT_BIND_STORAGE_IMAGE,  2, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_groundIn
+				{ 1, 3, NVR_EXT_BIND_STORAGE_IMAGE,  3, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_groundOut
+				{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 }, // SimUBO
+			};
+			static const NVR_EXT_BINDING_DESC kApplyBindings[] = {
+				{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE,  0, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_normals
+				{ 1, 1, NVR_EXT_BIND_SAMPLED_IMAGE,  1, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_depth
+				{ 1, 2, NVR_EXT_BIND_SAMPLED_IMAGE,  2, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_fluidAtlas
+				{ 1, 3, NVR_EXT_BIND_SAMPLED_IMAGE,  3, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_groundAtlas
+				{ 1, 4, NVR_EXT_BIND_SAMPLED_IMAGE,  4, NVR_EXT_VIEW_3D, FALSE, 0 }, // t_noise
+				{ 1, 5, NVR_EXT_BIND_STORAGE_IMAGE,  5, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_scene
+				{ 1, 6, NVR_EXT_BIND_STORAGE_IMAGE,  6, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_albedo
+				{ 1, 7, NVR_EXT_BIND_STORAGE_IMAGE,  7, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_material
+				{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 }, // ApplyUBO
+				{ 0, 0, NVR_EXT_BIND_SAMPLER,        0, NVR_EXT_VIEW_2D, FALSE, 0 }, // pointSampler
+				{ 0, 0, NVR_EXT_BIND_SAMPLER,        1, NVR_EXT_VIEW_2D, FALSE, 4 }, // linearSampler
+				{ 0, 0, NVR_EXT_BIND_SAMPLER,        2, NVR_EXT_VIEW_2D, FALSE, 8 }, // noiseSampler
+			};
+			static const NVR_EXT_BINDING_DESC kJetsBindings[] = {
+				{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE,  0, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_normals
+				{ 1, 1, NVR_EXT_BIND_SAMPLED_IMAGE,  1, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_depth
+				{ 1, 2, NVR_EXT_BIND_SAMPLED_IMAGE,  2, NVR_EXT_VIEW_3D, FALSE, 0 }, // t_noise
+				{ 1, 3, NVR_EXT_BIND_STORAGE_IMAGE,  3, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_scene
+				{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 }, // JetsUBO
+				{ 0, 0, NVR_EXT_BIND_SAMPLER,        0, NVR_EXT_VIEW_2D, FALSE, 0 }, // pointSampler
+				{ 0, 0, NVR_EXT_BIND_SAMPLER,        1, NVR_EXT_VIEW_2D, FALSE, 4 }, // noiseSampler
+			};
+
+			CapturePipe = DxvkCompute::CreatePipeline("BloodCapture", kCapBindings, _countof(kCapBindings), sizeof(CapturePush), true);
+			SimPipe     = DxvkCompute::CreatePipeline("BloodSim",     kSimBindings, _countof(kSimBindings), 0, false);
+			ApplyPipe   = DxvkCompute::CreatePipeline("BloodApply",   kApplyBindings, _countof(kApplyBindings), sizeof(ApplyPush), true);
+			JetsPipe    = DxvkCompute::CreatePipeline("BloodJets",    kJetsBindings, _countof(kJetsBindings), sizeof(JetsPush), true);
+
+			CaptureUbo = DxvkCompute::CreateBuffer(sizeof(CaptureConstants), NVR_EXT_BUFFER_UNIFORM | NVR_EXT_BUFFER_TRANSFER_DST, "BloodCapture UBO");
+			SimUbo     = DxvkCompute::CreateBuffer(sizeof(SimConstants),     NVR_EXT_BUFFER_UNIFORM | NVR_EXT_BUFFER_TRANSFER_DST, "BloodSim UBO");
+			ApplyUbo   = DxvkCompute::CreateBuffer(sizeof(ApplyConstants),   NVR_EXT_BUFFER_UNIFORM | NVR_EXT_BUFFER_TRANSFER_DST, "BloodApply UBO");
+			JetsUbo    = DxvkCompute::CreateBuffer(sizeof(JetsConstants),    NVR_EXT_BUFFER_UNIFORM | NVR_EXT_BUFFER_TRANSFER_DST, "BloodJets UBO");
+
+			bool texOk = true;
+			for (int i = 0; i < 2; i++) {
+				if (FAILED(d->CreateTexture(kAtlasDim, kAtlasDim, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A32B32G32R32F, D3DPOOL_DEFAULT, &FluidTex[i], nullptr)) ||
+					FAILED(d->CreateTexture(kAtlasDim, kAtlasDim, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A32B32G32R32F, D3DPOOL_DEFAULT, &GroundTex[i], nullptr))) {
+					texOk = false;
+					break;
+				}
+			}
+			if (texOk && (FAILED(d->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &DummyRt0Tex, nullptr)) ||
+				FAILED(DummyRt0Tex->GetSurfaceLevel(0, &DummyRt0Surf)))) {
+				texOk = false;
+			}
+
+			if (!CapturePipe || !SimPipe || !ApplyPipe || !JetsPipe ||
+				!CaptureUbo || !SimUbo || !ApplyUbo || !JetsUbo || !texOk) {
+				ReleaseResources();
+				InitFailed = true;
+				Logger::Log("[WARNING] UNOFFICIAL BloodFluid: Vulkan compute resources could not be allocated; disabled");
+				return false;
+			}
+			CreatedDevice = d;
+			Logger::Log("UNOFFICIAL BloodFluid: FP32 fluid sim + deferred G-buffer + post-lighting Brutal Doom jets/bursts/lens ready");
+		}
+		return true;
+	}
+
+	inline void Apply(IDirect3DDevice9* d) {
+		PendingJets.valid = false;
+		if constexpr (ShelvedEffects::Active) return;
+		if (!d || !DeferredRenderer::Live || !CapturedNormals::V2Compiled || !CapturedNormals::Drawn) return;
+		if (!CapturedNormals::AlbedoTexture || !CapturedNormals::AlbedoSurface ||
+			!CapturedNormals::MaterialTexture || !CapturedNormals::MaterialSurface || !CapturedNormals::Texture) return;
+		if (!TheSettingManager || !TheShaderManager || !TheRenderManager) return;
+		if (TheSettingManager->GetSettingI("Shaders.BloodFluid.Status", "Enabled") == 0) return;
+
+		const float strength = (std::max)(0.0f, TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "Strength"));
+		const int debugView = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "DebugView");
+		if (strength <= 1.0e-4f && debugView == 0) return;
+
+		const double realNow = TheFrameRateManager ? TheFrameRateManager->Time : 0.0;
+		float dt = 0.0f;
+		if (LastRealClock >= 0.0) {
+			const double delta = realNow - LastRealClock;
+			if (delta < -0.5) {
+				ResetSimulation();
+				SimClock = 0.0;
+			} else if (delta > 0.0 && delta <= 0.5) {
+				dt = (float)delta;
+				SimClock += delta;
+			}
+		}
+		LastRealClock = realNow;
+		const double now = SimClock;
+
+		const D3DXVECTOR4& camPosVec = TheRenderManager->CameraPosition;
+		const float camPos[3] = {
+			_finite(camPosVec.x) ? camPosVec.x : 0.0f,
+			_finite(camPosVec.y) ? camPosVec.y : 0.0f,
+			_finite(camPosVec.z) ? camPosVec.z : 0.0f
+		};
+		const float* camFwd = (DeferredDepth::Ready() && _finite(DeferredDepth::Frame[2].x)) ? &DeferredDepth::Frame[2].x : nullptr;
+		const auto& gs = TheShaderManager->GameState;
+		const float maxDist = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "Distance"), 300.0f, 5000.0f);
+
+		std::vector<int> activeSlots;
+		std::vector<GpuEmitter> emitters;
+		std::vector<GpuWake> wakes;
+		std::vector<GpuSplat> splats;
+		std::vector<GpuFootprint> footprints;
+		bool bMovie = false;
+		float poolVol = 1.0f;
+		UpdateSimulation(now, dt, camPos, camFwd, gs.isExterior, maxDist, activeSlots, emitters, wakes,
+			PendingJets.geysers, PendingJets.bursts, splats, footprints, PendingJets.lensDrops,
+			PendingJets.gibChunks, bMovie, poolVol);
+
+		// Zero GPU cost when nothing is active anywhere
+		if (activeSlots.empty() && splats.empty() && footprints.empty() &&
+			BloodBlobs.empty() &&
+			PendingJets.geysers.empty() && PendingJets.bursts.empty() &&
+			PendingJets.lensDrops.empty() && PendingJets.gibChunks.empty()) return;
+
+		if (!EnsureResources(d)) return;
+
+		IDirect3DBaseTexture9* noiseVol = TheTextureManager
+			? TheTextureManager->GetFileTexture("Data\\Textures\\Effects\\NoiseVolume.dds", TextureRecord::TextureRecordType::VolumeBuffer)
+			: nullptr;
+		if (!noiseVol) return;
+
+		IDirect3DSurface9* target = nullptr;
+		if (FAILED(d->GetRenderTarget(0, &target)) || !target) return;
+		D3DSURFACE_DESC t = {}, aDesc = {}, mDesc = {};
+		if (FAILED(target->GetDesc(&t)) || FAILED(CapturedNormals::AlbedoSurface->GetDesc(&aDesc)) ||
+			FAILED(CapturedNormals::MaterialSurface->GetDesc(&mDesc)) ||
+			t.Format != D3DFMT_A16B16G16R16F || aDesc.Format != D3DFMT_A16B16G16R16F || mDesc.Format != D3DFMT_A16B16G16R16F) {
+			target->Release();
+			return;
+		}
+
+		const bool linearDepth = DeferredDepth::EnsureLinear(d);
+		const bool rawDepth = !linearDepth && DeferredDepth::Ready() && DeferredDepth::Texture != nullptr;
+		if (!DeferredDepth::Ready() && !linearDepth) DeferredDepth::FillFrame(d);
+
+		IDirect3DTexture9* depthTex = nullptr;
+		float depthMode = 0.0f;
+		D3DXVECTOR4 camFrame[6] = {};
+		memcpy(camFrame, DeferredDepth::Frame, sizeof(camFrame));
+		if (linearDepth && DeferredDepth::LinearTexture) {
+			depthTex = DeferredDepth::LinearTexture;
+			depthMode = 1.0f;
+		} else if (rawDepth) {
+			depthTex = DeferredDepth::Texture;
+			depthMode = 2.0f;
+		}
+		if (camFrame[5].z <= 0.0f || camFrame[5].w <= 0.0f) {
+			camFrame[5].z = 1.0f / (float)t.Width;
+			camFrame[5].w = 1.0f / (float)t.Height;
+		}
+
+		D3DVIEWPORT9 savedVp = {}; d->GetViewport(&savedVp);
+		D3DVIEWPORT9 vp = {}; RenderRect::ResolveSceneViewport(d, false, false, vp);
+		if (vp.Width > 0 && vp.Height > 0) {
+			camFrame[3] = D3DXVECTOR4(1.0f / (float)vp.Width, 1.0f / (float)vp.Height, (float)vp.X, (float)vp.Y);
+		}
+		RECT box = {
+			(std::max)(0L, (LONG)vp.X),
+			(std::max)(0L, (LONG)vp.Y),
+			(std::min)((LONG)t.Width, (LONG)(vp.X + vp.Width)),
+			(std::min)((LONG)t.Height, (LONG)(vp.Y + vp.Height))
+		};
+		if (box.right <= box.left || box.bottom <= box.top) { target->Release(); return; }
+
+		IDirect3DBaseTexture9* depthBind = depthTex ? static_cast<IDirect3DBaseTexture9*>(depthTex) : static_cast<IDirect3DBaseTexture9*>(CapturedNormals::Texture);
+
+		// Cache lighting & frame info for post-lighting ApplyJets() after DeferredSkin::AfterPasses
+		PendingJets.isExterior = gs.isExterior;
+		PendingJets.bMovie = bMovie;
+		PendingJets.strength = strength;
+		PendingJets.maxDist = maxDist;
+		PendingJets.depthMode = depthMode;
+		PendingJets.timeSec = (float)fmod(now, 10000.0);
+		memcpy(PendingJets.camPos, camPos, sizeof(camPos));
+		PendingJets.box = box;
+		PendingJets.texW = t.Width;
+		PendingJets.texH = t.Height;
+		memcpy(PendingJets.camFrame, camFrame, sizeof(camFrame));
+		PendingJets.depthBind = depthBind;
+		memset(PendingJets.sunDir, 0, sizeof(PendingJets.sunDir));
+		memset(PendingJets.sunColor, 0, sizeof(PendingJets.sunColor));
+		memset(PendingJets.ambient, 0, sizeof(PendingJets.ambient));
+		memset(PendingJets.skySH, 0, sizeof(PendingJets.skySH));
+		if (gs.isExterior) {
+			const D3DXVECTOR4& sd = TheShaderManager->ShaderConst.SunDir;
+			PendingJets.sunDir[0] = sd.x; PendingJets.sunDir[1] = sd.y; PendingJets.sunDir[2] = sd.z; PendingJets.sunDir[3] = 1.0f;
+			const D3DXVECTOR4& sc = TheShaderManager->ShaderConst.sunColor;
+			const D3DXVECTOR3 sunLin = RtLightUnits::DecodeColor(sc.x, sc.y, sc.z, 1.0f);
+			PendingJets.sunColor[0] = sunLin.x; PendingJets.sunColor[1] = sunLin.y; PendingJets.sunColor[2] = sunLin.z;
+
+			const D3DXVECTOR4& sa = TheShaderManager->ShaderConst.sunAmbient;
+			const D3DXVECTOR3 flat = RtLightUnits::DecodeColor(sa.x, sa.y, sa.z, RtLightUnits::AmbientScale());
+			PendingJets.ambient[0] = flat.x; PendingJets.ambient[1] = flat.y; PendingJets.ambient[2] = flat.z; PendingJets.ambient[3] = RtLightUnits::SkyScale();
+			auto found = TheShaderManager->ConstantsTable.find("TESR_SkyIrradianceObjects");
+			if (found != TheShaderManager->ConstantsTable.end() && found->second) memcpy(PendingJets.skySH, found->second, sizeof(PendingJets.skySH));
+		} else {
+			PendingJets.sunDir[2] = 1.0f;
+		}
+		// Correct lens aspect ratios cleanly against actual viewport dimensions
+		const float vpAspect = (box.bottom > box.top) ? ((float)(box.right - box.left) / (float)(box.bottom - box.top)) : 1.7777f;
+		for (GpuLensDrop& gl : PendingJets.lensDrops) gl.uvRad[3] = vpAspect;
+		PendingJets.valid = true;
+
+		// Skip Stages 1-3 cleanly if only post-lighting jets/bursts/lens drops are active
+		if (activeSlots.empty() && splats.empty() && footprints.empty()) {
+			target->Release();
+			return;
+		}
+
+		ID3D9NvrExt* ext = DxvkCompute::Extension();
+		ID3D9NvrExtSampler* pointSamp = DxvkCompute::PointClamp();
+		ID3D9NvrExtSampler* linearSamp = DxvkCompute::LinearClamp();
+		ID3D9NvrExtSampler* noiseSamp = DxvkCompute::MipSampler(false, NVR_EXT_ADDRESS_WRAP);
+		if (!noiseSamp) noiseSamp = DxvkCompute::LinearWrap();
+		if (!ext || !pointSamp || !linearSamp || !noiseSamp) { target->Release(); return; }
+
+		const int activeCount = (int)(std::min)((size_t)kMaxPatches, activeSlots.size());
+
+		CaptureConstants capCb = {};
+		capCb.viewport[0] = (int)box.left; capCb.viewport[1] = (int)box.top;
+		capCb.viewport[2] = (int)(box.right - box.left); capCb.viewport[3] = (int)(box.bottom - box.top);
+		capCb.counts[0] = activeCount;
+		capCb.counts[1] = (int)PendingJets.geysers.size();
+		capCb.counts[2] = bMovie ? 1 : 0;
+		memcpy(capCb.cam, camFrame, sizeof(capCb.cam));
+		capCb.world[0] = camPos[0]; capCb.world[1] = camPos[1]; capCb.world[2] = camPos[2]; capCb.world[3] = depthMode;
+		capCb.simDt[0] = dt;
+		capCb.simDt[1] = poolVol;
+		if (!PendingJets.geysers.empty()) {
+			memcpy(capCb.geysers, PendingJets.geysers.data(), PendingJets.geysers.size() * sizeof(GpuGeyser));
+		}
+
+		for (int i = 0; i < activeCount; i++) {
+			PatchSlot& p = Patches[activeSlots[i]];
+			capCb.patches[i].origin[0] = p.ox;
+			capCb.patches[i].origin[1] = p.oy;
+			capCb.patches[i].origin[2] = p.originZ;
+			capCb.patches[i].origin[3] = kTexelSize;
+			capCb.patches[i].meta[0] = p.slopeX;
+			capCb.patches[i].meta[1] = p.slopeY;
+			capCb.patches[i].meta[2] = p.needsClear ? 1.0f : 0.0f;
+			capCb.patches[i].meta[3] = (float)activeSlots[i];
+			p.needsClear = false;
+		}
+
+		static GpuTimer timer("Blood fluid");
+		GpuProfileScope gpu(timer, d);
+
+		d->SetRenderTarget(0, DummyRt0Surf);
+
+		// Stage 1 & 2: Height capture + 3-substep equilibrium-clamped FP32 fluid simulation
+		if (activeCount > 0) {
+			if (SUCCEEDED(ext->UpdateBuffer(CaptureUbo, 0, sizeof(capCb), &capCb))) {
+				NVR_EXT_RESOURCE_BINDING bindings[] = {
+					{ 0, NVR_EXT_BIND_SAMPLED_IMAGE,  CapturedNormals::Texture,         0, 0, 0, FALSE },
+					{ 1, NVR_EXT_BIND_SAMPLED_IMAGE,  depthBind,                        0, 0, 0, FALSE },
+					{ 2, NVR_EXT_BIND_SAMPLED_IMAGE,  CapturedNormals::MaterialTexture, 0, 0, 0, FALSE },
+					{ 3, NVR_EXT_BIND_SAMPLED_IMAGE,  CapturedNormals::AlbedoTexture,   0, 0, 0, FALSE },
+					{ 4, NVR_EXT_BIND_STORAGE_IMAGE,  GroundTex[GroundIdx],             0, 0, 0, FALSE },
+					{ 5, NVR_EXT_BIND_STORAGE_IMAGE,  GroundTex[1 - GroundIdx],         0, 0, 0, FALSE },
+					{ 6, NVR_EXT_BIND_STORAGE_IMAGE,  FluidTex[FluidIdx],               0, 0, 0, FALSE },
+					{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, CaptureUbo,                       0, 0, sizeof(capCb), FALSE },
+					{ 0, NVR_EXT_BIND_SAMPLER,        pointSamp,                        0, 0, 0, FALSE },
+				};
+				CapturePush push = {};
+				NVR_EXT_DISPATCH_DESC disp = {};
+				disp.pPipeline = CapturePipe;
+				disp.BindingCount = _countof(bindings);
+				disp.pBindings = bindings;
+				disp.pPushData = &push;
+				disp.PushDataSize = sizeof(push);
+				disp.GroupsX = kTileSize / 8;
+				disp.GroupsY = kTileSize / 8;
+				disp.GroupsZ = (UINT)activeCount;
+				DxvkCompute::PreLoad(bindings, _countof(bindings));
+				if (SUCCEEDED(ext->Dispatch(&disp))) GroundIdx ^= 1;
+			}
+
+			if (dt > 1e-4f) {
+				SimConstants simCb = {};
+				const float spreadSpeed = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "SpreadSpeed"), 0.1f, 4.0f) * (bMovie ? 1.35f : 1.0f);
+				const float viscosity = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "Viscosity"), 0.2f, 4.0f);
+				const float dryTime = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "DryTime"), 15.0f, 300.0f);
+
+				simCb.simParams[0] = (std::min)(dt, 0.05f) / 3.0f;
+				simCb.simParams[1] = spreadSpeed * 38.0f;
+				simCb.simParams[2] = viscosity;
+				simCb.simParams[3] = dryTime;
+				simCb.simParams2[0] = (bMovie ? 0.042f : 0.055f) * viscosity;
+				simCb.simParams2[1] = bMovie ? 3.2f : 2.8f;
+				simCb.simParams2[2] = (float)activeCount;
+				simCb.simParams2[3] = (float)emitters.size();
+				simCb.simParams3[0] = (float)wakes.size();
+				simCb.simParams3[1] = bMovie ? 1.0f : 0.0f;
+				memcpy(simCb.patches, capCb.patches, sizeof(simCb.patches));
+				if (!emitters.empty()) memcpy(simCb.emitters, emitters.data(), emitters.size() * sizeof(GpuEmitter));
+				if (!wakes.empty()) memcpy(simCb.wakes, wakes.data(), wakes.size() * sizeof(GpuWake));
+
+				if (SUCCEEDED(ext->UpdateBuffer(SimUbo, 0, sizeof(simCb), &simCb))) {
+					for (int step = 0; step < 3; step++) {
+						NVR_EXT_RESOURCE_BINDING bindings[] = {
+							{ 0, NVR_EXT_BIND_STORAGE_IMAGE,  FluidTex[FluidIdx],       0, 0, 0, FALSE },
+							{ 1, NVR_EXT_BIND_STORAGE_IMAGE,  FluidTex[1 - FluidIdx],   0, 0, 0, FALSE },
+							{ 2, NVR_EXT_BIND_STORAGE_IMAGE,  GroundTex[GroundIdx],     0, 0, 0, FALSE },
+							{ 3, NVR_EXT_BIND_STORAGE_IMAGE,  GroundTex[1 - GroundIdx], 0, 0, 0, FALSE },
+							{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, SimUbo,                   0, 0, sizeof(simCb), FALSE },
+						};
+						NVR_EXT_DISPATCH_DESC disp = {};
+						disp.pPipeline = SimPipe;
+						disp.BindingCount = _countof(bindings);
+						disp.pBindings = bindings;
+						disp.GroupsX = kTileSize / 8;
+						disp.GroupsY = kTileSize / 8;
+						disp.GroupsZ = (UINT)activeCount;
+						DxvkCompute::PreLoad(bindings, _countof(bindings));
+						if (FAILED(ext->Dispatch(&disp))) break;
+						FluidIdx ^= 1;
+						GroundIdx ^= 1;
+					}
+				}
+			}
+		}
+
+		// Stage 3: Pre-lighting G-buffer injection (pools, walls/drips, bootprints)
+		{
+			ApplyConstants appCb = {};
+			appCb.viewport[0] = (int)box.left; appCb.viewport[1] = (int)box.top;
+			appCb.viewport[2] = (int)(box.right - box.left); appCb.viewport[3] = (int)(box.bottom - box.top);
+			appCb.texSize[0] = (int)t.Width; appCb.texSize[1] = (int)t.Height;
+			appCb.texSize[2] = activeCount; appCb.texSize[3] = debugView;
+			appCb.counts2[1] = (int)splats.size();
+			appCb.counts2[2] = (int)footprints.size();
+			appCb.counts2[3] = bMovie ? 1 : 0;
+			memcpy(appCb.cam, camFrame, sizeof(appCb.cam));
+			appCb.world[0] = camPos[0]; appCb.world[1] = camPos[1]; appCb.world[2] = camPos[2]; appCb.world[3] = gs.isExterior ? 1.0f : 0.0f;
+
+			const float meniscus = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "Meniscus"), 0.0f, 3.0f);
+			const float dryTime = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "DryTime"), 15.0f, 300.0f);
+			appCb.params[0] = strength;
+			appCb.params[1] = meniscus;
+			appCb.params[2] = maxDist * 0.72f;
+			appCb.params[3] = maxDist;
+			appCb.params2[0] = dryTime;
+			appCb.params2[1] = PendingJets.timeSec;
+
+			const float gamma = LinearScene::Gamma > 1.0f ? LinearScene::Gamma : 2.2f;
+			appCb.gamma[0] = gamma; appCb.gamma[1] = 1.0f / gamma; appCb.gamma[2] = LinearScene::Linear ? 1.0f : 0.0f; appCb.gamma[3] = depthMode;
+			memcpy(appCb.ambient, PendingJets.ambient, sizeof(appCb.ambient));
+			memcpy(appCb.skySH, PendingJets.skySH, sizeof(appCb.skySH));
+			memcpy(appCb.patches, capCb.patches, sizeof(appCb.patches));
+			if (!splats.empty()) memcpy(appCb.splats, splats.data(), splats.size() * sizeof(GpuSplat));
+			if (!footprints.empty()) memcpy(appCb.footprints, footprints.data(), footprints.size() * sizeof(GpuFootprint));
+
+			if (SUCCEEDED(ext->UpdateBuffer(ApplyUbo, 0, sizeof(appCb), &appCb))) {
+				NVR_EXT_RESOURCE_BINDING bindings[] = {
+					{ 0, NVR_EXT_BIND_SAMPLED_IMAGE,  CapturedNormals::Texture,         0, 0, 0, FALSE },
+					{ 1, NVR_EXT_BIND_SAMPLED_IMAGE,  depthBind,                        0, 0, 0, FALSE },
+					{ 2, NVR_EXT_BIND_SAMPLED_IMAGE,  FluidTex[FluidIdx],               0, 0, 0, FALSE },
+					{ 3, NVR_EXT_BIND_SAMPLED_IMAGE,  GroundTex[GroundIdx],             0, 0, 0, FALSE },
+					{ 4, NVR_EXT_BIND_SAMPLED_IMAGE,  noiseVol,                         0, 0, 0, FALSE },
+					{ 5, NVR_EXT_BIND_STORAGE_IMAGE,  target,                           0, 0, 0, FALSE },
+					{ 6, NVR_EXT_BIND_STORAGE_IMAGE,  CapturedNormals::AlbedoSurface,   0, 0, 0, FALSE },
+					{ 7, NVR_EXT_BIND_STORAGE_IMAGE,  CapturedNormals::MaterialSurface, 0, 0, 0, FALSE },
+					{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, ApplyUbo,                         0, 0, sizeof(appCb), FALSE },
+					{ 0, NVR_EXT_BIND_SAMPLER,        pointSamp,                        0, 0, 0, FALSE },
+					{ 1, NVR_EXT_BIND_SAMPLER,        linearSamp,                       0, 0, 0, FALSE },
+					{ 2, NVR_EXT_BIND_SAMPLER,        noiseSamp,                        0, 0, 0, FALSE },
+				};
+				ApplyPush push = {};
+				NVR_EXT_DISPATCH_DESC disp = {};
+				disp.pPipeline = ApplyPipe;
+				disp.BindingCount = _countof(bindings);
+				disp.pBindings = bindings;
+				disp.pPushData = &push;
+				disp.PushDataSize = sizeof(push);
+				disp.GroupsX = ((UINT)(box.right - box.left) + 7u) / 8u;
+				disp.GroupsY = ((UINT)(box.bottom - box.top) + 7u) / 8u;
+				disp.GroupsZ = 1u;
+				DxvkCompute::PreLoad(bindings, _countof(bindings));
+				ext->Dispatch(&disp);
+			}
+		}
+
+		d->SetRenderTarget(0, target);
+		d->SetViewport(&savedVp);
+		target->Release();
+	}
+
+	// Stage 4 (Post-Lighting): 3D multi-stream arterial geysers, gib bursts/chunks & lens droplets
+	inline void ApplyJets(IDirect3DDevice9* d) {
+		if (!PendingJets.valid) return;
+		const bool hasWork = !PendingJets.geysers.empty() || !PendingJets.bursts.empty() ||
+			!PendingJets.lensDrops.empty() || !PendingJets.gibChunks.empty();
+		PendingJets.valid = false;
+		if (!hasWork || !d || !JetsPipe || !JetsUbo) return;
+
+		ID3D9NvrExt* ext = DxvkCompute::Extension();
+		ID3D9NvrExtSampler* pointSamp = DxvkCompute::PointClamp();
+		ID3D9NvrExtSampler* noiseSamp = DxvkCompute::MipSampler(false, NVR_EXT_ADDRESS_WRAP);
+		if (!noiseSamp) noiseSamp = DxvkCompute::LinearWrap();
+		IDirect3DBaseTexture9* noiseVol = TheTextureManager
+			? TheTextureManager->GetFileTexture("Data\\Textures\\Effects\\NoiseVolume.dds", TextureRecord::TextureRecordType::VolumeBuffer)
+			: nullptr;
+		if (!ext || !pointSamp || !noiseSamp || !noiseVol) return;
+
+		IDirect3DSurface9* target = nullptr;
+		if (FAILED(d->GetRenderTarget(0, &target)) || !target) return;
+		D3DVIEWPORT9 vp = {}; d->GetViewport(&vp);
+
+		JetsConstants jCb = {};
+		const RECT& box = PendingJets.box;
+		jCb.viewport[0] = (int)box.left; jCb.viewport[1] = (int)box.top;
+		jCb.viewport[2] = (int)(box.right - box.left); jCb.viewport[3] = (int)(box.bottom - box.top);
+		jCb.counts[0] = (int)PendingJets.geysers.size();
+		jCb.counts[1] = (int)PendingJets.bursts.size();
+		jCb.counts[2] = (int)PendingJets.lensDrops.size();
+		jCb.counts[3] = PendingJets.bMovie ? 1 : 0;
+		jCb.counts2[0] = (int)PendingJets.gibChunks.size();
+		memcpy(jCb.cam, PendingJets.camFrame, sizeof(jCb.cam));
+		jCb.world[0] = PendingJets.camPos[0]; jCb.world[1] = PendingJets.camPos[1]; jCb.world[2] = PendingJets.camPos[2];
+		jCb.world[3] = PendingJets.isExterior ? 1.0f : 0.0f;
+		jCb.params[0] = PendingJets.strength;
+		jCb.params[1] = PendingJets.maxDist * 0.72f;
+		jCb.params[2] = PendingJets.maxDist;
+		jCb.params[3] = PendingJets.timeSec;
+		memcpy(jCb.sunDir, PendingJets.sunDir, sizeof(jCb.sunDir));
+		memcpy(jCb.sunColor, PendingJets.sunColor, sizeof(jCb.sunColor));
+
+		const float gamma = LinearScene::Gamma > 1.0f ? LinearScene::Gamma : 2.2f;
+		jCb.gamma[0] = gamma; jCb.gamma[1] = 1.0f / gamma;
+		jCb.gamma[2] = LinearScene::Linear ? 1.0f : 0.0f; jCb.gamma[3] = PendingJets.depthMode;
+		memcpy(jCb.ambient, PendingJets.ambient, sizeof(jCb.ambient));
+		memcpy(jCb.skySH, PendingJets.skySH, sizeof(jCb.skySH));
+
+		if (!PendingJets.geysers.empty()) memcpy(jCb.geysers, PendingJets.geysers.data(), PendingJets.geysers.size() * sizeof(GpuGeyser));
+		if (!PendingJets.bursts.empty()) memcpy(jCb.bursts, PendingJets.bursts.data(), PendingJets.bursts.size() * sizeof(GpuBurst));
+		if (!PendingJets.lensDrops.empty()) memcpy(jCb.lensDrops, PendingJets.lensDrops.data(), PendingJets.lensDrops.size() * sizeof(GpuLensDrop));
+		if (!PendingJets.gibChunks.empty()) memcpy(jCb.gibChunks, PendingJets.gibChunks.data(), PendingJets.gibChunks.size() * sizeof(GpuGibChunk));
+
+		if (SUCCEEDED(ext->UpdateBuffer(JetsUbo, 0, sizeof(jCb), &jCb))) {
+			static GpuTimer jetsTimer("Blood jets & gore");
+			GpuProfileScope gpu(jetsTimer, d);
+
+			d->SetRenderTarget(0, DummyRt0Surf);
+			NVR_EXT_RESOURCE_BINDING bindings[] = {
+				{ 0, NVR_EXT_BIND_SAMPLED_IMAGE,  CapturedNormals::Texture, 0, 0, 0, FALSE },
+				{ 1, NVR_EXT_BIND_SAMPLED_IMAGE,  PendingJets.depthBind,    0, 0, 0, FALSE },
+				{ 2, NVR_EXT_BIND_SAMPLED_IMAGE,  noiseVol,                 0, 0, 0, FALSE },
+				{ 3, NVR_EXT_BIND_STORAGE_IMAGE,  target,                   0, 0, 0, FALSE },
+				{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, JetsUbo,                  0, 0, sizeof(jCb), FALSE },
+				{ 0, NVR_EXT_BIND_SAMPLER,        pointSamp,                0, 0, 0, FALSE },
+				{ 1, NVR_EXT_BIND_SAMPLER,        noiseSamp,                0, 0, 0, FALSE },
+			};
+			JetsPush push = {};
+			NVR_EXT_DISPATCH_DESC disp = {};
+			disp.pPipeline = JetsPipe;
+			disp.BindingCount = _countof(bindings);
+			disp.pBindings = bindings;
+			disp.pPushData = &push;
+			disp.PushDataSize = sizeof(push);
+			disp.GroupsX = ((UINT)(box.right - box.left) + 7u) / 8u;
+			disp.GroupsY = ((UINT)(box.bottom - box.top) + 7u) / 8u;
+			disp.GroupsZ = 1u;
+			DxvkCompute::PreLoad(bindings, _countof(bindings));
+			ext->Dispatch(&disp);
+
+			d->SetRenderTarget(0, target);
+			d->SetViewport(&vp);
+		}
+		target->Release();
+	}
+
+}

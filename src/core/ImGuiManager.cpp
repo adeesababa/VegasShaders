@@ -344,6 +344,7 @@ void ImGuiManager::Initialize() {
 	ImGui::CreateContext();
 	ImGuiIO& io = ImGui::GetIO();
 	io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+	io.ConfigDragClickToInputText = true;
 	io.IniFilename = LayoutFilePath();
 	// 2026-11-02 Vegas Shaders: an older install's layout (NewVegasReloaded.imgui.ini) is read once while the new file is missing;
 	// ImGui then saves it under the new name. The old file is not changed.
@@ -1034,6 +1035,7 @@ static void DrawMenuFrame() {
 		gMenu.deepProbeOpen = true;
 		if (reopenProbe) SetOverlayVisible(true);
 	}
+	if (!MenuTools::ScreenshotMode) BodycamEffect::DrawMinimalHud();
 	if (!gOverlay.open) return;
 
 	gMenu.devOptions = TheSettingManager->GetSettingI("Main.Menu.Developer", "DeveloperOptions") != 0;	// UNOFFICIAL 2026-10-25

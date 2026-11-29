@@ -192,7 +192,7 @@ namespace DeferredRenderer {
 		auto found = LightFreeRecords::Records.find(shader);
 		if (found != LightFreeRecords::Records.end()) Add(shader, found->second, forward, name, tmpl, forwardLoaded ? nullptr : (IDirect3DPixelShader9*)shader->ShaderHandleBackup);
 		else NoteRefused(shader, name);
-		if (Records.count(shader)) { DeferredLamps::EnsurePass(); DeferredLamps::EnsureShadowShader(); }
+		if (Records.count(shader) && (!DeferredLamps::ComputePossible() || !DxvkCompute::HasSpirv("DeferredLamps"))) { DeferredLamps::EnsurePass(); DeferredLamps::EnsureShadowShader(); }
 	}
 
 	// NiD3DPixelShaderEx::SetupShader: the deferred record while the main list's G-buffer is bound (mode 1 indoors; mode 2 also outdoors once

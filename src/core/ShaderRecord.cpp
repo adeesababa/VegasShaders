@@ -206,6 +206,139 @@ void ShaderProgram::NoteFailure(const std::string& PreprocessedPath, ID3DXBuffer
 	file.write(portable.data(), portable.size());
 }
 
+static bool HasValidShaderShape(const void* bytes, size_t size) {
+	if (!bytes || size < 8 || (size & 3)) return false;
+	DWORD first = 0, last = 0;
+	memcpy(&first, bytes, 4);
+	memcpy(&last, (const char*)bytes + size - 4, 4);
+	return ((first >> 16) == 0xFFFF || (first >> 16) == 0xFFFE) && last == 0x0000FFFF;
+}
+
+uint64_t ShaderProgram::HashBinary(const void* Data, size_t Size) {
+	uint64_t h = 14695981039346656037ULL;
+	const uint8_t* p = static_cast<const uint8_t*>(Data);
+	for (size_t i = 0; i < Size; i++) {
+		h ^= p[i];
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+std::string ShaderProgram::FormatSidecarWithHash(const std::string& SourceText, const void* BinData, size_t BinSize) {
+	char trailer[64];
+	sprintf_s(trailer, "\n// VS_BIN_HASH: %016llX %zu\n",
+		static_cast<unsigned long long>(HashBinary(BinData, BinSize)), BinSize);
+	return SourceText + trailer;
+}
+
+bool ShaderProgram::ParseSidecarHash(const std::string& Cached, std::string& OutSourceText, uint64_t& OutHash, size_t& OutSize) {
+	static const char* const kTag = "\n// VS_BIN_HASH: ";
+	static const size_t kTagLen = 17;
+	if (Cached.size() <= kTagLen + 18 || Cached.back() != '\n') return false;
+	const size_t pos = Cached.rfind(kTag);
+	if (pos == std::string::npos) return false;
+	const size_t start = pos + kTagLen;
+	const size_t end = Cached.size() - 1;
+	if (end <= start + 17) return false;
+	uint64_t hash = 0;
+	for (size_t i = 0; i < 16; i++) {
+		const char c = Cached[start + i];
+		unsigned nibble = 0;
+		if (c >= '0' && c <= '9') nibble = (unsigned)(c - '0');
+		else if (c >= 'A' && c <= 'F') nibble = (unsigned)(c - 'A' + 10);
+		else if (c >= 'a' && c <= 'f') nibble = (unsigned)(c - 'a' + 10);
+		else return false;
+		hash = (hash << 4) | nibble;
+	}
+	if (Cached[start + 16] != ' ') return false;
+	size_t size = 0;
+	if (start + 17 >= end) return false;
+	for (size_t i = start + 17; i < end; i++) {
+		const char c = Cached[i];
+		if (c < '0' || c > '9') return false;
+		const size_t next = size * 10 + (size_t)(c - '0');
+		if (next < size) return false;
+		size = next;
+	}
+	OutSourceText = Cached.substr(0, pos);
+	OutHash = hash;
+	OutSize = size;
+	return true;
+}
+
+static bool WriteBytesChecked(const std::string& path, const void* data, size_t size) {
+	if (!data || size == 0) return false;
+	FILE* f = nullptr;
+	if (fopen_s(&f, path.c_str(), "wb") != 0 || !f) return false;
+	const size_t written = fwrite(data, 1, size, f);
+	const bool flushed = fflush(f) == 0;
+	const bool closed = fclose(f) == 0;
+	return written == size && flushed && closed;
+}
+
+bool ShaderProgram::WriteCachePair(const std::string& BinaryPath, const void* BinData, size_t BinSize,
+	const std::string& PreprocessedPath, const std::string& SourceText) {
+	if (GetFileAttributesA(PreprocessedPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+		SetFileAttributesA(PreprocessedPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+		DeleteFileA(PreprocessedPath.c_str());
+	}
+	if (!WriteBytesChecked(BinaryPath, BinData, BinSize)) return false;
+	const std::string sidecar = FormatSidecarWithHash(SourceText, BinData, BinSize);
+	if (!WriteBytesChecked(PreprocessedPath, sidecar.data(), sidecar.size())) {
+		SetFileAttributesA(PreprocessedPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+		DeleteFileA(PreprocessedPath.c_str());
+		return false;
+	}
+	return true;
+}
+
+bool ShaderProgram::CheckCacheEntry(const char* PreprocessedPath, const char* BinaryPath,
+	const std::string& ExpectedText, bool RequireShaderShape, ID3DXBuffer** OutBinary) {
+	if (OutBinary) *OutBinary = nullptr;
+	if (!PreprocessedPath || !BinaryPath || ExpectedText.empty()) return false;
+
+	std::string cached;
+	{
+		std::ifstream file(PreprocessedPath, std::ios::in | std::ios::binary);
+		if (!file.is_open()) return false;
+		cached.assign((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+	}
+	std::string sourceText;
+	uint64_t expectedHash = 0;
+	size_t expectedSize = 0;
+	if (!ParseSidecarHash(cached, sourceText, expectedHash, expectedSize)) return false;
+	if (sourceText != ExpectedText || expectedSize == 0) return false;
+
+	std::ifstream binFile(BinaryPath, std::ios::in | std::ios::binary | std::ios::ate);
+	if (!binFile.is_open()) return false;
+	const std::streamoff fileSize = binFile.tellg();
+	if (fileSize <= 0 || static_cast<size_t>(fileSize) != expectedSize) return false;
+	binFile.seekg(0, std::ios::beg);
+
+	ID3DXBuffer* d3dxBuf = nullptr;
+	std::vector<char> tmpBuf;
+	char* dest = nullptr;
+	if (OutBinary) {
+		if (FAILED(D3DXCreateBuffer(static_cast<UINT>(expectedSize), &d3dxBuf)) || !d3dxBuf) return false;
+		dest = static_cast<char*>(d3dxBuf->GetBufferPointer());
+	}
+	else {
+		tmpBuf.resize(expectedSize);
+		dest = tmpBuf.data();
+	}
+	binFile.read(dest, static_cast<std::streamsize>(expectedSize));
+	const bool readOk = !binFile.fail() && static_cast<size_t>(binFile.gcount()) == expectedSize;
+	binFile.close();
+
+	if (!readOk || (RequireShaderShape && !HasValidShaderShape(dest, expectedSize)) ||
+		HashBinary(dest, expectedSize) != expectedHash) {
+		if (d3dxBuf) d3dxBuf->Release();
+		return false;
+	}
+	if (OutBinary) *OutBinary = d3dxBuf;
+	return true;
+}
+
 bool ShaderProgram::CheckPreprocessResult(const char* CachedPath, ID3DXBuffer* Source) {
 	std::ifstream File(CachedPath, std::ios::in | std::ios::binary);
 	if (!File.is_open()) return false;
@@ -232,7 +365,7 @@ void ShaderProgram::CreateFolders(const std::string& Path) {
 		if (at > 0 && Path[at - 1] != ':') CreateDirectoryA(Path.substr(0, at).c_str(), NULL);
 	CreateDirectoryA(Path.c_str(), NULL);
 }
-bool ShaderProgram::SeedFromShipped(const char* PreprocessedPath, const char* CompiledPath, const std::string& Text) {
+bool ShaderProgram::SeedFromShipped(const char* PreprocessedPath, const char* CompiledPath, const std::string& Text, bool RequireShaderShape) {
 	auto shipped = [](const char* path) {
 		std::string s = path;
 		const size_t at = s.rfind("\\Cache\\");	// the last one (no cache sub-folder is called Cache; the game path above may hold one)
@@ -242,13 +375,33 @@ bool ShaderProgram::SeedFromShipped(const char* PreprocessedPath, const char* Co
 	};
 	const std::string pre = shipped(PreprocessedPath), bin = shipped(CompiledPath);
 	if (pre.empty() || bin.empty() || Text.empty()) return false;
-	std::ifstream file(pre, std::ios::in | std::ios::binary);
-	if (!file.is_open()) return false;
-	const std::string cached((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-	file.close();
-	if (cached != Text) return false;
-	// the compiled file first: a copy that fails half way leaves the live source text stale, so the shader compiles as before
-	if (!CopyFileA(bin.c_str(), CompiledPath, FALSE) || !CopyFileA(pre.c_str(), PreprocessedPath, FALSE)) return false;
+	std::string cached;
+	{
+		std::ifstream file(pre, std::ios::in | std::ios::binary);
+		if (!file.is_open()) return false;
+		cached.assign((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+	}
+	std::string shippedSource;
+	uint64_t shippedHash = 0;
+	size_t shippedSize = 0;
+	const bool hasHash = ParseSidecarHash(cached, shippedSource, shippedHash, shippedSize);
+	if (!hasHash) shippedSource = cached;
+	if (shippedSource != Text) return false;
+
+	std::ifstream binFile(bin, std::ios::in | std::ios::binary | std::ios::ate);
+	if (!binFile.is_open()) return false;
+	const std::streamoff binLen = binFile.tellg();
+	if (binLen <= 0) return false;
+	std::vector<char> binBytes(static_cast<size_t>(binLen));
+	binFile.seekg(0, std::ios::beg);
+	binFile.read(binBytes.data(), binLen);
+	const bool binOk = !binFile.fail() && static_cast<size_t>(binFile.gcount()) == binBytes.size();
+	binFile.close();
+	if (!binOk) return false;
+	if (RequireShaderShape && !HasValidShaderShape(binBytes.data(), binBytes.size())) return false;
+	if (hasHash && (binBytes.size() != shippedSize || HashBinary(binBytes.data(), binBytes.size()) != shippedHash)) return false;
+
+	if (!WriteCachePair(CompiledPath, binBytes.data(), binBytes.size(), PreprocessedPath, Text)) return false;
 	SetFileAttributesA(CompiledPath, FILE_ATTRIBUTE_NORMAL); SetFileAttributesA(PreprocessedPath, FILE_ATTRIBUTE_NORMAL);
 	gShippedSeeds++;
 	return true;
@@ -799,8 +952,8 @@ ShaderRecord* ShaderRecord::LoadShader(const char* Name, const char* SubPath, Sh
 		logCompilerMessages(messages, Name);
 	}
 	else {
-		bool recompile = precompiled ? false : !CheckPreprocessResult(preprocessedPath.c_str(), source);
-		if (recompile && SeedFromShipped(preprocessedPath.c_str(), binaryPath.c_str(), PortableSource(source))) recompile = false;	// UNOFFICIAL 2026-11-10
+		const std::string portable = precompiled ? std::string() : PortableSource(source);
+		bool recompile = false;
 
 		if (strstr(Name, ".vso")) profile = "vs_3_0";
 		else if (strstr(Name, ".pso")) profile = "ps_3_0";
@@ -812,27 +965,17 @@ ShaderRecord* ShaderRecord::LoadShader(const char* Name, const char* SubPath, Sh
 			CompileOutOfRegisters = outOfRegisters = compileFailed && ShaderPrecompile::TakenOutOfRegisters;
 			EffectStatus::ShaderLoaded(EffectStatus::Precompiled);	// UNOFFICIAL 2026-11-01 counters
 		}
-		else if (!recompile) {
-			std::ifstream cached(binaryPath, std::ios::in | std::ios::binary | std::ios::ate);
-			if (!cached.is_open()) {
-				Logger::Log("ERROR: Shader binary %s not found.", binaryPath.c_str());
+		else {
+			bool cacheOk = CheckCacheEntry(preprocessedPath.c_str(), binaryPath.c_str(), portable, true, &binary);
+			if (!cacheOk && SeedFromShipped(preprocessedPath.c_str(), binaryPath.c_str(), portable, true)) {
+				cacheOk = CheckCacheEntry(preprocessedPath.c_str(), binaryPath.c_str(), portable, true, &binary);
+			}
+			if (cacheOk && binary) {
+				function = binary->GetBufferPointer();
+				EffectStatus::ShaderLoaded(EffectStatus::CacheHit);	// UNOFFICIAL 2026-11-01
 			}
 			else {
-				const std::streamoff size = cached.tellg();
-				if (size > 0 && SUCCEEDED(D3DXCreateBuffer(size, &binary))) {
-					cached.seekg(0, std::ios::beg);
-					function = binary->GetBufferPointer();
-					cached.read((char*)function, size);
-					cached.close();
-					// 2026-11-17: not a whole compiled shader (cut short, or not one at all): compiled again below
-					if (!ShaderPrecompile::BinaryShape(function, (size_t)size)) { binary->Release(); binary = NULL; function = NULL; }
-					else
-					EffectStatus::ShaderLoaded(EffectStatus::CacheHit);	// UNOFFICIAL 2026-11-01
-				}
-				else {
-					cached.close();
-					Logger::Log("ERROR: Failed to create buffer for shader binary %s", binaryPath.c_str());
-				}
+				recompile = true;
 			}
 		}
 
@@ -887,16 +1030,9 @@ ShaderRecord* ShaderRecord::LoadShader(const char* Name, const char* SubPath, Sh
 			if (!binary && !cloudRetry) EffectStatus::Level(Name, "FAILED to compile (the game's own shader draws instead)", false);
 			if (binary) {
 				function = binary->GetBufferPointer();
-				std::ofstream binaryFile(binaryPath, std::ios::out | std::ios::binary);
-				binaryFile.write((const char*)function, binary->GetBufferSize());
-				binaryFile.flush();
-				binaryFile.close();
-
-				std::ofstream preprocessFile(preprocessedPath, std::ios::out | std::ios::binary);
-				const std::string portable = PortableSource(source);	// UNOFFICIAL: see PortableSource
-				preprocessFile.write(portable.data(), portable.size());
-				preprocessFile.flush();
-				preprocessFile.close();
+				if (!WriteCachePair(binaryPath, function, binary->GetBufferSize(), preprocessedPath, portable)) {
+					Logger::Log("[WARNING] Shader cache: failed to write verified cache pair for %s", binaryPath.c_str());
+				}
 
 				if (Template.Name) Logger::Log("Shader compiled: %s using template: %s", binaryPath.c_str(), sourcePath.c_str());
 				else Logger::Log("Shader compiled: %s", binaryPath.c_str());
@@ -1414,7 +1550,8 @@ void NiD3DVertexShaderEx::SetupShader(IDirect3DVertexShader9* BoundHandle) {
 		}
 	}
 
-	const bool nvrOff = !Enabled || !TheSettingManager->SettingsMain.Main.RenderEffects;
+	const bool isPOM = Name && !memcmp(Name, "PAR", 3);
+	const bool nvrOff = (!Enabled && !isPOM) || !TheSettingManager->SettingsMain.Main.RenderEffects;
 	if (nvrOff && ShaderHandleBackup) return useGameShader();
 
 	// UNOFFICIAL 2026-10-22 MarkShaders, vanilla mode (test only): the vertex shaders SLS<VsFrom>..SLS<VsTo> as the game's own.
@@ -1481,7 +1618,8 @@ void NiD3DPixelShaderEx::SetupShader(IDirect3DPixelShader9* BoundHandle) {
 		binds++;
 	}
 
-	if (!Enabled || !TheSettingManager->SettingsMain.Main.RenderEffects) return useGameShader();
+	const bool isPOM = Name && !memcmp(Name, "PAR", 3);
+	if ((!Enabled && !isPOM) || !TheSettingManager->SettingsMain.Main.RenderEffects) return useGameShader();
 
 	// UNOFFICIAL 2026-10-22 MarkShaders (test only, [Shaders.PBR.Main] MarkShadersFrom/To, read each frame in UpdateConstants): the
 	// pixel shaders SLS<from>..SLS<to> draw flat magenta, to see which shader draws a surface. ps_2_0, so any vertex shader fits.

@@ -5,6 +5,7 @@
 // use this pixel shader with the game's own vertex shaders; SetShadersHook gives those draws the game's pixel shader
 // back (D3D9 cannot pair this ps_3_0 shader with a vs_2_0 one), so they are untouched.
 
+#define RT_SUN_FORWARD_OFF   // s15 is used by SoftParticle.hlsl (TESR_ParticleDepth); particles use ParticleVolumetricShadow, not RtSunForward
 #include "includes/Shadow.hlsl"
 #define PARTICLE_SUN_PHASE   // UNOFFICIAL 2026-11-09: the sun phase (smoke, dust; not the blood decals on characters)
 #include "includes/ParticleLight.hlsl"

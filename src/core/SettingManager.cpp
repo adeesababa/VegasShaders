@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <mutex>
 #include <unordered_set>	// UNOFFICIAL 2026-10-30 SettingsCache
 #include "InstallCheck.h"	// 2026-11-03: the user toml's unknown keys and version mark, for the install self-check
@@ -27,6 +30,12 @@ void SettingManager::Configuration::StorageKeys(const char* section, StringList*
 static void PutNodeText(char (&dest)[80], const char* text) {
 	strncpy(dest, text, sizeof(dest) - 1);
 	dest[sizeof(dest) - 1] = 0;
+}
+
+static std::string TrimLeadingSpaces(const std::string& text) {
+	size_t i = 0;
+	while (i < text.size() && (text[i] == ' ' || text[i] == '\t')) i++;
+	return text.substr(i);
 }
 
 // Every node carries its value as int, float and bool at once, whatever its type, so a read through another accessor
@@ -292,7 +301,7 @@ bool SettingManager::Configuration::FillNode(ConfigNode* node, const char* secti
 		}
 
 		const auto& notes = fallback.comments();
-		node->Description = notes.empty() ? std::string() : notes.front();
+		node->Description = notes.empty() ? std::string() : TrimLeadingSpaces(notes.front());
 
 		// The defaults decide the type: a user value of another type gives way to the default.
 		auto requireType = [&](bool matches, const char* typeName) {
@@ -378,6 +387,184 @@ bool SettingManager::Configuration::FillNode(ConfigNode* node, const char* secti
 		}
 	}
 
+	// Authoritative internal clamp on read so out-of-range disk/preset/typed values cannot leak into shaders or UI.
+	float lo = 0.0f, hi = 0.0f;
+	if ((node->Type == NodeType::Float || node->Type == NodeType::Integer) && GetSettingRange(section, key, lo, hi)) {
+		if (node->Type == NodeType::Float) {
+			const float cur = std::isfinite(node->FloatValue) ? node->FloatValue : lo;
+			const float clamped = std::clamp(cur, lo, hi);
+			if (!std::isfinite(node->FloatValue) || clamped != node->FloatValue) {
+				StoreFloat(node, clamped);
+				PutNodeText(node->Value, toml::format(toml::value((double)clamped), 0, 5).c_str());
+			}
+		} else {
+			const int low = (int)std::lround(lo);
+			const int high = (int)std::lround(hi);
+			const int clamped = std::clamp(node->IntValue, low, high);
+			if (clamped != node->IntValue) {
+				StoreInt(node, clamped);
+				PutNodeText(node->Value, ToString<int>(clamped).c_str());
+			}
+		}
+	}
+
+	return true;
+}
+
+bool SettingManager::Configuration::ParseDocumentedRange(const std::string& description, float& outMin, float& outMax) {
+	const std::string trimmed = TrimLeadingSpaces(description);
+	if (trimmed.size() < 3) return false;
+
+	const size_t colon = trimmed.find(':');
+	const size_t headerEnd = (std::min)(trimmed.size(), colon != std::string::npos ? colon : (size_t)160);
+
+	// Leading "lo-hi:" / "lo-hi," form (e.g. "0-4: ...", "0-32: ...", "0-16, ...")
+	{
+		const char* start = trimmed.c_str();
+		char* end = nullptr;
+		const float a = strtof(start, &end);
+		if (end != start) {
+			while (*end == ' ') end++;
+			if (*end == '-') {
+				const char* p = end + 1;
+				while (*p == ' ') p++;
+				const float b = strtof(p, &end);
+				if (end != p) {
+					while (*end == ' ') end++;
+					if ((*end == ':' || *end == ',' || *end == '\0') && std::isfinite(a) && std::isfinite(b) && b > a) {
+						outMin = a;
+						outMax = b;
+						return true;
+					}
+				}
+			}
+		}
+	}
+
+	// Bracketed "[lo-hi]" within the description header (either leading or after "UNOFFICIAL (date)")
+	for (size_t pos = 0; pos < headerEnd; pos++) {
+		if (trimmed[pos] != '[') continue;
+		const char* p = trimmed.c_str() + pos + 1;
+		while (*p == ' ') p++;
+		char* end = nullptr;
+		const float a = strtof(p, &end);
+		if (end == p) continue;
+		while (*end == ' ') end++;
+		if (*end != '-') continue;
+		p = end + 1;
+		while (*p == ' ') p++;
+		const float b = strtof(p, &end);
+		if (end == p) continue;
+		while (*end == ' ') end++;
+		if (*end == ']' && std::isfinite(a) && std::isfinite(b) && b > a) {
+			outMin = a;
+			outMax = b;
+			return true;
+		}
+	}
+
+	return false;
+}
+
+bool SettingManager::Configuration::GetSettingRange(const char* section, const char* key, float& outMin, float& outMax) {
+	if (!section || !key) return false;
+
+	struct ExplicitRange { float minVal; float maxVal; };
+	static const std::unordered_map<std::string, ExplicitRange> kExplicitRanges = {
+		{ "Shaders.PBR.Metal.FadeDistance", { 0.0f, 4000.0f } },
+		{ "Shaders.ShadowsInteriors.Main.NearFade", { 0.0f, 128.0f } },
+		{ "Shaders.ShadowsInteriors.Main.PlayerLampMargin", { 0.0f, 64.0f } },
+		{ "Shaders.GunFX.Main.HeatPerShot", { 0.0f, 3.0f } },
+		{ "Shaders.GunFX.Main.CoolRate", { 0.1f, 4.0f } },
+		{ "Shaders.GunFX.Main.GlowStrength", { 0.0f, 3.0f } },
+		{ "Shaders.GunFX.Main.SmokeDensity", { 0.0f, 3.0f } },
+		{ "Shaders.GunFX.Main.HazeStrength", { 0.0f, 3.0f } },
+		{ "Shaders.GunFX.Main.FlashStrength", { 0.0f, 3.0f } },
+		{ "Shaders.Cloth.Interiors.Strength", { 0.0f, 2.0f } },
+		{ "Shaders.Cloth.Interiors.WindIntensity", { 0.0f, 12.0f } },
+		{ "Shaders.Cloth.Interiors.WindSpeed", { 0.0f, 400.0f } },
+		{ "Shaders.Cloth.Interiors.Wavelength", { 16.0f, 1000.0f } },
+		{ "Shaders.Cloth.Interiors.FlutterSpeed", { 0.0f, 6.0f } },
+		{ "Shaders.Cloth.Interiors.FlutterAmount", { 0.0f, 1.0f } },
+		{ "Shaders.Cloth.Interiors.RippleAmount", { 0.0f, 1.0f } },
+		{ "Shaders.ShadowsExteriors.SSShadows.SurfaceThickness", { 0.005f, 0.05f } },
+		{ "Shaders.ShadowsExteriors.SSShadows.BilinearThreshold", { 0.02f, 1.0f } },
+		{ "Shaders.ShadowsExteriors.SSShadows.ShadowContrast", { 0.0f, 4.0f } },
+		{ "Shaders.VolumetricFog.Main.StartDistance", { 0.0f, 100000.0f } },
+		{ "Shaders.VolumetricFog.Main.DistantFogStart", { -1.0f, 150000.0f } },
+		{ "Shaders.VolumetricFog.Main.AerialStartDistance", { -1.0f, 150000.0f } },
+		{ "Shaders.VolumetricFog.Main.GameFogStart", { -1.0f, 100000.0f } },
+		{ "Shaders.VolumetricFog.Night.StartDistance", { -1.0f, 100000.0f } },
+		{ "Shaders.VolumetricFog.Interiors.StartDistance", { 0.0f, 15000.0f } },
+		{ "Shaders.VolumetricFog.Interiors.GameFogStart", { -1.0f, 15000.0f } },
+		{ "Shaders.Skin.Main.SpecularStrength", { 0.0f, 2.0f } },
+		{ "Shaders.Skin.Main.Roughness", { 0.1f, 1.0f } },
+		{ "Shaders.Skin.Main.Scattering", { 0.0f, 4.0f } },
+		{ "Shaders.Skin.Main.Translucency", { 0.0f, 2.0f } },
+		{ "Shaders.Skin.Main.SkyReflection", { 0.0f, 2.0f } },
+		{ "Shaders.Skin.Main.RainWetness", { 0.0f, 1.0f } },
+		{ "Shaders.Skin.Main.VanillaMatchedHighlights", { 0.0f, 1.0f } },
+		{ "Shaders.Skin.Interiors.SpecularStrength", { 0.0f, 2.0f } },
+		{ "Shaders.Skin.Interiors.Roughness", { 0.1f, 1.0f } },
+		{ "Shaders.Skin.Interiors.Scattering", { 0.0f, 4.0f } },
+		{ "Shaders.Skin.Interiors.Translucency", { 0.0f, 2.0f } },
+		{ "Shaders.Skin.Interiors.Width", { 0.0f, 80.0f } },
+		{ "Shaders.Skin.Interiors.AlbedoDetail", { 0.0f, 1.0f } },
+		{ "Shaders.Skin.Scattering.Width", { 0.0f, 80.0f } },
+		{ "Shaders.Skin.Scattering.AlbedoDetail", { 0.0f, 1.0f } },
+		{ "Shaders.ShadowsExteriors.Deferred.SunNoonElevation", { 20.0f, 75.0f } },
+		{ "Shaders.ShadowsExteriors.Deferred.SunAzimuthOffset", { -180.0f, 180.0f } },
+		{ "Shaders.ShadowsExteriors.Deferred.SunSheen", { 0.0f, 2.0f } },
+		{ "Shaders.ShadowsExteriors.Deferred.SunSheenRoughness", { 0.45f, 0.95f } },
+	};
+
+	const std::string fullKey = std::string(section) + "." + key;
+	if (const auto it = kExplicitRanges.find(fullKey); it != kExplicitRanges.end()) {
+		outMin = it->second.minVal;
+		outMax = it->second.maxVal;
+		return true;
+	}
+
+	struct CachedRange { bool has; float lo; float hi; };
+	static std::unordered_map<std::string, CachedRange> s_rangeCache;
+	static UInt32 s_rangeCacheGen = 0xFFFFFFFFu;
+	static std::mutex s_rangeCacheLock;
+
+	std::lock_guard<std::mutex> lock(s_rangeCacheLock);
+	if (s_rangeCacheGen != DefaultsGeneration) {
+		s_rangeCache.clear();
+		s_rangeCacheGen = DefaultsGeneration;
+	}
+	if (const auto it = s_rangeCache.find(fullKey); it != s_rangeCache.end()) {
+		if (!it->second.has) return false;
+		outMin = it->second.lo;
+		outMax = it->second.hi;
+		return true;
+	}
+
+	CachedRange entry{ false, 0.0f, 0.0f };
+	StringList steps;
+	StorageKeys(section, &steps);
+	if (tomlValue* defaultTable = FindSection(&DefaultConfig, &steps); defaultTable && defaultTable->is_table()) {
+		try {
+			const tomlValue& fallback = defaultTable->at(key);
+			if (fallback.is_integer() || fallback.is_floating()) {
+				const float defVal = fallback.is_integer() ? (float)fallback.as_integer() : (float)fallback.as_floating();
+				for (const std::string& note : fallback.comments()) {
+					float lo = 0.0f, hi = 0.0f;
+					if (ParseDocumentedRange(note, lo, hi) && defVal >= lo - 1e-4f && defVal <= hi + 1e-4f) {
+						entry = { true, lo, hi };
+						break;
+					}
+				}
+			}
+		} catch (const std::out_of_range&) {}
+	}
+
+	s_rangeCache.emplace(fullKey, entry);
+	if (!entry.has) return false;
+	outMin = entry.lo;
+	outMax = entry.hi;
 	return true;
 }
 
@@ -1229,6 +1416,10 @@ char* SettingManager::GetSettingS(const char* section, const char* key, char* ou
 	return out;
 }
 
+bool SettingManager::GetSettingRange(const char* section, const char* key, float& outMin, float& outMax) {
+	return Config.GetSettingRange(section, key, outMin, outMax);
+}
+
 
 // Interiors read <section>.Interiors; exteriors blend <section>.Night into <section>.Main by the day factor.
 float SettingManager::GetSettingTransition(const char* section, const char* key, bool isExterior, float dayFactor) {
@@ -1370,6 +1561,27 @@ static std::string WholeValue(const SettingNode& node) {
 */
 void SettingManager::SetSetting(Configuration::ConfigNode* node) {
 	SettingsRevision++;
+
+	float lo = 0.0f, hi = 0.0f;
+	if ((node->Type == Configuration::NodeType::Float || node->Type == Configuration::NodeType::Integer) &&
+		Config.GetSettingRange(node->Section, node->Key, lo, hi)) {
+		if (node->Type == Configuration::NodeType::Float) {
+			const float cur = std::isfinite(node->FloatValue) ? node->FloatValue : lo;
+			const float clamped = std::clamp(cur, lo, hi);
+			if (!std::isfinite(node->FloatValue) || clamped != node->FloatValue) {
+				StoreFloat(node, clamped);
+				PutNodeText(node->Value, ToString<float>(clamped).c_str());
+			}
+		} else {
+			const int low = (int)std::lround(lo);
+			const int high = (int)std::lround(hi);
+			const int clamped = std::clamp(node->IntValue, low, high);
+			if (clamped != node->IntValue) {
+				StoreInt(node, clamped);
+				PutNodeText(node->Value, ToString<int>(clamped).c_str());
+			}
+		}
+	}
 
 	// UNOFFICIAL 2026-11-01: every change goes to the log as old -> new (SessionLog: coalesced while a slider is dragged, rate-limited)
 	SettingNode before;

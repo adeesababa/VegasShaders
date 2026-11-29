@@ -100,11 +100,26 @@ namespace ShaderPrecompile {
 		}
 		if (errors) { errors->Release(); errors = nullptr; }
 		job->Preprocessed_ok = true;
-		bool fresh = ShaderProgram::CheckPreprocessResult(job->Preprocessed.c_str(), job->SourceBuffer);
-		if (!fresh) fresh = ShaderProgram::SeedFromShipped(job->Preprocessed.c_str(), job->Compiled.c_str(), ShaderProgram::PortableSource(job->SourceBuffer));	// UNOFFICIAL 2026-11-10 shipped cache
+		const std::string portable = ShaderProgram::PortableSource(job->SourceBuffer);
+		if (job->ReleaseAfterCache) {
+			bool fresh = ShaderProgram::CheckCacheEntry(job->Preprocessed.c_str(), job->Compiled.c_str(), portable, true, nullptr);
+			if (!fresh) fresh = ShaderProgram::SeedFromShipped(job->Preprocessed.c_str(), job->Compiled.c_str(), portable, true);
+			if (fresh) {
+				if (job->SourceBuffer) { job->SourceBuffer->Release(); job->SourceBuffer = nullptr; }
+				job->BuffersReleased = true;
+				return;
+			}
+		}
+		else {
+			bool fresh = ShaderProgram::CheckCacheEntry(job->Preprocessed.c_str(), job->Compiled.c_str(), portable, true, &job->ShaderBuffer);
+			if (!fresh && ShaderProgram::SeedFromShipped(job->Preprocessed.c_str(), job->Compiled.c_str(), portable, true)) {
+				fresh = ShaderProgram::CheckCacheEntry(job->Preprocessed.c_str(), job->Compiled.c_str(), portable, true, &job->ShaderBuffer);
+			}
+			if (fresh && job->ShaderBuffer) return;
+		}
 		// UNOFFICIAL 2026-11-17 fast-restart (ShaderRecord.cpp KnownCloudFailure): this exact text did not compile with the clouds' lookup at an
 		// earlier start: not compiled again (LoadShader makes the build without the lookup)
-		if (!fresh && ShaderProgram::KnownCloudFailure(job->Preprocessed, job->SourceBuffer)) {
+		if (ShaderProgram::KnownCloudFailure(job->Preprocessed, job->SourceBuffer)) {
 			job->CompileFailed = true;
 			if (job->ReleaseAfterCache && job->SourceBuffer) {
 				job->SourceBuffer->Release();
@@ -114,7 +129,7 @@ namespace ShaderPrecompile {
 			return;
 		}
 		// UNOFFICIAL 2026-11-24 fd-complete (ShaderRecord.h KnownFailure): this exact text failed to compile at an earlier start: not again
-		if (!fresh) {
+		{
 			const int known = ShaderProgram::KnownFailure(job->Preprocessed, job->SourceBuffer);
 			if (known) {
 				job->CompileFailed = true;
@@ -125,47 +140,6 @@ namespace ShaderPrecompile {
 					job->BuffersReleased = true;
 				}
 				return;
-			}
-		}
-		if (fresh) {
-			if (job->ReleaseAfterCache) {
-				// Cache on disk is already valid; release SourceBuffer immediately instead of reading binary into VA.
-				FILE* f = nullptr;
-				bool validBinary = false;
-				if (!fopen_s(&f, job->Compiled.c_str(), "rb") && f) {
-					fseek(f, 0, SEEK_END);
-					const long size = ftell(f);
-					if (size >= 8 && !(size & 3)) {
-						DWORD first = 0, last = 0;
-						fseek(f, 0, SEEK_SET);
-						if (fread(&first, 4, 1, f) == 1) {
-							fseek(f, size - 4, SEEK_SET);
-							if (fread(&last, 4, 1, f) == 1)
-								validBinary = ((first >> 16) == 0xFFFF || (first >> 16) == 0xFFFE) && last == 0x0000FFFF;
-						}
-					}
-					fclose(f);
-				}
-				if (validBinary) {
-					if (job->SourceBuffer) { job->SourceBuffer->Release(); job->SourceBuffer = nullptr; }
-					job->BuffersReleased = true;
-					return;
-				}
-			}
-			else {
-				FILE* f = nullptr;
-				if (!fopen_s(&f, job->Compiled.c_str(), "rb") && f) {
-					fseek(f, 0, SEEK_END);
-					long size = ftell(f);
-					fseek(f, 0, SEEK_SET);
-					if (size > 0 && SUCCEEDED(D3DXCreateBuffer(size, &job->ShaderBuffer)))
-						if (fread(job->ShaderBuffer->GetBufferPointer(), 1, size, f) != (size_t)size) { job->ShaderBuffer->Release(); job->ShaderBuffer = nullptr; }
-					fclose(f);
-				}
-				if (job->ShaderBuffer && !BinaryShape(job->ShaderBuffer->GetBufferPointer(), job->ShaderBuffer->GetBufferSize())) {
-					job->ShaderBuffer->Release(); job->ShaderBuffer = nullptr;	// (2026-11-17: compiled again below)
-				}
-				if (job->ShaderBuffer) return;
 			}
 		}
 		CompileProgress::NoteCurrent(job->Name.c_str());
@@ -191,20 +165,12 @@ namespace ShaderPrecompile {
 		if (job->CompileFailed && errors) ShaderProgram::NoteFailure(job->Preprocessed, job->SourceBuffer, (const char*)errors->GetBufferPointer());	// (2026-11-24 fd-complete)
 		if (errors) { job->Log += (char*)errors->GetBufferPointer(); errors->Release(); }
 		if (job->ShaderBuffer) {
-			bool wroteBin = false, wroteSrc = false;
-			FILE* f = nullptr;
-			if (!fopen_s(&f, job->Compiled.c_str(), "wb") && f) {
-				wroteBin = fwrite(job->ShaderBuffer->GetBufferPointer(), 1, job->ShaderBuffer->GetBufferSize(), f) == job->ShaderBuffer->GetBufferSize();
-				fclose(f);
-			}
-			const std::string portable = ShaderProgram::PortableSource(job->SourceBuffer);
-			if (!fopen_s(&f, job->Preprocessed.c_str(), "wb") && f) {
-				wroteSrc = fwrite(portable.data(), 1, portable.size(), f) == portable.size();
-				fclose(f);
-			}
+			const bool wrotePair = ShaderProgram::WriteCachePair(
+				job->Compiled, job->ShaderBuffer->GetBufferPointer(), job->ShaderBuffer->GetBufferSize(),
+				job->Preprocessed, portable);
 			job->Log += "Shader compiled (parallel): " + job->Compiled;
 			CompileProgress::ShadersCompiled.fetch_add(1);
-			if (job->ReleaseAfterCache && wroteBin && wroteSrc) {
+			if (job->ReleaseAfterCache && wrotePair) {
 				job->ShaderBuffer->Release(); job->ShaderBuffer = nullptr;
 				if (job->SourceBuffer) { job->SourceBuffer->Release(); job->SourceBuffer = nullptr; }
 				job->BuffersReleased = true;

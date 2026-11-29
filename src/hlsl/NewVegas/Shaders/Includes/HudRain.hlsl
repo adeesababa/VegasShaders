@@ -115,10 +115,6 @@ void HudRain(float2 uv, float3 position, bool valid) {
     float2 uvDy = ddy(uv);
     float3 posDx = ddx(position);
     float3 posDy = ddy(position);
-    float unitsPerUV = (length(posDx) + length(posDy)) / max(length(uvDx) + length(uvDy), 1e-6f);
-    // The face's normal, turned toward the camera (the side being drawn); its z: how far it looks up.
-    float3 faceN = normalize(cross(posDx, posDy));
-    float up = dot(faceN, position) > 0.0f ? -faceN.z : faceN.z;
 
     [branch] if (HudRainDraw.x > 0.0f && valid) {
         // First-person geometry: the camera's wetness (Effects/HudRaindrops.fx). Any other object: the world's, where this point
@@ -129,6 +125,10 @@ void HudRain(float2 uv, float3 position, bool valid) {
         else
             wet = tex2Dlod(TESR_HudRainState, float4(0.5f, 0.5f, 0.0f, 0.0f)).r;
         [branch] if (wet > 0.0f) {
+            float unitsPerUV = (length(posDx) + length(posDy)) / max(length(uvDx) + length(uvDy), 1e-6f);
+            // The face's normal, turned toward the camera (the side being drawn); its z: how far it looks up.
+            float3 faceN = normalize(cross(posDx, posDy));
+            float up = dot(faceN, position) > 0.0f ? -faceN.z : faceN.z;
             // Drop texture tiles per texture unit, in whole powers of two so the drops keep their size from frame to frame.
             float tiles = exp2(round(log2(max(unitsPerUV, 1e-3f) / HudRainLook.w)));
             float2 p = uv * tiles;
@@ -160,7 +160,7 @@ float3 HudRainAlbedo(float3 albedo) {
 
 // The normal map's normal with the drops' tilt.
 float3 HudRainNormal(float3 normalTS) {
-    return normalize(normalTS + float3(hudRainSlope, 0.0f));
+    return hudRainStrength > 0.0f ? normalize(normalTS + float3(hudRainSlope, 0.0f)) : normalTS;
 }
 
 // A roughness made wet: water is smooth.

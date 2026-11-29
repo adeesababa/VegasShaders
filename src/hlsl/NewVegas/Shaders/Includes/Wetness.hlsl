@@ -338,14 +338,17 @@ float3 WetRainDrops(float3 worldPos, float t, float3 normal, float rippleStrengt
                     float2 toCentre = float2(i, j) + h.xy - gridUV;
                     float size = lerp(0.7f, 1.3f, WetHash33(h * 53.1f).y);
                     float rippleR = TESR_WetnessRipple.y * size * rippleT;
-                    float inner = rippleR - TESR_WetnessRipple.z;
-                    float band = (length(toCentre) - inner) / TESR_WetnessRipple.z;
-                    [branch] if (band > 0.0f && band < 1.0f) {
-                        float deriv = (band < 0.5f ? WetSmoothstepDeriv(band * 2.0f) : -WetSmoothstepDeriv(2.0f - band * 2.0f))
-                                    * lerp(TESR_WetnessRipple.x * rippleStrengthModifier, 0.0f, rippleT * rippleT);
-                        float3 grad = float3(normalize(toCentre + 1e-5f), -deriv);
-                        float3 bitangent = float3(-grad.y, grad.x, 0.0f);
-                        rippleNormal = WetReorient(normalize(cross(grad, bitangent)), rippleNormal);
+                    float d2 = dot(toCentre, toCentre);
+                    [branch] if (d2 < rippleR * rippleR) {
+                        float inner = rippleR - TESR_WetnessRipple.z;
+                        float band = (sqrt(d2) - inner) / TESR_WetnessRipple.z;
+                        [branch] if (band > 0.0f && band < 1.0f) {
+                            float deriv = (band < 0.5f ? WetSmoothstepDeriv(band * 2.0f) : -WetSmoothstepDeriv(2.0f - band * 2.0f))
+                                        * lerp(TESR_WetnessRipple.x * rippleStrengthModifier, 0.0f, rippleT * rippleT);
+                            float3 grad = float3(normalize(toCentre + 1e-5f), -deriv);
+                            float3 bitangent = float3(-grad.y, grad.x, 0.0f);
+                            rippleNormal = WetReorient(normalize(cross(grad, bitangent)), rippleNormal);
+                        }
                     }
                 }
             }
@@ -611,7 +614,9 @@ float3 WetSpecular(float3 N, float3 V, float3 L, float3 light, float roughness) 
     float D = a2 / (3.14159265f * d * d);
     float k = a * 0.5f;
     float vis = 0.25f / ((NdotL * (1.0f - k) + k) * (NdotV * (1.0f - k) + k));
-    float F = 0.02f + 0.98f * pow(1.0f - VdotH, 5.0f);
+    float omv = 1.0f - VdotH;
+    float omv2 = omv * omv;
+    float F = 0.02f + 0.98f * (omv2 * omv2 * omv);
     return light * (D * vis * F * NdotL);
 }
 
@@ -624,18 +629,20 @@ float3 WetSpecularStretched(float3 N, float3 V, float3 L, float3 light, float ro
     float len = length(along);
     along = len > 1e-4f ? along / len : float3(0.0f, 0.0f, 0.0f);
     float3 H = normalize(L + V);
+    float VdotH = saturate(dot(V, H));
     H = normalize(H - along * dot(H, along) * (1.0f - stretch));
     float NdotL = saturate(dot(N, L));
     float NdotV = saturate(dot(N, V)) + 1e-4f;
     float NdotH = saturate(dot(N, H));
-    float VdotH = saturate(dot(V, normalize(L + V)));
     float a = roughness * roughness;
     float a2 = a * a;
     float d = NdotH * NdotH * (a2 - 1.0f) + 1.0f;
     float D = a2 / (3.14159265f * d * d);
     float k = a * 0.5f;
     float vis = 0.25f / ((NdotL * (1.0f - k) + k) * (NdotV * (1.0f - k) + k));
-    float F = 0.02f + 0.98f * pow(1.0f - VdotH, 5.0f);
+    float omv = 1.0f - VdotH;
+    float omv2 = omv * omv;
+    float F = 0.02f + 0.98f * (omv2 * omv2 * omv);
     return light * (D * vis * F * NdotL);
 }
 

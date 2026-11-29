@@ -733,7 +733,10 @@ float3 getSurfaceIBL(float3 ambient, float3 f0, float roughness, float NdotV, fl
         float2 scaleBias = float2(-1.04f, 1.04f) * bias0 + mixed.zw;
         float ess = max(scaleBias.x + scaleBias.y, 0.15f);
         float3 msBoost = min(1.0f + metalF0 * (1.0f / ess - 1.0f), 2.0f);
-        pearlF90 = max(pearlF90 * saturate(1.0f - metalRough * 0.85f), metalF0);
+        float f0Top = max(metalF0.r, max(metalF0.g, metalF0.b));
+        float3 metalHue = saturate(metalF0 / max(f0Top, 0.18f));
+        float3 baseF90 = lerp(metalHue, 1.0f.xxx, 0.35f);
+        pearlF90 = max(pearlF90 * baseF90 * saturate(1.0f - metalRough * 0.85f), metalF0);
         float3 totalRefl = (metalF0 * scaleBias.x + pearlF90 * max(scaleBias.y, 0.0f)) * msBoost * env;
         [branch] if (TESR_SharpSky.y > 0.001f) {
             totalRefl *= CandyCoatAbsorption(metalF0, coatNdotV, TESR_SharpSky.y, 1.0f);

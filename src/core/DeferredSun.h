@@ -201,6 +201,11 @@ namespace DeferredSun {
 		bool matchSunDisc = false, highlightFade = true, specFadeLive = true, grassShadowFix = false;
 		int debugView = 0, nvrDxvkDeferred = 1, smithMode = 0, realSunPath = 0;
 		float sunSheen = 0.0f, sunSheenRoughness = 0.78f;
+		bool shadowDetailEnabled = true;
+		float shadowDetailBumpedSky = 1.0f;
+		float shadowDetailWarmBounce = 0.65f;
+		float shadowDetailSkySheen = 0.45f;
+		float shadowDetailMicroCavity = 0.65f;
 	} gSettings;
 	inline const CachedSettings& SyncSettings() {
 		if (!TheSettingManager) return gSettings;
@@ -223,6 +228,12 @@ namespace DeferredSun {
 			gSettings.grassShadowFix = TheSettingManager->GetSettingI("Shaders.Grass.Main", "ShadowFix") != 0;
 			gSettings.nvrDxvkDeferred = TheSettingManager->GetSettingI("Main.Main.Performance", "NvrDxvkDeferred");
 			gSettings.smithMode = TheSettingManager->GetSettingI("Shaders.PBR.Main", "SmithCorrelated");
+			const char* kShadowDetailSection = "Shaders.PBR.ShadowDetail";
+			gSettings.shadowDetailEnabled = TheSettingManager->GetSettingI(kShadowDetailSection, "Enabled") != 0;
+			gSettings.shadowDetailBumpedSky = TheSettingManager->GetSettingF(kShadowDetailSection, "BumpedSkylight");
+			gSettings.shadowDetailWarmBounce = TheSettingManager->GetSettingF(kShadowDetailSection, "WarmBounce");
+			gSettings.shadowDetailSkySheen = TheSettingManager->GetSettingF(kShadowDetailSection, "SkySheen");
+			gSettings.shadowDetailMicroCavity = TheSettingManager->GetSettingF(kShadowDetailSection, "MicroCavity");
 		}
 		return gSettings;
 	}
@@ -230,7 +241,7 @@ namespace DeferredSun {
 	// light target (linear, no fog), at the stencil's view-model mark: frame is the first-person camera in the DD layout (c0-c5), depth its
 	// projection's _33 / _43 (c9), charM / charCenter / charData the view model's sun map (c206-c209, c213, c214: the light's view x
 	// projection, for the true camera-relative point; charData.w 0 = no map this frame). Off (always without the switch): Apply as before.
-	struct ViewModelPass { bool on = false; float frame[6][4] = {}; float depth[2] = {}; float charM[4][4] = {}; float charCenter[4] = {}; float charData[4] = {}; IDirect3DTexture9* depthTex = nullptr; };
+	struct ViewModelPass { bool on = false; bool nativeLayer = false; float frame[6][4] = {}; float depth[2] = {}; float charM[4][4] = {}; float charCenter[4] = {}; float charData[4] = {}; IDirect3DTexture9* depthTex = nullptr; };
 	inline ViewModelPass Vm;
 	// A real failure: off for the rest of the cell (the latch logs it and lists it in the status bar). why: a literal.
 	inline void Latch(const char* why) {
@@ -550,8 +561,11 @@ namespace DeferredSun {
 			float shadowOldLodCenter[4];     // 92
 			float shadowCrossFade[4];        // 93
 			float shadowDynamicData[4];      // 94
+			float skyIrradianceTerrain[9][4]; // 95..103: TESR_SkyIrradianceTerrain[0..8]
+			float terrainSkyData[4];          // 104: TESR_TerrainSkyData
+			float dsShadowDetail[4];          // 105: (BumpedSkylight, WarmBounce, SkySheen, MicroCavity)
 		};
-		static_assert(sizeof(ComputeConstants) == 95 * 16, "DeferredSun ComputeConstants layout mismatch");
+		static_assert(sizeof(ComputeConstants) == 106 * 16, "DeferredSun ComputeConstants layout mismatch");
 
 		auto copyBytes = [](void* dst, const char* name, size_t bytes) {
 			auto found = TheShaderManager->ConstantsTable.find(name);
@@ -609,8 +623,9 @@ namespace DeferredSun {
 			}
 		}
 
+		D3DVIEWPORT9 savedVp = {}; d->GetViewport(&savedVp);
 		D3DVIEWPORT9 vp = {};
-		d->GetViewport(&vp);
+		RenderRect::ResolveSceneViewport(d, Vm.on, Vm.nativeLayer, vp);
 		if (vp.Width == 0 || vp.Height == 0) return false;
 
 		ComputeConstants cb = {};
@@ -625,12 +640,14 @@ namespace DeferredSun {
 		copyBytes(cb.pbrExtraData, "TESR_PBRExtraData", 16);
 		copyBytes(cb.linearLighting, "TESR_LinearLighting", 16);
 		copyBytes(cb.pbrMath, "TESR_PBRMath", 16);
+		copyBytes(cb.skyIrradiance, "TESR_SkyIrradianceObjects", sizeof(cb.skyIrradiance));
+		copyBytes(cb.skyIrradianceTerrain, "TESR_SkyIrradianceTerrain", sizeof(cb.skyIrradianceTerrain));
+		copyBytes(cb.terrainSkyData, "TESR_TerrainSkyData", 16);
 		if (DeferredLamps::SkinCompiledIn()) {
 			copyBytes(cb.skinMaterial, "TESR_SkinMaterial", 16);
 			copyBytes(cb.skinLook, "TESR_SkinLook", 16);
 			copyBytes(cb.skinDebug, "TESR_SkinDebug", 16);
 			copyBytes(cb.skinSSS, "TESR_SkinSSS", 16);
-			copyBytes(cb.skyIrradiance, "TESR_SkyIrradianceObjects", sizeof(cb.skyIrradiance));
 		}
 		copyBytes(cb.shadowNear, "TESR_ShadowCameraToLightTransformNear", 64);
 		copyBytes(cb.shadowMiddle, "TESR_ShadowCameraToLightTransformMiddle", 64);
@@ -735,6 +752,12 @@ namespace DeferredSun {
 		const bool fogExact = !Vm.on && LinearCompiled && DebugView == 0 && DeferredFog::Params(fog);
 		if (fogExact) memcpy(cb.dsFog, fog, 16);
 		FillSheenConst(Vm.on, cb.dsSheen);
+		if (!Vm.on && cfg.shadowDetailEnabled) {
+			cb.dsShadowDetail[0] = (std::max)(0.0f, (std::min)(2.0f, cfg.shadowDetailBumpedSky));
+			cb.dsShadowDetail[1] = (std::max)(0.0f, (std::min)(2.0f, cfg.shadowDetailWarmBounce));
+			cb.dsShadowDetail[2] = (std::max)(0.0f, (std::min)(2.0f, cfg.shadowDetailSkySheen));
+			cb.dsShadowDetail[3] = (std::max)(0.0f, (std::min)(2.0f, cfg.shadowDetailMicroCavity));
+		}
 
 		UINT flags = 0;
 		if (GBufferV2()) flags |= 1u << 0u;
@@ -807,7 +830,7 @@ namespace DeferredSun {
 		d->SetRenderTarget(0, ComputeRt0DummySurf);
 		const HRESULT hr = ext->Dispatch(&dispatch);
 		d->SetRenderTarget(0, target);
-		d->SetViewport(&vp);
+		d->SetViewport(&savedVp);
 		if (FAILED(hr)) {
 			ComputeFailed = true;
 			Logger::Log("[WARNING] UNOFFICIAL DeferredSun: compute dispatch failed (%08lX); falling back to D3D9 pass", hr);
@@ -926,7 +949,8 @@ namespace DeferredSun {
 		}
 
 		auto* rs = TheRenderManager->renderState;
-		D3DVIEWPORT9 vp = {}; d->GetViewport(&vp);
+		D3DVIEWPORT9 savedVp = {}; d->GetViewport(&savedVp);
+		D3DVIEWPORT9 vp = {}; RenderRect::ResolveSceneViewport(d, Vm.on, Vm.nativeLayer, vp);
 		IDirect3DSurface9* rt[4] = {};
 		for (DWORD i = 1; i < 4; i++) if (SUCCEEDED(d->GetRenderTarget(i, &rt[i])) && rt[i]) d->SetRenderTarget(i, nullptr);
 		IDirect3DVertexShader9* vs = nullptr; IDirect3DPixelShader9* ps = nullptr; IDirect3DVertexDeclaration9* decl = nullptr;
@@ -1101,7 +1125,7 @@ namespace DeferredSun {
 		for (unsigned i = 0; i < sizeof(kRS) / sizeof(kRS[0]); i++) if (savedRS[i] != want[i]) d->SetRenderState(kRS[i], savedRS[i]);
 		d->SetPixelShaderConstantF(0, &savedC[0][0], 224);
 		for (DWORD i = 1; i < 4; i++) if (rt[i]) { d->SetRenderTarget(i, rt[i]); rt[i]->Release(); }
-		d->SetViewport(&vp);
+		d->SetViewport(&savedVp);
 		if (decl) { d->SetVertexDeclaration(decl); decl->Release(); } else d->SetFVF(fvf);
 		d->SetStreamSource(0, vb, vbOffset, vbStride); if (vb) vb->Release();
 		d->SetVertexShader(vs); if (vs) vs->Release();

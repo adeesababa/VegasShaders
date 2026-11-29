@@ -299,6 +299,8 @@ public:
 
 		void			Init();	// (re)reads the files
 		bool			FillNode(ConfigNode* node, const char* section, const char* key);	// false: not a setting
+		bool			GetSettingRange(const char* section, const char* key, float& outMin, float& outMax);	// authoritative [min, max] from explicit sliders or defaults comment
+		static bool		ParseDocumentedRange(const std::string& description, float& outMin, float& outMax);
 		void			FillSections(StringList* names, const char* parent);	// parent NULL: the top level
 		void			FillSettings(SettingList* nodes, const char* section);
 		void			SetValue(ConfigNode* node);	// into the user's table (or Max Quality's layer)
@@ -332,6 +334,7 @@ public:
 	int						GetSettingI(const char* section, const char* key);
 	float					GetSettingF(const char* section, const char* key);
 	char*					GetSettingS(const char* section, const char* key, char* out);	// out: at least 80 bytes
+	bool					GetSettingRange(const char* section, const char* key, float& outMin, float& outMax);
 	float					GetSettingTransition(const char* section, const char* key, bool isExterior, float dayFactor);	// .Interiors, or .Night -> .Main
 	void					SetSetting(const char* section, const char* key, float value);
 	void					SetSetting(const char* section, const char* key, int value);

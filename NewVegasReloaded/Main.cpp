@@ -8,12 +8,12 @@
 #include "../src/core/EffectSelfTest.h"
 void HdrOutputNoteDesktop();	// in Render.cpp (UNOFFICIAL 2026-10-29)
 #include "../src/core/InstallCheck.h"	// 2026-11-03: the install self-check (old DLL / folders / textures / presets), shown on screen
+#include "../src/core/HookConflict.h"	// 2026-11-28: dynamic runtime xNVSE plugin hook conflict detector
 #include "../src/core/SessionLog.h"	// UNOFFICIAL 2026-11-01: session header, game events, exit summary
 #include "../src/core/IOWorker2.h"	// UNOFFICIAL 2026-10-20 (EXPERIMENTAL, off by default): a second loading thread for model / texture tasks
 #include "../src/core/DxvkLoader.h"	// UNOFFICIAL 2026-11-04: the DXVK fork's d3d9.dll from a mod manager's mod
 #include "../src/core/RtCore.h"	// UNOFFICIAL 2026-11-07 (rt-shutdown): RtCore::Shutdown at the game's exit
-#include "../src/gunfx/GunFX.h"	// 2026-11-16 (gunfx-builtin): GunFX built into this DLL
-#include "../src/gunfx/GunFXHost.h"
+#include "../src/core/GunFX.h"	// UNOFFICIAL 2026-11-28: G-buffer Vulkan Compute GunFX
 
 namespace {
 	const UInt32 kPluginVersion = 441;
@@ -135,13 +135,14 @@ extern "C" {
 #endif
 			return;
 		case Msg::kMessage_MainGameLoop:
-			GunFX::MainGameLoop();	// 2026-11-16 (gunfx-builtin): GunFX's game loop (it was GunFX.dll's own listener)
+			GunFX::MainGameLoop();	// UNOFFICIAL 2026-11-28: drain shot/eject events on game thread
 #if NVR_TEST_TOOLS
 			SettingShots::MainLoop();	// UNOFFICIAL, TEST ONLY: the auto-test's console commands, between frames (SettingShots.h)
 #endif
 			return;
 		case Msg::kMessage_PreLoadGame:
 			TheSettingManager->GameLoading = true;
+			GunFX::ResetState();
 			if (TheShaderManager && TheShaderManager->Effects.WaterLens) TheShaderManager->Effects.WaterLens->Reset();
 			SessionLog::OnEvent("loading a save");	// UNOFFICIAL 2026-11-01 (SessionLog.h; the save's name and path are never logged)
 			return;
@@ -157,6 +158,7 @@ extern "C" {
 			SessionLog::OnEvent("game saved");
 			return;
 		case Msg::kMessage_NewGame:
+			GunFX::ResetState();
 			if (TheShaderManager && TheShaderManager->Effects.WaterLens) TheShaderManager->Effects.WaterLens->Reset();
 			SessionLog::OnEvent("new game");
 			return;
@@ -177,6 +179,7 @@ extern "C" {
 		case Msg::kMessage_DeferredInit:
 			if (LoadFaultHandler) { RemoveVectoredExceptionHandler(LoadFaultHandler); LoadFaultHandler = nullptr; }	// the start-up watch ends here
 			SessionLog::OnDeferredInit();	// UNOFFICIAL 2026-11-01: game INI values, load order, plugin DLLs
+			HookConflict::ScanDeferredInit(TheRenderManager ? TheRenderManager->device : nullptr);
 			LinkOptionalPlugins();
 			return;
 		}
@@ -278,9 +281,8 @@ extern "C" {
 		PresetManager::Initialize();
 		LoadStep = "installing the hooks";
 		AttachHooks();
-		LoadStep = "GunFX";	// 2026-11-16 (gunfx-builtin): GunFX built in (src/gunfx); was GunFX.dll, a plugin of its own
-		GunFXHost::ImportIniOnce();	// an old GunFX.ini into the settings, once
-		if (GunFX::Load(nvse->GameVersion)) GunFXHost::SyncSwitches();
+		LoadStep = "GunFX";	// UNOFFICIAL 2026-11-28: G-buffer GunFX hooks
+		GunFX::InstallHooks(nvse->GameVersion);
 		LoadStep = "the HDR display check";
 		HdrOutputNoteDesktop();	// UNOFFICIAL 2026-10-29: Windows' HDR state before the game's fullscreen window changes it (HdrOutput.h)
 		LoadStep = "IOWorker2";

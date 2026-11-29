@@ -181,6 +181,7 @@ public:
 	void					PreStep_VolumetricLight(ChainContext& ctx);
 	void					PreStep_DustMotes(ChainContext& ctx);	// UNOFFICIAL 2026-11-03
 	void					PreStep_Sandstorm(ChainContext& ctx);
+	void					PreStep_GunFX(ChainContext& ctx);
 	void					PreStep_GodRays(ChainContext& ctx);
 	void					PreStep_SunGlare(ChainContext& ctx);
 	void					PreStep_RayReconstruction(ChainContext& ctx);
@@ -194,8 +195,6 @@ public:
 	void					PostStep_TAA(ChainContext& ctx);
 	void					PostStep_WeatherAndLegacyBloom(ChainContext& ctx);
 	void					PostStep_HeatHaze(ChainContext& ctx);
-	void					PostStep_VolumetricSmoke(ChainContext& ctx);
-	void					PostStep_BarrelHaze(ChainContext& ctx);
 	void					PostStep_ColoringLUT(ChainContext& ctx);
 	void					PostStep_DepthOfField(ChainContext& ctx);
 	void					PostStep_MotionBlur(ChainContext& ctx);
@@ -254,7 +253,6 @@ public:
 		VolumetricFogEffect*	VolumetricFog;
 		WaterLensEffect*		WaterLens;
 		WetWorldEffect*			WetWorld;
-		BarrelHazeEffect*		BarrelHaze;
 		HeatHazeEffect*			HeatHaze;	// UNOFFICIAL: from Physically-Based-Reloaded
 		SandstormEffect*		Sandstorm;	// UNOFFICIAL: from Physically-Based-Reloaded (Balebandro / Alejandro Martinez), GPL-3.0
 		VolumetricLightEffect*	VolumetricLight;	// UNOFFICIAL: sun shafts from the shadow maps
@@ -267,7 +265,6 @@ public:
 		DreamEffect*			Dream;				// "fun" trip look (from the author's DreamSim), off by default
 		SkyDitherEffect*		SkyDither;			// UNOFFICIAL: breaks up the sky's banding before the 8-bit screen
 		VolumetricCloudsEffect*	VolumetricClouds;	// UNOFFICIAL: 3D clouds in place of the game's cloud layers
-		VolumetricSmokeEffect*	VolumetricSmoke;
 		DitherBusterEffect*		DitherBuster;
 		SMAAEffect*				SMAA;
 		FXAAEffect*				FXAA;

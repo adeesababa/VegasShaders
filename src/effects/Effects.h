@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../core/GpuProfiler.h"
 #include "AmbientOcclusion/AmbientOcclusion.h"
 #include "ShadowsExteriors/ShadowsExterior.h"
 #include "AvgLuma/AvgLuma.h"
@@ -66,6 +67,3 @@
 #include "WetnessEffects/HudRaindrops.h"
 #include "Grass/Grass.h"
 #include "Particles/Particles.h"
-
-#include "BarrelHaze/BarrelHaze.h"
-#include "VolumetricSmoke/VolumetricSmoke.h"

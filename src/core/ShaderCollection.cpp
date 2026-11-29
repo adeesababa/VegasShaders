@@ -15,8 +15,10 @@ bool ShaderCollection::SwitchShader() {
 	TheSettingManager->SetMenuShaderEnabled(Name, turnOn);
 
 	// The records stay loaded; only their switch changes.
-	ApplyEnabled(PixelShaderList, turnOn);
-	ApplyEnabled(VertexShaderList, turnOn);
+	// POM stays on ParallaxTemplate so GBufferV2 + LinearScene + deferred lights stay intact; POM.cpp gates height scale live.
+	const bool shadersOn = turnOn || (Name && !strcmp(Name, "POM"));
+	ApplyEnabled(PixelShaderList, shadersOn);
+	ApplyEnabled(VertexShaderList, shadersOn);
 	return turnOn;
 }
 

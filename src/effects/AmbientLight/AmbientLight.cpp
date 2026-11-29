@@ -955,8 +955,8 @@ namespace {
 		{ "AmbientLightAccumulate", 4,  1u << 3 },	// buffer, prep, last occlusion history, (UNOFFICIAL 2026-10-29) ObjectMotion's buffer
 		{ "AmbientLightStats",      7,  1u << 6 },	// source, depth, view model, occlusion history, normals, grid, grid colour
 		{ "AmbientLightReduce",     2,  0 },		// stats, last balance
-		// source, SunFar, depth, normals, point shadows, sky, view model, occlusion history, grid wave stage, grid, grid colour, balance, buffer, albedo
-		{ "AmbientLightApply",      14, (1u << 1) | (1u << 5) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 13) },
+		// source, SunFar, depth, normals, point shadows, sky, view model, occlusion history, grid wave stage, grid, grid colour, balance, buffer, albedo, shading normals
+		{ "AmbientLightApply",      15, (1u << 1) | (1u << 5) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 13) | (1u << 14) },
 		{ "AmbientLightScreen",     6,  1u << 2 },	// screen memory, its colour, its walls, depth, normals, source
 		{ "AmbientLightInject",     5,  0x1F },		// sun depth, sun colour, screen memory, its colour, wall memory
 		{ "AmbientLightPropagate",  5,  (1u << 3) | (1u << 4) },	// geometry, wave, accum, wave colour, accum colour
@@ -1429,8 +1429,13 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 	const bool albedoOn = albedoBuffer && albedoNeeded && CapturedNormals::AlbedoData.x > 0.5f && CapturedNormals::AlbedoTexture != nullptr;
 	// UNOFFICIAL 2026-11-15 DeferredALAlbedo (core/FdIndirect.h): made here, before any pass begins; depth-validated against TESR_DepthBuffer.
 	IDirect3DBaseTexture9* const albedoTexture = albedoOn ? FdIndirect::ALAlbedo(Device, ExtFileTexture("TESR_DepthBuffer")) : nullptr;
+	IDirect3DBaseTexture9* const rawNormals = ExtFileTexture("TESR_NormalsBuffer");
+	IDirect3DBaseTexture9* const shadingNormals = (gridOn && ExtOn() && FdIndirect::BumpedNormalsOn())
+		? FdIndirect::ShadingNormals(Device, rawNormals, ExtFileTexture("TESR_DepthBuffer"))
+		: nullptr;
+	const bool bumpedGrid = shadingNormals && shadingNormals != rawNormals;
 	if (D3DXHANDLE h = ParameterHandle(paramBump, "NVR_ALBump")) {
-		D3DXVECTOR4 bump(0.0f, roomShareScaleOffset, 0.0f, 0.0f);
+		D3DXVECTOR4 bump(bumpedGrid ? 1.0f : 0.0f, roomShareScaleOffset, 0.0f, 0.0f);
 		Effect->SetVector(h, &bump);
 	}
 	// UNOFFICIAL 2026-11-15 GIGrassBlur's mask (the blur passes read only its alpha): alpha 0 where there is no albedo record (the fork's test) OR the
@@ -1640,17 +1645,20 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 					// Stage 8 (DebugView 8, 12) as below; stage 7 is only read indoors (NVR_ALBalance).
 					IDirect3DBaseTexture9* waveStage = Constants.Data2.w > 11.5f && gridValid ? gridGeometry : gridScreenValid ? gridScreen[gridScreenIndex] : nullptr;
 					IDirect3DBaseTexture9* balance = interiorMode ? balanceTexture[balanceRuns ? balanceWrite : balanceRead] : nullptr;
-					IDirect3DBaseTexture9* textures[] = { scene, sunFar, depth, normals, ExtFileTexture("TESR_PointShadowBuffer"), skyTexture, viewModel,
+					IDirect3DBaseTexture9* texturesGI[] = { scene, sunFar, depth, normals, ExtFileTexture("TESR_PointShadowBuffer"), skyTexture, viewModel,
 						occlusionHistory[writeIndex], waveStage, grid, gridColour, balance, bufferTexture[blurred], albedoTexture,
-						giDebugTexture ? giDebugTexture : historyTexture[writeIndex], nullptr };
+						giDebugTexture ? giDebugTexture : historyTexture[writeIndex], shadingNormals };
+					IDirect3DBaseTexture9* texturesPlain[] = { scene, sunFar, depth, normals, ExtFileTexture("TESR_PointShadowBuffer"), skyTexture, viewModel,
+						occlusionHistory[writeIndex], waveStage, grid, gridColour, balance, bufferTexture[blurred], albedoTexture,
+						shadingNormals };
 					const UINT variant = (skyTexture ? 1u : 0u) | (waveStage ? 2u : 0u);
 					D3DVIEWPORT9 applyViewport = original;
 					if (RenderRect::Active()) {
 						applyViewport.Width = RenderRect::Width(original.Width);
 						applyViewport.Height = RenderRect::Height(original.Height);
 					}
-					if ((giDrawn || giD3D9Texture) && giTest == 0) drawn = ExtDraw(ExtGIApply, targets, 1, textures, variant, applyViewport);
-					if (!drawn) drawn = ExtDraw(ExtApply, targets, 1, textures, variant, applyViewport);
+					if ((giDrawn || giD3D9Texture) && giTest == 0) drawn = ExtDraw(ExtGIApply, targets, 1, texturesGI, variant, applyViewport);
+					if (!drawn) drawn = ExtDraw(ExtApply, targets, 1, texturesPlain, variant, applyViewport);
 					if (giDrawn && giTest == 0 && drawn && giFrames == 1) Logger::Log("UNOFFICIAL AmbientLight: ComputeGI's bounce light applied (GI pass, accumulate, apply as Vulkan passes).");
 				}
 				if (drawn) continue;

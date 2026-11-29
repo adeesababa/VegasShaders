@@ -297,44 +297,50 @@ static const MenuGroup kMenuGroups[] = {
 
 	// Shaders.Bodycam.Main
 	{ "Shaders.Bodycam.Main", "Lens",
-		"Fisheye, FitEdges, Border, Fringe, EdgeBlur, LensBlur, Vignette, LensDirt, Autofocus, WideView",
-		FogType::None, true, "The cheap wide lens: bent edges, colour fringes, blur, dirt and a wide field of view.", nullptr },
+		"Fisheye, FitEdges, Border, BorderShape, Fringe, ColourSplit, EdgeBlur, LensBlur, NearBlur, NearDistance, Vignette, VeilingGlare, LensDirt, Autofocus, WideView",
+		FogType::None, true, "The cheap wide lens: bent edges, hyperfocal close defocus, veiling glare, colour fringes, dirt and a wide field of view.", nullptr },
 	{ "Shaders.Bodycam.Main", "Colour", "Exposure, Contrast, Saturation, Lift, Cool, Tint",
 		FogType::None, false, "Brightness, contrast and colour of the footage.", nullptr },
 	{ "Shaders.Bodycam.Main", "Bright and low light", "Glow, AutoExposure, ExposureSpeed, Overload, LowLight, LightSmear",
 		FogType::None, false, "How the camera copes with bright light, muzzle flashes and the dark.", nullptr },
-	{ "Shaders.Bodycam.Main", "Video and compression", "Sharpen, Grain, Blocks, VideoFps, Breakup, Hiccups",
-		FogType::None, false, "Sensor noise, compression blocks and the video's frame rate.", nullptr },
-	{ "Shaders.Bodycam.Main", "Camera movement", "MotionBlur, RollingShutter, Bounce, GunJolt",
-		FogType::None, false, "The chest-mounted camera bobs with your steps, smears and wobbles in fast turns and kicks with each shot.", nullptr },
+	{ "Shaders.Bodycam.Main", "Video and compression", "Sharpen, Grain, ColumnNoise, Blocks, ChromaSubsample, MosquitoNoise, PFrameTrails, VideoFps, Breakup, Hiccups",
+		FogType::None, false, "Sensor noise, column banding, 4:2:0 chroma subsampling, compression blocks/trails and video frame rate.", nullptr },
+	{ "Shaders.Bodycam.Main", "Camera movement", "MotionBlur, RollingShutter, Bounce, Breathing, CameraInertia, GunJolt",
+		FogType::None, false, "Chest-mount bob, idle breathing drift, turn inertia, rolling shutter and shot kick.", nullptr },
+	{ "Shaders.Bodycam.Main", "Overlay", "Text, TextSize, OsdStyle, MinimalHud, MinimalHudOpacity, MinimalHudAutoFade",
+		FogType::None, false, "Corner body-camera timestamp and ultra-minimalist gameplay HUD replacement.", nullptr },
 	{ "Shaders.Bodycam.Main", "Microphone", "Mic, MicTone, MicCompression, MicGain, MicBits, MicSampleRate, MicHiss",
 		FogType::None, false, "All the game's sound as if picked up by the camera's own cheap microphone.", nullptr },
 
 	// Shaders.Bodycam.Night
 	{ "Shaders.Bodycam.Night", "Lens",
-		"Fisheye, FitEdges, Border, Fringe, EdgeBlur, LensBlur, Vignette, LensDirt, Autofocus",
+		"Fisheye, FitEdges, Border, BorderShape, Fringe, ColourSplit, EdgeBlur, LensBlur, NearBlur, NearDistance, Vignette, VeilingGlare, LensDirt, Autofocus",
 		FogType::None, true, "At night outdoors: the cheap wide lens.", nullptr },
 	{ "Shaders.Bodycam.Night", "Colour", "Exposure, Contrast, Saturation, Lift, Cool, Tint",
 		FogType::None, false, "At night outdoors: brightness, contrast and colour.", nullptr },
 	{ "Shaders.Bodycam.Night", "Bright and low light", "Glow, AutoExposure, ExposureSpeed, Overload, LowLight, LightSmear",
 		FogType::None, false, "At night outdoors: bright lights, muzzle flashes and low-light mode.", nullptr },
-	{ "Shaders.Bodycam.Night", "Video and compression", "Sharpen, Grain, Blocks, VideoFps, Breakup, Hiccups",
-		FogType::None, false, "At night outdoors: noise, compression blocks and frame rate.", nullptr },
-	{ "Shaders.Bodycam.Night", "Camera movement", "MotionBlur, RollingShutter, Bounce, GunJolt",
-		FogType::None, false, "At night outdoors: bob, smear, wobble and shot kick.", nullptr },
+	{ "Shaders.Bodycam.Night", "Video and compression", "Sharpen, Grain, ColumnNoise, Blocks, ChromaSubsample, MosquitoNoise, PFrameTrails, VideoFps, Breakup, Hiccups",
+		FogType::None, false, "At night outdoors: noise, column banding, compression and frame rate.", nullptr },
+	{ "Shaders.Bodycam.Night", "Camera movement", "MotionBlur, RollingShutter, Bounce, Breathing, CameraInertia, GunJolt",
+		FogType::None, false, "At night outdoors: bob, breathing, inertia, wobble and shot kick.", nullptr },
+	{ "Shaders.Bodycam.Night", "Overlay", "Text",
+		FogType::None, false, "At night outdoors: corner overlay opacity.", nullptr },
 
 	// Shaders.Bodycam.Interiors
 	{ "Shaders.Bodycam.Interiors", "Lens",
-		"Fisheye, FitEdges, Border, Fringe, EdgeBlur, LensBlur, Vignette, LensDirt, Autofocus",
+		"Fisheye, FitEdges, Border, BorderShape, Fringe, ColourSplit, EdgeBlur, LensBlur, NearBlur, NearDistance, Vignette, VeilingGlare, LensDirt, Autofocus",
 		FogType::None, true, "Indoors: the cheap wide lens.", nullptr },
 	{ "Shaders.Bodycam.Interiors", "Colour", "Exposure, Contrast, Saturation, Lift, Cool, Tint",
 		FogType::None, false, "Indoors: brightness, contrast and colour.", nullptr },
 	{ "Shaders.Bodycam.Interiors", "Bright and low light", "Glow, AutoExposure, ExposureSpeed, Overload, LowLight, LightSmear",
 		FogType::None, false, "Indoors: bright lights, muzzle flashes and low-light mode.", nullptr },
-	{ "Shaders.Bodycam.Interiors", "Video and compression", "Sharpen, Grain, Blocks, VideoFps, Breakup, Hiccups",
-		FogType::None, false, "Indoors: noise, compression blocks and frame rate.", nullptr },
-	{ "Shaders.Bodycam.Interiors", "Camera movement", "MotionBlur, RollingShutter, Bounce, GunJolt",
-		FogType::None, false, "Indoors: bob, smear, wobble and shot kick.", nullptr },
+	{ "Shaders.Bodycam.Interiors", "Video and compression", "Sharpen, Grain, ColumnNoise, Blocks, ChromaSubsample, MosquitoNoise, PFrameTrails, VideoFps, Breakup, Hiccups",
+		FogType::None, false, "Indoors: noise, column banding, compression and frame rate.", nullptr },
+	{ "Shaders.Bodycam.Interiors", "Camera movement", "MotionBlur, RollingShutter, Bounce, Breathing, CameraInertia, GunJolt",
+		FogType::None, false, "Indoors: bob, breathing, inertia, wobble and shot kick.", nullptr },
+	{ "Shaders.Bodycam.Interiors", "Overlay", "Text",
+		FogType::None, false, "Indoors: corner overlay opacity.", nullptr },
 
 	// Shaders.AmbientOcclusion.RT
 	{ "Shaders.AmbientOcclusion.RT", "Sky visibility", "Sky, SkyRays, SkyDistance",
@@ -976,6 +982,8 @@ static std::string MenuEntryLabel(const std::string& name) {
 	if (name == "ShadowsInteriors") return "Lamp shadows (ShadowsInteriors)##ShadowsInteriors";
 	if (name == "ShadowsExteriors") return "Sun shadows (ShadowsExteriors)##ShadowsExteriors";
 	if (name == "WorldSurface") return "World surface detail##WorldSurface";
+	if (name == "BloodFluid") return "Blood fluid simulation##BloodFluid";
+	if (name == "GunFX") return "Gun effects (G-buffer)##GunFX";
 	return name;
 }
 // The same for a page in the sidebar (by its full path; the section keeps its name in the settings files).
@@ -1631,52 +1639,6 @@ static bool RtSharedBlocksMarked(const char* rtSection) {
 	return false;
 }
 
-// ---- The Gun effects page (2026-11-16, gunfx-builtin) ---------------------------------------------------------------------------
-// User: "we could just have the most important gunfx cfg keys exist inside the menu under different sorted drop downs". GunFX is built
-// in and its old GunFX.ini keys live in [Main.GunFX.<section>]. The page (the effects list's "Gun effects" entry, [Main.GunFX.Main]) is
-// one drop-down per effect: its switch and the few keys a player would tune (kSimpleRows); with Advanced on, every key of its section.
-// Where the smoke starts and the log switch only with Advanced on. The same rows as anywhere else (DrawVisualItem): same keys, same file.
-struct GunFolder { const char* Title; const char* Id; std::vector<VisualItem> Items; bool AdvancedOnly; };
-static const GunFolder kGunFolders[] = {
-	{ "Smoke puff at the muzzle", "puff", { { "Main.GunFX.Main", "Puff", nullptr }, { "Main.GunFX.Puff", nullptr, nullptr } }, false },
-	{ "Smoke from a hot barrel", "heat", { { "Main.GunFX.Main", "HeatSmoke", nullptr }, { "Main.GunFX.Wisp", nullptr, nullptr } }, false },
-	{ "Smoke trail after firing", "trail", { { "Main.GunFX.Main", "AfterFireTrail", nullptr }, { "Main.GunFX.Trail", nullptr, nullptr } }, false },
-	{ "Smoke from the ejection port", "eject", { { "Main.GunFX.Main", "EjectionSmoke", nullptr }, { "Main.GunFX.Ejection", nullptr, nullptr } }, false },
-	{ "Glowing hot barrel", "glow", { { "Main.GunFX.Main", "BarrelGlow", nullptr }, { "Main.GunFX.Glow", nullptr, nullptr } }, false },
-	{ "Heat shimmer over a hot barrel", "haze", { { "Main.GunFX.Main", "HeatHaze", nullptr }, { "Main.GunFX.Haze", nullptr, nullptr } }, false },
-	{ "Heat ripple on every shot", "blast", { { "Main.GunFX.Main", "MuzzleBlast", nullptr }, { "Main.GunFX.Blast", nullptr, nullptr } }, false },
-	{ "Real 3D smoke (experimental)", "volume", { { "Main.GunFX.Main", "VolumetricSmoke, VolumetricSmokeHalfRes, VolumetricSmokeLowRes, BulletTunnels", nullptr },
-		{ "Main.GunFX.Volume", "-Haze, HazeLife, HazeSize", nullptr } }, false },
-	{ "Smoke haze fills the room", "smokehaze", { { "Main.GunFX.Main", "SmokeHaze", nullptr }, { "Main.GunFX.Volume", "Haze, HazeLife, HazeSize", nullptr } }, false },
-	{ "Where the smoke starts on the gun", "muzzle", { { "Main.GunFX.Muzzle", nullptr, "Barrel tip (puff, heat smoke, trail)" } }, true },
-	{ "Log and general", "general", { { "Main.GunFX.General", nullptr, nullptr } }, true },
-};
-
-static bool RenderGunPage() {
-	if (gMenu.page != "Main.GunFX.Main") return false;
-	RenderPageHeader(gMenu.page);
-	RenderSectionHelp(gMenu.page);
-	DrawVisualItem({ "Main.GunFX.Main", "EnergyWeapons", nullptr }, false);
-	ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y));
-	for (const GunFolder& f : kGunFolders) {
-		if (f.AdvancedOnly && !AdvancedShown()) continue;
-		const std::string header = std::string(f.Title) + "###gunfx/" + f.Id;
-		if (!MenuWidgets::SubHeader(header.c_str(), false, VisualItemsMarked(f.Items))) continue;	// 2026-11-25 (unsaved marks)
-		ImGui::PushID(f.Id);
-		ImGui::Indent(ImGui::GetFontSize() * 0.75f);
-		for (const VisualItem& item : f.Items) DrawVisualItem(item, item.Title != nullptr);
-		ImGui::Unindent(ImGui::GetFontSize() * 0.75f);
-		ImGui::PopID();
-	}
-	if (!AdvancedShown()) {
-		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y));
-		ImGui::TextDisabled("Advanced (top row) shows every GunFX setting under its own name, where the smoke starts and the log switch.");
-	}
-	ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y));
-	ImGui::TextDisabled("Per-gun settings: Data/NVSE/Plugins/GunFX/Weapons/<gun>.ini (made when you first equip a gun).");
-	return true;
-}
-
 // ---- What is hiding effects right now ---------------------------------------------------------------------------------------
 // 2026-11-05 (user, after an hour of "the rays show in the debug view but I see no reflection": the master switch, a debug view left
 // on, specular occlusion and physically faint floors each hid it in turn): "add a note for each setting that could override and make
@@ -1732,6 +1694,8 @@ static const DebugViewKey kDebugViews[] = {
 	{ "Main.Main.Quality", "FirstPersonNativeDebug", "First-person native scale" },
 	{ "Main.Main.Quality", "GearWeatherDebug", "Gear weather" },
 	{ "Shaders.WorldSurface.Main", "DebugView", "World surface detail" },
+	{ "Shaders.BloodFluid.Main", "DebugView", "Blood fluid" },
+	{ "Shaders.GunFX.Main", "DebugView", "GunFX" },
 	{ "Shaders.ShadowsExteriors.Deferred", "DebugView", "Deferred sun" },
 	{ "Shaders.Skin.SSS", "DebugView", "Skin SSS" },
 	{ "Shaders.Puddles.Debug", "DebugView", "Puddles" },
@@ -2262,6 +2226,7 @@ static void RenderDebugSettingsPage() {
 		{ "Main.Main.Quality", "FirstPersonNativeDebug", "1st-person native (FirstPersonNativeDebug)", DbgKind::IntZero },
 		{ "Main.Main.Quality", "GearWeatherDebug", "Gear weather (GearWeatherDebug)", DbgKind::IntZero },
 		{ "Shaders.WorldSurface.Main", "DebugView", "World surface detail (DebugView)", DbgKind::IntZero },
+		{ "Shaders.BloodFluid.Main", "DebugView", "Blood fluid (DebugView)", DbgKind::IntZero },
 		{ "Main.Main.ReducedQuality", "SunLayersDebug", "Sun layers (SunLayersDebug)", DbgKind::IntZero },
 	};
 	static const DbgItem kDbgLighting[] = {
@@ -2339,7 +2304,7 @@ static void RenderDebugSettingsPage() {
 		{ "Shaders.TAA.FSR", "ReactiveDebug", "FSR reactive mask (ReactiveDebug)", DbgKind::BoolFalse },
 		{ "Shaders.DitherBuster.Main", "DebugView", "Dither buster (DebugView)", DbgKind::IntZero },
 		{ "Shaders.HDR.Main", "ShowHudMask", "HDR HUD mask (ShowHudMask)", DbgKind::BoolFalse },
-		{ "Main.GunFX.Volume", "Debug", "GunFX volume smoke (Debug)", DbgKind::BoolFalse },
+		{ "Shaders.GunFX.Main", "DebugView", "GunFX (DebugView)", DbgKind::IntZero },
 	};
 	static const DbgGroup kDbgGroups[] = {
 		{ "Deferred & G-Buffer", kDbgDeferred, _countof(kDbgDeferred) },
@@ -3141,6 +3106,7 @@ static void RenderCatCharacters() {
 		DrawSimpleEffectCard("Cloth", "Moving cloth & coats", { "Main", "Interiors" }, "Swinging coats, capes, flags and banners (needs restart to enable).");
 		DrawSimpleEffectCard("PipboyFit", "Pip-Boy sleeve fit", { "Main" }, "Pulls armour sleeves under the Pip-Boy (needs restart).");
 		DrawSimpleEffectCard("HandBlood", "Blood on weapon & hands", { "Main" }, "Close-range blood spatter on your weapon and gloves (needs restart).");
+		DrawSimpleEffectCard("BloodFluid", "Blood fluid simulation", { "Main" }, "Viscous 3D-lit blood pools, drag smears, and severed stump spurts around fallen enemies.");
 		ImGui::EndTable();
 	}
 	CategoryFooter();
@@ -3280,22 +3246,7 @@ static void RenderCatParticles() {
 		DrawSimpleEffectCard("GPUParticles", "GPU particles", { "Main" }, "GPU-accelerated particle effects.");
 
 		ImGui::TableNextColumn();
-		ImGui::PushStyleColor(ImGuiCol_Text, MenuSkin::Heading(0.25f));
-		MenuWidgets::Title("Gun effects (GunFX)", 1.08f);
-		ImGui::PopStyleColor(); ImGui::Separator();
-		s_inCategoryPage = true;
-		DrawVisualItem({ "Main.GunFX.Main", "EnergyWeapons", nullptr }, false);
-		for (const GunFolder& f : kGunFolders) {
-			if (f.AdvancedOnly && !AdvancedShown()) continue;
-			const std::string header = std::string(f.Title) + "###catgun/" + f.Id;
-			if (!MenuWidgets::SubHeader(header.c_str(), false, VisualItemsMarked(f.Items))) continue;	// 2026-11-25 (unsaved marks)
-			ImGui::PushID(f.Id);
-			ImGui::Indent(ImGui::GetFontSize() * 0.75f);
-			for (const VisualItem& item : f.Items) DrawVisualItem(item, item.Title != nullptr);
-			ImGui::Unindent(ImGui::GetFontSize() * 0.75f);
-			ImGui::PopID();
-		}
-		s_inCategoryPage = false;
+		DrawSimpleEffectCard("GunFX", "Gun effects (G-buffer)", { "Main" }, "Metallic barrel glow, PBR muzzle flash bounce, volumetric gunsmoke, heat shimmer & powder sparks.");
 		ImGui::EndTable();
 	}
 	CategoryFooter();

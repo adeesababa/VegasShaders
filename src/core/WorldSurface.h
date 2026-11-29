@@ -324,7 +324,8 @@ namespace WorldSurface {
 			camFrame[5].z = 1.0f / (float)t.Width;
 			camFrame[5].w = 1.0f / (float)t.Height;
 		}
-		D3DVIEWPORT9 vp = {}; d->GetViewport(&vp);
+		D3DVIEWPORT9 savedVp = {}; d->GetViewport(&savedVp);
+		D3DVIEWPORT9 vp = {}; RenderRect::ResolveSceneViewport(d, false, false, vp);
 		RECT box = {
 			(std::max)(0L, (LONG)vp.X),
 			(std::max)(0L, (LONG)vp.Y),
@@ -384,7 +385,7 @@ namespace WorldSurface {
 			memcpy(cb.gamma, gammaVec, sizeof(cb.gamma));
 			memcpy(cb.ambient, &amb.x, sizeof(cb.ambient));
 			memcpy(cb.skySH, sh, sizeof(cb.skySH));
-			if (TryApplyCompute(d, target, t, aDesc, mDesc, vp, box, depthTex, noiseVol, cb)) {
+			if (TryApplyCompute(d, target, t, aDesc, mDesc, savedVp, box, depthTex, noiseVol, cb)) {
 				target->Release();
 				return;
 			}
@@ -481,6 +482,7 @@ namespace WorldSurface {
 			if (extra[i - 1]) extra[i - 1]->Release();
 		}
 		State->Apply();
+		d->SetViewport(&savedVp);
 		if (PassSums::AfterStateBlock) PassSums::AfterStateBlock(d);
 		target->Release();
 	}

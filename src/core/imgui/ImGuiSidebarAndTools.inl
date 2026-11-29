@@ -20,7 +20,6 @@ static void RenderContent() {
 		ImGui::TextDisabled("No settings in this section.");
 		return;
 	}
-	if (RenderGunPage()) return;	// 2026-11-16 (gunfx-builtin): one drop-down per gun effect
 	if (RenderSimpleEffectPage()) return;	// 2026-11-05: Advanced off: the effect's pages as cards on one page
 	PageOrder(rows);
 	RenderPageHeader(gMenu.page);
@@ -179,8 +178,8 @@ static void DrawChildren(const std::string& path) {
 static bool HiddenFromSidebar(const std::string& path, const std::string& name) {
 	if (ShouldHideSection(name)) return true;
 	if (IsRtSection(path)) return true;	// 2026-11-05: on the Ray tracing page instead
-	// 2026-11-05: SleepingMode hidden; GunFX lives in "Particles and gun effects"
-	if (path == "Main.SleepingMode" || path == "Main.GunFX") return true;
+	// 2026-11-05: SleepingMode hidden
+	if (path == "Main.SleepingMode") return true;
 	if (path == "Shaders.Debug" && !DevOptionsShown()) return true;
 	// While Ambient Light is on in Simple mode, standalone AmbientOcclusion and BounceLight are superseded; switch modes on AO & Bounce Light or toggle Advanced
 	if (!AdvancedShown() && EffectOn("AmbientLight") && (path == "Shaders.AmbientOcclusion" || path == "Shaders.BounceLight")) return true;
@@ -213,7 +212,7 @@ static void RenderSectionNode(const std::string& path, const std::string& name, 
 // group names goes under "Other", so a new one never goes missing. Ray tracing is a row of its own here (the page above).
 // 2026-11-10: these are the BUILT-IN folders. The player can make, rename, reorder and delete folders and move effects between them
 // (MenuLayout.h; right-click a row); with no arrangement of their own the list is exactly this table.
-struct EffectGroup { const char* Name; const char* Entries; const char* Page = nullptr; const char* PageLabel = nullptr; };	// Page: a settings page that is no effect entry
+struct EffectGroup { const char* Name; const char* Entries; };
 static const EffectGroup kEffectGroups[] = {
 	{ "Lighting", "@IndirectLighting, AmbientLight, AmbientOcclusion, BounceLight, Specular, PBR, Reflections, Flashlight" },
 	{ "Shadows", "ShadowsExteriors, ShadowsInteriors" },
@@ -224,7 +223,7 @@ static const EffectGroup kEffectGroups[] = {
 	{ "Characters", "Skin, Cloth, PipboyFit, HandBlood" },
 	{ "Camera and colour", "Tonemapping, Exposure, HDR, Bloom, BloomLegacy, Lens, LUT, Coloring, ImageAdjust, Cinema, Bodycam, DepthOfField, MotionBlur, LowHF" },
 	{ "Anti-aliasing and sharpening", "TAA, SMAA, Sharpening, DitherBuster, SkyDither" },
-	{ "Particles and gun effects", "Particles, GPUParticles", "Main.GunFX.Main", "Gun effects (smoke, barrel glow)##GunFX" },
+	{ "Particles and gun effects", "Particles, GPUParticles, GunFX" },
 	{ "Under Development", "WorldSurface, @GearWeather" },
 	// "fun" looks that are no part of a normal setup, at the bottom where they stay out of the way (off by default)
 	{ "Extras", "Dream" },
@@ -240,7 +239,6 @@ static const EffectGroup kEffectGroups[] = {
 // effect onto an effect puts it at that place, a folder onto a folder moves it to that place. A drop only notes what to do: the list
 // is changed once the sidebar is drawn (LayoutMenu), never while its rows are being walked.
 static const char* const kLayoutRt = "@RayTracing";
-static const char* const kLayoutGun = "@GunFX";
 static const char* const kLayoutAo = "@IndirectLighting";
 static const char* const kLayoutGearWeather = "@GearWeather";
 static bool s_layoutDirty = true;		// entries may be missing from the folders (first use, or after an edit)
@@ -250,17 +248,11 @@ static char s_layoutNewName[48] = "", s_layoutRename[48] = "";
 static std::string s_dropEntry, s_dropFolder;	// what was dropped this frame (an entry, or a folder) ...
 static std::string s_dropOnEntry, s_dropOnFolder;	// ... and on what
 
-static const EffectGroup* GunPageGroup() {
-	for (const EffectGroup& g : kEffectGroups) if (g.Page) return &g;
-	return nullptr;
-}
-
 // The built-in folder of an entry ("Other" for an effect no group names, so a new one never goes missing).
 static const char* DefaultFolderOf(const std::string& entry) {
 	for (const EffectGroup& g : kEffectGroups) {
 		if (!g.Entries) { if (entry == kLayoutRt) return g.Name; }
 		else if (KeyInList(g.Entries, entry.c_str())) return g.Name;
-		if (g.Page && entry == kLayoutGun) return g.Name;
 	}
 	return "Other";
 }
@@ -279,7 +271,6 @@ static void LayoutDefaults() {
 			if (end > p) f.entries.push_back(std::string(p, end));
 			p = end;
 		}
-		if (g.Page) f.entries.push_back(kLayoutGun);
 		folders.push_back(f);
 	}
 }
@@ -316,7 +307,6 @@ static void LayoutEnsure(const StringList& children) {
 		if (!IsMovedShaderEntry(child)) placed = LayoutPlace(child) || placed;
 	placed = LayoutPlace(kLayoutAo) || placed;
 	placed = LayoutPlace(kLayoutRt) || placed;
-	placed = LayoutPlace(kLayoutGun) || placed;
 	placed = LayoutPlace(kLayoutGearWeather) || placed;
 	if (placed && layout.custom) MenuLayout::Save();
 }
@@ -368,11 +358,10 @@ static bool DrawEffectGroupRow(const MenuLayout::Folder& folder, const std::vect
 	if (reveal) ImGui::SetNextItemOpen(true);
 	bool marked = false;	// 2026-11-25 (unsaved marks): one of its entries leads to an unsaved setting
 	for (const std::string& e : effects) marked = marked || SidebarMarked("Shaders." + e);
-	const EffectGroup* gun = GunPageGroup();
 	for (const std::string& e : folder.entries) {
 		reveal = reveal || (gMenu.revealPage && e == kLayoutGearWeather && gMenu.page == kGearWeatherTabId);
 		marked = marked || (e == kLayoutRt && SidebarMarked(kRtTabId)) || (e == kLayoutAo && SidebarMarked(kAoTabId)) ||
-			(e == kLayoutGun && gun && SidebarMarked(gun->Page)) || (e == kLayoutGearWeather && SidebarMarked(kGearWeatherTabId));
+			(e == kLayoutGearWeather && SidebarMarked(kGearWeatherTabId));
 	}
 	const ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_FramePadding;
 	const std::string label = folder.name + "###effectgroup" + folder.name;
@@ -423,7 +412,6 @@ static void DrawRayTracingRows() {
 static void DrawEffectGroups(const StringList& children) {
 	LayoutEnsure(children);
 	auto shown = [](const std::string& child) { return !IsMovedShaderEntry(child) && !HiddenFromSidebar("Shaders." + child, child); };
-	const EffectGroup* gun = GunPageGroup();
 	for (const MenuLayout::Folder& folder : MenuLayout::S.folders) {
 		std::vector<std::string> effects;	// the folder's effects this install has and shows
 		bool rayTracing = false, pages = false;
@@ -431,7 +419,6 @@ static void DrawEffectGroups(const StringList& children) {
 			if (e == kLayoutRt) rayTracing = pages = true;
 			else if (e == kLayoutAo) pages = true;
 			else if (e == kLayoutGearWeather) pages = true;
-			else if (e == kLayoutGun) pages = pages || gun;
 			else if (std::find(children.begin(), children.end(), e) != children.end() && shown(e)) effects.push_back(e);
 		}
 		if (!folder.entries.empty() && effects.empty() && !pages) continue;	// (only hidden effects, as Developer > Debug; an EMPTY folder shows: something can be moved in)
@@ -461,12 +448,6 @@ static void DrawEffectGroups(const StringList& children) {
 				if (ImGui::IsItemHovered()) ImGui::SetTooltip("First-person weapon and sleeve weathering (frost, snowflakes, sandstorm dust, rain wetness, mud).");
 				ImGui::PopID();
 			}
-			else if (e == kLayoutGun) {
-				if (!gun) continue;
-				ImGui::PushID(gun->Page);
-				DrawLeafSection(gun->Page, gun->PageLabel);
-				ImGui::PopID();
-			}
 			else if (std::find(effects.begin(), effects.end(), e) != effects.end()) RenderSectionNode("Shaders." + e, e, true);
 		}
 		ImGui::TreePop();
@@ -482,8 +463,6 @@ static std::string LayoutEntryOfPath(const std::string& path) {
 	if (path == kRtTabId || IsRtSection(path)) return kLayoutRt;
 	if (path == kAoTabId) return kLayoutAo;
 	if (path == kGearWeatherTabId) return kLayoutGearWeather;
-	const EffectGroup* gun = GunPageGroup();
-	if (gun && path == gun->Page) return kLayoutGun;
 	if (path.compare(0, 8, "Shaders.") != 0) return std::string();
 	const std::string effect = path.substr(8, path.find('.', 8) == std::string::npos ? std::string::npos : path.find('.', 8) - 8);
 	return MenuLayout::FolderOf(effect) ? effect : std::string();	// (an effect nested under another's entry is not in the folders)
@@ -493,7 +472,6 @@ static std::string LayoutEntryLabel(const std::string& entry) {
 	if (entry == kLayoutRt) return "Ray tracing pages";
 	if (entry == kLayoutAo) return "Ambient occlusion & bounce light";
 	if (entry == kLayoutGearWeather) return "Gear weather (1st-person)";
-	if (entry == kLayoutGun) return "Gun effects";
 	return ShownText(MenuEntryLabel(entry));
 }
 
@@ -504,8 +482,7 @@ static void LayoutRowDragDrop(const std::string& path) {
 	if (!ImGui::IsItemActive() && !(ImGui::IsDragDropActive() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem))) return;
 	const std::string entry = LayoutEntryOfPath(path);
 	if (entry.empty()) return;
-	const EffectGroup* gun = GunPageGroup();
-	const bool own = path == "Shaders." + entry || path == kRtTabId || path == kAoTabId || path == kGearWeatherTabId || (gun && path == gun->Page);
+	const bool own = path == "Shaders." + entry || path == kRtTabId || path == kAoTabId || path == kGearWeatherTabId;
 	if (own && ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceNoHoldToOpenOthers)) {
 		ImGui::SetDragDropPayload("VSENTRY", entry.c_str(), entry.size() + 1);
 		ImGui::TextUnformatted(LayoutEntryLabel(entry).c_str());
@@ -658,7 +635,7 @@ static const CategoryScope kCategoryScopes[] = {
 	{ "@Cat.AA", "Main.Main.ReducedQuality:FXAA, @SMAA, @TAA, @Sharpening, @DitherBuster, @SkyDither, Shaders.TAA.FSR, Shaders.TAA.DLSS, "
 		"Shaders.TAA.Main, Shaders.TAA.Cutouts, Shaders.SMAA.Main, Shaders.Sharpening.Main, Shaders.Sharpening.Interiors, Shaders.DitherBuster.Main, "
 		"Shaders.SkyDither.Main" },
-	{ "@Cat.Particles", "@Particles, @GPUParticles, Shaders.Particles.Main, Shaders.GPUParticles.Main, Main.GunFX" },
+	{ "@Cat.Particles", "@Particles, @GPUParticles, Shaders.Particles.Main, Shaders.GPUParticles.Main, @GunFX, Shaders.GunFX.Main" },
 };	// (the Ray tracing category is the Ray tracing page: kRtTabId)
 
 // Quick settings: its rows besides the AA and AO / sky / bounce light pickers (the ray tracing ones only with the DXVK fork).
@@ -690,7 +667,7 @@ static const std::vector<VisualItem> kDebugPageExtras = {
 	{ "@effect", "Debug", nullptr },
 	{ "Main.Develop.Main", "DebugMode, GpuDebugLabels, DebugVar1, DebugVar2, DebugVar3, DebugVar4", nullptr },
 	{ "Main.Develop.PixelInspector", "Enabled, X, Y, LogEvery", nullptr },
-	{ "Main.GunFX.Volume", "Debug", nullptr },
+	{ "Shaders.GunFX.Main", "DebugView", nullptr },
 	{ "Shaders.AmbientLight.Main", "DebugGIExposure", nullptr },
 	{ "Shaders.WetnessEffects.Debug", "WetnessOverride, PuddleOverride, RainOverride", nullptr },
 };
@@ -714,8 +691,6 @@ static void TreeTrail(const std::string& section, const std::string& key, std::v
 	for (const PageAttach& a : kPageAttaches)	// drawn inside its host's page
 		if (section == a.Section) return TreeTrail(a.Host, key, trail);
 	if (IsRtSection(section)) { trail = { "Shaders", section }; return; }	// a row of the Ray tracing pages (their overview: below)
-	const EffectGroup* gun = GunPageGroup();
-	if (gun && section.compare(0, 11, "Main.GunFX.") == 0) { trail = { "Shaders", gun->Page }; return; }	// the Gun effects page
 	if (section == "Main.Main.Quality" && IsDeferredQualityKey(key.c_str())) { trail = { "Main", "Main.Main", kDeferredTabId }; return; }
 	if (section.compare(0, 8, "Shaders.") == 0) {
 		const size_t dot = section.find('.', 8);

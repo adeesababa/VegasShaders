@@ -105,7 +105,7 @@ namespace DeferredDepth {
 	// axes (TheRenderManager->InvViewMatrix rows, as DeferredLamps), the viewport now bound, the camera's position.
 	inline void FillFrame(IDirect3DDevice9* d) {
 		D3DVIEWPORT9 vp = {};
-		d->GetViewport(&vp);
+		RenderRect::ResolveSceneViewport(d, false, false, vp);
 		const D3DXMATRIX& p = NiDX9Renderer::GetSingleton()->projMatrix;
 		const D3DXMATRIX& iv = TheRenderManager->InvViewMatrix;
 		const D3DXVECTOR4& cam = TheRenderManager->CameraPosition;
@@ -227,9 +227,10 @@ namespace DeferredDepth {
 			draw.pPushData = push;
 			draw.PushDataSize = sizeof(push);
 			// UNOFFICIAL 2026-11-19: limit Vulkan depth linearize to the active RenderRect (saves ~55% pixel work at RenderScale = 0.67).
-			if (RenderRect::Active()) {
-				draw.ViewportWidth = (UINT)RenderRect::Width(Width);
-				draw.ViewportHeight = (UINT)RenderRect::Height(Height);
+			unsigned rw = Width, rh = Height;
+			if (RenderRect::SceneRenderSize(false, false, Width, Height, rw, rh)) {
+				draw.ViewportWidth = (UINT)rw;
+				draw.ViewportHeight = (UINT)rh;
 			}
 			const HRESULT result = DxvkCompute::Extension()->Draw(&draw);
 			if (SUCCEEDED(result)) { LinearPath = "fork Vulkan pass"; return true; }

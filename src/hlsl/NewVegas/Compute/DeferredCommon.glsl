@@ -33,7 +33,10 @@ float FDLightFreeKeep(float a) {
     return saturate(a - base);
 }
 
-float FDAddedLightKeep(float a) { return FDLightFreeKeep(a); }
+float FDAddedLightKeep(float a) {
+    if (HasFlag(kFlagGBufferV2)) return saturate(a > 2.5 ? a - 3.0 : a > 1.0001 ? a - 1.0 : a);
+    return a > 2.5 ? FDLightFreeKeep(a) : saturate(a);
+}
 
 void FDSunVisDecode(float a, out float vis, out float f0) {
     const float q = (a > 0.99 && a < 2.005) ? floor(abs(a - (a > 1.5 ? 2.0 : 1.0)) * 1024.0 + 0.5) : 0.0;
@@ -184,11 +187,25 @@ float DiffuseEnergyKeep(float NdotV, float roughness) {
     return cb.pbrMath.x > 0.5 ? 1.0 - bump * (1.0 / 0.95) : 1.0;
 }
 
-#ifdef DEFERRED_HAS_SUN_AND_FOLIAGE
-const float kSunRadius = 0.00918043;
 const float kFdFoliageLeafBase = 16.0;
 const float kFdFoliageGrassBase = 32.0;
 const float kFdFoliageGrassTop = 1024.0;
+
+float FDFoliageIsGrass(float g) { return (g > kFdFoliageGrassBase - 0.01 && g < kFdFoliageGrassTop) ? 1.0 : 0.0; }
+
+float FDFoliageGrassIndex(float g) {
+    const float o = (g >= 63.99 ? 1.0 : 0.0) + (g >= 127.99 ? 1.0 : 0.0) + (g >= 255.99 ? 1.0 : 0.0) + (g >= 511.99 ? 1.0 : 0.0);
+    const float p = kFdFoliageGrassBase * (o > 0.5 ? 2.0 : 1.0) * (o > 1.5 ? 2.0 : 1.0) * (o > 2.5 ? 2.0 : 1.0) * (o > 3.5 ? 2.0 : 1.0);
+    return 1024.0 * o + floor((g / p - 1.0) * 1024.0 + 0.5);
+}
+
+float FDFoliageKeep(float g) {
+    return g < kFdFoliageGrassBase - 0.01 ? saturate(floor((g - kFdFoliageLeafBase) * 64.0 + 0.5) / 1023.0)
+                                          : floor(FDFoliageGrassIndex(g) / 40.0 + 1.0e-3) / 127.0;
+}
+
+#ifdef DEFERRED_HAS_SUN_AND_FOLIAGE
+const float kSunRadius = 0.00918043;
 const float kFoliageSunCode = 2.0;
 const float kFoliageHighlightMax = 1.0;
 
@@ -204,19 +221,6 @@ bool FDSunDeferredPixel(float a, float r) {
 float FDSunSpecular(float a, float r) {
     if (HasFlag(kFlagGBufferV2)) return floor(r + 0.01) >= 15.5 ? 1.0 : 0.0;
     return a < 4.5 ? 1.0 : 0.0;
-}
-
-float FDFoliageIsGrass(float g) { return (g > kFdFoliageGrassBase - 0.01 && g < kFdFoliageGrassTop) ? 1.0 : 0.0; }
-
-float FDFoliageGrassIndex(float g) {
-    const float o = (g >= 63.99 ? 1.0 : 0.0) + (g >= 127.99 ? 1.0 : 0.0) + (g >= 255.99 ? 1.0 : 0.0) + (g >= 511.99 ? 1.0 : 0.0);
-    const float p = kFdFoliageGrassBase * (o > 0.5 ? 2.0 : 1.0) * (o > 1.5 ? 2.0 : 1.0) * (o > 2.5 ? 2.0 : 1.0) * (o > 3.5 ? 2.0 : 1.0);
-    return 1024.0 * o + floor((g / p - 1.0) * 1024.0 + 0.5);
-}
-
-float FDFoliageKeep(float g) {
-    return g < kFdFoliageGrassBase - 0.01 ? saturate(floor((g - kFdFoliageLeafBase) * 64.0 + 0.5) / 1023.0)
-                                          : floor(FDFoliageGrassIndex(g) / 40.0 + 1.0e-3) / 127.0;
 }
 
 float FDFoliageHighlightEnc(float g) {

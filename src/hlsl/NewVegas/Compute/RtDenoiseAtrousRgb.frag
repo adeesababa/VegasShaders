@@ -95,26 +95,31 @@ void main() {
     const float fresh = pc.historyFix > 0.0 ? clamp((pc.historyFix + 1.0 - ca.a) / pc.historyFix, 0.0, 1.0) : 0.0;
     const float effNormalPower = fresh > 0.0 ? mix(normalPower, min(normalPower, 10.0), fresh) : normalPower;
 
-    vec3 sum = vec3(0.0);
-    float moment = 0.0, weights = 0.0;
     const int reach = pc.size.w > 0.5 ? 1 : 2;
+    const float w0 = reach == 1 ? kernel3[0] * kernel3[0] : kernel[0] * kernel[0];
+    vec3 sum = ca.rgb * w0;
+    float moment = cb.r * w0, weights = w0;
+    const float ownSigma = sqrt(ownVar + boost);
     for (int y = -reach; y <= reach; y++) {
         for (int x = -reach; x <= reach; x++) {
+            if (x == 0 && y == 0) continue;
             const vec2 tapUv = clamp(uv + vec2(x, y) * pc.params.x * pc.size.xy, 0.5 * pc.size.xy, rectMax - 0.5 * pc.size.xy);
-            const vec4 ta = textureLod(sampler2D(t_a, NVR_SAMPLER(pc.samplerIndex)), tapUv, 0.0);
             const vec4 tb = textureLod(sampler2D(t_b, NVR_SAMPLER(pc.samplerIndex)), tapUv, 0.0);
             if (tb.g <= 0.0) continue;
             if (!soft0 && abs(tb.g - z) > max(0.15 * z, 12.0)) continue;
-            const vec3 tn = normalize(textureLod(sampler2D(t_normals, NVR_SAMPLER(pc.samplerIndex)), tapUv, 0.0).xyz * 2.0 - 1.0);
+            const vec4 ta = textureLod(sampler2D(t_a, NVR_SAMPLER(pc.samplerIndex)), tapUv, 0.0);
             float w = reach == 1 ? kernel3[abs(x)] * kernel3[abs(y)] : kernel[abs(x)] * kernel[abs(y)];
             if (soft0) {   // (2026-11-16 Settings.Soft) the loose depth test alone
                 w *= clamp(1.0 - abs(tb.g - z) / (0.25 * z + 1.0e-3), 0.0, 1.0);
                 sum += ta.rgb * w; moment += tb.r * w; weights += w;
                 continue;
             }
+            const vec3 tn = normalize(textureLod(sampler2D(t_normals, NVR_SAMPLER(pc.samplerIndex)), tapUv, 0.0).xyz * 2.0 - 1.0);
+            const float nd = dot(n, tn);
+            if (nd <= 0.0 && effNormalPower > 0.0) continue;
             w *= exp(-abs(tb.g - z) / (pc.params.y * zSlope * length(vec2(x, y)) + 1.0e-3));
-            w *= pow(max(dot(n, tn), 0.0), effNormalPower);
-            if (spec && (x != 0 || y != 0)) {
+            w *= pow(max(nd, 0.0), effNormalPower);
+            if (spec) {
                 const float rt = textureLod(sampler2D(t_guideFrame, NVR_SAMPLER(pc.samplerIndex)), tapUv, 0.0).g;
                 w *= (mirror ? 1.0 : spread) * exp(-abs(rt - r0) / (0.05 + 0.25 * r0));
                 if (mirror) {   // (pt-mirrors) only marked taps, their reflected hit at a like distance
@@ -124,14 +129,14 @@ void main() {
                         : w * exp(-abs(ht - h0) / (0.03 * -h0 * pc.params.x * length(vec2(x, y)) + 2.0));
                 }
             }
+            const float lt = luma(ta.rgb);
             float sigmaT = valueSigma;
             if (symmetric) {
-                const float lt = luma(ta.rgb);
                 const float tapVar = max(tb.r - lt * lt, 0.0) / (pc.size.z > 1.5 ? clamp(ta.a, 1.0, pc.size.z) : 1.0);
-                sigmaT = pc.params.w * 0.5 * (sqrt(ownVar + boost) + sqrt(tapVar + boost)) + 1.0e-3;
+                sigmaT = pc.params.w * 0.5 * (ownSigma + sqrt(tapVar + boost)) + 1.0e-3;
             }
-            w *= mix(exp(-abs(luma(ta.rgb) - l) / sigmaT), 1.0, fresh);   // (ptaaa-denoiser: the history fix)
-            if (pc.guideSigma > 0.0 && !spec && (x != 0 || y != 0)) {
+            w *= mix(exp(-abs(lt - l) / sigmaT), 1.0, fresh);   // (ptaaa-denoiser: the history fix)
+            if (pc.guideSigma > 0.0 && !spec) {
                 const float gt = guideInB ? tb.b : GuideShade(tapUv);
                 if ((g0 >= 0.0) != (gt >= 0.0)) continue;
                 if (g0 >= 0.0 && gt >= 0.0) w *= exp(-abs(gt - g0) / (pc.guideSigma * 0.5 * (gt + g0) + 1.0e-4));

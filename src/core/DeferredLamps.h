@@ -127,7 +127,7 @@ namespace DeferredLamps {
 	// light target (linear, no fog), at the stencil's view-model mark: c holds c1-c7 (the screen share rescaled to the world camera's tiles,
 	// the first-person axes with the world's tangents, the lamps' rows from kLightingOffset), depth the first-person projection's _33 / _43.
 	// Off (on false, always without the switch): Apply exactly as before.
-	struct ViewModelPass { bool on = false; float c[7][4] = {}; float depth[2] = {}; IDirect3DTexture9* depthTex = nullptr; };
+	struct ViewModelPass { bool on = false; bool nativeLayer = false; float c[7][4] = {}; float depth[2] = {}; IDirect3DTexture9* depthTex = nullptr; };
 	inline ViewModelPass Vm;
 	inline bool EnsurePass();			// (below)
 	inline bool EnsureShadowShader();	// (below)
@@ -290,7 +290,7 @@ namespace DeferredLamps {
 		ShaderTemplate tmpl = {};
 		tmpl.Name = "DeferredLamps";
 		const bool landWanted = CapturedNormals::V2CompiledIn();
-		const int first = landWanted ? 0 : 1;
+		const int first = 1;	// Skip level 0 (DL_LAND_SPLIT): overflows ps_3_0 temp registers with X4505
 		const int levels = SkinCompiledIn() ? 4 : 3;
 		int loadedLevel = -1;
 		for (int level = first; level < levels && !Pass; level++) {
@@ -315,7 +315,7 @@ namespace DeferredLamps {
 			if (Pass) loadedLevel = level;
 			Past16Unshadowed = Pass && level >= 2;
 			if (Pass && level > first) EffectStatus::Level("DeferredLamps.pso", "loaded without an optional part (see DeferredLamps lamp pass)", false);	// (ShaderRecord's FAILED line for the first level)
-			if (Pass && level == 1 && landWanted)
+			if (Pass && level == 1 && first == 0 && landWanted)
 				Logger::Log("[WARNING] UNOFFICIAL DeferredLamps: the lamp pass did not load with the land pass's split (DL_LAND_SPLIT): compiled without it "
 					"(the land's lamps take the objects' model and falloff, as in 1.1.0); the deferred renderer stays on");
 			if (Pass && level == 2)
@@ -365,7 +365,7 @@ namespace DeferredLamps {
 			}
 		}
 		EffectStatus::Level("DeferredLamps lamp pass", loadedLevel == 0 ? "POINT_SHADOW_FIT 3, the land's lamp model" :
-			loadedLevel == 1 ? (landWanted ? "POINT_SHADOW_FIT 3, the land's lamps with the objects' model (the full pass did not load)" : "POINT_SHADOW_FIT 3") :
+			loadedLevel == 1 ? ((first == 0 && landWanted) ? "POINT_SHADOW_FIT 3, the land's lamps with the objects' model (the full pass did not load)" : "POINT_SHADOW_FIT 3") :
 			loadedLevel == 2 ? "POINT_SHADOW_FIT 3, lamps past the 16th unshadowed (the full pass did not load)" :
 			loadedLevel == 3 ? "POINT_SHADOW_FIT 3, lamps past the 16th unshadowed, the skin forward (the full pass did not load)" : "did not load: forward lamps", loadedLevel == first);	// UNOFFICIAL 2026-11-01
 		if (!Pass) { PassFailed = true; Live = false; Logger::Log("[ERROR] UNOFFICIAL DeferredLamps: the lamp pass (Shaders\\DeferredLamps.hlsl) did not load at any shadow level: forward from now on"); }
@@ -536,7 +536,7 @@ namespace DeferredLamps {
 		if (!DeferredDepth::LinearReady() && !DeferredDepth::Ready()) return false;
 		if (!EnsureComputeReady(d)) return false;
 		D3DVIEWPORT9 vp = {};
-		d->GetViewport(&vp);
+		RenderRect::ResolveSceneViewport(d, false, false, vp);
 		return vp.Width > 0 && vp.Height > 0;
 	}
 
@@ -553,8 +553,9 @@ namespace DeferredLamps {
 			(depthIsLinear ? DeferredDepth::LinearTexture : (DeferredDepth::Ready() ? DeferredDepth::Texture : nullptr));
 		if (!depthTex) return false;
 
+		D3DVIEWPORT9 savedVp = {}; d->GetViewport(&savedVp);
 		D3DVIEWPORT9 vp = {};
-		d->GetViewport(&vp);
+		RenderRect::ResolveSceneViewport(d, Vm.on, Vm.nativeLayer, vp);
 		if (vp.Width == 0 || vp.Height == 0) return false;
 
 		auto copyConst = [](float dst[4], const char* name) {
@@ -735,7 +736,7 @@ namespace DeferredLamps {
 		d->SetRenderTarget(0, ComputeRt0DummySurf);
 		const HRESULT hr = ext->Dispatch(&dispatch);
 		d->SetRenderTarget(0, target);
-		d->SetViewport(&vp);
+		d->SetViewport(&savedVp);
 		if (FAILED(hr)) {
 			ComputeFailed = true;
 			Logger::Log("[WARNING] UNOFFICIAL DeferredLamps: compute dispatch failed (%08lX); falling back to D3D9 passes", hr);
@@ -830,7 +831,8 @@ namespace DeferredLamps {
 		static GpuTimer timer("Deferred lamps"), vmTimer("Deferred lamps (first person)");	// (2026-11-15 DeferredFirstPerson: its own timer)
 		GpuProfileScope gpu(Vm.on ? vmTimer : timer, d);
 
-		D3DVIEWPORT9 vp = {}; d->GetViewport(&vp);
+		D3DVIEWPORT9 savedVp = {}; d->GetViewport(&savedVp);
+		D3DVIEWPORT9 vp = {}; RenderRect::ResolveSceneViewport(d, Vm.on, Vm.nativeLayer, vp);
 		IDirect3DSurface9* rt[4] = {};
 		for (DWORD i = 1; i < 4; i++) if (SUCCEEDED(d->GetRenderTarget(i, &rt[i])) && rt[i]) d->SetRenderTarget(i, nullptr);
 		IDirect3DVertexShader9* vs = nullptr; IDirect3DPixelShader9* ps = nullptr; IDirect3DVertexDeclaration9* decl = nullptr;
@@ -1078,7 +1080,7 @@ namespace DeferredLamps {
 		for (unsigned i = 0; i < sizeof(kRS) / sizeof(kRS[0]); i++) if (savedRS[i] != want[i]) d->SetRenderState(kRS[i], savedRS[i]);
 		for (Range& r : saved) d->SetPixelShaderConstantF(r.reg, &r.v[0][0], r.count);
 		for (DWORD i = 1; i < 4; i++) if (rt[i]) { d->SetRenderTarget(i, rt[i]); rt[i]->Release(); }
-		d->SetViewport(&vp);
+		d->SetViewport(&savedVp);
 		if (decl) { d->SetVertexDeclaration(decl); decl->Release(); } else d->SetFVF(fvf);
 		d->SetStreamSource(0, vb, vbOffset, vbStride); if (vb) vb->Release();
 		d->SetVertexShader(vs); if (vs) vs->Release();

@@ -159,6 +159,7 @@
     <ClCompile Include="..\src\core\GBufferCensus.cpp" />
     <ClCompile Include="..\src\core\MergeCopies.cpp" />
     <ClCompile Include="..\src\core\Paths.cpp" />
+    <ClCompile Include="..\src\core\HookConflict.cpp" />
     <ClCompile Include="..\src\core\InstallCheck.cpp" />
     <ClCompile Include="..\src\core\Diagnostics.cpp" />
     <ClCompile Include="..\src\core\PixelInspector.cpp" />
@@ -168,7 +169,6 @@
     <ClCompile Include="..\src\effects\AvgLuma\AvgLuma.cpp" />
     <ClCompile Include="..\src\effects\SkyView\SkyView.cpp" />
     <ClCompile Include="..\src\effects\AmbientLight\AmbientLight.cpp" />
-    <ClCompile Include="..\src\effects\BarrelHaze\BarrelHaze.cpp" />
     <ClCompile Include="..\src\effects\Bloom\Bloom.cpp" />
     <ClCompile Include="..\src\effects\BloomLegacy\BloomLegacy.cpp" />
     <ClCompile Include="..\src\effects\Cinema\Cinema.cpp" />
@@ -240,11 +240,6 @@
     <ClCompile Include="..\src\effects\Tonemapping\Tonemapping.cpp" />
     <ClCompile Include="..\src\effects\Underwater\Underwater.cpp" />
     <ClCompile Include="..\src\effects\VolumetricFog\VolumetricFog.cpp" />
-    <ClCompile Include="..\src\effects\VolumetricSmoke\VolumetricSmoke.cpp" />
-    <ClCompile Include="..\src\gunfx\GunFX.cpp">
-      <ForcedIncludeFiles></ForcedIncludeFiles>
-    </ClCompile>
-    <ClCompile Include="..\src\gunfx\GunFXHost.cpp" />
     <ClCompile Include="..\src\effects\Water\Water.cpp" />
     <ClCompile Include="..\src\effects\WaterLens\WaterLens.cpp" />
     <ClCompile Include="..\src\effects\WetWorld\WetWorld.cpp" />
@@ -332,6 +327,7 @@
     <ClInclude Include="..\src\core\Branding.h" />
     <ClInclude Include="..\src\core\Paths.h" />
     <ClInclude Include="..\src\core\DxvkLoader.h" />
+    <ClInclude Include="..\src\core\HookConflict.h" />
     <ClInclude Include="..\src\core\InstallCheck.h" />
     <ClInclude Include="..\src\core\NvrDxvkExt.h" />
     <ClInclude Include="..\src\core\GpuProfiler.h" />
@@ -460,11 +456,8 @@
     <ClInclude Include="..\src\NewVegas\Managers.h" />
     <ClInclude Include="..\src\NewVegas\Plugin.h" />
     <ClInclude Include="resource.h" />
-    <ClInclude Include="..\src\gunfx\GunFX.h" />
-    <ClInclude Include="..\src\gunfx\GunFXHost.h" />
-    <ClInclude Include="..\src\gunfx\GunFXKeys.h" />
-    <ClInclude Include="..\src\gunfx\GunShape.h" />
-    <ClInclude Include="..\src\gunfx\IniDefaults.h" />
+    <ClInclude Include="..\src\core\GunFX.h" />
+    <ClInclude Include="..\src\core\GunShape.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\src\NewVegas\nvse\GameNi.cpp" />

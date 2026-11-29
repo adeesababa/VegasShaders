@@ -393,8 +393,9 @@ namespace RtDenoise {
 		t.move[0] = move.x; t.move[1] = move.y; t.move[2] = move.z; t.move[3] = cut ? 1.0f : 0.0f;
 		// (2026-11-07 perf-history) every length in frames is "frames at 60 fps": the same seconds at this frame rate (RtHistoryTime.h)
 		const RtHistoryTime::Clock clock = HistoryClock();
+		const float interleave = (float)(std::max)(S.Interleave, 1);
 		t.params[0] = RtHistoryTime::Frames((std::max)(S.MaxHistory, 1.0f), clock); t.params[1] = S.DepthTolerance; t.params[2] = 1.0f / w; t.params[3] = 1.0f / h;
-		t.fastFrames = RtHistoryTime::Frames(RtHistoryTime::kFastFrames, clock, RtHistoryTime::kFastFramesMin);
+		t.fastFrames = RtHistoryTime::Frames(RtHistoryTime::kFastFrames * interleave, clock, RtHistoryTime::kFastFramesMin * interleave);
 		t.clampK = (std::max)(S.HistoryClamp, 0.0f);
 
 		GpuProfileScope gpu(*d->timer, Device);
