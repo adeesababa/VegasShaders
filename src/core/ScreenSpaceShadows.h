@@ -72,12 +72,12 @@ namespace ScreenSpaceShadows {
 		Logger::Log("UNOFFICIAL Screen-Space Shadows (Bottled Shaders port): %s (%ux%u)", Texture ? "mask made" : "the mask was REFUSED: off", w, h);
 	}
 
-	// Their GetScaledSampleCount: SampleCount x 60 at 1920x1080, by the square root of the drawn area, rounded, up to a multiple of 8
+	// SampleCount x 40 at 1920x1080, by the square root of the drawn area, rounded, up to a multiple of 8
 	// (at least 8). The shader's groupshared arrays hold 512 (SampleCount 4 at 4K).
 	inline UINT32 Samples(UINT w, UINT h) {
 		const int multiplier = std::clamp(TheSettingManager->GetSettingI(kSection, "SampleCount"), 1, 4);
 		const float areaScale = sqrtf(((float)w * (float)h) / (1920.0f * 1080.0f));
-		UINT32 samples = (UINT32)lroundf((float)multiplier * 60.0f * areaScale);
+		UINT32 samples = (UINT32)lroundf((float)multiplier * 40.0f * areaScale);
 		samples = ((samples + 7u) / 8u) * 8u;
 		samples = (std::max<UINT32>)(samples, 8u);
 		return (std::min<UINT32>)(samples, 512u);
@@ -104,6 +104,7 @@ namespace ScreenSpaceShadows {
 
 		// Their light projection: the direction toward the sun (w 0) through the camera's view and projection, not divided
 		const D3DXVECTOR4& sun = TheShaderManager->ShaderConst.SunDir;
+		if (sun.z <= 0.055f) return false;
 		const D3DXVECTOR4 towardSun(sun.x, sun.y, sun.z, 0.0f);
 		D3DXVECTOR4 view, clip;
 		D3DXVec4Transform(&view, &towardSun, &TheRenderManager->viewMatrix);
@@ -120,12 +121,13 @@ namespace ScreenSpaceShadows {
 
 		// Theirs: FarDepthValue 1, NearDepthValue 0 (the game's depth); swapped for a reversed depth buffer
 		const bool reversed = TheRenderManager->IsReversedDepth();
+		const float lowSunT = std::clamp((0.28f - sun.z) / 0.225f, 0.0f, 1.0f);
 		Push push = {};
 		for (int i = 0; i < 4; i++) push.lightCoordinate[i] = list.LightCoordinate_Shader[i];
 		push.size[0] = size[0]; push.size[1] = size[1];
 		push.farDepthValue = reversed ? 0.0f : 1.0f;
 		push.nearDepthValue = reversed ? 1.0f : 0.0f;
-		push.surfaceThickness = std::clamp(TheSettingManager->GetSettingF(kSection, "SurfaceThickness"), 0.005f, 0.05f);
+		push.surfaceThickness = std::clamp(TheSettingManager->GetSettingF(kSection, "SurfaceThickness") * (1.0f + 0.85f * lowSunT), 0.005f, 0.09f);
 		push.bilinearThreshold = std::clamp(TheSettingManager->GetSettingF(kSection, "BilinearThreshold"), 0.02f, 1.0f);
 		push.shadowContrast = std::clamp(TheSettingManager->GetSettingF(kSection, "ShadowContrast"), 0.0f, 4.0f);
 		push.sampleCount = Samples(w, h);
@@ -140,7 +142,7 @@ namespace ScreenSpaceShadows {
 				if (same) { Device->SetTexture(13, nullptr); TheRenderManager->renderState->NoteDeviceTexture(13, nullptr); }
 			}
 		}
-		// Their Prepass: the mask cleared to 1 (lit) first
+		// Clear the mask to 1 (lit) first so no pixel outside wave coverage can read 0.0.
 		Device->ColorFill(Surface, nullptr, D3DCOLOR_ARGB(255, 255, 255, 255));
 
 		NVR_EXT_RESOURCE_BINDING bindings[] = {

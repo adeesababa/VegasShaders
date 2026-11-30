@@ -238,7 +238,7 @@ namespace {
 			{ &shadingChange,        "TESR_FSR31ShadingChange",     halfW, halfH, D3DFMT_R16F },
 			{ &accumulation[0],      "TESR_FSR31Accumulation0",     inW,   inH,   D3DFMT_R16F },
 			{ &accumulation[1],      "TESR_FSR31Accumulation1",     inW,   inH,   D3DFMT_R16F },
-			{ &dilatedReactiveMasks, "TESR_FSR31ReactiveMasks",     inW,   inH,   D3DFMT_A16B16G16R16F },
+			{ &dilatedReactiveMasks, "TESR_FSR31ReactiveMasks",     inW,   inH,   D3DFMT_A8B8G8R8 },
 			{ &lumaHistory[0],       "TESR_FSR31LumaHistory0",      inW,   inH,   D3DFMT_A16B16G16R16F },
 			{ &lumaHistory[1],       "TESR_FSR31LumaHistory1",      inW,   inH,   D3DFMT_A16B16G16R16F },
 			{ &newLocks,             "TESR_FSR31NewLocks",          outW,  outH,  D3DFMT_R16F },
@@ -404,10 +404,10 @@ namespace {
 			Device->ColorFill(accumulation[srv].Surface, nullptr, D3DCOLOR_ARGB(0, 0, 0, 0));
 			const float info[4] = { -1.0f, 1.0f, 0.0f, 0.0f };
 			if (FAILED(DxvkCompute::Extension()->UpdateBuffer(frameInfo, 0, sizeof(info), info))) return Fail("its frame info could not be reset");
+			ClearSpdMips(Device);
 		}
 		DxvkCompute::Extension()->ClearBuffer(reconstructedDepth, 0, 0, 0x3f800000u);
 		DxvkCompute::Extension()->ClearBuffer(spdAtomic, 0, 0, 0u);
-		ClearSpdMips(Device);
 
 		// SPD (ffxSpdSetup over the render size): 64x64 tiles, mips = floor(log2(max side)), at most 12.
 		const UINT spdGroupsX = (UINT)(renderW - 1) / 64 + 1, spdGroupsY = (UINT)(renderH - 1) / 64 + 1;
@@ -447,10 +447,12 @@ namespace {
 		// AMD clears SPD's counter before every use (the last group of a pass resets it too).
 		DxvkCompute::Extension()->ClearBuffer(spdAtomic, 0, 0, 0u);
 		{
+			FSR3Push scPush = push;
+			scPush.spdMips = (std::min)(push.spdMips, (UInt32)3u);
 			NVR_EXT_RESOURCE_BINDING b[] = { Image(0, currentLuma.Texture), Image(1, previousLuma.Texture), Image(2, dilatedMotion.Texture),
 				Buffer(SlotSpdAtomic, NVR_EXT_BIND_STORAGE_BUFFER, spdAtomic), Image(5, spdMips, true, 0), Image(6, spdMips, true, 1),
 				Image(7, spdMips, true, 2), Image(8, spdMips, true, 3), Image(9, spdMips, true, 4), Image(10, spdMips, true, 5), cb };
-			if (!Dispatch(ShadingChangePyramid, false, b, _countof(b), &push, spdGroupsX, spdGroupsY)) return false;
+			if (!Dispatch(ShadingChangePyramid, false, b, _countof(b), &scPush, spdGroupsX, spdGroupsY)) return false;
 		}
 		{
 			NVR_EXT_RESOURCE_BINDING b[] = { Image(0, spdMips), Image(1, shadingChange.Texture, true), cb, samplers[0], samplers[1], samplers[2] };

@@ -752,11 +752,13 @@ namespace DeferredSun {
 		const bool fogExact = !Vm.on && LinearCompiled && DebugView == 0 && DeferredFog::Params(fog);
 		if (fogExact) memcpy(cb.dsFog, fog, 16);
 		FillSheenConst(Vm.on, cb.dsSheen);
-		if (!Vm.on && cfg.shadowDetailEnabled) {
+		if (cfg.shadowDetailEnabled) {
 			cb.dsShadowDetail[0] = (std::max)(0.0f, (std::min)(2.0f, cfg.shadowDetailBumpedSky));
 			cb.dsShadowDetail[1] = (std::max)(0.0f, (std::min)(2.0f, cfg.shadowDetailWarmBounce));
-			cb.dsShadowDetail[2] = (std::max)(0.0f, (std::min)(2.0f, cfg.shadowDetailSkySheen));
-			cb.dsShadowDetail[3] = (std::max)(0.0f, (std::min)(2.0f, cfg.shadowDetailMicroCavity));
+			if (!Vm.on) {
+				cb.dsShadowDetail[2] = (std::max)(0.0f, (std::min)(2.0f, cfg.shadowDetailSkySheen));
+				cb.dsShadowDetail[3] = (std::max)(0.0f, (std::min)(2.0f, cfg.shadowDetailMicroCavity));
+			}
 		}
 
 		UINT flags = 0;

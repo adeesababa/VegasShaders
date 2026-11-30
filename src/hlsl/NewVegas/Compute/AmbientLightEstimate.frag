@@ -34,9 +34,16 @@ layout(set = 1, binding = 2) uniform texture2D t_rtgi;       // optional NVR_RTG
 
 layout(location = 0) out vec4 o_color;
 
+float FastAcos(float x) {
+    float a = abs(x);
+    float r = -0.156583 * a + 1.5707963;
+    r *= sqrt(max(1.0 - a, 0.0));
+    return x >= 0.0 ? r : 3.14159265 - r;
+}
+
 float SliceArc(float horizonCos0, float horizonCos1, float n, float cosNormal, float sinN) {
-    float h0 = n + clamp(-acos(clamp(horizonCos1, -1.0, 1.0)) - n, -1.5707963, 1.5707963);
-    float h1 = n + clamp(acos(clamp(horizonCos0, -1.0, 1.0)) - n, -1.5707963, 1.5707963);
+    float h0 = n + clamp(-FastAcos(clamp(horizonCos1, -1.0, 1.0)) - n, -1.5707963, 1.5707963);
+    float h1 = n + clamp(FastAcos(clamp(horizonCos0, -1.0, 1.0)) - n, -1.5707963, 1.5707963);
     return (cosNormal + 2.0 * h0 * sinN - cos(2.0 * h0 - n)) * 0.25 + (cosNormal + 2.0 * h1 * sinN - cos(2.0 * h1 - n)) * 0.25;
 }
 
@@ -105,7 +112,7 @@ vec4 Estimate(vec2 uv) {
         float projectedLength = length(projectedNormal) + 1e-5;
         float signNormal = dot(orthoDirection, projectedNormal) >= 0.0 ? 1.0 : -1.0;
         float cosNormal = saturate(dot(projectedNormal, viewVec) / projectedLength);
-        float n = signNormal * acos(cosNormal);
+        float n = signNormal * FastAcos(cosNormal);
         float lowCos0 = cos(n + 1.5707963 - cb.alEdges.y), lowCos1 = cos(n - 1.5707963 + cb.alEdges.y);
         float horizonCos0 = lowCos0, horizonCos1 = lowCos1;
 #ifdef NVR_GI

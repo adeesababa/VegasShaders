@@ -287,7 +287,9 @@ private:
 	bool		cubeValid = false;
 	void*		cubeCell = nullptr;		// the cell the cube was captured in
 	UINT		cubeFrame = 0;			// FrameNumber of the last cube update
+	UINT		cubeStepFrame = 0;		// FrameNumber of the last CubeStep call (so throttled frames stay continuous)
 	D3DXVECTOR3	cubeCamPos = D3DXVECTOR3(0.0f, 0.0f, 0.0f);	// the camera's world position at the last cube update (jump test, distance moved)
+	D3DXVECTOR3	cubeCamFwd = D3DXVECTOR3(0.0f, 1.0f, 0.0f);
 	bool		cubeWorldPending = false;	// (2026-11-28) the capture restarted before the world cube was complete: it fills the unseen directions once it is
 	UINT		cubeWorldPendingFrame = 0;	// the frame of that restart (given up after 120 frames: a world cube that comes much later does not wipe the capture)
 	int			worldCubeNextFace = 0;	// next staggered cubemap face (0..5) for CubeMode >= 2

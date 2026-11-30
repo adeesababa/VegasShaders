@@ -8,6 +8,9 @@
 //   - Compute\BloodJets.spv    : post-lighting 3D multi-stream arterial geysers, gib bursts & lens drops
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
@@ -20,23 +23,22 @@
 #include "LinearScene.h"
 #include "RenderRect.h"
 #include "RtLightUnits.h"
-#include "ShelvedEffects.h"
 
 namespace BloodFluid {
 
-	inline constexpr int kMaxPatches = 16;
+	inline constexpr int kMaxPatches = 64;
 	inline constexpr int kMaxEmitters = 48;
 	inline constexpr int kMaxWakes = 8;
 	inline constexpr int kMaxGeysers = 16;
 	inline constexpr int kMaxBursts = 16;
-	inline constexpr int kMaxSplats = 64;
+	inline constexpr int kMaxSplats = 128;
 	inline constexpr int kMaxFootprints = 64;
 	inline constexpr int kMaxStoredSplats = 256;
 	inline constexpr int kMaxStoredFootprints = 256;
 	inline constexpr int kMaxLensDrops = 24;
 	inline constexpr int kMaxGibChunks = 48;
 	inline constexpr int kTileSize = 128;
-	inline constexpr int kAtlasDim = 512; // 4x4 grid of 128x128 tiles
+	inline constexpr int kAtlasDim = 1024; // 8x8 grid of 128x128 tiles
 	inline constexpr float kTexelSize = 1.75f; // ~224x224 world units per patch
 	inline constexpr float kGravityZ = -386.0f;
 	inline constexpr UInt32 kProcessListsAddr = 0x011E0E80;
@@ -55,6 +57,10 @@ namespace BloodFluid {
 	inline IDirect3DTexture9* GroundTex[2] = {};
 	inline IDirect3DTexture9* DummyRt0Tex = nullptr;
 	inline IDirect3DSurface9* DummyRt0Surf = nullptr;
+	inline IDirect3DTexture9* JetsWorkTex = nullptr;
+	inline IDirect3DSurface9* JetsWorkSurf = nullptr;
+	inline UINT JetsWorkW = 0;
+	inline UINT JetsWorkH = 0;
 	inline int FluidIdx = 0;
 	inline int GroundIdx = 0;
 	inline bool InitTried = false;
@@ -82,7 +88,7 @@ namespace BloodFluid {
 	struct GpuGeyser {
 		float originAge[4]; // xyz = stump world pos, w = age (s)
 		float velPress[4];  // xyz = initial ballistic velocity, w = pressure scale
-		float meta[4];      // gravity, streamRadius, heartbeat phase, head flag
+		float meta[4];      // gravity, streamRadius, heartbeat phase, duration (s)
 	};
 	static_assert(sizeof(GpuGeyser) == 48, "GpuGeyser std140 mismatch");
 
@@ -90,34 +96,40 @@ namespace BloodFluid {
 		float originAge[4]; // xyz = burst world pos, w = age (s)
 		float dirPower[4];  // xyz = bias direction, w = power/radius scale
 		float meta[4];      // duration (s), seed, gore chunk speed, mist intensity
+		float color[4];     // linear blood RGB, 1
 	};
-	static_assert(sizeof(GpuBurst) == 48, "GpuBurst std140 mismatch");
+	static_assert(sizeof(GpuBurst) == 64, "GpuBurst std140 mismatch");
 
 	struct GpuSplat {
 		float originRad[4]; // xyz = blast origin, w = cone end radius
 		float dirReach[4];  // xyz = normalized blast dir, w = max reach
 		float ageMeta[4];   // age, seed, strength, maxDripLength
+		float color[4];     // linear blood RGB, 1
 	};
-	static_assert(sizeof(GpuSplat) == 48, "GpuSplat std140 mismatch");
+	static_assert(sizeof(GpuSplat) == 64, "GpuSplat std140 mismatch");
 
 	struct GpuFootprint {
 		float posYaw[4]; // xyz = world foot center, w = yaw radians
 		float meta[4];   // wetness, age, side (-1/+1), scale
+		float color[4];  // linear blood RGB, 1
 	};
-	static_assert(sizeof(GpuFootprint) == 32, "GpuFootprint std140 mismatch");
+	static_assert(sizeof(GpuFootprint) == 48, "GpuFootprint std140 mismatch");
 
 	struct GpuLensDrop {
 		float uvRad[4]; // u, v, radius, aspect
 		float meta[4];  // age, maxAge, seed, dripLen
+		float color[4]; // linear blood RGB, 1
 	};
-	static_assert(sizeof(GpuLensDrop) == 32, "GpuLensDrop std140 mismatch");
+	static_assert(sizeof(GpuLensDrop) == 48, "GpuLensDrop std140 mismatch");
 
 	struct GpuGibChunk {
-		float posRad[4];    // world x, y, z, bounding radius
+		float posRad[4];    // world x, y, z, bounding radius (<0 = settled)
 		float rotFade[4];   // euler rot x, y, z, opacity fade (0..1)
 		float scaleSeed[4]; // semi-axes x, y, z, abs=seed (<0 exposes bone tip)
+		float velTrail[4];  // world velocity x, y, z, w = airborne flag (>0.5)
+		float color[4];     // linear blood RGB, 1
 	};
-	static_assert(sizeof(GpuGibChunk) == 48, "GpuGibChunk std140 mismatch");
+	static_assert(sizeof(GpuGibChunk) == 80, "GpuGibChunk std140 mismatch");
 
 	struct CapturePush {
 		UINT pointSampler;
@@ -132,7 +144,7 @@ namespace BloodFluid {
 		GpuPatchInfo patches[kMaxPatches];
 		GpuGeyser    geysers[kMaxGeysers];
 	};
-	static_assert(sizeof(CaptureConstants) == 1440, "CaptureConstants layout mismatch");
+	static_assert(sizeof(CaptureConstants) == 2976, "CaptureConstants layout mismatch");
 
 	struct SimConstants {
 		float simParams[4];  // dtSub, spreadSpeed, viscosity, dryTime
@@ -142,7 +154,7 @@ namespace BloodFluid {
 		GpuEmitter emitters[kMaxEmitters];
 		GpuWake wakes[kMaxWakes];
 	};
-	static_assert(sizeof(SimConstants) == 2352, "SimConstants layout mismatch");
+	static_assert(sizeof(SimConstants) == 3888, "SimConstants layout mismatch");
 
 	struct ApplyPush {
 		UINT pointSampler;
@@ -164,19 +176,20 @@ namespace BloodFluid {
 		GpuPatchInfo patches[kMaxPatches];
 		GpuSplat     splats[kMaxSplats];
 		GpuFootprint footprints[kMaxFootprints];
+		float        patchColor[kMaxPatches][4];
 	};
-	static_assert(sizeof(ApplyConstants) == 6000, "ApplyConstants layout mismatch");
+	static_assert(sizeof(ApplyConstants) == 14704, "ApplyConstants layout mismatch");
 
 	struct JetsPush {
 		UINT pointSampler;
 		UINT noiseSampler;
-		UINT pad0;
+		UINT linearSampler;
 		UINT pad1;
 	};
 	struct JetsConstants {
 		int   viewport[4];
 		int   counts[4];   // geyserCount, burstCount, lensCount, bMovieMode
-		int   counts2[4];  // gibChunkCount, 0, 0, 0
+		int   counts2[4];  // gibChunkCount, hasSpatterAtlas, isPostTonemap, stageMode (0=all, 1=world 3D, 2=lens)
 		float cam[6][4];
 		float world[4];    // camPos.xyz, isExterior
 		float params[4];   // strength, fadeStart, fadeEnd, timeSec
@@ -185,20 +198,39 @@ namespace BloodFluid {
 		float gamma[4];    // gamma, 1/gamma, isLinear, depthMode
 		float ambient[4];
 		float skySH[9][4];
+		float shadowNear[16];        // TESR_ShadowCameraToLightTransformNear
+		float shadowMiddle[16];      // TESR_ShadowCameraToLightTransformMiddle
+		float shadowNearCenter[4];   // TESR_ShadowNearCenter
+		float shadowMiddleCenter[4]; // TESR_ShadowMiddleCenter
+		float shadowInfo[4];         // x = shadowBlur.x (1/atlasW), y = shadowFade.x, z = shadowActive (0/1), w = hasShadowAtlas (0/1)
+		float exposureInfo[4];       // x = pivot / GT7Limit, y = strength / GT7AEStrength, z = mode (0/1), w = applyExposure (0/1)
 		GpuGeyser   geysers[kMaxGeysers];
 		GpuBurst    bursts[kMaxBursts];
 		GpuLensDrop lensDrops[kMaxLensDrops];
 		GpuGibChunk gibChunks[kMaxGibChunks];
+		float       geyserColor[kMaxGeysers][4];
 	};
-	static_assert(sizeof(JetsConstants) == 4992, "JetsConstants layout mismatch");
+	static_assert(sizeof(JetsConstants) == 7616, "JetsConstants layout mismatch");
 
-	// Patch slot state (indexed 0..15; slot i occupies tile (i&3, i>>2) in the 512x512 atlases)
+	inline constexpr float kDefaultBloodColor[3] = { 0.68f, 0.02f, 0.015f };
+	inline constexpr float kInsectBloodColor[3]  = { 0.26f, 0.44f, 0.03f };
+	inline constexpr float kGlowingBloodColor[3] = { 0.20f, 0.72f, 0.06f };
+
+	inline void CopyColor3(float dst[3], const float src[3]) {
+		dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2];
+	}
+	inline float ColorDiffL1(const float a[3], const float b[3]) {
+		return fabsf(a[0] - b[0]) + fabsf(a[1] - b[1]) + fabsf(a[2] - b[2]);
+	}
+
+	// Patch slot state (indexed 0..63; slot i occupies tile (i&7, i>>3) in the 1024x1024 atlases)
 	struct PatchSlot {
 		bool   active = false;
 		bool   needsClear = false;
 		UInt32 spaceKey = 0;
 		float  ox = 0.0f, oy = 0.0f, originZ = 0.0f;
 		float  slopeX = 0.0f, slopeY = 0.0f;
+		float  color[3] = { 0.68f, 0.02f, 0.015f };
 		double bornAt = 0.0;
 		double lastEmitAt = 0.0;
 		double lastSeenAt = 0.0;
@@ -219,6 +251,7 @@ namespace BloodFluid {
 		float  launchSpeed = 160.0f;
 		float  phase = 0.0f;
 		int    patchSlot = -1;
+		float  color[3] = { 0.68f, 0.02f, 0.015f };
 	};
 
 	struct BurstState {
@@ -230,6 +263,7 @@ namespace BloodFluid {
 		float  speed = 210.0f;
 		float  mist = 1.0f;
 		float  seed = 0.0f;
+		float  color[3] = { 0.68f, 0.02f, 0.015f };
 	};
 
 	struct GibChunkState {
@@ -247,7 +281,11 @@ namespace BloodFluid {
 		float  seed = 0.0f;
 		int    bounces = 0;
 		bool   hasBone = false;
+		bool   sliding = false;
+		float  trailWidth = 0.0f; // 0 = no ground smear, 0.30..1.45 = thin streak to thick juicy smear
+		float  skidDist = 0.0f;
 		UInt32 spaceKey = 0;
+		float  color[3] = { 0.68f, 0.02f, 0.015f };
 	};
 
 	struct BloodBlobState {
@@ -263,6 +301,7 @@ namespace BloodFluid {
 		bool   addSpatter = true;
 		UInt32 spaceKey = 0;
 		double bornAt = 0.0;
+		float  color[3] = { 0.68f, 0.02f, 0.015f };
 	};
 
 	struct LensDropState {
@@ -271,6 +310,7 @@ namespace BloodFluid {
 		float  u = 0.5f, v = 0.5f, rad = 0.02f;
 		float  seed = 0.0f;
 		float  dripLen = 0.12f;
+		float  color[3] = { 0.68f, 0.02f, 0.015f };
 	};
 
 	struct SplatState {
@@ -283,6 +323,7 @@ namespace BloodFluid {
 		float  seed = 0.0f;
 		float  strength = 1.0f;
 		float  maxDrip = 75.0f;
+		float  color[3] = { 0.68f, 0.02f, 0.015f };
 	};
 
 	struct FootprintState {
@@ -293,6 +334,7 @@ namespace BloodFluid {
 		float  wetness = 0.0f;
 		float  side = 1.0f;
 		float  scale = 1.0f;
+		float  color[3] = { 0.68f, 0.02f, 0.015f };
 	};
 
 	struct WetZone {
@@ -301,6 +343,7 @@ namespace BloodFluid {
 		double expireAt = 0.0;
 		int    patchSlot = -1;
 		UInt32 spaceKey = 0;
+		float  color[3] = { 0.68f, 0.02f, 0.015f };
 	};
 
 	struct WalkerState {
@@ -311,13 +354,17 @@ namespace BloodFluid {
 		float  stepAccum = 0.0f;
 		float  nextSide = 1.0f;
 		float  lastYaw = 0.0f;
+		float  color[3] = { 0.68f, 0.02f, 0.015f };
 	};
 
 	// Actor & skeleton state
 	struct RawActor {
 		UInt32 refID = 0;
+		UInt32 baseFormID = 0;
 		UInt32 lifeState = 0;
+		UInt8  creatureType = 0xFF;
 		bool   bleeds = false;
+		bool   isGlowing = false;
 		bool   hasBody = false;
 		float  worldPos[3] = {};
 		float  boundCenter[3] = {};
@@ -345,12 +392,14 @@ namespace BloodFluid {
 		bool   bleedArmed = false;
 		bool   deathBurstDone = false;
 		bool   totalGibDone = false;
+		bool   hasBloodColor = false;
 		double deadAt = -1.0;
 		double seenAt = 0.0;
 		int    patchSlot = -1;
 		float  lastPos[3] = {};
 		float  smoothVel[2] = {};
 		bool   hasLastPos = false;
+		float  bloodColor[3] = { 0.68f, 0.02f, 0.015f };
 		UInt16 dismemberMask = 0;
 		double limbCutAt[16] = {};
 	};
@@ -358,6 +407,8 @@ namespace BloodFluid {
 	inline std::unordered_map<UInt32, WalkCache> Walks;
 	inline std::unordered_map<UInt32, BodyState> Bodies;
 	inline std::unordered_map<UInt32, WalkerState> Walkers;
+	inline std::unordered_map<UInt32, std::array<float, 3>> SpeciesBloodColor;
+	inline std::unordered_map<void*, std::array<float, 4>> BloodTexSetCache;
 	inline std::vector<GeyserState> Geysers;
 	inline std::vector<BurstState> Bursts;
 	inline std::vector<GibChunkState> GibChunks;
@@ -371,9 +422,10 @@ namespace BloodFluid {
 	inline size_t LensWriteCursor = 0;
 	inline size_t GibWriteCursor = 0;
 
-	// Per-frame handoff from Apply() (pre-lighting) to ApplyJets() (post-lighting)
+	// Per-frame handoff from Apply() (pre-lighting) to ApplyJets() (pre/post-tonemap)
 	struct PendingJetsFrame {
 		bool valid = false;
+		bool worldDone = false;
 		bool isExterior = false;
 		bool bMovie = false;
 		float strength = 1.0f;
@@ -388,17 +440,31 @@ namespace BloodFluid {
 		float sunColor[4] = {};
 		float ambient[4] = {};
 		float skySH[9][4] = {};
+		float shadowNear[16] = {};
+		float shadowMiddle[16] = {};
+		float shadowNearCenter[4] = {};
+		float shadowMiddleCenter[4] = {};
+		float shadowInfo[4] = {};
+		float exposureInfo[4] = {};
 		IDirect3DBaseTexture9* depthBind = nullptr;
-		std::vector<GpuGeyser>   geysers;
-		std::vector<GpuBurst>    bursts;
-		std::vector<GpuGibChunk> gibChunks;
-		std::vector<GpuLensDrop> lensDrops;
+		IDirect3DBaseTexture9* shadowAtlasTex = nullptr;
+		IDirect3DBaseTexture9* avgLumaTex = nullptr;
+		std::vector<GpuGeyser>             geysers;
+		std::vector<std::array<float, 4>>  geyserColors;
+		std::vector<GpuBurst>              bursts;
+		std::vector<GpuGibChunk>           gibChunks;
+		std::vector<GpuLensDrop>           lensDrops;
 	};
 	inline PendingJetsFrame PendingJets;
 
 	inline double SimClock = 0.0;
 	inline double LastRealClock = -1.0;
 	inline double LastPruneClock = -1.0;
+	inline double LastGameDays = -1.0;
+	inline float  ClockCheckGameHour = -1.0f;
+	inline double ClockCheckGameDays = -1.0;
+	inline double ClockCheckRealAccum = 0.0;
+	inline bool   GameClockFrozen = false;
 	inline UInt32 LastSpaceKey = 0;
 	inline bool HasSpaceKey = false;
 	inline bool LastExterior = false;
@@ -534,7 +600,131 @@ namespace BloodFluid {
 		outGround[2] = slope[1];
 	}
 
-	inline int WalkNodes(NiAVObject* root, float& minZ, float* outSpine, float* outGround, const float* bound, float reach, RawActor* parts) {
+	inline bool ContainsLowerSubstr(const char* str, const char* needle) {
+		if (!str || !needle || !needle[0]) return false;
+		const size_t nLen = strlen(needle);
+		for (const char* p = str; *p; p++) {
+			size_t i = 0;
+			while (i < nLen && p[i] && (char)tolower((unsigned char)p[i]) == needle[i]) i++;
+			if (i == nLen) return true;
+		}
+		return false;
+	}
+
+	inline bool IsRobotNodeName(const char* name) {
+		return ContainsLowerSubstr(name, "securitron") || ContainsLowerSubstr(name, "protectron") ||
+			ContainsLowerSubstr(name, "sentrybot") || ContainsLowerSubstr(name, "eyebot") ||
+			ContainsLowerSubstr(name, "mrhandy") || ContainsLowerSubstr(name, "mrgutsy") ||
+			ContainsLowerSubstr(name, "robobrain") || ContainsLowerSubstr(name, "turret") ||
+			ContainsLowerSubstr(name, "nvrobot") || ContainsLowerSubstr(name, "hologram");
+	}
+
+	inline void ExtractDecalBloodColor(const char* lowerPath, const float tint[3], float outRgb[3]) {
+		float tr = _finite(tint[0]) ? std::clamp(tint[0], 0.0f, 1.0f) : 1.0f;
+		float tg = _finite(tint[1]) ? std::clamp(tint[1], 0.0f, 1.0f) : 1.0f;
+		float tb = _finite(tint[2]) ? std::clamp(tint[2], 0.0f, 1.0f) : 1.0f;
+		const float maxC = (std::max)(tr, (std::max)(tg, tb));
+		const float minC = (std::min)(tr, (std::min)(tg, tb));
+		if (maxC > 0.05f && (maxC - minC) > 0.12f) {
+			const float scale = 0.68f / maxC;
+			outRgb[0] = std::clamp(tr * scale, 0.01f, 0.95f);
+			outRgb[1] = std::clamp(tg * scale, 0.01f, 0.95f);
+			outRgb[2] = std::clamp(tb * scale, 0.01f, 0.95f);
+			return;
+		}
+		if (ContainsLowerSubstr(lowerPath, "yellow")) {
+			outRgb[0] = 0.62f; outRgb[1] = 0.56f; outRgb[2] = 0.04f;
+		} else if (ContainsLowerSubstr(lowerPath, "glow")) {
+			CopyColor3(outRgb, kGlowingBloodColor);
+		} else if (ContainsLowerSubstr(lowerPath, "green") || ContainsLowerSubstr(lowerPath, "slime") ||
+			ContainsLowerSubstr(lowerPath, "ooze") || ContainsLowerSubstr(lowerPath, "insect") ||
+			ContainsLowerSubstr(lowerPath, "scorpion") || ContainsLowerSubstr(lowerPath, "cazador") ||
+			ContainsLowerSubstr(lowerPath, "ant") || ContainsLowerSubstr(lowerPath, "mantis") ||
+			ContainsLowerSubstr(lowerPath, "bloat") || ContainsLowerSubstr(lowerPath, "fly") ||
+			ContainsLowerSubstr(lowerPath, "bug") || ContainsLowerSubstr(lowerPath, "roach")) {
+			CopyColor3(outRgb, kInsectBloodColor);
+		} else if (ContainsLowerSubstr(lowerPath, "blue") || ContainsLowerSubstr(lowerPath, "alien") || ContainsLowerSubstr(lowerPath, "zetan")) {
+			outRgb[0] = 0.08f; outRgb[1] = 0.34f; outRgb[2] = 0.68f;
+		} else if (ContainsLowerSubstr(lowerPath, "purple") || ContainsLowerSubstr(lowerPath, "violet")) {
+			outRgb[0] = 0.46f; outRgb[1] = 0.10f; outRgb[2] = 0.56f;
+		} else if (ContainsLowerSubstr(lowerPath, "black") || ContainsLowerSubstr(lowerPath, "tar") || ContainsLowerSubstr(lowerPath, "ichor")) {
+			outRgb[0] = 0.07f; outRgb[1] = 0.07f; outRgb[2] = 0.08f;
+		} else {
+			CopyColor3(outRgb, kDefaultBloodColor);
+		}
+	}
+
+	struct BloodDecalSample {
+		float origin[3];
+		float color[3];
+	};
+
+	inline int ReadBloodDecals(BloodDecalSample* out, int maxOut) {
+		struct DecalListNode { void* Item; DecalListNode* Next; };
+		auto readList = [&](UInt32 listAddr, int n) -> int {
+			__try {
+				DecalListNode* node = (DecalListNode*)listAddr;
+				for (int guard = 0; node && guard < 16384 && n < maxOut; node = node->Next, guard++) {
+					UInt8* e = (UInt8*)node->Item;
+					if (!e || *(UInt32*)e != 0x1069DDCu) continue; // BSTempEffectSimpleDecal vtbl
+					if (!*(bool*)(e + 0x2D)) continue;
+					if (*(bool*)(e + 0x140)) continue; // skip local
+					void* texSet = *(void**)(e + 0x30);
+					if (!texSet) continue;
+
+					auto cached = BloodTexSetCache.find(texSet);
+					if (cached == BloodTexSetCache.end()) {
+						char path[260] = {};
+						const char* rawPath = *(const char**)((UInt8*)texSet + 0x3C);
+						if (rawPath) {
+							int j = 0;
+							for (; j < (int)sizeof(path) - 1 && rawPath[j]; j++) path[j] = (char)tolower((unsigned char)rawPath[j]);
+							path[j] = 0;
+						}
+						const bool isBlood = strstr(path, "blood") != nullptr &&
+							strstr(path, "spark") == nullptr && strstr(path, "oil") == nullptr;
+						std::array<float, 4> entry = { kDefaultBloodColor[0], kDefaultBloodColor[1], kDefaultBloodColor[2], isBlood ? 1.0f : 0.0f };
+						if (isBlood) {
+							const float ones[3] = { 1.0f, 1.0f, 1.0f };
+							ExtractDecalBloodColor(path, ones, entry.data());
+						}
+						if (BloodTexSetCache.size() > 1024) BloodTexSetCache.clear();
+						cached = BloodTexSetCache.emplace(texSet, entry).first;
+					}
+					if (cached->second[3] < 0.5f) continue;
+
+					float orig[3], tint[3];
+					memcpy(orig, e + 0x34, 12);
+					memcpy(tint, e + 0x134, 12);
+					if (!_finite(orig[0]) || !_finite(orig[1]) || !_finite(orig[2])) continue;
+
+					BloodDecalSample& ds = out[n++];
+					ds.origin[0] = orig[0]; ds.origin[1] = orig[1]; ds.origin[2] = orig[2];
+					float tr = _finite(tint[0]) ? std::clamp(tint[0], 0.0f, 1.0f) : 1.0f;
+					float tg = _finite(tint[1]) ? std::clamp(tint[1], 0.0f, 1.0f) : 1.0f;
+					float tb = _finite(tint[2]) ? std::clamp(tint[2], 0.0f, 1.0f) : 1.0f;
+					const float maxC = (std::max)(tr, (std::max)(tg, tb));
+					const float minC = (std::min)(tr, (std::min)(tg, tb));
+					if (maxC > 0.05f && (maxC - minC) > 0.12f) {
+						const float scale = 0.68f / maxC;
+						ds.color[0] = std::clamp(tr * scale, 0.01f, 0.95f);
+						ds.color[1] = std::clamp(tg * scale, 0.01f, 0.95f);
+						ds.color[2] = std::clamp(tb * scale, 0.01f, 0.95f);
+					} else {
+						ds.color[0] = cached->second[0];
+						ds.color[1] = cached->second[1];
+						ds.color[2] = cached->second[2];
+					}
+				}
+			} __except (EXCEPTION_EXECUTE_HANDLER) {}
+			return n;
+		};
+		int n = readList(0x11E0E80u + 0x58u, 0);
+		n = readList(0x11D6A30u, n);
+		return n;
+	}
+
+	inline int WalkNodes(NiAVObject* root, float& minZ, float* outSpine, float* outGround, const float* bound, float reach, RawActor* parts, RawActor* meta = nullptr) {
 		NiAVObject* stack[128];
 		int top = 0, seen = 0, nodes = 0, pointCount = 0;
 		float sum[3] = {}, spine[3] = {}, spine2[3] = {}, neck[3] = {}, pelvis[3] = {}, lClav[3] = {}, rClav[3] = {};
@@ -571,6 +761,10 @@ namespace BloodFluid {
 			if (!node) continue;
 
 			const char* name = obj->m_pcName;
+			if (meta && name && name[0]) {
+				if (IsRobotNodeName(name)) meta->bleeds = false;
+				if (ContainsLowerSubstr(name, "glowingone") || ContainsLowerSubstr(name, "feralglow")) meta->isGlowing = true;
+			}
 			if (obj != root && inReach) {
 				sum[0] += at.x; sum[1] += at.y; sum[2] += at.z;
 				nodes++;
@@ -780,12 +974,17 @@ namespace BloodFluid {
 					a.bleeds = true;
 
 					TESForm* base = actor->baseForm;
-					if (base && base->formType == TESForm::kFormType_Creature && *((UInt8*)base + 0x12C) == 6) a.bleeds = false; // robot
+					a.baseFormID = base ? base->refID : 0;
+					if (base && base->formType == TESForm::kFormType_Creature) {
+						a.creatureType = *((UInt8*)base + 0x12C);
+						if (a.creatureType == 6) a.bleeds = false; // robot
+					}
 					if ((actor->flags & 0x800) != 0) a.bleeds = false; // disabled
 
 					if ((a.lifeState == 1 || a.lifeState == 2) && a.bleeds) {
 						NiNode* root = actor->GetNode();
-						if (root && root->m_kWorldBound) {
+						if (root && IsRobotNodeName(root->m_pcName)) a.bleeds = false;
+						if (root && a.bleeds && root->m_kWorldBound) {
 							const NiBound* bound = root->m_kWorldBound;
 							const float boundAt[3] = { bound->Center.x, bound->Center.y, bound->Center.z };
 							a.boundCenter[0] = boundAt[0]; a.boundCenter[1] = boundAt[1]; a.boundCenter[2] = boundAt[2];
@@ -812,15 +1011,18 @@ namespace BloodFluid {
 								}
 							}
 							if (cached) {
-								const UInt32 refID = a.refID, life = a.lifeState;
+								const UInt32 refID = a.refID, life = a.lifeState, bfID = a.baseFormID;
+								const UInt8 cType = a.creatureType;
 								const float wp[3] = { a.worldPos[0], a.worldPos[1], a.worldPos[2] };
 								a = cached->result;
 								a.refID = refID;
+								a.baseFormID = bfID;
+								a.creatureType = cType;
 								a.lifeState = life;
 								a.worldPos[0] = wp[0]; a.worldPos[1] = wp[1]; a.worldPos[2] = wp[2];
 							} else {
 								float ground[3] = {};
-								a.hasBody = WalkNodes(root, a.minZ, a.spine, ground, boundAt, bound->Radius * 1.5f + 16.0f, a.dismembered ? &a : nullptr) > 4
+								a.hasBody = WalkNodes(root, a.minZ, a.spine, ground, boundAt, bound->Radius * 1.5f + 16.0f, a.dismembered ? &a : nullptr, &a) > 4
 									&& a.boundRadius > 1.0f && a.minZ < 1e29f && a.minZ >(boundAt[2] - bound->Radius * 1.5f - 16.0f);
 								a.groundZ = ground[0];
 								a.groundSlope[0] = ground[1];
@@ -865,6 +1067,9 @@ namespace BloodFluid {
 		return isExterior ? 0x0000003Cu : 0xFFFFFFFFu;
 	}
 
+	inline std::atomic<bool> PendingReset{ false };
+	inline void RequestReset() { PendingReset.store(true, std::memory_order_release); }
+
 	inline void ClearTransientFx() {
 		Walks.clear();
 		Geysers.clear();
@@ -893,14 +1098,23 @@ namespace BloodFluid {
 		LensWriteCursor = 0;
 		GibWriteCursor = 0;
 		PendingJets.valid = false;
+		LastGameDays = -1.0;
+		ClockCheckGameHour = -1.0f;
+		ClockCheckGameDays = -1.0;
+		ClockCheckRealAccum = 0.0;
+		GameClockFrozen = false;
 	}
 
-	inline int AllocatePatch(float centerX, float centerY, float groundZ, float slopeX, float slopeY, UInt32 spaceKey, double now, const float* camPos) {
+	inline int AllocatePatch(float centerX, float centerY, float groundZ, float slopeX, float slopeY, UInt32 spaceKey, double now, const float* camPos, const float* camFwd, bool allowEvict = true, const float* bloodCol = nullptr) {
 		int bestSlot = -1;
 		for (int i = 0; i < kMaxPatches; i++) {
 			if (!Patches[i].active) { bestSlot = i; break; }
 		}
 		if (bestSlot < 0) {
+			if (!allowEvict) return -1;
+			const float fLen = camFwd ? sqrtf(camFwd[0] * camFwd[0] + camFwd[1] * camFwd[1]) : 0.0f;
+			const float fx = fLen > 1e-4f ? (camFwd[0] / fLen) : 0.0f;
+			const float fy = fLen > 1e-4f ? (camFwd[1] / fLen) : 0.0f;
 			double bestScore = -1e30;
 			for (int i = 0; i < kMaxPatches; i++) {
 				const PatchSlot& p = Patches[i];
@@ -908,9 +1122,12 @@ namespace BloodFluid {
 				const float cy = p.oy + 0.5f * kTileSize * kTexelSize;
 				const float dx = cx - camPos[0], dy = cy - camPos[1];
 				const float dist = sqrtf(dx * dx + dy * dy);
-				const double quietAge = now - p.lastEmitAt;
-				const double otherSpaceBonus = (p.spaceKey != spaceKey) ? 100000.0 : 0.0;
-				const double score = otherSpaceBonus + quietAge * 25.0 + (double)dist;
+				const float invD = dist > 1.0f ? (1.0f / dist) : 0.0f;
+				const float fwdDot = (fLen > 1e-4f && dist > 1.0f) ? ((dx * fx + dy * fy) * invD) : 0.0f;
+				const double quietAge = (std::min)(now - p.lastEmitAt, 300.0);
+				const double otherSpaceBonus = (p.spaceKey != spaceKey) ? 1000000.0 : 0.0;
+				const double behindBonus = (fwdDot < -0.15f && dist > 180.0f) ? 4000.0 : 0.0;
+				const double score = otherSpaceBonus + behindBonus + (double)dist * 4.0 + quietAge * 1.5;
 				if (score > bestScore) { bestScore = score; bestSlot = i; }
 			}
 		}
@@ -926,6 +1143,7 @@ namespace BloodFluid {
 		s.originZ = groundZ;
 		s.slopeX = slopeX;
 		s.slopeY = slopeY;
+		CopyColor3(s.color, bloodCol ? bloodCol : kDefaultBloodColor);
 		s.bornAt = now;
 		s.lastEmitAt = now;
 		s.lastSeenAt = now;
@@ -941,20 +1159,23 @@ namespace BloodFluid {
 		return wx >= minX && wx <= maxX && wy >= minY && wy <= maxY;
 	}
 
-	inline int FindOrAllocPatchAt(float wx, float wy, float groundZ, float slopeX, float slopeY, float margin, UInt32 spaceKey, double now, const float* camPos) {
+	inline int FindOrAllocPatchAt(float wx, float wy, float groundZ, float slopeX, float slopeY, float margin, UInt32 spaceKey, double now, const float* camPos, const float* camFwd, bool allowEvict = true, const float* bloodCol = nullptr) {
+		const float* col = bloodCol ? bloodCol : kDefaultBloodColor;
 		for (int i = 0; i < kMaxPatches; i++) {
-			if (Patches[i].spaceKey == spaceKey && PointInsidePatchSafe(Patches[i], wx, wy, margin) && fabsf(groundZ - Patches[i].originZ) < 58.0f) {
+			if (Patches[i].spaceKey == spaceKey && PointInsidePatchSafe(Patches[i], wx, wy, margin) &&
+				fabsf(groundZ - Patches[i].originZ) < 58.0f && ColorDiffL1(Patches[i].color, col) < 0.25f) {
 				return i;
 			}
 		}
-		return AllocatePatch(wx, wy, groundZ, slopeX, slopeY, spaceKey, now, camPos);
+		return AllocatePatch(wx, wy, groundZ, slopeX, slopeY, spaceKey, now, camPos, camFwd, allowEvict, col);
 	}
 
-	inline void AddWetZone(float x, float y, float z, float radius, double expireAt, int patchSlot, UInt32 spaceKey) {
+	inline void AddWetZone(float x, float y, float z, float radius, double expireAt, int patchSlot, UInt32 spaceKey, const float* bloodCol = nullptr) {
+		const float* col = bloodCol ? bloodCol : kDefaultBloodColor;
 		for (WetZone& wz : WetZones) {
 			if (wz.spaceKey != spaceKey) continue;
 			const float dx = wz.x - x, dy = wz.y - y;
-			if ((dx * dx + dy * dy) < 28.0f * 28.0f && fabsf(wz.z - z) < 24.0f) {
+			if ((dx * dx + dy * dy) < 28.0f * 28.0f && fabsf(wz.z - z) < 24.0f && ColorDiffL1(wz.color, col) < 0.25f) {
 				wz.radius = (std::max)(wz.radius, radius);
 				wz.expireAt = (std::max)(wz.expireAt, expireAt);
 				return;
@@ -965,7 +1186,14 @@ namespace BloodFluid {
 			for (size_t i = 1; i < WetZones.size(); i++) if (WetZones[i].expireAt < WetZones[oldest].expireAt) oldest = i;
 			WetZones.erase(WetZones.begin() + (ptrdiff_t)oldest);
 		}
-		WetZones.push_back({ x, y, z, radius, expireAt, patchSlot, spaceKey });
+		WetZone wz = {};
+		wz.x = x; wz.y = y; wz.z = z;
+		wz.radius = radius;
+		wz.expireAt = expireAt;
+		wz.patchSlot = patchSlot;
+		wz.spaceKey = spaceKey;
+		CopyColor3(wz.color, col);
+		WetZones.push_back(wz);
 	}
 
 	inline void PushSplat(const SplatState& s) {
@@ -1004,7 +1232,8 @@ namespace BloodFluid {
 		}
 	}
 
-	inline void SpawnLensDroplets(const float* origin, const float* playerPos, UInt32 seedBase, int dropCount, bool bMovie, double now) {
+	inline void SpawnLensDroplets(const float* origin, const float* playerPos, UInt32 seedBase, int dropCount, bool bMovie, double now, const float* bloodCol = nullptr) {
+		const float* col = bloodCol ? bloodCol : kDefaultBloodColor;
 		const float dx = origin[0] - playerPos[0], dy = origin[1] - playerPos[1], dz = origin[2] - playerPos[2];
 		const float dist = sqrtf(dx * dx + dy * dy + dz * dz + 1e-4f);
 		const float lensReach = bMovie ? 440.0f : 275.0f;
@@ -1022,12 +1251,14 @@ namespace BloodFluid {
 			ld.rad = (0.007f + 0.008f * Hash01(seedBase + i * 31u)) * (0.72f + 0.35f * prox) * (bMovie ? 1.12f : 0.95f);
 			ld.seed = Hash01(seedBase + i * 151u) * 50.0f;
 			ld.dripLen = (0.04f + 0.07f * Hash01(seedBase + i * 83u)) * (bMovie ? 1.20f : 1.0f);
+			CopyColor3(ld.color, col);
 			PushLensDrop(ld);
 		}
 	}
 
 	inline void SpawnGibBurstAndLens(const float* origin, float groundZ, float slopeX, float slopeY, UInt32 spaceKey,
-		const float* playerPos, float power, bool dismembered, UInt32 seedBase, bool burstsOn, bool lensOn, bool bMovie, double now) {
+		const float* playerPos, float power, bool dismembered, UInt32 seedBase, bool burstsOn, bool lensOn, bool bMovie, double now, const float* bloodCol = nullptr) {
+		const float* col = bloodCol ? bloodCol : kDefaultBloodColor;
 
 		float awayX = origin[0] - playerPos[0];
 		float awayY = origin[1] - playerPos[1];
@@ -1049,6 +1280,7 @@ namespace BloodFluid {
 			bs.speed = (dismembered ? 245.0f : 185.0f) * (bMovie ? 1.25f : 1.0f);
 			bs.mist = (dismembered ? 1.15f : 0.75f) * (bMovie ? 1.25f : 1.0f);
 			bs.seed = Hash01(seedBase * 19u + 7u) * 200.0f;
+			CopyColor3(bs.color, col);
 			Bursts.push_back(bs);
 		}
 
@@ -1071,6 +1303,7 @@ namespace BloodFluid {
 				fs.seed = Hash01(h + 5u) * 200.0f;
 				fs.strength = 1.05f + 0.35f * Hash01(h + 6u);
 				fs.maxDrip = -1.0f; // floor spatter sentinel
+				CopyColor3(fs.color, col);
 				PushSplat(fs);
 			}
 		}
@@ -1099,7 +1332,7 @@ namespace BloodFluid {
 				gc.angVel[0] = (Hash01(h + 9u) - 0.5f) * 18.0f;
 				gc.angVel[1] = (Hash01(h + 10u) - 0.5f) * 18.0f;
 				gc.angVel[2] = (Hash01(h + 11u) - 0.5f) * 18.0f;
-				const float sz = 2.0f + 1.8f * Hash01(h + 12u);
+				const float sz = 1.15f + 1.15f * Hash01(h + 12u);
 				gc.scale[0] = sz * (1.0f + 0.55f * Hash01(h + 13u));
 				gc.scale[1] = sz * (0.70f + 0.40f * Hash01(h + 14u));
 				gc.scale[2] = sz * (0.55f + 0.35f * Hash01(h + 15u));
@@ -1110,18 +1343,22 @@ namespace BloodFluid {
 				gc.refY = origin[1];
 				gc.seed = 1.0f + Hash01(h + 16u) * 90.0f;
 				gc.hasBone = (i % 3 == 0);
+				const float trU = Hash01(h + 17u);
+				gc.trailWidth = (trU < 0.25f) ? 0.0f : (0.30f + 1.15f * powf((trU - 0.25f) / 0.75f, 1.35f));
 				gc.spaceKey = spaceKey;
+				CopyColor3(gc.color, col);
 				PushGibChunk(gc);
 			}
 		}
 
 		// Close-range impact lens droplets (Brutal Doom visor splatter, biased toward outer visor ring)
 		if (lensOn) {
-			SpawnLensDroplets(origin, playerPos, seedBase, dismembered ? (bMovie ? 6 : 4) : (bMovie ? 3 : 2), bMovie, now);
+			SpawnLensDroplets(origin, playerPos, seedBase, dismembered ? (bMovie ? 6 : 4) : (bMovie ? 3 : 2), bMovie, now, col);
 		}
 	}
 
-	inline void SpawnWallBlasts(const float* origin, const float* playerPos, float strength, float sizeScale, float bMovieScale, UInt32 seedBase, bool dismembered, UInt32 spaceKey, double now) {
+	inline void SpawnWallBlasts(const float* origin, const float* playerPos, float strength, float sizeScale, float bMovieScale, UInt32 seedBase, bool dismembered, UInt32 spaceKey, double now, const float* bloodCol = nullptr) {
+		const float* col = bloodCol ? bloodCol : kDefaultBloodColor;
 		float awayX = origin[0] - playerPos[0];
 		float awayY = origin[1] - playerPos[1];
 		float len = sqrtf(awayX * awayX + awayY * awayY);
@@ -1154,12 +1391,14 @@ namespace BloodFluid {
 			s.seed = Hash01(seedBase + i * 113u) * 100.0f;
 			s.strength = strength * (i == 0 ? 1.15f : 0.92f) * (0.95f + 0.25f * bMovieScale);
 			s.maxDrip = (64.0f + 66.0f * Hash01(seedBase + i * 53u)) * sizeScale * bMovieScale;
+			CopyColor3(s.color, col);
 			PushSplat(s);
 		}
 	}
 
 	inline void SpawnTotalGibExplosion(const float* origin, float groundZ, float slopeX, float slopeY, UInt32 spaceKey,
-		const float* playerPos, float wallSplatScale, bool wallSplatsOn, bool burstsOn, bool lensOn, bool bMovie, UInt32 seedBase, double now) {
+		const float* playerPos, float wallSplatScale, bool wallSplatsOn, bool burstsOn, bool lensOn, bool bMovie, UInt32 seedBase, double now, const float* bloodCol = nullptr) {
+		const float* col = bloodCol ? bloodCol : kDefaultBloodColor;
 
 		const float baseZ = (std::max)(origin[2], groundZ + 12.0f);
 
@@ -1179,6 +1418,7 @@ namespace BloodFluid {
 				bs.speed = (wave == 0 ? (bMovie ? 340.0f : 290.0f) : (bMovie ? 235.0f : 195.0f));
 				bs.mist = (wave == 0) ? (bMovie ? 1.55f : 1.25f) : 0.0f;
 				bs.seed = Hash01(seedBase * 29u + (UInt32)wave * 97u + 13u) * 200.0f;
+				CopyColor3(bs.color, col);
 				Bursts.push_back(bs);
 			}
 
@@ -1205,7 +1445,7 @@ namespace BloodFluid {
 				gc.angVel[0] = (Hash01(h + 9u) - 0.5f) * 20.0f;
 				gc.angVel[1] = (Hash01(h + 10u) - 0.5f) * 20.0f;
 				gc.angVel[2] = (Hash01(h + 11u) - 0.5f) * 20.0f;
-				const float sz = 2.1f + 2.0f * Hash01(h + 12u);
+				const float sz = 1.20f + 1.25f * Hash01(h + 12u);
 				gc.scale[0] = sz * (1.0f + 0.6f * Hash01(h + 13u));
 				gc.scale[1] = sz * (0.72f + 0.42f * Hash01(h + 14u));
 				gc.scale[2] = sz * (0.55f + 0.38f * Hash01(h + 15u));
@@ -1216,12 +1456,15 @@ namespace BloodFluid {
 				gc.refY = origin[1];
 				gc.seed = 1.0f + Hash01(h + 16u) * 90.0f;
 				gc.hasBone = (i % 3 == 0);
+				const float trU = Hash01(h + 17u);
+				gc.trailWidth = (trU < 0.25f) ? 0.0f : (0.30f + 1.15f * powf((trU - 0.25f) / 0.75f, 1.35f));
 				gc.spaceKey = spaceKey;
+				CopyColor3(gc.color, col);
 				PushGibChunk(gc);
 			}
 
 			// Ballistic blood blobs tracked on CPU: skewed 3-tier sizes landing as crisp ground spatters & irregular pools
-			const int blobCount = bMovie ? 28 : 18;
+			const int blobCount = bMovie ? 34 : 22;
 			for (int i = 0; i < blobCount; i++) {
 				if (BloodBlobs.size() >= 96) BloodBlobs.erase(BloodBlobs.begin());
 				const UInt32 h = seedBase * 137u + (UInt32)i * 251u;
@@ -1273,6 +1516,7 @@ namespace BloodFluid {
 				bb.addSpatter = addSpatter;
 				bb.spaceKey = spaceKey;
 				bb.bornAt = now;
+				CopyColor3(bb.color, col);
 				BloodBlobs.push_back(bb);
 			}
 		}
@@ -1299,12 +1543,13 @@ namespace BloodFluid {
 				s.seed = Hash01(h + 6u) * 100.0f;
 				s.strength = 1.22f * (0.95f + 0.25f * bMovieScale);
 				s.maxDrip = (68.0f + 68.0f * Hash01(h + 7u)) * wallSplatScale * bMovieScale;
+				CopyColor3(s.color, col);
 				PushSplat(s);
 			}
 		}
 
 		if (lensOn) {
-			SpawnLensDroplets(origin, playerPos, seedBase ^ 0x9E3779B9u, bMovie ? 7 : 5, bMovie, now);
+			SpawnLensDroplets(origin, playerPos, seedBase ^ 0x9E3779B9u, bMovie ? 7 : 5, bMovie, now, col);
 		}
 	}
 
@@ -1316,6 +1561,11 @@ namespace BloodFluid {
 
 		WalkerState& w = Walkers[refID];
 		w.seenAt = now;
+		if (dt <= 1e-5f) {
+			w.lastPos[0] = pos[0]; w.lastPos[1] = pos[1]; w.lastPos[2] = pos[2];
+			w.hasLast = true;
+			return;
+		}
 
 		float distXY = 0.0f, yaw = defaultYaw, vx = 0.0f, vy = 0.0f;
 		if (w.hasLast) {
@@ -1343,18 +1593,21 @@ namespace BloodFluid {
 
 		int inPatchSlot = -1;
 		bool inWetBlood = false;
+		const float* wetCol = nullptr;
 		for (const WetZone& wz : WetZones) {
 			if (wz.spaceKey != spaceKey || now >= wz.expireAt) continue;
 			const float dx = pos[0] - wz.x, dy = pos[1] - wz.y;
 			if ((dx * dx + dy * dy) <= wz.radius * wz.radius && fabsf(pos[2] - wz.z) < 28.0f) {
 				inWetBlood = true;
 				inPatchSlot = wz.patchSlot;
+				wetCol = wz.color;
 				break;
 			}
 		}
 
 		if (inWetBlood) {
 			w.wetBoots = 1.0f;
+			if (wetCol) CopyColor3(w.color, wetCol);
 			if (inPatchSlot >= 0 && Patches[inPatchSlot].active && Patches[inPatchSlot].spaceKey == spaceKey &&
 				distXY > 0.5f && (int)outWakes.size() < kMaxWakes) {
 				GpuWake wk = {};
@@ -1388,6 +1641,7 @@ namespace BloodFluid {
 			fp.wetness = w.wetBoots;
 			fp.side = w.nextSide;
 			fp.scale = walkScale;
+			CopyColor3(fp.color, w.color);
 			PushFootprint(fp);
 
 			w.nextSide = -w.nextSide;
@@ -1423,7 +1677,8 @@ namespace BloodFluid {
 
 	inline void UpdateSimulation(double now, float dt, const float* camPos, const float* camFwd, bool isExterior, float maxDist,
 		std::vector<int>& outActiveSlots, std::vector<GpuEmitter>& outEmitters, std::vector<GpuWake>& outWakes,
-		std::vector<GpuGeyser>& outGeysers, std::vector<GpuBurst>& outBursts, std::vector<GpuSplat>& outSplats,
+		std::vector<GpuGeyser>& outGeysers, std::vector<std::array<float, 4>>& outGeyserColors,
+		std::vector<GpuBurst>& outBursts, std::vector<GpuSplat>& outSplats,
 		std::vector<GpuFootprint>& outFootprints, std::vector<GpuLensDrop>& outLensDrops,
 		std::vector<GpuGibChunk>& outGibChunks, bool& outBMovie, float& outPoolVol) {
 
@@ -1431,6 +1686,7 @@ namespace BloodFluid {
 		outEmitters.clear();
 		outWakes.clear();
 		outGeysers.clear();
+		outGeyserColors.clear();
 		outBursts.clear();
 		outSplats.clear();
 		outFootprints.clear();
@@ -1438,11 +1694,18 @@ namespace BloodFluid {
 		outGibChunks.clear();
 
 		const UInt32 curSpaceKey = ReadSpaceKey(isExterior);
-		if (HasLastCam) {
+		if (HasSpaceKey && (curSpaceKey != LastSpaceKey || isExterior != LastExterior)) {
+			if (!isExterior || !LastExterior) {
+				// Entering, leaving, or switching interior cells: clear all blood cleanly
+				ResetSimulation();
+			} else {
+				ClearTransientFx();
+			}
+		} else if (HasLastCam) {
 			const float dx = camPos[0] - LastCamPos[0], dy = camPos[1] - LastCamPos[1], dz = camPos[2] - LastCamPos[2];
 			const float jumpSq = dx * dx + dy * dy + dz * dz;
-			if ((HasSpaceKey && curSpaceKey != LastSpaceKey) || isExterior != LastExterior || jumpSq > 2500.0f * 2500.0f) {
-				// Preserve settled pools/splats/footprints/corpses across cell transitions & fast travel
+			if (jumpSq > 2500.0f * 2500.0f) {
+				// Preserve settled pools/splats/footprints/corpses across exterior fast travel
 				ClearTransientFx();
 			}
 		}
@@ -1475,6 +1738,9 @@ namespace BloodFluid {
 		RawActor actors[96];
 		const int count = ReadActors(actors, 96, now);
 
+		BloodDecalSample decals[256];
+		const int decalCount = (count > 0 && dt > 1e-5f) ? ReadBloodDecals(decals, 256) : 0;
+
 		std::unordered_map<UInt32, const RawActor*> actorById;
 		actorById.reserve((size_t)count);
 		for (int i = 0; i < count; i++) actorById[actors[i].refID] = &actors[i];
@@ -1483,8 +1749,63 @@ namespace BloodFluid {
 
 		for (int i = 0; i < count; i++) {
 			const RawActor& a = actors[i];
-			BodyState& b = Bodies[a.refID];
+			auto [itBody, firstSeen] = Bodies.emplace(a.refID, BodyState{});
+			BodyState& b = itBody->second;
 			b.seenAt = now;
+
+			if (a.bleeds && decalCount > 0) {
+				const float* refPos = a.hasBody ? a.spine : a.worldPos;
+				float bestD2 = 220.0f * 220.0f;
+				int bestDecal = -1;
+				for (int di = 0; di < decalCount; di++) {
+					const float dx = decals[di].origin[0] - refPos[0];
+					const float dy = decals[di].origin[1] - refPos[1];
+					const float dz = decals[di].origin[2] - refPos[2];
+					const float d2 = dx * dx + dy * dy + dz * dz;
+					if (d2 < bestD2) { bestD2 = d2; bestDecal = di; }
+				}
+				if (bestDecal >= 0) {
+					CopyColor3(b.bloodColor, decals[bestDecal].color);
+					b.hasBloodColor = true;
+					if (a.baseFormID != 0) {
+						SpeciesBloodColor[a.baseFormID] = { b.bloodColor[0], b.bloodColor[1], b.bloodColor[2] };
+					}
+					if (b.patchSlot >= 0 && Patches[b.patchSlot].active && Patches[b.patchSlot].spaceKey == curSpaceKey) {
+						CopyColor3(Patches[b.patchSlot].color, b.bloodColor);
+					}
+					for (auto& g : Geysers) {
+						if (g.refID == a.refID) CopyColor3(g.color, b.bloodColor);
+					}
+				}
+			}
+			if (!b.hasBloodColor) {
+				auto spIt = (a.baseFormID != 0) ? SpeciesBloodColor.find(a.baseFormID) : SpeciesBloodColor.end();
+				if (spIt != SpeciesBloodColor.end()) {
+					CopyColor3(b.bloodColor, spIt->second.data());
+					b.hasBloodColor = true;
+				} else if (a.isGlowing) {
+					CopyColor3(b.bloodColor, kGlowingBloodColor);
+				} else if (a.creatureType == 2) {
+					CopyColor3(b.bloodColor, kInsectBloodColor);
+				} else {
+					CopyColor3(b.bloodColor, kDefaultBloodColor);
+				}
+			}
+
+			if (firstSeen && a.lifeState != 0) {
+				// Already-dead/dismembered corpse on save load or cell entry: record state silently so it stays settled
+				b.seenAlive = false;
+				b.bleedArmed = false;
+				b.deathBurstDone = true;
+				b.dismemberMask = CanonicalDismemberMask(a.dismembered);
+				b.totalGibDone = IsTotallyGibbed(a.dismembered, b.dismemberMask);
+				b.deadAt = now;
+				b.lastPos[0] = a.hasBody ? a.spine[0] : a.worldPos[0];
+				b.lastPos[1] = a.hasBody ? a.spine[1] : a.worldPos[1];
+				b.lastPos[2] = a.hasBody ? a.spine[2] : a.worldPos[2];
+				b.hasLastPos = true;
+				continue;
+			}
 
 			if (a.lifeState == 0) {
 				b.seenAlive = true;
@@ -1502,6 +1823,7 @@ namespace BloodFluid {
 			}
 
 			if (!a.bleeds || !a.hasBody) continue;
+			if (dt <= 1e-5f) continue;
 
 			const UInt16 canonMask = CanonicalDismemberMask(a.dismembered);
 			const bool totalGib = IsTotallyGibbed(a.dismembered, (UInt16)(canonMask | b.dismemberMask));
@@ -1520,7 +1842,7 @@ namespace BloodFluid {
 					b.bleedArmed = true;
 					b.deathBurstDone = true;
 					SpawnTotalGibExplosion(a.spine, a.groundZ, a.groundSlope[0], a.groundSlope[1], curSpaceKey,
-						playerPos, wallSplatScale, wallSplatsOn, gibBurstsOn, lensSplatsOn, outBMovie, a.refID ^ (UInt32)a.dismembered, now);
+						playerPos, wallSplatScale, wallSplatsOn, gibBurstsOn, lensSplatsOn, outBMovie, a.refID ^ (UInt32)a.dismembered, now, b.bloodColor);
 				} else if (newCuts != 0) {
 					b.dismemberMask |= canonMask;
 				}
@@ -1561,6 +1883,7 @@ namespace BloodFluid {
 							gs.launchSpeed = (isHead ? 225.0f : 170.0f) * geyserStr * (0.88f + 0.24f * Hash01(a.refID + (UInt32)k));
 							gs.phase = Hash01(a.refID * 131u + (UInt32)k * 17u) * 6.28318f;
 							gs.patchSlot = -1;
+							CopyColor3(gs.color, b.bloodColor);
 							Geysers.push_back(gs);
 						}
 					}
@@ -1569,9 +1892,9 @@ namespace BloodFluid {
 				b.bleedArmed = true;
 
 				if (wallSplatsOn) {
-					SpawnWallBlasts(a.spine, playerPos, 1.20f, wallSplatScale, outBMovie ? 1.45f : 1.0f, a.refID ^ (UInt32)newCuts, true, curSpaceKey, now);
+					SpawnWallBlasts(a.spine, playerPos, 1.20f, wallSplatScale, outBMovie ? 1.45f : 1.0f, a.refID ^ (UInt32)newCuts, true, curSpaceKey, now, b.bloodColor);
 				}
-				SpawnGibBurstAndLens(a.spine, a.groundZ, a.groundSlope[0], a.groundSlope[1], curSpaceKey, playerPos, 1.55f, true, a.refID ^ (UInt32)newCuts, gibBurstsOn, lensSplatsOn, outBMovie, now);
+				SpawnGibBurstAndLens(a.spine, a.groundZ, a.groundSlope[0], a.groundSlope[1], curSpaceKey, playerPos, 1.55f, true, a.refID ^ (UInt32)newCuts, gibBurstsOn, lensSplatsOn, outBMovie, now, b.bloodColor);
 			}
 
 			if (!b.bleedArmed && b.seenAlive) b.bleedArmed = true;
@@ -1583,10 +1906,10 @@ namespace BloodFluid {
 			if (b.seenAlive && !b.deathBurstDone) {
 				b.deathBurstDone = true;
 				if (wallSplatsOn) {
-					SpawnWallBlasts(a.spine, playerPos, 1.0f, wallSplatScale, outBMovie ? 1.35f : 1.0f, a.refID, false, curSpaceKey, now);
+					SpawnWallBlasts(a.spine, playerPos, 1.0f, wallSplatScale, outBMovie ? 1.35f : 1.0f, a.refID, false, curSpaceKey, now, b.bloodColor);
 				}
 				if (newCuts == 0) {
-					SpawnGibBurstAndLens(a.spine, a.groundZ, a.groundSlope[0], a.groundSlope[1], curSpaceKey, playerPos, 1.0f, false, a.refID, gibBurstsOn, lensSplatsOn, outBMovie, now);
+					SpawnGibBurstAndLens(a.spine, a.groundZ, a.groundSlope[0], a.groundSlope[1], curSpaceKey, playerPos, 1.0f, false, a.refID, gibBurstsOn, lensSplatsOn, outBMovie, now, b.bloodColor);
 				}
 			}
 
@@ -1618,7 +1941,8 @@ namespace BloodFluid {
 			const bool bodyBleeding = b.seenAlive && (deadAge < 34.0f);
 			if (!bodyBleeding && !anyLimbBleeding) continue;
 
-			bool needNewPatch = (b.patchSlot < 0 || !Patches[b.patchSlot].active || Patches[b.patchSlot].spaceKey != curSpaceKey);
+			bool needNewPatch = (b.patchSlot < 0 || !Patches[b.patchSlot].active || Patches[b.patchSlot].spaceKey != curSpaceKey ||
+				ColorDiffL1(Patches[b.patchSlot].color, b.bloodColor) >= 0.25f);
 			if (!needNewPatch) {
 				const PatchSlot& cur = Patches[b.patchSlot];
 				if (!PointInsidePatchSafe(cur, a.spine[0], a.spine[1], 18.0f) || fabsf(a.groundZ - cur.originZ) > 58.0f) {
@@ -1626,12 +1950,12 @@ namespace BloodFluid {
 				}
 			}
 			if (needNewPatch) {
-				b.patchSlot = AllocatePatch(a.spine[0], a.spine[1], a.groundZ, a.groundSlope[0], a.groundSlope[1], curSpaceKey, now, camPos);
+				b.patchSlot = AllocatePatch(a.spine[0], a.spine[1], a.groundZ, a.groundSlope[0], a.groundSlope[1], curSpaceKey, now, camPos, camFwd, true, b.bloodColor);
 			}
 			if (b.patchSlot < 0) continue;
 
 			Patches[b.patchSlot].lastEmitAt = now;
-			AddWetZone(a.spine[0], a.spine[1], a.groundZ, outBMovie ? 46.0f : 34.0f, now + dryTime * 0.85, b.patchSlot, curSpaceKey);
+			AddWetZone(a.spine[0], a.spine[1], a.groundZ, outBMovie ? 46.0f : 34.0f, now + dryTime * 0.85, b.patchSlot, curSpaceKey, b.bloodColor);
 
 			const float heightAboveFloor = (std::max)(0.0f, a.spine[2] - a.groundZ);
 			const float groundProx = std::clamp(1.0f - (std::max)(0.0f, heightAboveFloor - 20.0f) / 36.0f, 0.08f, 1.0f);
@@ -1680,12 +2004,13 @@ namespace BloodFluid {
 					if (stumpRate <= 0.002f) continue;
 
 					int targetSlot = b.patchSlot;
-					if (Patches[targetSlot].spaceKey != curSpaceKey || !PointInsidePatchSafe(Patches[targetSlot], sx, sy, 10.0f)) {
-						targetSlot = FindOrAllocPatchAt(sx, sy, a.groundZ, a.groundSlope[0], a.groundSlope[1], 10.0f, curSpaceKey, now, camPos);
+					if (Patches[targetSlot].spaceKey != curSpaceKey || !PointInsidePatchSafe(Patches[targetSlot], sx, sy, 10.0f) ||
+						ColorDiffL1(Patches[targetSlot].color, b.bloodColor) >= 0.25f) {
+						targetSlot = FindOrAllocPatchAt(sx, sy, a.groundZ, a.groundSlope[0], a.groundSlope[1], 10.0f, curSpaceKey, now, camPos, camFwd, true, b.bloodColor);
 					}
 					if (targetSlot < 0) continue;
 					Patches[targetSlot].lastEmitAt = now;
-					AddWetZone(sx, sy, a.groundZ, outBMovie ? 40.0f : 28.0f, now + dryTime * 0.85, targetSlot, curSpaceKey);
+					AddWetZone(sx, sy, a.groundZ, outBMovie ? 40.0f : 28.0f, now + dryTime * 0.85, targetSlot, curSpaceKey, b.bloodColor);
 
 					GpuEmitter e = {};
 					e.posRad[0] = sx;
@@ -1756,42 +2081,48 @@ namespace BloodFluid {
 			gg.meta[0] = kGravityZ;
 			gg.meta[1] = (it->isHead ? 1.95f : 1.40f) * (outBMovie ? 1.35f : 1.0f);
 			gg.meta[2] = it->phase;
-			gg.meta[3] = it->isHead ? 1.0f : 0.0f;
-			if ((int)outGeysers.size() < kMaxGeysers) outGeysers.push_back(gg);
+			gg.meta[3] = (float)it->duration;
+			if ((int)outGeysers.size() < kMaxGeysers) {
+				outGeysers.push_back(gg);
+				outGeyserColors.push_back({ it->color[0], it->color[1], it->color[2], 1.0f });
+			}
 
-			const float dz0 = it->origin[2] - it->groundZ;
-			const float disc = vz * vz - 2.0f * kGravityZ * dz0;
-			if (disc > 0.0f) {
-				const float tLand = std::clamp((-vz - sqrtf(disc)) / kGravityZ, 0.08f, 1.4f);
-				const float hitX = it->origin[0] + vx * tLand;
-				const float hitY = it->origin[1] + vy * tLand;
-				const float hitZ = it->groundZ + it->groundSlope[0] * (hitX - it->origin[0]) + it->groundSlope[1] * (hitY - it->origin[1]);
+			if (dt > 1e-4f) {
+				const float dz0 = it->origin[2] - it->groundZ;
+				const float disc = vz * vz - 2.0f * kGravityZ * dz0;
+				if (disc > 0.0f) {
+					const float tLand = std::clamp((-vz - sqrtf(disc)) / kGravityZ, 0.08f, 1.4f);
+					const float hitX = it->origin[0] + vx * tLand;
+					const float hitY = it->origin[1] + vy * tLand;
+					const float hitZ = it->groundZ + it->groundSlope[0] * (hitX - it->origin[0]) + it->groundSlope[1] * (hitY - it->origin[1]);
 
-				int slot = it->patchSlot;
-				if (slot < 0 || Patches[slot].spaceKey != curSpaceKey || !PointInsidePatchSafe(Patches[slot], hitX, hitY, 10.0f)) {
-					slot = FindOrAllocPatchAt(hitX, hitY, hitZ, it->groundSlope[0], it->groundSlope[1], 10.0f, curSpaceKey, now, camPos);
-					it->patchSlot = slot;
-				}
-				if (slot >= 0) {
-					Patches[slot].lastEmitAt = now;
-					AddWetZone(hitX, hitY, hitZ, 28.0f, now + dryTime * 0.85, slot, curSpaceKey);
-					const bool inViewFront = camFwd &&
-						((it->origin[0] - camPos[0]) * camFwd[0] + (it->origin[1] - camPos[1]) * camFwd[1] + (it->origin[2] - camPos[2]) * camFwd[2]) > 0.0f;
-					// Only use CPU planar landing emitter when geyser is behind camera; otherwise BloodCapture.comp pools at exact 3D depth hit
-					if (!inViewFront && (int)outEmitters.size() < kMaxEmitters) {
-						const float beat = (std::max)(0.0f, sinf(age * 11.8f + it->phase));
-						const float jetRate = 0.62f * poolVol * pressDecay * (0.28f + 0.85f * beat * beat);
-						if (jetRate > 0.005f) {
-							GpuEmitter e = {};
-							e.posRad[0] = hitX;
-							e.posRad[1] = hitY;
-							e.posRad[2] = hitZ;
-							e.posRad[3] = outBMovie ? 9.0f : 6.6f;
-							e.velRate[0] = std::clamp(vx * 0.14f, -14.0f, 14.0f);
-							e.velRate[1] = std::clamp(vy * 0.14f, -14.0f, 14.0f);
-							e.velRate[2] = jetRate;
-							e.velRate[3] = (float)slot;
-							outEmitters.push_back(e);
+					int slot = it->patchSlot;
+					if (slot < 0 || Patches[slot].spaceKey != curSpaceKey || !PointInsidePatchSafe(Patches[slot], hitX, hitY, 10.0f) ||
+						ColorDiffL1(Patches[slot].color, it->color) >= 0.25f) {
+						slot = FindOrAllocPatchAt(hitX, hitY, hitZ, it->groundSlope[0], it->groundSlope[1], 10.0f, curSpaceKey, now, camPos, camFwd, true, it->color);
+						it->patchSlot = slot;
+					}
+					if (slot >= 0) {
+						Patches[slot].lastEmitAt = now;
+						AddWetZone(hitX, hitY, hitZ, 28.0f, now + dryTime * 0.85, slot, curSpaceKey, it->color);
+						const bool inViewFront = camFwd &&
+							((it->origin[0] - camPos[0]) * camFwd[0] + (it->origin[1] - camPos[1]) * camFwd[1] + (it->origin[2] - camPos[2]) * camFwd[2]) > 0.0f;
+						// Only use CPU planar landing emitter when geyser is behind camera; otherwise BloodCapture.comp pools at exact 3D depth hit
+						if (!inViewFront && (int)outEmitters.size() < kMaxEmitters) {
+							const float beat = (std::max)(0.0f, sinf(age * 11.8f + it->phase));
+							const float jetRate = 0.62f * poolVol * pressDecay * (0.28f + 0.85f * beat * beat);
+							if (jetRate > 0.005f) {
+								GpuEmitter e = {};
+								e.posRad[0] = hitX;
+								e.posRad[1] = hitY;
+								e.posRad[2] = hitZ;
+								e.posRad[3] = outBMovie ? 9.0f : 6.6f;
+								e.velRate[0] = std::clamp(vx * 0.14f, -14.0f, 14.0f);
+								e.velRate[1] = std::clamp(vy * 0.14f, -14.0f, 14.0f);
+								e.velRate[2] = jetRate;
+								e.velRate[3] = (float)slot;
+								outEmitters.push_back(e);
+							}
 						}
 					}
 				}
@@ -1811,6 +2142,7 @@ namespace BloodFluid {
 			gb.originAge[0] = it->origin[0]; gb.originAge[1] = it->origin[1]; gb.originAge[2] = it->origin[2]; gb.originAge[3] = age;
 			gb.dirPower[0] = it->dir[0]; gb.dirPower[1] = it->dir[1]; gb.dirPower[2] = it->dir[2]; gb.dirPower[3] = it->power;
 			gb.meta[0] = (float)it->duration; gb.meta[1] = it->seed; gb.meta[2] = it->speed; gb.meta[3] = it->mist;
+			gb.color[0] = it->color[0]; gb.color[1] = it->color[1]; gb.color[2] = it->color[2]; gb.color[3] = 1.0f;
 			if ((int)outBursts.size() < kMaxBursts) outBursts.push_back(gb);
 			++it;
 		}
@@ -1823,48 +2155,146 @@ namespace BloodFluid {
 			}
 			if (dt > 1e-4f && dt < 0.25f) {
 				if (it->settledAt < 0.0) {
-					it->vel[2] += kGravityZ * dt;
-					it->pos[0] += it->vel[0] * dt;
-					it->pos[1] += it->vel[1] * dt;
-					it->pos[2] += it->vel[2] * dt;
-					it->rot[0] += it->angVel[0] * dt;
-					it->rot[1] += it->angVel[1] * dt;
-					it->rot[2] += it->angVel[2] * dt;
+					if (!it->sliding) {
+						it->vel[2] += kGravityZ * dt;
+						it->pos[0] += it->vel[0] * dt;
+						it->pos[1] += it->vel[1] * dt;
+						it->pos[2] += it->vel[2] * dt;
+						it->rot[0] += it->angVel[0] * dt;
+						it->rot[1] += it->angVel[1] * dt;
+						it->rot[2] += it->angVel[2] * dt;
 
-					const float slopeOff = std::clamp(it->slopeX * (it->pos[0] - it->refX) + it->slopeY * (it->pos[1] - it->refY), -18.0f, 10.0f);
-					const float floorZ = it->groundZ + slopeOff + it->scale[2] * 0.65f;
-					if (it->pos[2] <= floorZ && it->vel[2] < 0.0f) {
-						it->pos[2] = floorZ;
-						it->bounces++;
-						if ((int)outEmitters.size() < kMaxEmitters) {
-							const int slot = FindOrAllocPatchAt(it->pos[0], it->pos[1], it->pos[2], it->slopeX, it->slopeY, 6.0f, curSpaceKey, now, camPos);
-							if (slot >= 0) {
-								Patches[slot].lastEmitAt = now;
-								GpuEmitter ge = {};
-								ge.posRad[0] = it->pos[0]; ge.posRad[1] = it->pos[1]; ge.posRad[2] = it->pos[2];
-								ge.posRad[3] = 5.5f;
-								ge.velRate[0] = std::clamp(it->vel[0] * 0.1f, -10.0f, 10.0f);
-								ge.velRate[1] = std::clamp(it->vel[1] * 0.1f, -10.0f, 10.0f);
-								ge.velRate[2] = 0.22f * poolVol;
-								ge.velRate[3] = (float)slot;
-								outEmitters.push_back(ge);
+						const float slopeOff = std::clamp(it->slopeX * (it->pos[0] - it->refX) + it->slopeY * (it->pos[1] - it->refY), -18.0f, 10.0f);
+						const float floorZ = it->groundZ + slopeOff + it->scale[2] * 0.65f;
+						if (it->pos[2] <= floorZ && it->vel[2] < 0.0f) {
+							it->pos[2] = floorZ;
+							it->bounces++;
+							const float hSpd = sqrtf(it->vel[0] * it->vel[0] + it->vel[1] * it->vel[1]);
+							const float hitScale = std::clamp(0.45f + it->trailWidth * 0.65f, 0.35f, 1.35f);
+							if ((int)outEmitters.size() < kMaxEmitters) {
+								const int slot = FindOrAllocPatchAt(it->pos[0], it->pos[1], it->pos[2], it->slopeX, it->slopeY, 6.0f, curSpaceKey, now, camPos, camFwd, false, it->color);
+								if (slot >= 0) {
+									Patches[slot].lastEmitAt = now;
+									GpuEmitter ge = {};
+									ge.posRad[0] = it->pos[0]; ge.posRad[1] = it->pos[1]; ge.posRad[2] = it->pos[2];
+									ge.posRad[3] = 4.2f * hitScale;
+									ge.velRate[0] = std::clamp(it->vel[0] * 0.1f, -10.0f, 10.0f);
+									ge.velRate[1] = std::clamp(it->vel[1] * 0.1f, -10.0f, 10.0f);
+									ge.velRate[2] = 0.22f * poolVol * hitScale;
+									ge.velRate[3] = (float)slot;
+									outEmitters.push_back(ge);
+								}
+							}
+							{
+								const float chunkRad = (std::max)(it->scale[0], (std::max)(it->scale[1], it->scale[2]));
+								SplatState gibSplat = {};
+								gibSplat.bornAt = now;
+								gibSplat.spaceKey = curSpaceKey;
+								gibSplat.origin[0] = it->pos[0];
+								gibSplat.origin[1] = it->pos[1];
+								gibSplat.origin[2] = it->groundZ + slopeOff;
+								if (hSpd > 2.0f) {
+									gibSplat.dir[0] = it->vel[0] / hSpd;
+									gibSplat.dir[1] = it->vel[1] / hSpd;
+								} else {
+									const float ra = Hash01((UInt32)(it->seed * 191.0f + (float)it->bounces * 37.0f)) * 6.28318f;
+									gibSplat.dir[0] = cosf(ra);
+									gibSplat.dir[1] = sinf(ra);
+								}
+								gibSplat.dir[2] = 0.0f;
+								gibSplat.radius = (3.8f + chunkRad * 2.0f * hitScale) * (outBMovie ? 1.15f : 1.0f);
+								gibSplat.reach = std::clamp(1.10f + hSpd / (fabsf(it->vel[2]) + 70.0f) * 1.10f, 1.10f, 2.35f);
+								gibSplat.seed = it->seed + (float)it->bounces * 17.3f;
+								gibSplat.strength = 1.15f;
+								gibSplat.maxDrip = -1.0f; // floor spatter sentinel
+								CopyColor3(gibSplat.color, it->color);
+								PushSplat(gibSplat);
+							}
+							if (it->bounces >= 2 || fabsf(it->vel[2]) < 55.0f) {
+								if (hSpd > 18.0f) {
+									it->vel[0] *= 0.72f;
+									it->vel[1] *= 0.72f;
+									it->vel[2] = 0.0f;
+									it->sliding = true;
+								} else {
+									it->vel[0] = it->vel[1] = it->vel[2] = 0.0f;
+									it->angVel[0] = it->angVel[1] = it->angVel[2] = 0.0f;
+									it->settledAt = now;
+								}
+							} else {
+								it->vel[0] *= 0.48f;
+								it->vel[1] *= 0.48f;
+								it->vel[2] = -it->vel[2] * 0.32f;
+								it->angVel[0] *= 0.45f; it->angVel[1] *= 0.45f; it->angVel[2] *= 0.45f;
 							}
 						}
-						if (it->bounces >= 2 || fabsf(it->vel[2]) < 55.0f) {
+					} else {
+						// Skidding along floor leaving a random varying-thickness blood smear
+						it->pos[0] += it->vel[0] * dt;
+						it->pos[1] += it->vel[1] * dt;
+						const float slopeOff = std::clamp(it->slopeX * (it->pos[0] - it->refX) + it->slopeY * (it->pos[1] - it->refY), -18.0f, 10.0f);
+						it->pos[2] = it->groundZ + slopeOff + it->scale[2] * 0.65f;
+
+						const float fric = expf(-dt * (2.6f + 2.2f * Hash01((UInt32)(it->seed * 53.0f))));
+						it->vel[0] *= fric;
+						it->vel[1] *= fric;
+						it->vel[2] = 0.0f;
+						const float rotFric = expf(-dt * 4.5f);
+						it->rot[0] += it->angVel[0] * dt;
+						it->rot[1] += it->angVel[1] * dt;
+						it->rot[2] += it->angVel[2] * dt;
+						it->angVel[0] *= rotFric; it->angVel[1] *= rotFric; it->angVel[2] *= rotFric;
+
+						const float hSpd = sqrtf(it->vel[0] * it->vel[0] + it->vel[1] * it->vel[1]);
+						it->skidDist += hSpd * dt;
+
+						if (it->trailWidth > 0.05f && hSpd > 14.0f) {
+							const int slot = FindOrAllocPatchAt(it->pos[0], it->pos[1], it->groundZ + slopeOff, it->slopeX, it->slopeY, 6.0f, curSpaceKey, now, camPos, camFwd, false, it->color);
+							if (slot >= 0 && (int)outEmitters.size() < kMaxEmitters) {
+								Patches[slot].lastEmitAt = now;
+								GpuEmitter smear = {};
+								smear.posRad[0] = it->pos[0]; smear.posRad[1] = it->pos[1]; smear.posRad[2] = it->groundZ + slopeOff;
+								smear.posRad[3] = 2.0f + it->trailWidth * 3.4f;
+								smear.velRate[0] = std::clamp(it->vel[0] * 0.16f, -18.0f, 18.0f);
+								smear.velRate[1] = std::clamp(it->vel[1] * 0.16f, -18.0f, 18.0f);
+								smear.velRate[2] = (0.12f + 0.30f * it->trailWidth) * poolVol * std::clamp(hSpd / 70.0f, 0.25f, 1.0f);
+								smear.velRate[3] = (float)slot;
+								outEmitters.push_back(smear);
+							}
+							if (it->skidDist >= (10.0f + it->trailWidth * 4.5f)) {
+								it->skidDist = 0.0f;
+								if (slot < 0) {
+									SplatState smearSplat = {};
+									smearSplat.bornAt = now;
+									smearSplat.spaceKey = curSpaceKey;
+									smearSplat.origin[0] = it->pos[0];
+									smearSplat.origin[1] = it->pos[1];
+									smearSplat.origin[2] = it->groundZ + slopeOff;
+									smearSplat.dir[0] = it->vel[0] / hSpd;
+									smearSplat.dir[1] = it->vel[1] / hSpd;
+									smearSplat.dir[2] = 0.0f;
+									smearSplat.radius = (2.2f + it->trailWidth * 2.8f) * (outBMovie ? 1.15f : 1.0f);
+									smearSplat.reach = 2.1f + 0.8f * Hash01((UInt32)(it->seed * 41.0f + it->pos[0]));
+									smearSplat.seed = it->seed + it->pos[0] * 0.31f + it->pos[1] * 0.17f;
+									smearSplat.strength = 0.95f;
+									smearSplat.maxDrip = -1.0f;
+									CopyColor3(smearSplat.color, it->color);
+									PushSplat(smearSplat);
+								}
+							}
+						}
+
+						if (hSpd < 12.0f || (now - it->bornAt) > 2.6) {
 							it->vel[0] = it->vel[1] = it->vel[2] = 0.0f;
 							it->angVel[0] = it->angVel[1] = it->angVel[2] = 0.0f;
+							it->sliding = false;
 							it->settledAt = now;
-						} else {
-							it->vel[0] *= 0.48f;
-							it->vel[1] *= 0.48f;
-							it->vel[2] = -it->vel[2] * 0.32f;
-							it->angVel[0] *= 0.45f; it->angVel[1] *= 0.45f; it->angVel[2] *= 0.45f;
 						}
 					}
 				}
 			}
-			// Retire unsettled chunks thrown off cliffs or past lifetime instead of freezing them in mid-air
-			if (it->settledAt < 0.0 && (now - it->bornAt) > 2.8) {
+			// Retire unsettled/sliding chunks thrown off cliffs or past lifetime instead of freezing them
+			if (it->settledAt < 0.0 && (now - it->bornAt) > 3.2) {
 				it = GibChunks.erase(it);
 				continue;
 			}
@@ -1889,6 +2319,9 @@ namespace BloodFluid {
 				gg.rotFade[0] = it->rot[0]; gg.rotFade[1] = it->rot[1]; gg.rotFade[2] = it->rot[2]; gg.rotFade[3] = fade;
 				gg.scaleSeed[0] = it->scale[0]; gg.scaleSeed[1] = it->scale[1]; gg.scaleSeed[2] = it->scale[2];
 				gg.scaleSeed[3] = it->hasBone ? -it->seed : it->seed;
+				gg.velTrail[0] = it->vel[0]; gg.velTrail[1] = it->vel[1]; gg.velTrail[2] = it->vel[2];
+				gg.velTrail[3] = (!it->sliding && it->settledAt < 0.0) ? 1.0f : 0.0f;
+				gg.color[0] = it->color[0]; gg.color[1] = it->color[1]; gg.color[2] = it->color[2]; gg.color[3] = 1.0f;
 				outGibChunks.push_back(gg);
 			}
 			++it;
@@ -1930,13 +2363,14 @@ namespace BloodFluid {
 						fs.seed = it->seed;
 						fs.strength = it->spatterOnly ? 1.25f : 1.10f;
 						fs.maxDrip = -1.0f; // floor spatter sentinel
+						CopyColor3(fs.color, it->color);
 						PushSplat(fs);
 					}
 					if (!it->spatterOnly) {
-						const int slot = FindOrAllocPatchAt(it->pos[0], it->pos[1], floorZ, it->slopeX, it->slopeY, 8.0f, curSpaceKey, now, camPos);
+						const int slot = FindOrAllocPatchAt(it->pos[0], it->pos[1], floorZ, it->slopeX, it->slopeY, 8.0f, curSpaceKey, now, camPos, camFwd, false, it->color);
 						if (slot >= 0) {
 							Patches[slot].lastEmitAt = now;
-							AddWetZone(it->pos[0], it->pos[1], floorZ, it->radius * 2.5f, now + dryTime * 0.85, slot, curSpaceKey);
+							AddWetZone(it->pos[0], it->pos[1], floorZ, it->radius * 2.5f, now + dryTime * 0.85, slot, curSpaceKey, it->color);
 							if ((int)outEmitters.size() < kMaxEmitters) {
 								GpuEmitter be = {};
 								be.posRad[0] = it->pos[0]; be.posRad[1] = it->pos[1]; be.posRad[2] = floorZ;
@@ -1966,27 +2400,43 @@ namespace BloodFluid {
 			GpuLensDrop gl = {};
 			gl.uvRad[0] = it->u; gl.uvRad[1] = it->v; gl.uvRad[2] = it->rad; gl.uvRad[3] = 1.7777f;
 			gl.meta[0] = age; gl.meta[1] = (float)it->maxAge; gl.meta[2] = it->seed; gl.meta[3] = it->dripLen;
+			gl.color[0] = it->color[0]; gl.color[1] = it->color[1]; gl.color[2] = it->color[2]; gl.color[3] = 1.0f;
 			if ((int)outLensDrops.size() < kMaxLensDrops) outLensDrops.push_back(gl);
 			++it;
 		}
 
+		struct SplatCand { float score; const SplatState* s; };
+		std::vector<SplatCand> splatCands;
+		splatCands.reserve(Splats.size());
 		for (auto it = Splats.begin(); it != Splats.end();) {
 			const bool isFloorSplat = it->maxDrip < -0.5f;
 			if (isFloorSplat ? !gibBurstsOn : !wallSplatsOn) {
 				it = Splats.erase(it);
 				continue;
 			}
-			if (it->spaceKey == curSpaceKey && (int)outSplats.size() < kMaxSplats) {
+			if (it->spaceKey == curSpaceKey) {
 				const float dx = it->origin[0] - camPos[0], dy = it->origin[1] - camPos[1];
-				if ((dx * dx + dy * dy) <= (maxDist + 260.0f) * (maxDist + 260.0f)) {
-					GpuSplat gs = {};
-					gs.originRad[0] = it->origin[0]; gs.originRad[1] = it->origin[1]; gs.originRad[2] = it->origin[2]; gs.originRad[3] = it->radius;
-					gs.dirReach[0] = it->dir[0]; gs.dirReach[1] = it->dir[1]; gs.dirReach[2] = it->dir[2]; gs.dirReach[3] = it->reach;
-					gs.ageMeta[0] = (float)(now - it->bornAt); gs.ageMeta[1] = it->seed; gs.ageMeta[2] = it->strength; gs.ageMeta[3] = it->maxDrip;
-					outSplats.push_back(gs);
+				const float distSq = dx * dx + dy * dy;
+				if (distSq <= (maxDist + 260.0f) * (maxDist + 260.0f)) {
+					const float age = (float)(std::max)(0.0, now - it->bornAt);
+					splatCands.push_back({ distSq + age * 900.0f, &(*it) });
 				}
 			}
 			++it;
+		}
+		if ((int)splatCands.size() > kMaxSplats) {
+			std::partial_sort(splatCands.begin(), splatCands.begin() + kMaxSplats, splatCands.end(),
+				[](const SplatCand& a, const SplatCand& b) { return a.score < b.score; });
+			splatCands.resize((size_t)kMaxSplats);
+		}
+		for (const SplatCand& sc : splatCands) {
+			const SplatState* it = sc.s;
+			GpuSplat gs = {};
+			gs.originRad[0] = it->origin[0]; gs.originRad[1] = it->origin[1]; gs.originRad[2] = it->origin[2]; gs.originRad[3] = it->radius;
+			gs.dirReach[0] = it->dir[0]; gs.dirReach[1] = it->dir[1]; gs.dirReach[2] = it->dir[2]; gs.dirReach[3] = it->reach;
+			gs.ageMeta[0] = (float)(now - it->bornAt); gs.ageMeta[1] = it->seed; gs.ageMeta[2] = it->strength; gs.ageMeta[3] = it->maxDrip;
+			gs.color[0] = it->color[0]; gs.color[1] = it->color[1]; gs.color[2] = it->color[2]; gs.color[3] = 1.0f;
+			outSplats.push_back(gs);
 		}
 
 		for (auto it = Footprints.begin(); it != Footprints.end();) {
@@ -2000,6 +2450,7 @@ namespace BloodFluid {
 					GpuFootprint gf = {};
 					gf.posYaw[0] = it->pos[0]; gf.posYaw[1] = it->pos[1]; gf.posYaw[2] = it->pos[2]; gf.posYaw[3] = it->yaw;
 					gf.meta[0] = it->wetness; gf.meta[1] = (float)(now - it->bornAt); gf.meta[2] = it->side; gf.meta[3] = it->scale;
+					gf.color[0] = it->color[0]; gf.color[1] = it->color[1]; gf.color[2] = it->color[2]; gf.color[3] = 1.0f;
 					outFootprints.push_back(gf);
 				}
 			}
@@ -2049,7 +2500,27 @@ namespace BloodFluid {
 		}
 		if (DummyRt0Surf) { DummyRt0Surf->Release(); DummyRt0Surf = nullptr; }
 		if (DummyRt0Tex) { DummyRt0Tex->Release(); DummyRt0Tex = nullptr; }
+		if (JetsWorkSurf) { JetsWorkSurf->Release(); JetsWorkSurf = nullptr; }
+		if (JetsWorkTex) { JetsWorkTex->Release(); JetsWorkTex = nullptr; }
+		JetsWorkW = JetsWorkH = 0;
 		CreatedDevice = nullptr;
+	}
+
+	inline bool EnsureJetsWorkSurface(IDirect3DDevice9* d, UINT w, UINT h) {
+		if (!d || w == 0 || h == 0) return false;
+		if (JetsWorkSurf && JetsWorkTex && JetsWorkW == w && JetsWorkH == h) return true;
+		if (JetsWorkSurf) { JetsWorkSurf->Release(); JetsWorkSurf = nullptr; }
+		if (JetsWorkTex) { JetsWorkTex->Release(); JetsWorkTex = nullptr; }
+		JetsWorkW = JetsWorkH = 0;
+		if (FAILED(d->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &JetsWorkTex, nullptr)) ||
+			FAILED(JetsWorkTex->GetSurfaceLevel(0, &JetsWorkSurf))) {
+			if (JetsWorkSurf) { JetsWorkSurf->Release(); JetsWorkSurf = nullptr; }
+			if (JetsWorkTex) { JetsWorkTex->Release(); JetsWorkTex = nullptr; }
+			return false;
+		}
+		JetsWorkW = w;
+		JetsWorkH = h;
+		return true;
 	}
 
 	inline bool EnsureResources(IDirect3DDevice9* d) {
@@ -2099,6 +2570,7 @@ namespace BloodFluid {
 				{ 1, 5, NVR_EXT_BIND_STORAGE_IMAGE,  5, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_scene
 				{ 1, 6, NVR_EXT_BIND_STORAGE_IMAGE,  6, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_albedo
 				{ 1, 7, NVR_EXT_BIND_STORAGE_IMAGE,  7, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_material
+				{ 1, 8, NVR_EXT_BIND_SAMPLED_IMAGE,  8, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_spatterAtlas
 				{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 }, // ApplyUBO
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        0, NVR_EXT_VIEW_2D, FALSE, 0 }, // pointSampler
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        1, NVR_EXT_VIEW_2D, FALSE, 4 }, // linearSampler
@@ -2109,9 +2581,13 @@ namespace BloodFluid {
 				{ 1, 1, NVR_EXT_BIND_SAMPLED_IMAGE,  1, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_depth
 				{ 1, 2, NVR_EXT_BIND_SAMPLED_IMAGE,  2, NVR_EXT_VIEW_3D, FALSE, 0 }, // t_noise
 				{ 1, 3, NVR_EXT_BIND_STORAGE_IMAGE,  3, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_scene
+				{ 1, 4, NVR_EXT_BIND_SAMPLED_IMAGE,  4, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_spatterAtlas
+				{ 1, 5, NVR_EXT_BIND_SAMPLED_IMAGE,  5, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_shadowAtlas
+				{ 1, 6, NVR_EXT_BIND_SAMPLED_IMAGE,  6, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_avgLuma
 				{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 }, // JetsUBO
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        0, NVR_EXT_VIEW_2D, FALSE, 0 }, // pointSampler
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        1, NVR_EXT_VIEW_2D, FALSE, 4 }, // noiseSampler
+				{ 0, 0, NVR_EXT_BIND_SAMPLER,        2, NVR_EXT_VIEW_2D, FALSE, 8 }, // linearSampler
 			};
 
 			CapturePipe = DxvkCompute::CreatePipeline("BloodCapture", kCapBindings, _countof(kCapBindings), sizeof(CapturePush), true);
@@ -2150,13 +2626,36 @@ namespace BloodFluid {
 		return true;
 	}
 
+	inline float ReadSgtmMultiplier() {
+		float sgtm = 1.0f;
+		__try {
+			const float rawSgtm = *(const float*)0x11AC3A0;
+			if (_finite(rawSgtm) && rawSgtm >= 0.0f && rawSgtm <= 10.0f) sgtm = rawSgtm;
+			else if (_finite(rawSgtm)) sgtm = rawSgtm < 0.0f ? 0.0f : 10.0f;
+		} __except (EXCEPTION_EXECUTE_HANDLER) {}
+		return sgtm;
+	}
+
 	inline void Apply(IDirect3DDevice9* d) {
 		PendingJets.valid = false;
-		if constexpr (ShelvedEffects::Active) return;
+		PendingJets.worldDone = false;
+		if (PendingReset.exchange(false, std::memory_order_acq_rel)) {
+			ResetSimulation();
+			SimClock = 0.0;
+			LastRealClock = -1.0;
+			HasSpaceKey = false;
+			HasLastCam = false;
+		}
+		if (!TheSettingManager || TheSettingManager->GameLoading) {
+			ResetSimulation();
+			HasSpaceKey = false;
+			HasLastCam = false;
+			return;
+		}
 		if (!d || !DeferredRenderer::Live || !CapturedNormals::V2Compiled || !CapturedNormals::Drawn) return;
 		if (!CapturedNormals::AlbedoTexture || !CapturedNormals::AlbedoSurface ||
 			!CapturedNormals::MaterialTexture || !CapturedNormals::MaterialSurface || !CapturedNormals::Texture) return;
-		if (!TheSettingManager || !TheShaderManager || !TheRenderManager) return;
+		if (!TheShaderManager || !TheRenderManager) return;
 		if (TheSettingManager->GetSettingI("Shaders.BloodFluid.Status", "Enabled") == 0) return;
 
 		const float strength = (std::max)(0.0f, TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "Strength"));
@@ -2164,18 +2663,82 @@ namespace BloodFluid {
 		if (strength <= 1.0e-4f && debugView == 0) return;
 
 		const double realNow = TheFrameRateManager ? TheFrameRateManager->Time : 0.0;
-		float dt = 0.0f;
+		double realDelta = 0.0;
 		if (LastRealClock >= 0.0) {
-			const double delta = realNow - LastRealClock;
-			if (delta < -0.5) {
+			realDelta = realNow - LastRealClock;
+			if (realDelta < -0.5) {
 				ResetSimulation();
 				SimClock = 0.0;
-			} else if (delta > 0.0 && delta <= 0.5) {
-				dt = (float)delta;
-				SimClock += delta;
+				realDelta = 0.0;
 			}
 		}
 		LastRealClock = realNow;
+
+		bool paused = TESMain::IsMenuBackgroundReady();
+		if (!paused && InterfaceManager && InterfaceManager->currentMode == 2) {
+			if (InterfaceManager->IsOpen(Menu::kMenuType_Console) || InterfaceManager->IsPipBoyOpen()) {
+				paused = true;
+			} else if (TheGameMenuManager && TheGameMenuManager->IsLiveMenu) {
+				const UInt32 topMenu = InterfaceManager->menuStack[0];
+				paused = (topMenu == 0) || (TheGameMenuManager->IsLiveMenu(topMenu, false, false) != GameMenuManager::MENU_LIVE);
+			} else {
+				paused = true;
+			}
+		}
+
+		const float sgtm = ReadSgtmMultiplier();
+		if (sgtm <= 1e-4f) paused = true;
+
+		float gameHour = -1.0f, gameDays = -1.0f, timeScale = 30.0f;
+		if (TimeGlobals* tg = TimeGlobals::Get()) {
+			if (tg->GameHour) gameHour = tg->GameHour->data;
+			if (tg->GameDaysPassed) gameDays = tg->GameDaysPassed->data;
+			if (tg->TimeScale) timeScale = tg->TimeScale->data;
+		}
+
+		if (gameDays >= 0.0f && LastGameDays >= 0.0) {
+			const double dDays = (double)gameDays - LastGameDays;
+			if (dDays < -0.0005) {
+				ResetSimulation();
+				SimClock = 0.0;
+			} else if (dDays > 0.01) {
+				// Wait / Sleep / Fast-Travel time jump: clear airborne transients and settle pools cleanly
+				ClearTransientFx();
+				SimClock += std::clamp((dDays * 86400.0) / (std::max)((double)timeScale, 1.0), 0.0, 600.0);
+			}
+		}
+		if (gameDays >= 0.0f) LastGameDays = (double)gameDays;
+
+		if (gameHour >= 0.0f && timeScale > 0.1f) {
+			if (ClockCheckGameHour < 0.0f) {
+				ClockCheckGameHour = gameHour;
+				ClockCheckGameDays = (double)gameDays;
+				ClockCheckRealAccum = 0.0;
+				GameClockFrozen = false;
+			} else {
+				const bool hourMoved = fabsf(gameHour - ClockCheckGameHour) > 1e-7f ||
+					(gameDays >= 0.0f && fabs((double)gameDays - ClockCheckGameDays) > 1e-7);
+				if (hourMoved) {
+					ClockCheckGameHour = gameHour;
+					ClockCheckGameDays = (double)gameDays;
+					ClockCheckRealAccum = 0.0;
+					GameClockFrozen = false;
+				} else if (realDelta > 0.0 && realDelta <= 0.5) {
+					ClockCheckRealAccum += realDelta;
+					if (ClockCheckRealAccum >= 0.12) GameClockFrozen = true;
+				}
+			}
+			if (GameClockFrozen) paused = true;
+		} else {
+			GameClockFrozen = false;
+			ClockCheckRealAccum = 0.0;
+		}
+
+		float dt = 0.0f;
+		if (!paused && realDelta > 0.0 && realDelta <= 0.5) {
+			dt = (float)std::clamp(realDelta * (double)sgtm, 0.0, 0.25);
+			SimClock += (double)dt;
+		}
 		const double now = SimClock;
 
 		const D3DXVECTOR4& camPosVec = TheRenderManager->CameraPosition;
@@ -2196,7 +2759,7 @@ namespace BloodFluid {
 		bool bMovie = false;
 		float poolVol = 1.0f;
 		UpdateSimulation(now, dt, camPos, camFwd, gs.isExterior, maxDist, activeSlots, emitters, wakes,
-			PendingJets.geysers, PendingJets.bursts, splats, footprints, PendingJets.lensDrops,
+			PendingJets.geysers, PendingJets.geyserColors, PendingJets.bursts, splats, footprints, PendingJets.lensDrops,
 			PendingJets.gibChunks, bMovie, poolVol);
 
 		// Zero GPU cost when nothing is active anywhere
@@ -2257,7 +2820,7 @@ namespace BloodFluid {
 
 		IDirect3DBaseTexture9* depthBind = depthTex ? static_cast<IDirect3DBaseTexture9*>(depthTex) : static_cast<IDirect3DBaseTexture9*>(CapturedNormals::Texture);
 
-		// Cache lighting & frame info for post-lighting ApplyJets() after DeferredSkin::AfterPasses
+		// Cache lighting & frame info for pre/post-tonemap ApplyJets()
 		PendingJets.isExterior = gs.isExterior;
 		PendingJets.bMovie = bMovie;
 		PendingJets.strength = strength;
@@ -2274,24 +2837,79 @@ namespace BloodFluid {
 		memset(PendingJets.sunColor, 0, sizeof(PendingJets.sunColor));
 		memset(PendingJets.ambient, 0, sizeof(PendingJets.ambient));
 		memset(PendingJets.skySH, 0, sizeof(PendingJets.skySH));
+		memset(PendingJets.shadowNear, 0, sizeof(PendingJets.shadowNear));
+		memset(PendingJets.shadowMiddle, 0, sizeof(PendingJets.shadowMiddle));
+		memset(PendingJets.shadowNearCenter, 0, sizeof(PendingJets.shadowNearCenter));
+		memset(PendingJets.shadowMiddleCenter, 0, sizeof(PendingJets.shadowMiddleCenter));
+		memset(PendingJets.shadowInfo, 0, sizeof(PendingJets.shadowInfo));
+		memset(PendingJets.exposureInfo, 0, sizeof(PendingJets.exposureInfo));
+		PendingJets.shadowAtlasTex = nullptr;
+		PendingJets.avgLumaTex = nullptr;
+		auto copyConst = [](void* dst, const char* name, size_t bytes) {
+			auto f = TheShaderManager->ConstantsTable.find(name);
+			if (f != TheShaderManager->ConstantsTable.end() && f->second) memcpy(dst, f->second, bytes);
+		};
 		if (gs.isExterior) {
 			const D3DXVECTOR4& sd = TheShaderManager->ShaderConst.SunDir;
 			PendingJets.sunDir[0] = sd.x; PendingJets.sunDir[1] = sd.y; PendingJets.sunDir[2] = sd.z; PendingJets.sunDir[3] = 1.0f;
 			const D3DXVECTOR4& sc = TheShaderManager->ShaderConst.sunColor;
-			const D3DXVECTOR3 sunLin = RtLightUnits::DecodeColor(sc.x, sc.y, sc.z, 1.0f);
+			D3DXVECTOR3 sunLin = RtLightUnits::DecodeColor(sc.x, sc.y, sc.z, 1.0f);
+			float pbrData[4] = {};
+			copyConst(pbrData, "TESR_PBRData", sizeof(pbrData));
+			if (pbrData[2] > 0.01f) {
+				const float gamma = LinearScene::Gamma > 1.0f ? LinearScene::Gamma : 2.2f;
+				const float pbrSunScale = std::clamp((LinearScene::Linear || gamma > 1.0f) ? powf(pbrData[2], gamma) : pbrData[2], 0.5f, 6.0f);
+				sunLin.x *= pbrSunScale;
+				sunLin.y *= pbrSunScale;
+				sunLin.z *= pbrSunScale;
+			}
 			PendingJets.sunColor[0] = sunLin.x; PendingJets.sunColor[1] = sunLin.y; PendingJets.sunColor[2] = sunLin.z;
 
 			const D3DXVECTOR4& sa = TheShaderManager->ShaderConst.sunAmbient;
 			const D3DXVECTOR3 flat = RtLightUnits::DecodeColor(sa.x, sa.y, sa.z, RtLightUnits::AmbientScale());
 			PendingJets.ambient[0] = flat.x; PendingJets.ambient[1] = flat.y; PendingJets.ambient[2] = flat.z; PendingJets.ambient[3] = RtLightUnits::SkyScale();
-			auto found = TheShaderManager->ConstantsTable.find("TESR_SkyIrradianceObjects");
-			if (found != TheShaderManager->ConstantsTable.end() && found->second) memcpy(PendingJets.skySH, found->second, sizeof(PendingJets.skySH));
+			copyConst(PendingJets.skySH, "TESR_SkyIrradianceObjects", sizeof(PendingJets.skySH));
+
+			copyConst(PendingJets.shadowNear, "TESR_ShadowCameraToLightTransformNear", sizeof(PendingJets.shadowNear));
+			copyConst(PendingJets.shadowMiddle, "TESR_ShadowCameraToLightTransformMiddle", sizeof(PendingJets.shadowMiddle));
+			copyConst(PendingJets.shadowNearCenter, "TESR_ShadowNearCenter", sizeof(PendingJets.shadowNearCenter));
+			copyConst(PendingJets.shadowMiddleCenter, "TESR_ShadowMiddleCenter", sizeof(PendingJets.shadowMiddleCenter));
+			float shadowFmt[4] = {}, shadowFade[4] = {}, shadowBlur[4] = {};
+			copyConst(shadowFmt, "TESR_ShadowFormatData", sizeof(shadowFmt));
+			copyConst(shadowFade, "TESR_ShadowFade", sizeof(shadowFade));
+			copyConst(shadowBlur, "TESR_ShadowBlur", sizeof(shadowBlur));
+			auto texIt = TheTextureManager->TextureNames.find("TESR_ShadowAtlas");
+			PendingJets.shadowAtlasTex = (texIt != TheTextureManager->TextureNames.end() && texIt->second) ? *texIt->second : nullptr;
+			PendingJets.shadowInfo[0] = shadowBlur[0] > 1.0e-6f ? shadowBlur[0] : (1.0f / 4096.0f);
+			PendingJets.shadowInfo[1] = shadowFade[0];
+			PendingJets.shadowInfo[2] = (shadowFmt[2] != 0.0f && shadowFade[1] > 0.0f && shadowFmt[0] == 3.0f) ? 1.0f : 0.0f;
+			PendingJets.shadowInfo[3] = (PendingJets.shadowAtlasTex != nullptr && PendingJets.shadowInfo[2] > 0.5f) ? 1.0f : 0.0f;
 		} else {
 			PendingJets.sunDir[2] = 1.0f;
+		}
+		AvgLumaEffect* avgLuma = TheShaderManager->Effects.AvgLuma;
+		ExposureEffect* expFx = TheShaderManager->Effects.Exposure;
+		PendingJets.avgLumaTex = (avgLuma && avgLuma->Textures.AvgLumaTexture) ? avgLuma->Textures.AvgLumaTexture : nullptr;
+		const bool expOn = expFx && expFx->Enabled && expFx->ShouldRender() &&
+			!(TheSettingManager->SettingsMain.Main.SkipIdentityExposure && expFx->IsIdentity());
+		if (expFx && expFx->Settings.Mode == 1) {
+			float hdrData[4] = { 0.0f, 1.0f, 1.0f, 2.2f };
+			copyConst(hdrData, "TESR_HDRData", sizeof(hdrData));
+			const float tonemapExp = hdrData[1] > 0.01f ? hdrData[1] : 1.0f;
+			PendingJets.exposureInfo[0] = -1.68f - log2f(tonemapExp);
+			PendingJets.exposureInfo[1] = std::clamp(expFx->Constants.GT7.x, 0.0f, 1.0f);
+			PendingJets.exposureInfo[2] = 1.0f;
+			PendingJets.exposureInfo[3] = (expOn && PendingJets.avgLumaTex) ? 1.0f : 0.0f;
+		} else {
+			PendingJets.exposureInfo[0] = expFx ? expFx->Constants.Data.x : 0.25f;
+			PendingJets.exposureInfo[1] = expFx ? expFx->Constants.Data.y : 0.0f;
+			PendingJets.exposureInfo[2] = 0.0f;
+			PendingJets.exposureInfo[3] = (expOn && PendingJets.avgLumaTex) ? 1.0f : 0.0f;
 		}
 		// Correct lens aspect ratios cleanly against actual viewport dimensions
 		const float vpAspect = (box.bottom > box.top) ? ((float)(box.right - box.left) / (float)(box.bottom - box.top)) : 1.7777f;
 		for (GpuLensDrop& gl : PendingJets.lensDrops) gl.uvRad[3] = vpAspect;
+		PendingJets.worldDone = false;
 		PendingJets.valid = true;
 
 		// Skip Stages 1-3 cleanly if only post-lighting jets/bursts/lens drops are active
@@ -2323,17 +2941,47 @@ namespace BloodFluid {
 			memcpy(capCb.geysers, PendingJets.geysers.data(), PendingJets.geysers.size() * sizeof(GpuGeyser));
 		}
 
+		GpuPatchInfo simPatches[kMaxPatches] = {};
+		float activeColors[kMaxPatches][4] = {};
+		int simCount = 0;
+		bool anyNeedsClear = false;
 		for (int i = 0; i < activeCount; i++) {
-			PatchSlot& p = Patches[activeSlots[i]];
+			const int slot = activeSlots[i];
+			PatchSlot& p = Patches[slot];
+			const float cx = p.ox + 0.5f * kTileSize * kTexelSize;
+			const float cy = p.oy + 0.5f * kTileSize * kTexelSize;
+			bool needsSim = p.needsClear || (now - p.lastEmitAt) < 22.0;
+			if (p.needsClear) anyNeedsClear = true;
+			if (!needsSim) {
+				for (const GpuEmitter& ge : emitters) {
+					if ((int)(ge.velRate[3] + 0.5f) == slot) { needsSim = true; break; }
+				}
+			}
+			if (!needsSim) {
+				for (const GpuWake& gw : wakes) {
+					if ((int)(gw.velStr[3] + 0.5f) == slot) { needsSim = true; break; }
+				}
+			}
+			if (!needsSim) {
+				for (const GpuGeyser& gg : PendingJets.geysers) {
+					const float dx = gg.originAge[0] - cx, dy = gg.originAge[1] - cy;
+					if ((dx * dx + dy * dy) < 320.0f * 320.0f) { needsSim = true; break; }
+				}
+			}
 			capCb.patches[i].origin[0] = p.ox;
 			capCb.patches[i].origin[1] = p.oy;
 			capCb.patches[i].origin[2] = p.originZ;
 			capCb.patches[i].origin[3] = kTexelSize;
 			capCb.patches[i].meta[0] = p.slopeX;
 			capCb.patches[i].meta[1] = p.slopeY;
-			capCb.patches[i].meta[2] = p.needsClear ? 1.0f : 0.0f;
-			capCb.patches[i].meta[3] = (float)activeSlots[i];
+			capCb.patches[i].meta[2] = (p.needsClear ? 1.0f : 0.0f) + (needsSim ? 0.0f : 2.0f);
+			capCb.patches[i].meta[3] = (float)slot;
+			activeColors[i][0] = p.color[0]; activeColors[i][1] = p.color[1]; activeColors[i][2] = p.color[2]; activeColors[i][3] = 1.0f;
 			p.needsClear = false;
+			if (needsSim) {
+				simPatches[simCount] = capCb.patches[i];
+				simCount++;
+			}
 		}
 
 		static GpuTimer timer("Blood fluid");
@@ -2341,8 +2989,8 @@ namespace BloodFluid {
 
 		d->SetRenderTarget(0, DummyRt0Surf);
 
-		// Stage 1 & 2: Height capture + 3-substep equilibrium-clamped FP32 fluid simulation
-		if (activeCount > 0) {
+		// Stage 1 & 2: Height capture + 2-substep equilibrium-clamped FP32 fluid simulation (active pools only when time advances)
+		if (activeCount > 0 && (dt > 1e-4f || anyNeedsClear)) {
 			if (SUCCEEDED(ext->UpdateBuffer(CaptureUbo, 0, sizeof(capCb), &capCb))) {
 				NVR_EXT_RESOURCE_BINDING bindings[] = {
 					{ 0, NVR_EXT_BIND_SAMPLED_IMAGE,  CapturedNormals::Texture,         0, 0, 0, FALSE },
@@ -2369,28 +3017,28 @@ namespace BloodFluid {
 				if (SUCCEEDED(ext->Dispatch(&disp))) GroundIdx ^= 1;
 			}
 
-			if (dt > 1e-4f) {
+			if (simCount > 0 && dt > 1e-4f) {
 				SimConstants simCb = {};
 				const float spreadSpeed = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "SpreadSpeed"), 0.1f, 4.0f) * (bMovie ? 1.35f : 1.0f);
 				const float viscosity = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "Viscosity"), 0.2f, 4.0f);
 				const float dryTime = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "DryTime"), 15.0f, 300.0f);
 
-				simCb.simParams[0] = (std::min)(dt, 0.05f) / 3.0f;
+				simCb.simParams[0] = (std::min)(dt, 0.05f) / 2.0f;
 				simCb.simParams[1] = spreadSpeed * 38.0f;
 				simCb.simParams[2] = viscosity;
 				simCb.simParams[3] = dryTime;
 				simCb.simParams2[0] = (bMovie ? 0.042f : 0.055f) * viscosity;
 				simCb.simParams2[1] = bMovie ? 3.2f : 2.8f;
-				simCb.simParams2[2] = (float)activeCount;
+				simCb.simParams2[2] = (float)simCount;
 				simCb.simParams2[3] = (float)emitters.size();
 				simCb.simParams3[0] = (float)wakes.size();
 				simCb.simParams3[1] = bMovie ? 1.0f : 0.0f;
-				memcpy(simCb.patches, capCb.patches, sizeof(simCb.patches));
+				memcpy(simCb.patches, simPatches, sizeof(simCb.patches));
 				if (!emitters.empty()) memcpy(simCb.emitters, emitters.data(), emitters.size() * sizeof(GpuEmitter));
 				if (!wakes.empty()) memcpy(simCb.wakes, wakes.data(), wakes.size() * sizeof(GpuWake));
 
 				if (SUCCEEDED(ext->UpdateBuffer(SimUbo, 0, sizeof(simCb), &simCb))) {
-					for (int step = 0; step < 3; step++) {
+					for (int step = 0; step < 2; step++) {
 						NVR_EXT_RESOURCE_BINDING bindings[] = {
 							{ 0, NVR_EXT_BIND_STORAGE_IMAGE,  FluidTex[FluidIdx],       0, 0, 0, FALSE },
 							{ 1, NVR_EXT_BIND_STORAGE_IMAGE,  FluidTex[1 - FluidIdx],   0, 0, 0, FALSE },
@@ -2404,7 +3052,7 @@ namespace BloodFluid {
 						disp.pBindings = bindings;
 						disp.GroupsX = kTileSize / 8;
 						disp.GroupsY = kTileSize / 8;
-						disp.GroupsZ = (UINT)activeCount;
+						disp.GroupsZ = (UINT)simCount;
 						DxvkCompute::PreLoad(bindings, _countof(bindings));
 						if (FAILED(ext->Dispatch(&disp))) break;
 						FluidIdx ^= 1;
@@ -2427,6 +3075,9 @@ namespace BloodFluid {
 			memcpy(appCb.cam, camFrame, sizeof(appCb.cam));
 			appCb.world[0] = camPos[0]; appCb.world[1] = camPos[1]; appCb.world[2] = camPos[2]; appCb.world[3] = gs.isExterior ? 1.0f : 0.0f;
 
+			IDirect3DBaseTexture9* spatterAtlas = TheTextureManager
+				? TheTextureManager->GetFileTexture("Data\\Textures\\Effects\\BloodSpatterAtlas.dds", TextureRecord::TextureRecordType::PlanarBuffer)
+				: nullptr;
 			const float meniscus = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "Meniscus"), 0.0f, 3.0f);
 			const float dryTime = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "DryTime"), 15.0f, 300.0f);
 			appCb.params[0] = strength;
@@ -2435,12 +3086,14 @@ namespace BloodFluid {
 			appCb.params[3] = maxDist;
 			appCb.params2[0] = dryTime;
 			appCb.params2[1] = PendingJets.timeSec;
+			appCb.params2[3] = spatterAtlas ? 1.0f : 0.0f;
 
 			const float gamma = LinearScene::Gamma > 1.0f ? LinearScene::Gamma : 2.2f;
 			appCb.gamma[0] = gamma; appCb.gamma[1] = 1.0f / gamma; appCb.gamma[2] = LinearScene::Linear ? 1.0f : 0.0f; appCb.gamma[3] = depthMode;
 			memcpy(appCb.ambient, PendingJets.ambient, sizeof(appCb.ambient));
 			memcpy(appCb.skySH, PendingJets.skySH, sizeof(appCb.skySH));
 			memcpy(appCb.patches, capCb.patches, sizeof(appCb.patches));
+			memcpy(appCb.patchColor, activeColors, sizeof(appCb.patchColor));
 			if (!splats.empty()) memcpy(appCb.splats, splats.data(), splats.size() * sizeof(GpuSplat));
 			if (!footprints.empty()) memcpy(appCb.footprints, footprints.data(), footprints.size() * sizeof(GpuFootprint));
 
@@ -2454,6 +3107,7 @@ namespace BloodFluid {
 					{ 5, NVR_EXT_BIND_STORAGE_IMAGE,  target,                           0, 0, 0, FALSE },
 					{ 6, NVR_EXT_BIND_STORAGE_IMAGE,  CapturedNormals::AlbedoSurface,   0, 0, 0, FALSE },
 					{ 7, NVR_EXT_BIND_STORAGE_IMAGE,  CapturedNormals::MaterialSurface, 0, 0, 0, FALSE },
+					{ 8, NVR_EXT_BIND_SAMPLED_IMAGE,  spatterAtlas ? spatterAtlas : static_cast<IDirect3DBaseTexture9*>(DummyRt0Tex), 0, 0, 0, FALSE },
 					{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, ApplyUbo,                         0, 0, sizeof(appCb), FALSE },
 					{ 0, NVR_EXT_BIND_SAMPLER,        pointSamp,                        0, 0, 0, FALSE },
 					{ 1, NVR_EXT_BIND_SAMPLER,        linearSamp,                       0, 0, 0, FALSE },
@@ -2479,37 +3133,77 @@ namespace BloodFluid {
 		target->Release();
 	}
 
-	// Stage 4 (Post-Lighting): 3D multi-stream arterial geysers, gib bursts/chunks & lens droplets
-	inline void ApplyJets(IDirect3DDevice9* d) {
+	// Stage 4 (Pre-Tonemap Post-FSR HDR for world 3D jets/gibs + Post-DoF LDR for lens droplets)
+	inline void ApplyJets(IDirect3DDevice9* d, IDirect3DSurface9* targetSurf, IDirect3DBaseTexture9* combinedDepthTex, bool isPostTonemap = true) {
 		if (!PendingJets.valid) return;
-		const bool hasWork = !PendingJets.geysers.empty() || !PendingJets.bursts.empty() ||
-			!PendingJets.lensDrops.empty() || !PendingJets.gibChunks.empty();
-		PendingJets.valid = false;
-		if (!hasWork || !d || !JetsPipe || !JetsUbo) return;
+		const bool hasWorld3D = !PendingJets.geysers.empty() || !PendingJets.bursts.empty() || !PendingJets.gibChunks.empty();
+		const bool hasLens = !PendingJets.lensDrops.empty();
+		int stageMode = 0;
+		if (!isPostTonemap) {
+			if (!hasWorld3D) return;
+			stageMode = 1;
+			PendingJets.worldDone = true;
+			if (!hasLens) PendingJets.valid = false;
+		} else {
+			if (PendingJets.worldDone) {
+				PendingJets.valid = false;
+				PendingJets.worldDone = false;
+				if (!hasLens) return;
+				stageMode = 2;
+			} else {
+				PendingJets.valid = false;
+				PendingJets.worldDone = false;
+				if (!hasWorld3D && !hasLens) return;
+				stageMode = 0;
+			}
+		}
+		if (!d || !targetSurf || !combinedDepthTex || !JetsPipe || !JetsUbo) return;
+
+		D3DSURFACE_DESC t = {};
+		if (FAILED(targetSurf->GetDesc(&t)) || t.Width == 0 || t.Height == 0 || t.MultiSampleType != D3DMULTISAMPLE_NONE) return;
 
 		ID3D9NvrExt* ext = DxvkCompute::Extension();
 		ID3D9NvrExtSampler* pointSamp = DxvkCompute::PointClamp();
+		ID3D9NvrExtSampler* linearSamp = DxvkCompute::LinearClamp();
 		ID3D9NvrExtSampler* noiseSamp = DxvkCompute::MipSampler(false, NVR_EXT_ADDRESS_WRAP);
 		if (!noiseSamp) noiseSamp = DxvkCompute::LinearWrap();
 		IDirect3DBaseTexture9* noiseVol = TheTextureManager
 			? TheTextureManager->GetFileTexture("Data\\Textures\\Effects\\NoiseVolume.dds", TextureRecord::TextureRecordType::VolumeBuffer)
 			: nullptr;
-		if (!ext || !pointSamp || !noiseSamp || !noiseVol) return;
+		if (!ext || !pointSamp || !linearSamp || !noiseSamp || !noiseVol) return;
 
-		IDirect3DSurface9* target = nullptr;
-		if (FAILED(d->GetRenderTarget(0, &target)) || !target) return;
+		IDirect3DBaseTexture9* spatterAtlas = TheTextureManager
+			? TheTextureManager->GetFileTexture("Data\\Textures\\Effects\\BloodSpatterAtlas.dds", TextureRecord::TextureRecordType::PlanarBuffer)
+			: nullptr;
+
+		const bool needStaging = (t.Format != D3DFMT_A16B16G16R16F);
+		IDirect3DSurface9* computeSurf = targetSurf;
+		if (needStaging) {
+			if (!EnsureJetsWorkSurface(d, t.Width, t.Height)) return;
+			if (FAILED(d->StretchRect(targetSurf, nullptr, JetsWorkSurf, nullptr, D3DTEXF_NONE))) return;
+			computeSurf = JetsWorkSurf;
+		}
+
+		IDirect3DSurface9* prevRt = nullptr;
+		if (FAILED(d->GetRenderTarget(0, &prevRt))) prevRt = nullptr;
 		D3DVIEWPORT9 vp = {}; d->GetViewport(&vp);
 
 		JetsConstants jCb = {};
-		const RECT& box = PendingJets.box;
-		jCb.viewport[0] = (int)box.left; jCb.viewport[1] = (int)box.top;
-		jCb.viewport[2] = (int)(box.right - box.left); jCb.viewport[3] = (int)(box.bottom - box.top);
+		jCb.viewport[0] = 0; jCb.viewport[1] = 0;
+		jCb.viewport[2] = (int)t.Width; jCb.viewport[3] = (int)t.Height;
 		jCb.counts[0] = (int)PendingJets.geysers.size();
 		jCb.counts[1] = (int)PendingJets.bursts.size();
 		jCb.counts[2] = (int)PendingJets.lensDrops.size();
 		jCb.counts[3] = PendingJets.bMovie ? 1 : 0;
 		jCb.counts2[0] = (int)PendingJets.gibChunks.size();
+		jCb.counts2[1] = spatterAtlas ? 1 : 0;
+		jCb.counts2[2] = isPostTonemap ? 1 : 0;
+		jCb.counts2[3] = stageMode;
 		memcpy(jCb.cam, PendingJets.camFrame, sizeof(jCb.cam));
+		jCb.cam[3][0] = 1.0f / (float)t.Width; jCb.cam[3][1] = 1.0f / (float)t.Height; jCb.cam[3][2] = 0.0f; jCb.cam[3][3] = 0.0f;
+		const float farZ = (TheRenderManager && TheRenderManager->CameraData.y > 100.0f) ? TheRenderManager->CameraData.y : 28000.0f;
+		jCb.cam[4][3] = farZ;
+		jCb.cam[5][0] = 0.0f; jCb.cam[5][1] = 0.0f; jCb.cam[5][2] = 1.0f / (float)t.Width; jCb.cam[5][3] = 1.0f / (float)t.Height;
 		jCb.world[0] = PendingJets.camPos[0]; jCb.world[1] = PendingJets.camPos[1]; jCb.world[2] = PendingJets.camPos[2];
 		jCb.world[3] = PendingJets.isExterior ? 1.0f : 0.0f;
 		jCb.params[0] = PendingJets.strength;
@@ -2521,11 +3215,22 @@ namespace BloodFluid {
 
 		const float gamma = LinearScene::Gamma > 1.0f ? LinearScene::Gamma : 2.2f;
 		jCb.gamma[0] = gamma; jCb.gamma[1] = 1.0f / gamma;
-		jCb.gamma[2] = LinearScene::Linear ? 1.0f : 0.0f; jCb.gamma[3] = PendingJets.depthMode;
+		jCb.gamma[2] = 0.0f; // pre-tonemap (post-Exposure) & post-tonemap targets are gamma-encoded
+		jCb.gamma[3] = 3.0f; // CombinedDepthTexture (viewZ / farZ, world + 1st-person viewmodel)
 		memcpy(jCb.ambient, PendingJets.ambient, sizeof(jCb.ambient));
 		memcpy(jCb.skySH, PendingJets.skySH, sizeof(jCb.skySH));
+		memcpy(jCb.shadowNear, PendingJets.shadowNear, sizeof(jCb.shadowNear));
+		memcpy(jCb.shadowMiddle, PendingJets.shadowMiddle, sizeof(jCb.shadowMiddle));
+		memcpy(jCb.shadowNearCenter, PendingJets.shadowNearCenter, sizeof(jCb.shadowNearCenter));
+		memcpy(jCb.shadowMiddleCenter, PendingJets.shadowMiddleCenter, sizeof(jCb.shadowMiddleCenter));
+		memcpy(jCb.shadowInfo, PendingJets.shadowInfo, sizeof(jCb.shadowInfo));
+		memcpy(jCb.exposureInfo, PendingJets.exposureInfo, sizeof(jCb.exposureInfo));
 
-		if (!PendingJets.geysers.empty()) memcpy(jCb.geysers, PendingJets.geysers.data(), PendingJets.geysers.size() * sizeof(GpuGeyser));
+		if (!PendingJets.geysers.empty()) {
+			memcpy(jCb.geysers, PendingJets.geysers.data(), PendingJets.geysers.size() * sizeof(GpuGeyser));
+			const size_t gcCount = (std::min)(PendingJets.geyserColors.size(), (size_t)kMaxGeysers);
+			for (size_t i = 0; i < gcCount; i++) memcpy(jCb.geyserColor[i], PendingJets.geyserColors[i].data(), 16);
+		}
 		if (!PendingJets.bursts.empty()) memcpy(jCb.bursts, PendingJets.bursts.data(), PendingJets.bursts.size() * sizeof(GpuBurst));
 		if (!PendingJets.lensDrops.empty()) memcpy(jCb.lensDrops, PendingJets.lensDrops.data(), PendingJets.lensDrops.size() * sizeof(GpuLensDrop));
 		if (!PendingJets.gibChunks.empty()) memcpy(jCb.gibChunks, PendingJets.gibChunks.data(), PendingJets.gibChunks.size() * sizeof(GpuGibChunk));
@@ -2534,15 +3239,28 @@ namespace BloodFluid {
 			static GpuTimer jetsTimer("Blood jets & gore");
 			GpuProfileScope gpu(jetsTimer, d);
 
-			d->SetRenderTarget(0, DummyRt0Surf);
+			if (DummyRt0Surf) d->SetRenderTarget(0, DummyRt0Surf);
+			IDirect3DBaseTexture9* normalsBind = CapturedNormals::Texture
+				? static_cast<IDirect3DBaseTexture9*>(CapturedNormals::Texture)
+				: combinedDepthTex;
+			IDirect3DBaseTexture9* shadowBind = PendingJets.shadowAtlasTex
+				? PendingJets.shadowAtlasTex
+				: static_cast<IDirect3DBaseTexture9*>(DummyRt0Tex);
+			IDirect3DBaseTexture9* lumaBind = PendingJets.avgLumaTex
+				? PendingJets.avgLumaTex
+				: static_cast<IDirect3DBaseTexture9*>(DummyRt0Tex);
 			NVR_EXT_RESOURCE_BINDING bindings[] = {
-				{ 0, NVR_EXT_BIND_SAMPLED_IMAGE,  CapturedNormals::Texture, 0, 0, 0, FALSE },
-				{ 1, NVR_EXT_BIND_SAMPLED_IMAGE,  PendingJets.depthBind,    0, 0, 0, FALSE },
-				{ 2, NVR_EXT_BIND_SAMPLED_IMAGE,  noiseVol,                 0, 0, 0, FALSE },
-				{ 3, NVR_EXT_BIND_STORAGE_IMAGE,  target,                   0, 0, 0, FALSE },
-				{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, JetsUbo,                  0, 0, sizeof(jCb), FALSE },
-				{ 0, NVR_EXT_BIND_SAMPLER,        pointSamp,                0, 0, 0, FALSE },
-				{ 1, NVR_EXT_BIND_SAMPLER,        noiseSamp,                0, 0, 0, FALSE },
+				{ 0, NVR_EXT_BIND_SAMPLED_IMAGE,  normalsBind,      0, 0, 0, FALSE },
+				{ 1, NVR_EXT_BIND_SAMPLED_IMAGE,  combinedDepthTex, 0, 0, 0, FALSE },
+				{ 2, NVR_EXT_BIND_SAMPLED_IMAGE,  noiseVol,         0, 0, 0, FALSE },
+				{ 3, NVR_EXT_BIND_STORAGE_IMAGE,  computeSurf,      0, 0, 0, FALSE },
+				{ 4, NVR_EXT_BIND_SAMPLED_IMAGE,  spatterAtlas ? spatterAtlas : static_cast<IDirect3DBaseTexture9*>(DummyRt0Tex), 0, 0, 0, FALSE },
+				{ 5, NVR_EXT_BIND_SAMPLED_IMAGE,  shadowBind,       0, 0, 0, FALSE },
+				{ 6, NVR_EXT_BIND_SAMPLED_IMAGE,  lumaBind,         0, 0, 0, FALSE },
+				{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, JetsUbo,          0, 0, sizeof(jCb), FALSE },
+				{ 0, NVR_EXT_BIND_SAMPLER,        pointSamp,        0, 0, 0, FALSE },
+				{ 1, NVR_EXT_BIND_SAMPLER,        noiseSamp,        0, 0, 0, FALSE },
+				{ 2, NVR_EXT_BIND_SAMPLER,        linearSamp,       0, 0, 0, FALSE },
 			};
 			JetsPush push = {};
 			NVR_EXT_DISPATCH_DESC disp = {};
@@ -2551,16 +3269,19 @@ namespace BloodFluid {
 			disp.pBindings = bindings;
 			disp.pPushData = &push;
 			disp.PushDataSize = sizeof(push);
-			disp.GroupsX = ((UINT)(box.right - box.left) + 7u) / 8u;
-			disp.GroupsY = ((UINT)(box.bottom - box.top) + 7u) / 8u;
+			disp.GroupsX = ((UINT)t.Width + 7u) / 8u;
+			disp.GroupsY = ((UINT)t.Height + 7u) / 8u;
 			disp.GroupsZ = 1u;
 			DxvkCompute::PreLoad(bindings, _countof(bindings));
 			ext->Dispatch(&disp);
 
-			d->SetRenderTarget(0, target);
+			if (needStaging) {
+				d->StretchRect(JetsWorkSurf, nullptr, targetSurf, nullptr, D3DTEXF_NONE);
+			}
+			d->SetRenderTarget(0, prevRt);
 			d->SetViewport(&vp);
 		}
-		target->Release();
+		if (prevRt) prevRt->Release();
 	}
 
 }

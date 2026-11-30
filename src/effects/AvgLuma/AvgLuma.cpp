@@ -114,8 +114,10 @@ bool AvgLumaEffect::RenderCompute(IDirect3DDevice9* Device) {
 	const bool rectActive = RenderRect::Active();
 	const UINT rw = RenderRect::Width(computeWidth);
 	const UINT rh = RenderRect::Height(computeHeight);
-	const UINT gx = (rw + 15) / 16;
-	const UINT gy = (rh + 15) / 16;
+	const UINT sw = (rw + 1) / 2;
+	const UINT sh = (rh + 1) / 2;
+	const UINT gx = (sw + 15) / 16;
+	const UINT gy = (sh + 15) / 16;
 	if (!rw || !rh || gx > computeGroupsX || gy > computeGroupsY) return false;
 
 	IDirect3DTexture9* color = TheTextureManager->RenderedTexture;		// the chain's current image (what the pass samples as TESR_RenderedBuffer)

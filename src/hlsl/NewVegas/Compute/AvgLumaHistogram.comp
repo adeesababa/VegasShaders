@@ -152,7 +152,7 @@ void main() {
         if (gl_LocalInvocationIndex < HistogramBins) s_bins[gl_LocalInvocationIndex] = 0u;
         barrier();
 
-        ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+        ivec2 pos = ivec2(gl_GlobalInvocationID.xy) * 2;
         if (pos.x < int(pc.width) && pos.y < int(pc.height))
             atomicAdd(s_bins[binOf(luma(linearize(texelFetch(t_color, pos, 0).rgb)))], 1u);
         barrier();
@@ -168,7 +168,7 @@ void main() {
 
         if (gl_LocalInvocationIndex == 0u) {
             // The pixels from the low percentile to the high one, each at its bin's luma; a bin across a cut counts in part.
-            float total = float(pc.width * pc.height);
+            float total = float(((pc.width + 1u) >> 1u) * ((pc.height + 1u) >> 1u));
             float from = total * clamp(pc.histogram.x, 0.0, 0.99);
             float to = total * (1.0 - clamp(pc.histogram.y, 0.0, 0.99));
             if (to <= from) { float middle = 0.5 * (from + to); from = middle; to = middle + 1.0; }

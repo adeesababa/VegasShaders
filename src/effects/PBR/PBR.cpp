@@ -42,8 +42,9 @@ static bool IsEnvTemplateBound() {
 void PBRShaders::BeginFirstPerson(IDirect3DDevice9* Device) {
 	FirstPersonActive = true;
 	FirstPersonWeapon = false;
-	Constants.Metal.x = MetalSettings.World;
-	Constants.Metal.y = MetalSettings.WorldGreyMetal;
+	const float metalScale = std::clamp(1.0f + Constants.Math.z, 0.0f, 1.0f);
+	Constants.Metal.x = MetalSettings.World * metalScale;
+	Constants.Metal.y = MetalSettings.WorldGreyMetal * metalScale;
 	const float reflectivity = TheShaderManager && TheShaderManager->GameState.isExterior ? ReflectivitySettings.Exterior : ReflectivitySettings.Interior;
 	Constants.MetalLook.z = MetalSettings.Reflections * reflectivity;
 	if (Device) {
@@ -55,16 +56,17 @@ void PBRShaders::BeginFirstPerson(IDirect3DDevice9* Device) {
 void PBRShaders::SetFirstPersonWeapon(IDirect3DDevice9* Device, bool isWeapon) {
 	if (!FirstPersonActive || isWeapon == FirstPersonWeapon) return;
 	FirstPersonWeapon = isWeapon;
+	const float metalScale = std::clamp(1.0f + Constants.Math.z, 0.0f, 1.0f);
 	const float reflectivity = TheShaderManager && TheShaderManager->GameState.isExterior ? ReflectivitySettings.Exterior : ReflectivitySettings.Interior;
 	if (isWeapon) {
-		Constants.Metal.x = MetalSettings.FirstPerson;
-		Constants.Metal.y = MetalSettings.GreyMetal;
+		Constants.Metal.x = MetalSettings.FirstPerson * metalScale;
+		Constants.Metal.y = MetalSettings.GreyMetal * metalScale;
 		const ReflectionsEffect* refl = TheShaderManager ? TheShaderManager->Effects.Reflections : nullptr;
 		const float handoff = refl && refl->WeaponReflectionsActive() ? (1.0f - std::clamp(refl->Settings.RtWeapon * 0.7f, 0.0f, 0.85f)) : 1.0f;
 		Constants.MetalLook.z = MetalSettings.Reflections * reflectivity * handoff;
 	} else {
-		Constants.Metal.x = MetalSettings.World;
-		Constants.Metal.y = MetalSettings.WorldGreyMetal;
+		Constants.Metal.x = MetalSettings.World * metalScale;
+		Constants.Metal.y = MetalSettings.WorldGreyMetal * metalScale;
 		Constants.MetalLook.z = MetalSettings.Reflections * reflectivity;
 	}
 	if (Device) {
@@ -76,8 +78,9 @@ void PBRShaders::SetFirstPersonWeapon(IDirect3DDevice9* Device, bool isWeapon) {
 void PBRShaders::EndFirstPerson(IDirect3DDevice9* Device) {
 	FirstPersonActive = false;
 	FirstPersonWeapon = false;
-	Constants.Metal.x = MetalSettings.World;
-	Constants.Metal.y = MetalSettings.WorldGreyMetal;
+	const float metalScale = std::clamp(1.0f + Constants.Math.z, 0.0f, 1.0f);
+	Constants.Metal.x = MetalSettings.World * metalScale;
+	Constants.Metal.y = MetalSettings.WorldGreyMetal * metalScale;
 	const float reflectivity = TheShaderManager && TheShaderManager->GameState.isExterior ? ReflectivitySettings.Exterior : ReflectivitySettings.Interior;
 	Constants.MetalLook.z = MetalSettings.Reflections * reflectivity;
 	if (Device) {
@@ -418,6 +421,11 @@ void PBRShaders::UpdateConstants() {
 	// Occlusion that RmaosDraw sends per object (c220.y). All 1.0 by default: the picture exactly as without them.
 	Constants.Math.z = std::clamp(weather(&PBRSettings::RmaosMetalnessScale), 0.0f, 1.0f) - 1.0f;
 	Constants.Math.w = std::clamp(weather(&PBRSettings::RmaosRoughnessScale), 0.25f, 2.0f) - 1.0f;
+	if (!FirstPersonActive) {
+		const float metalScale = std::clamp(1.0f + Constants.Math.z, 0.0f, 1.0f);
+		Constants.Metal.x = MetalSettings.World * metalScale;
+		Constants.Metal.y = MetalSettings.WorldGreyMetal * metalScale;
+	}
 	RmaosSettings.OcclusionNow = RmaosSettings.Occlusion * std::clamp(weather(&PBRSettings::RmaosAOScale), 0.0f, 1.0f);
 
 	// UNOFFICIAL 2026-10-25 Reflectivity ([Shaders.PBR.Main] ReflectivityExterior / ReflectivityInterior): the highlights (TESR_PBRMath.y,

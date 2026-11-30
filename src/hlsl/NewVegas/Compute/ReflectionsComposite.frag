@@ -305,12 +305,13 @@ void main() {
         float clearcoatAmt = clamp(cb.mirrorLamp.w, 0.0, 1.0) * smoothstep(0.05, 0.45, SurfaceMetal);
         if (clearcoatAmt > 0.001) baseFres *= CandyCoatAbsorption(metalF0, NdotV, clearcoatAmt, SurfaceMetal);
         vec3 coatShare = clearcoatAmt > 0.001 ? saturate(amount * EnvironmentFresnelF0(0.06, NdotV, vec3(0.04)) * clearcoatAmt) * saturate(reflection.a) : vec3(0.0);
-        float weaponRoughFade = pixelWeapon ? (1.0 - smoothstep(0.60, 0.95, roughness)) : 1.0;
+        float weaponRoughFade = pixelWeapon ? (1.0 - smoothstep(0.45, 0.78, roughness)) : 1.0;
         vec3 baseShare = saturate(amount * baseFres) * weaponRoughFade * saturate(reflection.a);
         share = saturate(baseShare * (1.0 - coatShare) + coatShare);
     }
     else {
-        share = saturate(amount * EnvironmentFresnelF0(roughness, NdotV, f0)) * saturate(reflection.a);
+        float weaponRoughFade = pixelWeapon ? (1.0 - smoothstep(0.45, 0.78, roughness)) : 1.0;
+        share = saturate(amount * EnvironmentFresnelF0(roughness, NdotV, f0)) * weaponRoughFade * saturate(reflection.a);
     }
     vec3 reflected = Untame(reflection.rgb / max(reflection.a, 1.0e-4));
     if (any(isnan(reflected)) || any(isinf(reflected)) || isnan(reflection.a)) { o_color = color; return; }

@@ -21,7 +21,10 @@ float4 LiveCube(float3 worldDir, float roughness) {
     // in a straight ramp by 0.5 (Compute/Reflections.glsl CubeLod, the same rule), so rough surfaces keep their blur.
     float lod = roughness * TESR_EnvCube.z * lerp(TESR_EnvCube.w, 1.0f, saturate(roughness * 3.3333333f - 0.6666667f));
     float4 sharp = texCUBElod(TESR_ReflectionsEnv, float4(worldDir, lod));
-    float4 coarse = texCUBElod(TESR_ReflectionsEnv, float4(worldDir, min(lod + 2.0f, TESR_EnvCube.z)));
-    float4 m = sharp + coarse * (1.0f - saturate(sharp.a));
+    float4 m = sharp;
+    [branch] if (sharp.a < 0.996f) {
+        float4 coarse = texCUBElod(TESR_ReflectionsEnv, float4(worldDir, min(lod + 2.0f, TESR_EnvCube.z)));
+        m = sharp + coarse * (1.0f - saturate(sharp.a));
+    }
     return float4(sqrt(max(m.rgb / max(m.a, 1.0e-4f), 0.0f)), saturate(m.a));
 }

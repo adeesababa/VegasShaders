@@ -63,9 +63,17 @@ float LinScale(float s) {
 
 vec3 ReflectivityF0(vec3 f0) { return clamp(f0 + f0 * cb.pbrMath.y, 0.0, 1.0); }
 
+vec3 ReflectivityF0Rough(vec3 f0, float r) {
+    const float s = 1.0 - clamp(r, 0.0, 1.0);
+    const float yEff = cb.pbrMath.y > 0.0 ? cb.pbrMath.y * (s * s) : cb.pbrMath.y;
+    return clamp(f0 + f0 * yEff, 0.0, 1.0);
+}
+
 vec3 RoughReflectivityF90(vec3 f0, float r, float metal) {
-    const vec3 f90 = vec3(clamp(1.0 + cb.pbrMath.y, 0.0, 1.0));
-    return max(f90 * (1.0 - clamp(r, 0.0, 1.0) * clamp(1.0 - metal, 0.0, 1.0)), f0);
+    const float s = 1.0 - clamp(r, 0.0, 1.0);
+    const float yEff = cb.pbrMath.y > 0.0 ? cb.pbrMath.y * (s * s) : cb.pbrMath.y;
+    const vec3 f90 = vec3(clamp(1.0 + yEff, 0.0, 1.0));
+    return max(f90 * s, f0);
 }
 
 vec3 Fresnel(vec3 f0, vec3 f90, float cosT) {
@@ -254,14 +262,14 @@ vec3 PBRSun(float metal, float r, vec3 baseColor, vec3 N, vec3 V, vec3 L, vec3 r
 
     const vec3 metalCol = ApplyPearlescence(baseColor, NdotV, pearl, metal);
     const vec3 pearlF90Tint = PearlF90Tint(metalCol, pearl, metal);
-    const vec3 f0Base = ReflectivityF0(mix(vec3(dielDiff), metalCol, metal));
+    const vec3 f0Base = ReflectivityF0Rough(mix(vec3(dielDiff), metalCol, metal), r);
     const vec3 fres = Fresnel(f0Base, max(RoughReflectivityF90(f0Base, r, metal) * pearlF90Tint, f0Base), LdotH);
     const float diffKeep = DiffuseEnergyKeep(NdotV, r);
     const vec3 diff = (1.0 - metal) * (1.0 - fres) * baseColor * diffKeep;
 
     vec3 fresSpec = fres;
     if (specF0Diel != dielDiff) {
-        const vec3 f0Spec = ReflectivityF0(mix(vec3(specF0Diel), metalCol, metal));
+        const vec3 f0Spec = ReflectivityF0Rough(mix(vec3(specF0Diel), metalCol, metal), r);
         fresSpec = Fresnel(f0Spec, max(RoughReflectivityF90(f0Spec, r, metal) * pearlF90Tint, f0Spec), LdotH);
     }
     vec3 specOut = BRDFPi(r, fresSpec, NdotV, NdotS, NdotH, allowSmith) * MultiScatterMetalBoost(f0Base, r, NdotV, metal);

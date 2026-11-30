@@ -4,6 +4,7 @@
 #include "../../core/DxvkCompute.h"	// UNOFFICIAL 2026-10-25 (NVR DXVK)
 #include "../../core/RenderRect.h"	// UNOFFICIAL 2026-10-27 RenderScale v2
 #include "../../core/RtFogVisibility.h"	// UNOFFICIAL 2026-11-12 LampHazeShadows (RtFogLamps)
+#include "../../core/TemporalBackbone.h"
 
 // UNOFFICIAL 2026-11-13 (rtvol2) [Shaders.VolumetricLight.RT] Expanded: while the volumetric light's expanded look is in use, its own grid
 // composite draws the light (its height falloff and sun glow; this .fx has no constant register left for them), so the fog leaves its
@@ -633,8 +634,9 @@ bool VolumetricFogEffect::ShouldRender()
 };
 
 void VolumetricFogEffect::RegisterTextures() {
-	const int width = MaxQuality::Reduced(TheRenderManager->width, 2);
-	const int height = MaxQuality::Reduced(TheRenderManager->height, 2);
+	const int fogDiv = TheSettingManager->SettingsMain.Main.AOLowRes ? 4 : 2;
+	const int width = MaxQuality::Reduced(TheRenderManager->width, fogDiv);
+	const int height = MaxQuality::Reduced(TheRenderManager->height, fogDiv);
 	TheTextureManager->InitTexture("NVR_FogBuffer0", &fogTexture[0], &fogSurface[0], width, height, D3DFMT_A16B16G16R16F);
 	TheTextureManager->InitTexture("NVR_FogBuffer1", &fogTexture[1], &fogSurface[1], width, height, D3DFMT_A16B16G16R16F);
 }
@@ -850,7 +852,8 @@ bool VolumetricFogEffect::RenderDedicated(IDirect3DDevice9* Device, IDirect3DSur
 		original.X || original.Y ||
 		((original.Width != target.Width || original.Height != target.Height) && !RenderRect::Active()) ||
 		scratch.Width != target.Width || scratch.Height != target.Height ||
-		fog.Width != MaxQuality::Reduced(target.Width, 2) || fog.Height != MaxQuality::Reduced(target.Height, 2) ||
+		fog.Width != MaxQuality::Reduced(target.Width, TheSettingManager->SettingsMain.Main.AOLowRes ? 4 : 2) ||
+		fog.Height != MaxQuality::Reduced(target.Height, TheSettingManager->SettingsMain.Main.AOLowRes ? 4 : 2) ||
 		fogAdd.Width != fog.Width || fogAdd.Height != fog.Height || fogAdd.Format != fog.Format ||
 		target.MultiSampleType != D3DMULTISAMPLE_NONE)
 		return false;
@@ -1390,10 +1393,31 @@ bool VolumetricFogEffect::ExtDedicated(IDirect3DDevice9* Device, IDirect3DSurfac
 		fogVp.bottom = (LONG)RenderRect::Height(fogDesc.Height);
 		pFogVp = &fogVp;
 	}
+	static UInt32 fogEstFrame = 0xFFFFFFFF;
+	static D3DXVECTOR3 fogEstCamPos = { 0.0f, 0.0f, 0.0f }, fogEstCamFwd = { 0.0f, 0.0f, 0.0f };
+	static UInt32 fogEstModeKey = 0;
+	static IDirect3DTexture9* fogEstTex0 = nullptr;
+	static IDirect3DTexture9* fogEstTex1 = nullptr;
+	const UInt32 frame = TheFrameRateManager->FrameNumber;
+	const UInt32 modeKey = (push.legacy & 1u) | ((push.classic & 3u) << 1) | ((push.interior & 1u) << 3) | ((push.physicalSky & 1u) << 4) | (grid ? 32u : 0u);
+	const D3DXVECTOR3 camPos(TheRenderManager->CameraPosition.x, TheRenderManager->CameraPosition.y, TheRenderManager->CameraPosition.z);
+	const D3DXVECTOR3 camFwd(TheRenderManager->CameraForward.x, TheRenderManager->CameraForward.y, TheRenderManager->CameraForward.z);
+	const D3DXVECTOR3 dPos = camPos - fogEstCamPos;
+	const bool steadyCam = (D3DXVec3LengthSq(&dPos) < 4.0f) && (D3DXVec3Dot(&camFwd, &fogEstCamFwd) > 0.9999f);
+	const bool reuseFogEst = TemporalBackbone::HistoryValid() && fogEstFrame != 0xFFFFFFFF && fogEstFrame + 1 == frame &&
+		modeKey == fogEstModeKey && steadyCam && fogTexture[0] && fogTexture[1] &&
+		fogTexture[0] == fogEstTex0 && fogTexture[1] == fogEstTex1 && ((frame & 1u) == 1u);
+
 	GpuTimer* passTimers = FogPassTimers();
-	{
+	if (!reuseFogEst) {
 		GpuProfileScope gpuPass(passTimers[0], Device);
 		if (!ExtDrawTo(estimate, fogSurface, 2, resources, count, &push, sizeof(push), pFogVp)) return false;
+		fogEstFrame = frame;
+		fogEstCamPos = camPos;
+		fogEstCamFwd = camFwd;
+		fogEstModeKey = modeKey;
+		fogEstTex0 = fogTexture[0];
+		fogEstTex1 = fogTexture[1];
 	}
 	inputs[8] = fogTexture[0];
 	inputs[9] = fogTexture[1];

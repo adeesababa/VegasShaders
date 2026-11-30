@@ -403,7 +403,7 @@ static void LogReflShaderFiles() {
 	// (2026-11-24) written by tools\nvr-dxvk\refl-hashes.py, which compile-compute.sh runs after every build: by hand it went stale (1.1.3 and
 	// 1.1.4 shipped 10 of these 11 old, so every log called the build's own files OLD and Install check showed 1 to fix). Edit the names only.
 	static const Want wants[] = {
-		{ "ReflectionsComposite", 0xBD2A1DE2u }, { "ReflectionsRTResolve", 0x61A55DFAu }, { "ReflectionsRayGen", 0x943A0012u }, { "ReflectionsTemporal", 0xC9BFF05Cu },
+		{ "ReflectionsComposite", 0x5A26EFF5u }, { "ReflectionsRTResolve", 0x61A55DFAu }, { "ReflectionsRayGen", 0xD4DA7F17u }, { "ReflectionsTemporal", 0xDC8254B6u },
 		{ "ReflectionsCapture", 0x1548A0C3u }, { "ReflectionsFilter", 0x891F85DAu },
 		{ "RtReflDenoiseOursReproject", 0x68822988u }, { "Rt\\ReflectionsRT", 0x5DB278C7u },
 		{ "Rt\\ReflectionsRTAlpha", 0xDE40151Fu }, { "Rt\\ReflectionsRTTex", 0x5B941841u }, { "Rt\\ReflectionsRTTexGlow", 0xCADF2215u },
@@ -1389,7 +1389,8 @@ void ReflectionsEffect::CubeStep(IDirect3DDevice9* Device) {
 	// UNOFFICIAL 2026-10-18: FrameNumber, not UpdateConstants calls: with those (two a frame) 'cubeFrame + 1 != frame' was true every
 	// frame, so the cube was emptied every frame and never built up what was seen around.
 	const UINT now = TheFrameRateManager->FrameNumber;
-	const bool empty = !cubeValid || cubeFrame + 1 != now || cell != cubeCell || jumped;
+	const bool empty = !cubeValid || cubeStepFrame + 1 != now || cell != cubeCell || jumped;
+	cubeStepFrame = now;
 	cubeSteps++;
 	if (empty) cubeEmptied++;
 	if (empty && cubeValid) {	// UNOFFICIAL 2026-11-01 (SessionLog / frame journal): the cube started again from nothing
@@ -1420,11 +1421,20 @@ void ReflectionsEffect::CubeStep(IDirect3DDevice9* Device) {
 		Logger::Log("UNOFFICIAL Reflections cube: the world cube filled what is out of view, %u frames after the restart", now - cubeWorldPendingFrame);
 	}
 	if (Settings.CubeMode < 2 || now - cubeWorldPendingFrame > 120) cubeWorldPending = false;
+	const D3DXVECTOR3 camDelta(camPos.x - cubeCamPos.x, camPos.y - cubeCamPos.y, camPos.z - cubeCamPos.z);
+	const D3DXVECTOR3 fwdNow(TheRenderManager->InvViewMatrix._31, TheRenderManager->InvViewMatrix._32, TheRenderManager->InvViewMatrix._33);
+	if (cubeOnly && cubeValid && !empty && !cubeWorldPending && cell == cubeCell) {
+		const UINT age = now - cubeFrame;
+		if (age < 8u || (age < 32u && D3DXVec3LengthSq(&camDelta) < 256.0f && D3DXVec3Dot(&fwdNow, &cubeCamFwd) > 0.995f)) {
+			return;
+		}
+	}
 	RenderCube(Device, empty, movedDecay);
 	cubeCell = cell;
 	cubeValid = true;
 	cubeFrame = now;
 	cubeCamPos = D3DXVECTOR3(camPos.x, camPos.y, camPos.z);
+	cubeCamFwd = fwdNow;
 }
 
 // The surroundings cube (techniques 5 Capture, 6 Filter): each face of the new capture cube from last frame's and the

@@ -132,7 +132,7 @@ namespace FdIndirect {
 	inline IDirect3DBaseTexture9* ALAlbedo(IDirect3DDevice9* d, IDirect3DBaseTexture9* depth = nullptr) {
 		IDirect3DBaseTexture9* plain = CapturedNormals::AlbedoTexture;
 		const bool metalSplit = ALAlbedoOn();
-		const bool depthValidate = depth && CapturedNormals::Texture && CapturedNormals::Data.x > 0.0f;
+		const bool depthValidate = false;
 		if (!d || !plain || ALPSFailed || (!metalSplit && !depthValidate)) return plain;
 		const UInt32 frame = TheFrameRateManager->FrameNumber;
 		if (frame == ALFrame) return ALMade ? (IDirect3DBaseTexture9*)ALAlbedoTarget.Texture : plain;

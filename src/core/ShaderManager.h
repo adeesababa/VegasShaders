@@ -59,6 +59,7 @@ public:
 	// pass (below) is undone if another effect turns out to render after it.
 	bool					Owns(IDirect3DSurface9* renderTarget, IDirect3DSurface9* renderedSurface);
 	IDirect3DSurface9*		Output() const { return Surf[Current ^ 1]; }
+	IDirect3DTexture9*		OutputTexture() const { return Tex[Current ^ 1]; }
 	void					Commit(); // the Output() surface becomes the current image
 	// For legacy paths that render into the game target while sampling TESR_RenderedBuffer: the
 	// game target gets the current image, and the current image is moved off the game target.
@@ -198,6 +199,7 @@ public:
 	void					PostStep_ColoringLUT(ChainContext& ctx);
 	void					PostStep_DepthOfField(ChainContext& ctx);
 	void					PostStep_MotionBlur(ChainContext& ctx);
+	void					PostStep_BloodJets(ChainContext& ctx);
 	void					PostStep_LensOverlays(ChainContext& ctx);
 	void					PostStep_DitherBuster(ChainContext& ctx);
 	void					PostStep_SMAA(ChainContext& ctx);

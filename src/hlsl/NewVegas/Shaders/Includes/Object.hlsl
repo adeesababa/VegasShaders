@@ -503,10 +503,12 @@ float3 getAmbientLighting(float3 gameAmbient, float3 baseColor, float3 geoNormal
     // AmbientScale (TESR_PBRData.w) scales the weather ambient above but not this: the sky is a
     // second, independent light source, so SkylightingScale is its only strength knob and it
     // survives AmbientScale = 0.
-    float3 skyTerm = LinSky(SkyAmbientRadiance(geoNormalWS, TESR_PBRExtraData.z)) * LIN_SCALE_SKY;
+    float3 skyTerm = 0.0f;
+    [branch] if (LIN_SCALE_SKY > 0.0f && normalKnown > 0.0f)
+        skyTerm = LinSky(SkyAmbientRadiance(geoNormalWS, TESR_PBRExtraData.z)) * LIN_SCALE_SKY;
 
     // normalKnown is 0 under a vanilla vertex shader, which carries no world position.
-    return (flatAmbient + skyTerm * normalKnown) * baseColor * RmaosAmbient();
+    return (flatAmbient + skyTerm) * baseColor * RmaosAmbient();
 }
 
 // ---- Metal (UNOFFICIAL) ----------------------------------------------------------------------------------------------
@@ -657,13 +659,14 @@ float3 getMetalSkyDirection(float3 worldPos, float3 worldNormal, float upReflect
 // Dielectric split-sum environment reflectance (Karis EnvBRDFApprox with F0 = ReflectivityF0(PBR_DIELECTRIC_F0)):
 // used for _rmaos dielectrics so non-metallic paints/wood/polymers get proper roughness-filtered sky/cube specular and diffuse (1 - kS) energy balance.
 float getDielectricEnvBRDF(float roughness, float NdotV) {
-    const float dielF0 = ReflectivityF0(PBR_DIELECTRIC_F0.xxx).x;
+    const float dielF0 = ReflectivityF0Rough(PBR_DIELECTRIC_F0.xxx, roughness).x;
     const float4 k0 = float4(-1.0f, -0.0275f, -0.572f, 0.022f);
     const float4 k1 = float4(1.0f, 0.0425f, 1.04f, -0.04f);
     const float4 mixed = roughness * k0 + k1;
     const float bias0 = min(mixed.x * mixed.x, exp2(-9.28f * NdotV)) * mixed.x + mixed.y;
     const float2 scaleBias = float2(-1.04f, 1.04f) * bias0 + mixed.zw;
-    return saturate(dielF0 * scaleBias.x + scaleBias.y * saturate(50.0f * dielF0));
+    const float smoothF = 1.0f - saturate(roughness);
+    return saturate(dielF0 * scaleBias.x + scaleBias.y * smoothF * saturate(50.0f * dielF0));
 }
 
 // Unified surface IBL for metallic conductors and authored (_rmaos) dielectrics: the weather ambient and the sky along the
@@ -700,18 +703,21 @@ float3 getSurfaceIBL(float3 ambient, float3 f0, float roughness, float NdotV, fl
     float skySharpness = 1.0f - saturate(metalRough);
     skySharpness *= skySharpness;
     const float skyZ = lerp(worldNormal.z, upReflect, skySharpness);
-    float3 sky = SkyAmbientElevation(skyZ);
-    [branch] if (TESR_SharpSky.x > 0.0f && skyValid > 0.0f) {
-        float3 skySharp = SkyAmbientSharpened(getMetalSkyDirection(worldPos, worldNormal, upReflect), sky);
-        sky = lerp(sky, skySharp, skySharpness);
-    }
     float indoorHemi = (skyValid > 0.0f && TESR_PBRExtraData.y <= 1.0e-4f)
         ? (0.65f + 0.55f * saturate(skyZ * 0.5f + 0.5f))
         : 1.0f;
-    float3 localEnv = ambient * (LIN_SCALE_AMBIENT * indoorHemi) + LinSky(sky) * LIN_SCALE_SKY * skyValid;
+    float3 localEnv = ambient * (LIN_SCALE_AMBIENT * indoorHemi);
+    [branch] if (LIN_SCALE_SKY > 0.0f && skyValid > 0.0f) {
+        float3 sky = SkyAmbientElevation(skyZ);
+        [branch] if (TESR_SharpSky.x > 0.0f) {
+            float3 skySharp = SkyAmbientSharpened(getMetalSkyDirection(worldPos, worldNormal, upReflect), sky);
+            sky = lerp(sky, skySharp, skySharpness);
+        }
+        localEnv += LinSky(sky) * LIN_SCALE_SKY;
+    }
     float3 env = localEnv;
     #ifdef NVR_LIVE_CUBE
-    [branch] if (TESR_EnvCube.x > 0.0f && skyValid > 0.0f) {
+    [branch] if (TESR_EnvCube.x > 0.0f && skyValid > 0.0f && metallic > 0.20f) {
         float4 live = LiveCube(getMetalSkyDirection(worldPos, worldNormal, upReflect), metalRough);
         float3 liveLin = LinSky(live.rgb);
         liveLin /= 1.0f + max(liveLin.r, max(liveLin.g, liveLin.b)) * 0.25f;

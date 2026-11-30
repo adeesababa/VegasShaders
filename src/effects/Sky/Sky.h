@@ -52,6 +52,8 @@ public:
 		// UNOFFICIAL 2026-10-30: VolumetricFog's own TESR_FogColor, the weather's fog colour with FogSkyLook in it outdoors while the fog
 		// takes it (WeatherFogColor on, not LegacyFog / ClassicLook / FogReference); else the raw colour (UpdateFogSky)
 		D3DXVECTOR4		FogWeatherColor;
+		// UNOFFICIAL 2026-11-29 perf-2x: pre-linearized sky/sun colors for SKY.pso and SKYTEX.pso
+		D3DXVECTOR4		SkyColorLin, SkyLowColorLin, HorizonColorLin, SunColorLin, SunDiskColorLin, SunsetColorLin;
 	};
 	// UNOFFICIAL [Shaders.Sky.Physical]
 	struct PhysicalSettingsStruct { bool Enabled; float Brightness, WeatherTint, Haze; bool ExactSunlight, MultipleScattering; float GroundAlbedo; bool LightsObjects; };

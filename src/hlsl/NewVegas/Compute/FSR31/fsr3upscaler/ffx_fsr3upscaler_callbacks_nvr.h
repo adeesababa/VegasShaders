@@ -770,7 +770,7 @@ FfxFloat32x4 SampleDilatedReactiveMasks(FfxFloat32x2 fUV)
 #endif
 
 #if defined(FSR3UPSCALER_BIND_UAV_DILATED_REACTIVE_MASKS)
-layout (set = 1, binding = FSR3UPSCALER_BIND_UAV_DILATED_REACTIVE_MASKS, rgba16f) writeonly uniform image2D  rw_dilated_reactive_masks;
+layout (set = 1, binding = FSR3UPSCALER_BIND_UAV_DILATED_REACTIVE_MASKS, rgba8) writeonly uniform image2D  rw_dilated_reactive_masks;
 
 void StoreDilatedReactiveMasks(FFX_PARAMETER_IN FfxInt32x2 iPxPos, FFX_PARAMETER_IN FfxFloat32x4 fDilatedReactiveMasks)
 {

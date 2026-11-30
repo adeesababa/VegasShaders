@@ -19,6 +19,7 @@
 // game's texture multiply runs in the stored curve as before. LampSums / HighlightSums / ExactPassSums are off while this is on.
 // Off (default; compiled in only when on at startup, ShaderRecord LINEAR_SCENE_ON): nothing hooked, the shaders as before.
 #include <d3dx9.h>
+#include "DxvkCompute.h"
 #include "LinearSceneShaders.h"
 #include "DrawState.h"	// UNOFFICIAL 2026-10-29 SharedDrawState: CapturedNormals' tracked device state
 #include "MergeCopies.h"	// UNOFFICIAL 2026-11-14 MergeCopies (test only): its merged draw / checks in the innermost draw hook
@@ -31,6 +32,7 @@ namespace LinearScene {
 	inline bool Live = false;					// this frame: compiled, on, linear lighting's gamma above 1
 	inline bool InSpan = false;					// inside the world's main list
 	inline bool Linear = false;					// the frame is in linear light now (only ever inside the span)
+	inline bool SkipOpaqueConversion = false;	// when DXVK compute deferred passes handle stored curve natively, keep opaque draws stored
 	inline IDirect3DSurface9* SpanTarget = nullptr;	// the scene target the span began with (draws into other targets are left alone)
 	inline float Gamma = 1.0f;
 	inline bool Hooked = false;
@@ -42,6 +44,10 @@ namespace LinearScene {
 	inline IDirect3DTexture9* CopyTex = nullptr;  inline IDirect3DSurface9* Copy = nullptr;
 	inline D3DSURFACE_DESC Made = {};
 	inline IDirect3DPixelShader9* ConvertPS = nullptr;
+	inline ID3D9NvrExtPipeline* ConvertComputePipe = nullptr;
+	inline bool ConvertComputeTried = false, ConvertComputeFailed = false;
+	inline IDirect3DTexture9* ConvertDummyTex = nullptr;
+	inline IDirect3DSurface9* ConvertDummySurf = nullptr;
 	inline IDirect3DPixelShader9* LastPS = nullptr;  inline bool LastCapable = false;
 	inline UInt32 Frames = 0, Conversions = 0, LinearDraws = 0, StoredDraws = 0, OtherTarget = 0;
 	// UNOFFICIAL 2026-10-29 SharedDrawState ([Main.Main.Quality], live, NVR DXVK; ROOTPLAN round 4 step 11): CapturedNormals' lean hook
@@ -88,15 +94,69 @@ namespace LinearScene {
 		return true;
 	}
 
+	inline bool TryConvertCompute(IDirect3DDevice9* d, IDirect3DSurface9* target, const D3DSURFACE_DESC& t, const D3DVIEWPORT9& vp, bool toLinear) {
+		if (ConvertComputeFailed || t.Format != D3DFMT_A16B16G16R16F || t.MultiSampleType != D3DMULTISAMPLE_NONE || !DxvkCompute::Available()) return false;
+		if (!ConvertComputePipe) {
+			if (ConvertComputeTried) return false;
+			ConvertComputeTried = true;
+			if (!DxvkCompute::HasSpirv("LinearConvert")) { ConvertComputeFailed = true; return false; }
+			static const NVR_EXT_BINDING_DESC kBindings[] = {
+				{ 1, 0, NVR_EXT_BIND_STORAGE_IMAGE, 0, NVR_EXT_VIEW_2D, TRUE, 0 },
+			};
+			ConvertComputePipe = DxvkCompute::CreatePipeline("LinearConvert", kBindings, _countof(kBindings), 20, false);
+			if (!ConvertComputePipe) { ConvertComputeFailed = true; return false; }
+		}
+		if (!ConvertDummySurf) {
+			if (FAILED(d->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &ConvertDummyTex, NULL)) ||
+				FAILED(ConvertDummyTex->GetSurfaceLevel(0, &ConvertDummySurf))) {
+				ConvertComputeFailed = true;
+				return false;
+			}
+		}
+		if (vp.Width == 0 || vp.Height == 0) return false;
+		const bool shared = SharedWanted && SharedDrawState::Valid;
+		IDirect3DSurface9* rt[4] = {};
+		for (DWORD i = 1; i < 4; i++) {
+			IDirect3DSurface9* s = shared ? SharedDrawState::T.rt[i] : nullptr;
+			if (!shared) { if (FAILED(d->GetRenderTarget(i, &s))) s = nullptr; }
+			else if (s) s->AddRef();
+			rt[i] = s;
+			if (rt[i]) d->SetRenderTarget(i, nullptr);
+		}
+		d->SetRenderTarget(0, ConvertDummySurf);
+		struct { int x, y; UINT w, h; float expVal; } push = { (int)vp.X, (int)vp.Y, vp.Width, vp.Height, toLinear ? Gamma : 1.0f / Gamma };
+		NVR_EXT_RESOURCE_BINDING bind = { 0, NVR_EXT_BIND_STORAGE_IMAGE, target, 0, 0, 0, FALSE };
+		NVR_EXT_DISPATCH_DESC desc = {};
+		desc.pPipeline = ConvertComputePipe;
+		desc.BindingCount = 1;
+		desc.pBindings = &bind;
+		desc.pPushData = &push;
+		desc.PushDataSize = sizeof(push);
+		desc.GroupsX = (vp.Width + 7u) / 8u;
+		desc.GroupsY = (vp.Height + 7u) / 8u;
+		desc.GroupsZ = 1;
+		DxvkCompute::PreLoad(&bind, 1);
+		const HRESULT hr = DxvkCompute::Extension()->Dispatch(&desc);
+		d->SetRenderTarget(0, target);
+		for (DWORD i = 1; i < 4; i++) if (rt[i]) { d->SetRenderTarget(i, rt[i]); rt[i]->Release(); }
+		d->SetViewport(&vp);
+		if (FAILED(hr)) { ConvertComputeFailed = true; return false; }
+		Linear = toLinear;
+		Conversions++;
+		return true;
+	}
+
 	// The whole frame (the viewport the world draws into) to the other space. Everything the game set up for the draw about to happen is
 	// put back exactly (it is called from inside that draw).
 	inline bool Convert(IDirect3DDevice9* d, IDirect3DSurface9* target, bool toLinear) {
 		D3DSURFACE_DESC t = {};
-		if (Fail.failed || !target || FAILED(target->GetDesc(&t)) || !MakeResources(d, t)) return false;
+		if (Fail.failed || !target || FAILED(target->GetDesc(&t))) return false;
 		D3DVIEWPORT9 vp = {};
 		d->GetViewport(&vp);
-		// (2026-11-16 fd-batchB) a refused copy: the latch (FdTestFault 903 forces one, test only)
-		if (FdTestFault::Take(903) || FAILED(d->StretchRect(target, NULL, Copy, NULL, D3DTEXF_NONE))) { Logger::Log("UNOFFICIAL LinearScene: frame copy failed"); Fail.Set("its frame copy failed"); return false; }
+		if (FdTestFault::Take(903)) { Logger::Log("UNOFFICIAL LinearScene: frame copy failed"); Fail.Set("its frame copy failed"); return false; }
+		if (TryConvertCompute(d, target, t, vp, toLinear)) return true;
+		if (!MakeResources(d, t)) return false;
+		if (FAILED(d->StretchRect(target, NULL, Copy, NULL, D3DTEXF_NONE))) { Logger::Log("UNOFFICIAL LinearScene: frame copy failed"); Fail.Set("its frame copy failed"); return false; }
 
 		// Save what the draw needs.
 		IDirect3DVertexShader9* vs = nullptr; IDirect3DPixelShader9* ps = nullptr; IDirect3DVertexDeclaration9* decl = nullptr;
@@ -178,7 +238,7 @@ namespace LinearScene {
 			if (blend) { d->GetRenderState(D3DRS_SRCBLEND, &src); d->GetRenderState(D3DRS_DESTBLEND, &dst); }
 		}
 		const bool additive = blend && dst == D3DBLEND_ONE && (src == D3DBLEND_ONE || src == D3DBLEND_SRCALPHA);
-		const bool wantLinear = LastCapable && (!blend || additive);
+		const bool wantLinear = LastCapable && (SkipOpaqueConversion ? additive : (!blend || additive));
 		if (wantLinear != Linear && !Convert(d, rt0, wantLinear)) { Live = false; if (LastCapable) SetFlag(d, false); return; }
 		if (LastCapable) SetFlag(d, wantLinear);
 		if (wantLinear) LinearDraws++; else StoredDraws++;

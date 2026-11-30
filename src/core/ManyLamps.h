@@ -297,6 +297,7 @@ namespace ManyLamps {
 	// dimmers are this frame's: the scene walk sets them). Position in the world (the draw adds its lighting offset), reach, colour as Put.
 	// UNOFFICIAL 2026-10-30 ClusteredLamps: the active lamps into the froxel lists (rows 1+ of the locked table; pitch in floats).
 	// standalone (LampTableStandalone): the lists made whatever ClusteredLamps says live; ClusterLive (the shaders' c46.w) still follows it.
+	inline int LastFroxelEntries = -1;
 	inline void CheckLists(const LampTableCore::View& v, const float* lists, int pitch, UInt32 serial, const LampTableCore::BinStats& stats);	// (below)
 	inline void BinFroxels(float* t, int pitch, bool standalone = false) {
 		const bool live = ClusterAtStartup() && TheSettingManager->GetSettingI("Main.Main.Misc", "ClusteredLamps") != 0;
@@ -346,6 +347,7 @@ namespace ManyLamps {
 		if (FastLive) LampTableCore::BinFast(v, SceneLamps.data(), ActiveIndex.data(), active, lists, pitch, serial, *BinFastState, stats);
 		else { LampTableCore::BinReference(v, SceneLamps.data(), ActiveIndex.data(), active, lists, pitch, serial, BinRefState, stats); RefLastSerial = serial; }
 		CountsFast = FastLive; CountsFrame = FrameId;	// UNOFFICIAL 2026-11-15 DeferredTiledLight
+		LastFroxelEntries = (int)stats.entries;
 		StatClusterLamps += stats.lamps; StatClusterEntries += stats.entries; StatClusterOver += stats.over;
 		QueryPerformanceCounter(&c1);
 		StatClusterMs += 1000.0 * (c1.QuadPart - c0.QuadPart) / freq.QuadPart;
@@ -492,6 +494,7 @@ namespace ManyLamps {
 		ClusterLive = false;
 		// (the lists only at a world-scene draw: an earlier draw of the frame may be a reflection or a cube map, with its own camera and size)
 		if (WorldBuild() && WorldDraw) ListsFrame = FrameId;
+		LastFroxelEntries = -1;
 		if (FroxelRows() && WorldDraw) BinFroxels(t, pitch, StandaloneAtStartup() || DeferredAtStartup());
 		if (TileRowsWanted()) PutTiles(t, pitch, order);
 		if (TileRowsWanted() && ForwardPlusHeader::Enabled) {	// UNOFFICIAL 2026-11-15 DeferredTransparents: the forward+ records' camera and grid (ForwardPlusHeader.h)

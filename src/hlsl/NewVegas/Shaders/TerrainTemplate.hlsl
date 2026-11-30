@@ -629,6 +629,11 @@ PS_OUTPUT main(PS_INPUT pin) {
     float2 offsetUV = pin.texc.xy;
     [branch] if (parallax) offsetUV = getParallaxCoords(viewDist, pin.texc.xy, gradX, gradY, toEye, texLayers, BaseMap, blendW, hStat, wts);
     else wts = blendW;
+#if TERRAIN_BLEND_ACTIVE
+    // Fade parallax UV shift to zero across the object-blend band so POM depth offset never pulls ground away from the mesh seam.
+    if (terrainKeep >= 0.0f && terrainKeep < 1.0f)
+        offsetUV = lerp(pin.texc.xy, offsetUV, terrainKeep);
+#endif
 
     float glossV = 0.0f;
     float specPow = 0.0f;
@@ -665,9 +670,9 @@ PS_OUTPUT main(PS_INPUT pin) {
     baseColor = MacroVary(baseColor, camPos);	// 2026-11-04 macro variation (Includes/TerrainMacro.hlsl)
 #endif
 #if TERRAIN_BLEND_ACTIVE
-    // The land texture's height shapes the blend's edge (HeightBlend); the dither, if used, cuts on the shaped edge.
+    // The land texture's height shapes the blend's edge (HeightBlend); reuse surfaceHeight already sampled by blendDiffuseMaps*.
     [branch] if (terrainKeep >= 0.0f && terrainKeep < 1.0f && TESR_TerrainBlendShape.y != 0.0f)   // < 0: HeightEdge 1
-        terrainKeep = terrainBlendEdge(terrainKeep, terrainBlendHeight(offsetUV, gradX, gradY, texLayers, BaseMap, wts, hStat));
+        terrainKeep = terrainBlendEdge(terrainKeep, surfaceHeight);
     if (TESR_TerrainBlendData.w <= 0.0f && TESR_TerrainBlendExtra.w <= 0.5f && terrainKeep >= 0.0f && terrainKeep < 1.0f)
         clip(terrainKeep - terrainBlendNoise(screenPos));
 #endif
@@ -692,7 +697,15 @@ PS_OUTPUT main(PS_INPUT pin) {
 
     float3 sunTS = mul(tbnMat, SunDir.xyz);
     float sunMul = 1.0;
-    [branch] if (parallax) sunMul = getParallaxShadowMultipler(viewDist, offsetUV, gradX, gradY, sunTS, texLayers, blendW, hStat, BaseMap);
+#if TERRAIN_VARIATION
+    [branch] if (parallax && varFade < 0.999f && viewDist < 640.0f) sunMul = getParallaxShadowMultipler(viewDist, offsetUV, gradX, gradY, sunTS, texLayers, blendW, hStat, BaseMap);
+#else
+    [branch] if (parallax && viewDist < 640.0f) sunMul = getParallaxShadowMultipler(viewDist, offsetUV, gradX, gradY, sunTS, texLayers, blendW, hStat, BaseMap);
+#endif
+#if TERRAIN_BLEND_ACTIVE
+    if (terrainKeep >= 0.0f && terrainKeep < 1.0f)
+        sunMul = lerp(1.0f, sunMul, terrainKeep);
+#endif
     #if TERRAIN_VARIATION
         sunMul = lerp(sunMul, 1.0f, varFade);
     #endif
@@ -756,8 +769,10 @@ PS_OUTPUT main(PS_INPUT pin) {
     // day.) Not inside a cast shadow (castSun). 0 = as before.
     // (First try the same day: the parallax self-shadow alone. It changed nothing visible on the bench: the dark parts were the bumps'
     // shaded sides.)
+#ifndef NVR_LIGHT_DEFERRED
     const float reliefLoss = max(0.0f, saturate(sunTS.z) - crackShadow * saturate(dot(combinedNormal, sunTS)));
     litCol += TERRAIN_SUN_RGB * LinScale(TESR_TerrainData.z) * baseColor * (reliefLoss * castSun * TESR_TerrainParallaxIso.z);
+#endif
     #ifdef TERRAIN_WETNESS	// the water film: the sun's highlight on it and its reflection of the sky, over the land
         [branch] if (wet.gloss > 0.001f) {
             float3 wetV = -normalize(camPos);

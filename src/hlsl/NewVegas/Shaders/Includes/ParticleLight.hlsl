@@ -124,6 +124,8 @@ float3 ParticleLight(float3 vertexLight, float3 cameraRelativePos, float3 shadow
         const float volVis = lerp(0.35f, 1.0f, sh);
         light += TESR_SunColor.rgb * (volVis * directPhase * TESR_ParticleData.z);
     }
+    // Soft-knee compress intense noon particle lighting so matte smoke/mist stays clear of neon HDR bloom
+    light = light / (1.0f + max(light - 0.85f, 0.0f) * 0.75f);
     return lerp(1.0f, light * TESR_ParticleData.y, TESR_ParticleData.x);
 }
 #else

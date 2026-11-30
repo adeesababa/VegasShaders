@@ -175,6 +175,7 @@
 #include "RtPathTrace.h"	// UNOFFICIAL 2026-11-02 the reference path tracer
 #include "Upscaler.h"	// UNOFFICIAL 2026-10-30 DLSS Ray Reconstruction
 #include "DistantLandProto.h"
+#include "BloodFluid.h"
 #include "GunFX.h"
 #include "EffectChain.h"
 
@@ -308,7 +309,7 @@ void ShaderManager::PreStep_ShadowPlan(ChainContext& ctx) {
 	// soft and darker, flipping as an NPC or the weapon came into view). Off: as before.
 	const bool forwardInterior = !GameState.isExterior && Effects.ShadowsInteriors->Enabled && PointShadowForward::Active &&
 		(PointShadowForward::BoundThisFrame || DeferredLamps::LampShadowsDrawn()) && Shaders.PBR && Shaders.PBR->Enabled;
-	const bool keepDarkening = !forwardInterior || Effects.ShadowsExteriors->Settings.Interiors.Forward.KeepDarkening;
+	const bool keepDarkening = !forwardInterior || (Effects.ShadowsExteriors->Settings.Interiors.Forward.KeepDarkening && !DeferredLamps::ConsumeKeepDarkeningFold());
 	ctx.forwardInterior = forwardInterior;
 	DeferredLamps::NoteScreenShadows(!GameState.isExterior, PointShadowForward::BoundThisFrame, !forwardInterior);	// UNOFFICIAL 2026-11-16 fd-batchA item 2 diagnostic (F10 profile only)
 	ctx.keepDarkening = keepDarkening;
@@ -349,8 +350,14 @@ void ShaderManager::PreStep_ShadowPasses(ChainContext& ctx) {
 	// render a shadow pass for point lights
 	const bool extShadowPasses = GameState.isExterior && Effects.ShadowsExteriors->Enabled &&
 		(Effects.ShadowsExteriors->Settings.Exteriors.Enabled || Effects.ShadowsExteriors->Constants.ShadowFade.z > 0.0f);
-	if (forwardInterior && !keepDarkening) {
+	static EffectRecord::CachedHandle fusedExteriorsCache;
+	D3DXHANDLE fusedExtTech = (extShadowPasses && Effects.SunShadows->Effect) ? Effects.SunShadows->TechniqueHandle(fusedExteriorsCache, "ForwardContactShadows") : NULL;
+	const bool extContactNoop = extShadowPasses && Effects.ShadowsExteriors->Constants.ShadowFade.z == 0.0f &&
+		ScreenSpaceShadows::UsedThisFrame() && Effects.ShadowsExteriors->Settings.Exteriors.ForwardShadows &&
+		fusedExtTech != NULL && Effects.SunShadows->Effect->GetTechnique(1) == fusedExtTech && !RtSunShadows::Replacing();
+	if ((forwardInterior && !keepDarkening) || extContactNoop) {
 		if (!shadowBufferClear) { Effects.ShadowsExteriors->clearShadowsBuffer(); shadowBufferClear = true; }
+		if (extContactNoop) RtPathTrace::MaskShadowBuffer(Device, Effects.ShadowsExteriors->Textures.ShadowPassSurface);
 	}
 	else if (extShadowPasses || (!GameState.isExterior && Effects.ShadowsInteriors->Enabled)) {
 		shadowBufferClear = false;	// the passes below write it
@@ -1173,23 +1180,27 @@ void ShaderManager::PreStep_LumaExposureBloom(ChainContext& ctx) {
 		GpuProfileScope gpu(hdrTimer, Device);
 		// calculate average luma for use by shaders
 		if (avglumaRequired) {
-			GpuProfileScope gpuLuma(avgLumaTimer, Device);
-			// UNOFFICIAL 2026-10-23 (NVR DXVK): the compute version when AvgLumaCompute is on and the NVR DXVK extension is
-			// present (effects\AvgLuma.cpp); otherwise, and when it fails, the D3D9 pass as before.
-			// UNOFFICIAL GT7 adaptation ([Shaders.Exposure.Main] Mode 1): technique 1 of AvgLuma.fx keeps a different state in the 1x1 texel
-			// (log2 adaptation levels and a colour temperature); it is cleared when the mode changes so neither technique reads the other's.
 			static int lumaMode = -1;
+			static unsigned lumaTick = 0;
 			const int exposureMode = Effects.Exposure ? Effects.Exposure->Settings.Mode : 0;
-			if (exposureMode != lumaMode) {
-				if (Effects.AvgLuma->Textures.AvgLumaSurface) Device->ColorFill(Effects.AvgLuma->Textures.AvgLumaSurface, NULL, D3DCOLOR_ARGB(0, 0, 0, 0));
-				lumaMode = exposureMode;
+			const bool runLuma = (++lumaTick <= 2) || (exposureMode != lumaMode) || ((lumaTick & 3u) == 0u);
+			if (runLuma) {
+				GpuProfileScope gpuLuma(avgLumaTimer, Device);
+				// UNOFFICIAL 2026-10-23 (NVR DXVK): the compute version when AvgLumaCompute is on and the NVR DXVK extension is
+				// present (effects\AvgLuma.cpp); otherwise, and when it fails, the D3D9 pass as before.
+				// UNOFFICIAL GT7 adaptation ([Shaders.Exposure.Main] Mode 1): technique 1 of AvgLuma.fx keeps a different state in the 1x1 texel
+				// (log2 adaptation levels and a colour temperature); it is cleared when the mode changes so neither technique reads the other's.
+				if (exposureMode != lumaMode) {
+					if (Effects.AvgLuma->Textures.AvgLumaSurface) Device->ColorFill(Effects.AvgLuma->Textures.AvgLumaSurface, NULL, D3DCOLOR_ARGB(0, 0, 0, 0));
+					lumaMode = exposureMode;
+				}
+				const bool computed = Effects.AvgLuma->RenderCompute(Device);
+				if (!computed) {
+					RenderEffectToRT(Effects.AvgLuma->Textures.AvgLumaSurface, Effects.AvgLuma, NULL, Effects.Exposure ? Effects.Exposure->Technique() : 0);
+					Device->SetRenderTarget(0, RenderTarget); 	// restore device used for effects
+				}
+				Effects.AvgLuma->CheckCompute(Device, !computed && TheSettingManager->SettingsMain.Main.AvgLumaComputeCheck > 0 && exposureMode == 0);	// test tool, off by default
 			}
-			const bool computed = Effects.AvgLuma->RenderCompute(Device);
-			if (!computed) {
-				RenderEffectToRT(Effects.AvgLuma->Textures.AvgLumaSurface, Effects.AvgLuma, NULL, Effects.Exposure ? Effects.Exposure->Technique() : 0);
-				Device->SetRenderTarget(0, RenderTarget); 	// restore device used for effects
-			}
-			Effects.AvgLuma->CheckCompute(Device, !computed && TheSettingManager->SettingsMain.Main.AvgLumaComputeCheck > 0 && exposureMode == 0);	// test tool, off by default
 		}
 		{
 			GpuProfileScope gpuExposure(exposureTimer, Device);
@@ -1208,8 +1219,12 @@ void ShaderManager::PreStep_LumaExposureBloom(ChainContext& ctx) {
 			Effects.LocalExposure->RenderFrame(Device, RenderTarget);
 		}
 		{
-			GpuProfileScope gpuBloom(bloomTimer, Device);
-			Effects.Bloom->RenderBloomBuffer(RenderTarget);
+			static unsigned bloomTick = 0;
+			const bool runBloom = (++bloomTick <= 2) || RenderRect::ScaleChanged() || ((bloomTick & 1u) == 0u);
+			if (runBloom) {
+				GpuProfileScope gpuBloom(bloomTimer, Device);
+				Effects.Bloom->RenderBloomBuffer(RenderTarget);
+			}
 		}
 	}
 }
@@ -1384,6 +1399,17 @@ void ShaderManager::PostStep_MotionBlur(ChainContext& ctx) {
 		GpuProfileScope gpu(motionBlurTimer, Device);
 		{ Effects.MotionBlur->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(Effects.MotionBlur); }
 	}
+}
+
+void ShaderManager::PostStep_BloodJets(ChainContext& ctx) {
+	IDirect3DDevice9* Device = ctx.Device;
+	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
+	IDirect3DSurface9* image = (Chain.IsActive() && !Chain.FinalIsWritten() && TheTextureManager->RenderedSurface)
+		? TheTextureManager->RenderedSurface
+		: RenderTarget;
+	IDirect3DBaseTexture9* depthTex = Effects.CombineDepth ? Effects.CombineDepth->Textures.CombinedDepthTexture : nullptr;
+	BloodFluid::ApplyJets(Device, image, depthTex, true);
+	Device->SetRenderTarget(0, RenderTarget);
 }
 
 void ShaderManager::PostStep_LensOverlays(ChainContext& ctx) {
@@ -1616,6 +1642,7 @@ static const EffectChain::Step PostTonemapSteps[] = {
 	{ "ColoringLUT", EffectChain::PostTonemap, &ShaderManager::PostStep_ColoringLUT },
 	{ "DepthOfField", EffectChain::PostTonemap, &ShaderManager::PostStep_DepthOfField },
 	{ "MotionBlur", EffectChain::PostTonemap, &ShaderManager::PostStep_MotionBlur },
+	{ "BloodJets", EffectChain::PostTonemap, &ShaderManager::PostStep_BloodJets },
 	{ "LensOverlays", EffectChain::PostTonemap, &ShaderManager::PostStep_LensOverlays },
 	{ "DitherBuster", EffectChain::PostTonemap, &ShaderManager::PostStep_DitherBuster },
 	{ "SMAA", EffectChain::PostTonemap, &ShaderManager::PostStep_SMAA },

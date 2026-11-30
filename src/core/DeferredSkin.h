@@ -470,7 +470,9 @@ namespace DeferredSkin {
 
 	// v2, Kernel 0: the Burley disc over the deferred skin (and optionally non-skin SSS solids 11..14), in linear light, into the frame.
 	inline void BurleyApply(IDirect3DDevice9* d, bool includeSolids = false) {
-		if ((!SpecThisFrame && !includeSolids) || !LinearScene::Linear || !CapturedNormals::Texture || !CapturedNormals::AlbedoTexture || !CapturedNormals::MaterialTexture) return;
+		if (!SpecThisFrame && !includeSolids) return;
+		if (!LinearScene::Linear && LinearScene::InSpan && LinearScene::SpanTarget) LinearScene::Convert(d, LinearScene::SpanTarget, true);
+		if (!LinearScene::Linear || !CapturedNormals::Texture || !CapturedNormals::AlbedoTexture || !CapturedNormals::MaterialTexture) return;
 		IDirect3DSurface9* target = nullptr;
 		d->GetRenderTarget(0, &target);
 		if (!target) return;

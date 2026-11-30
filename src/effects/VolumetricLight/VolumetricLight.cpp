@@ -71,7 +71,8 @@ void VolumetricLightEffect::ApplyExpandedLook() {
 }
 
 void VolumetricLightEffect::RegisterTextures() {
-	const UINT w = MaxQuality::Reduced(TheRenderManager->width, 2), h = MaxQuality::Reduced(TheRenderManager->height, 2);
+	const int vlDiv = TheSettingManager->SettingsMain.Main.GodRaysLowRes ? 4 : 2;
+	const UINT w = MaxQuality::Reduced(TheRenderManager->width, vlDiv), h = MaxQuality::Reduced(TheRenderManager->height, vlDiv);
 	TheTextureManager->InitTexture("TESR_VolumetricLightMarch", &Textures.MarchTexture, &Textures.MarchSurface, w, h, D3DFMT_A16B16G16R16F);
 	TheTextureManager->InitTexture("TESR_VolumetricLightBuffer", &Textures.BlurTexture, &Textures.BlurSurface, w, h, D3DFMT_A16B16G16R16F);
 	TheTextureManager->InitTexture("TESR_VolumetricLightTemp", &Textures.TempTexture, &Textures.TempSurface, w, h, D3DFMT_A16B16G16R16F);
@@ -144,6 +145,29 @@ void VolumetricLightEffect::RenderBuffers(IDirect3DDevice9* Device) {
 	// (x 0: the cascades, as before). Both paths read it: the grid's cells and the march's samples.
 	Constants.Rt = RtFogVisibility::Constant(Constants.Data.w);
 	if (CompositeTechnique() == 8) {
+		const UINT now = TheFrameRateManager->FrameNumber;
+		if (TheSettingManager->SettingsMain.Main.GodRaysLowRes && Constants.Rt.x <= 0.0f) {
+			static UINT lastGridFrame = 0;
+			static D3DXVECTOR3 lastGridPos(0.0f, 0.0f, 0.0f);
+			static D3DXVECTOR3 lastGridFwd(0.0f, 0.0f, 0.0f);
+			static bool lastGridRect = false;
+			const D3DXVECTOR4& cp = TheRenderManager->CameraPosition;
+			const D3DXMATRIX& iv = TheRenderManager->InvViewMatrix;
+			const D3DXVECTOR3 pos(cp.x, cp.y, cp.z);
+			const D3DXVECTOR3 fwd(iv._31, iv._32, iv._33);
+			const float dx = pos.x - lastGridPos.x, dy = pos.y - lastGridPos.y, dz = pos.z - lastGridPos.z;
+			const float dotFwd = fwd.x * lastGridFwd.x + fwd.y * lastGridFwd.y + fwd.z * lastGridFwd.z;
+			if (lastGridFrame + 1 == now && !RenderRect::ScaleChanged() && RenderRect::Active() == lastGridRect &&
+				(dx * dx + dy * dy + dz * dz) < 16.0f * 16.0f && dotFwd > 0.998f) {
+				haveHistory = false;
+				lastRenderedFrame = now;
+				return;
+			}
+			lastGridFrame = now;
+			lastGridPos = pos;
+			lastGridFwd = fwd;
+			lastGridRect = RenderRect::Active();
+		}
 		// UNOFFICIAL 2026-10-14 froxel grid: light the cells, then the two summing passes (techniques 5, 6, 7).
 		static GpuTimer gridTimers[3] = { GpuTimer("  VL grid light"), GpuTimer("  VL grid sum rows"), GpuTimer("  VL grid sum carry") };
 		auto gridPass = [&](IDirect3DSurface9* target, UINT technique) {

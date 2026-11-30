@@ -394,23 +394,24 @@ float ReflectivityOwn(vec2 uv, float depth, vec3 viewNormal, out float roughness
             vec4 written = textureLod(sampler2D(t_matbuf, POINT_S), uv, 0.0);
             if (written.r > 0.5 && written.b >= 0.0) {
                 partRough = saturate(written.b);
+                partMetal = saturate((written.r - floor(written.r + 0.004)) / 0.49);
                 hasPartRough = true;
             }
         }
         SurfaceRmaos = explicitRmaos;
-        if (explicitRmaos) {
-            if (MatBufRoughOn && VmGBufferOn) {
+        if (explicitRmaos || hasPartRough) {
+            if (explicitRmaos && MatBufRoughOn && VmGBufferOn) {
                 vec4 written = textureLod(sampler2D(t_matbuf, POINT_S), uv, 0.0);
                 if (written.r > 0.5 && written.b >= 0.0) {
                     partRough = saturate(written.b);
                     partMetal = saturate((written.r - floor(written.r + 0.004)) / 0.49);
                 }
             }
-            roughness = clamp(partRough, 0.02, 1.0);
-            SurfaceMetal = cb.material2.w > 0.0 ? saturate(partMetal * min(cb.material2.w, 1.0)) : 0.0;
+            roughness = (!explicitRmaos && cb.weapon.w <= 0.025) ? 0.028 : clamp(partRough, 0.02, 1.0);
+            SurfaceMetal = (cb.material2.w > 0.0 && partMetal >= 0.0) ? saturate(partMetal * min(cb.material2.w, 1.0)) : 0.0;
             return cb.weapon.z;
         }
-        roughness = hasPartRough ? clamp(cb.weapon.w * mix(0.6, 1.5, partRough), 0.02, cb.weapon.w <= 0.025 ? 0.028 : 1.0) : cb.weapon.w;
+        roughness = cb.weapon.w;
         vec3 weaponLit = vec3(0.0);
         float weaponTop = 0.0;
         float weaponPMax = 0.0;

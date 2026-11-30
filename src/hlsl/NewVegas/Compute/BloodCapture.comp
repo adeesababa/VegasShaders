@@ -26,13 +26,13 @@ layout(push_constant) uniform Push {
 
 struct PatchInfo {
     vec4 origin; // xy = min world corner, z = anchor Z, w = texelSize
-    vec4 meta;   // xy = seed slope (dz/dx, dz/dy), z = flags (bit0: clear), w = atlas slot (0..15)
+    vec4 meta;   // xy = seed slope (dz/dx, dz/dy), z = flags (bit0: clear), w = atlas slot (0..63)
 };
 
 struct GeyserInfo {
     vec4 originAge; // xyz = stump world pos, w = age (s)
     vec4 velPress;  // xyz = initial ballistic velocity, w = pressure scale
-    vec4 meta;      // x = gravity (-386), y = stream radius, z = heartbeat phase, w = head flag
+    vec4 meta;      // x = gravity (-386), y = stream radius, z = heartbeat phase, w = duration (s)
 };
 
 layout(set = 2, binding = 0, std140) uniform CaptureUBO {
@@ -41,7 +41,7 @@ layout(set = 2, binding = 0, std140) uniform CaptureUBO {
     vec4  cam[6];        // DeferredDepth::Frame[0..5]
     vec4  world;         // xyz = camPos, w = depthMode (0=none, 1=linear, 2=raw INTZ)
     vec4  simDt;         // x = dt, y = poolVol, z = 0, w = 0
-    PatchInfo  patches[16];
+    PatchInfo  patches[64];
     GeyserInfo geysers[16];
 } cb;
 
@@ -128,6 +128,20 @@ void main() {
     const int activeIdx = int(gl_GlobalInvocationID.z);
     if (activeIdx >= cb.counts.x) return;
 
+    // Uniform fast-copy early-out for sleeping/settled pools before geyser barrier()
+    const PatchInfo p0 = cb.patches[activeIdx];
+    const int flags0 = int(p0.meta.z + 0.5);
+    if ((flags0 & 2) != 0) {
+        const int tx0 = int(gl_GlobalInvocationID.x);
+        const int ty0 = int(gl_GlobalInvocationID.y);
+        if (tx0 < 128 && ty0 < 128) {
+            const int slot0 = int(p0.meta.w + 0.5);
+            const ivec2 ac0 = ivec2((slot0 & 7) * 128 + tx0, (slot0 >> 3) * 128 + ty0);
+            imageStore(i_groundOut, ac0, imageLoad(i_groundIn, ac0));
+        }
+        return;
+    }
+
     // 3D depth-buffer collision test for active arterial geysers (uniform control flow for barrier)
     if (cb.counts.y > 0 && cb.simDt.x > 1.0e-5) {
         if (gl_LocalInvocationIndex < uint(cb.counts.y)) {
@@ -139,39 +153,46 @@ void main() {
             const vec3 V_jet = gInf.velPress.xyz;
             const float grav = gInf.meta.x;
 
-            ivec2 cPx0;
-            float prevViewZ = 0.0;
-            bool prevBehind = false;
-            if (ProjectWorld(O_jet, cPx0, prevViewZ)) {
-                prevBehind = (prevViewZ > SampleSceneViewZ(cPx0) + 2.0);
-            }
+            const float gAge = gInf.originAge.w;
+            const float gDur = max(gInf.meta.w, 2.0);
+            const float maxS = min(0.92, gAge * 1.15);
+            const float minS = max(0.0, gAge - (gDur - 0.85)) * 1.15;
 
-            const float dtSeg = 0.92 / 22.0;
-            for (int k = 1; k <= 22; k++) {
-                const float s = float(k) * dtSeg;
-                const vec3 pCur = O_jet + V_jet * s + vec3(0.0, 0.0, 0.5 * grav * s * s);
-                ivec2 cPx;
-                float curViewZ;
-                if (ProjectWorld(pCur, cPx, curViewZ)) {
-                    const float surfZ = SampleSceneViewZ(cPx);
-                    if (curViewZ > surfZ + 2.0) {
-                        if (k >= 5 && !prevBehind && (curViewZ - surfZ) < 28.0) {
-                            vec3 hitW = ReconstructWorld(cPx);
-                            const vec3 hitN = WSDecode(texelFetch(t_normals, cPx, 0).rg);
-                            if (hitN.z < 0.48) hitW.xy += hitN.xy * 4.5;
-                            const float beat = max(0.0, sin(gInf.originAge.w * 11.8 + gInf.meta.z));
-                            const float rate = 0.72 * cb.simDt.y * gInf.velPress.w * (0.28 + 0.85 * beat * beat) * cb.simDt.x;
-                            s_hitPos[idx] = vec4(hitW, rate);
-                            s_hitVel[idx] = vec4(clamp(V_jet.xy * 0.12, -14.0, 14.0), cb.counts.z > 0 ? 9.5 : 7.0, 0.0);
-                            break;
+            if (maxS > minS + 0.02) {
+                ivec2 cPx0;
+                float prevViewZ = 0.0;
+                bool prevBehind = false;
+                const vec3 pInit = O_jet + V_jet * minS + vec3(0.0, 0.0, 0.5 * grav * minS * minS);
+                if (ProjectWorld(pInit, cPx0, prevViewZ)) {
+                    prevBehind = (prevViewZ > SampleSceneViewZ(cPx0) + 2.0);
+                }
+
+                for (int k = 1; k <= 16; k++) {
+                    const float s = mix(minS, maxS, float(k) / 16.0);
+                    const vec3 pCur = O_jet + V_jet * s + vec3(0.0, 0.0, 0.5 * grav * s * s);
+                    ivec2 cPx;
+                    float curViewZ;
+                    if (ProjectWorld(pCur, cPx, curViewZ)) {
+                        const float surfZ = SampleSceneViewZ(cPx);
+                        if (curViewZ > surfZ + 2.0) {
+                            if ((k >= 3 || minS > 0.05) && !prevBehind && (curViewZ - surfZ) < 28.0) {
+                                vec3 hitW = ReconstructWorld(cPx);
+                                const vec3 hitN = WSDecode(texelFetch(t_normals, cPx, 0).rg);
+                                if (hitN.z < 0.48) hitW.xy += hitN.xy * 4.5;
+                                const float beat = max(0.0, sin(gInf.originAge.w * 11.8 + gInf.meta.z));
+                                const float rate = 0.72 * cb.simDt.y * gInf.velPress.w * (0.28 + 0.85 * beat * beat) * cb.simDt.x;
+                                s_hitPos[idx] = vec4(hitW, rate);
+                                s_hitVel[idx] = vec4(clamp(V_jet.xy * 0.12, -14.0, 14.0), cb.counts.z > 0 ? 9.5 : 7.0, 0.0);
+                                break;
+                            }
+                            prevBehind = true;
+                        } else {
+                            prevBehind = false;
                         }
-                        prevBehind = true;
+                        prevViewZ = curViewZ;
                     } else {
                         prevBehind = false;
                     }
-                    prevViewZ = curViewZ;
-                } else {
-                    prevBehind = false;
                 }
             }
         }
@@ -184,7 +205,7 @@ void main() {
 
     const PatchInfo p = cb.patches[activeIdx];
     const int slot = int(p.meta.w + 0.5);
-    const ivec2 ac = ivec2((slot & 3) * 128 + tx, (slot >> 2) * 128 + ty);
+    const ivec2 ac = ivec2((slot & 7) * 128 + tx, (slot >> 3) * 128 + ty);
 
     const float ts = p.origin.w;
     const float wx = p.origin.x + (float(tx) + 0.5) * ts;

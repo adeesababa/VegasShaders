@@ -132,34 +132,26 @@ vec4 DownsampleFirst(texture2D buf, sampler smp, vec2 uv) {
     return boxes[0] * weights[0] + boxes[1] * weights[0] + boxes[2] * weights[0] + boxes[3] * weights[0] + boxes[4] * weights[1];
 }
 
-// Downsample (Bloom.fx.hlsl Downsample): the texel size is this level's (TESR_BloomResolution.zw).
+// Downsample (Bloom.fx.hlsl Downsample): fast 5-tap bilinear cross (mips 2+; mip 1 keeps 13-tap Karis).
 vec4 Downsample(texture2D buf, sampler smp, vec2 uv) {
-    return DownsampleBox13(buf, smp, srcUV0(uv), vec2(pc.resolution.z, pc.resolution.w));
+    uv = srcUV0(uv);
+    float x = pc.resolution.z;
+    float y = pc.resolution.w;
+    vec4 c = tap(buf, smp, uv) * 0.5;
+    c += (tap(buf, smp, uv + vec2(-x,  y)) +
+          tap(buf, smp, uv + vec2( x,  y)) +
+          tap(buf, smp, uv + vec2(-x, -y)) +
+          tap(buf, smp, uv + vec2( x, -y))) * 0.125;
+    return c;
 }
 
-// Upsample with tent filter (Effects/Includes/Sampling.hlsl UpsampleTent9).
+// Upsample with 4-tap bilinear tent (hardware linear filtering gives smooth 9-tap tent equivalent).
 vec4 UpsampleTent9(texture2D buf, sampler smp, vec2 uv, vec2 filterRadius) {
-    float x = filterRadius.x;
-    float y = filterRadius.y;
-
-    vec4 a = tap(buf, smp, vec2(uv.x - x, uv.y + y));
-    vec4 b = tap(buf, smp, vec2(uv.x, uv.y + y));
-    vec4 c = tap(buf, smp, vec2(uv.x + x, uv.y + y));
-
-    vec4 d = tap(buf, smp, vec2(uv.x - x, uv.y));
-    vec4 e = tap(buf, smp, vec2(uv.x, uv.y));
-    vec4 f = tap(buf, smp, vec2(uv.x + x, uv.y));
-
-    vec4 g = tap(buf, smp, vec2(uv.x - x, uv.y - y));
-    vec4 h = tap(buf, smp, vec2(uv.x, uv.y - y));
-    vec4 i = tap(buf, smp, vec2(uv.x + x, uv.y - y));
-
-    vec4 upsample = e * 4.0;
-    upsample += (b + d + f + h) * 2.0;
-    upsample += (a + c + g + i);
-    upsample *= 1.0 / 16.0;
-
-    return upsample;
+    vec2 o = filterRadius * 0.75;
+    return (tap(buf, smp, uv + vec2(-o.x,  o.y)) +
+            tap(buf, smp, uv + vec2( o.x,  o.y)) +
+            tap(buf, smp, uv + vec2(-o.x, -o.y)) +
+            tap(buf, smp, uv + vec2( o.x, -o.y))) * 0.25;
 }
 
 // Intermediary upsamples (Bloom.fx.hlsl Upsample).

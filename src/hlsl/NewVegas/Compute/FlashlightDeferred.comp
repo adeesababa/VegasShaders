@@ -214,7 +214,7 @@ void main() {
             float clearcoat = clamp(cb.flModel.y, 0.0, 1.0);
             vec3 metalCol = ApplyPearlescence(graded, NdotV, pearl, metal);
             vec3 pearlF90Tint = PearlF90Tint(metalCol, pearl, metal);
-            vec3 f0Base = ReflectivityF0(mix(vec3(specF0Scalar), metalCol, metal));
+            vec3 f0Base = ReflectivityF0Rough(mix(vec3(specF0Scalar), metalCol, metal), roughness);
             vec3 fres = Fresnel(f0Base, max(RoughReflectivityF90(f0Base, roughness, metal) * pearlF90Tint, f0Base), LdotH);
             vec3 diff = (1.0 - metal) * (1.0 - fres) * graded * diffKeep;
             vec3 specOut = BRDFPi(roughness, fres, NdotV, NdotL, NdotH) * MultiScatterMetalBoost(f0Base, roughness, NdotV, metal);

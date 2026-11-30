@@ -1,5 +1,8 @@
 // Land lighting shared by the terrain templates (TerrainTemplate, TerrainLODTemplate, TerrainFadeTemplate): layer blending and the
 // sun / point light / sky terms, vanilla or PBR (TESR_TerrainExtraData.x).
+#ifndef PBR_ROUGH_F90
+    #define PBR_ROUGH_F90 1
+#endif
 #ifdef __INTELLISENSE__
     #include "Helpers.hlsl"
     #include "Pointlights.hlsl"
@@ -84,7 +87,7 @@ float3 blendDiffuseMaps(float3 tint, float2 uv, float2 odx, float2 ody, int laye
     float hSum = 0.0f;
     float hW = 0.0f;
     [unroll] for (int k = 0; k < layers; k++) {
-        bool wanted = weights[k] != 0 || TESR_TerrainParallaxIso.y < 0.5f;
+        bool wanted = abs(weights[k]) >= 0.005f || TESR_TerrainParallaxIso.y < 0.5f;
         [branch] if (wanted) {
             float4 t = tex2Dgrad(maps[k], uv, odx, ody);
             sum += t.xyz * weights[k];
@@ -106,7 +109,7 @@ float3 blendDiffuseMapsVaried(float3 tint, float2 uv, float2 odx, float2 ody, in
     float hSum = 0.0f;
     float hW = 0.0f;
     [unroll] for (int k = 0; k < layers; k++) {
-        bool wanted = weights[k] != 0 || TESR_TerrainParallaxIso.y < 0.5f;
+        bool wanted = abs(weights[k]) >= 0.005f || TESR_TerrainParallaxIso.y < 0.5f;
         [branch] if (wanted) {
             float4 t;
             if (k < TERRAIN_VARIATION_LAYERS) {
@@ -129,7 +132,7 @@ float3 blendNormalMapsVaried(float2 uv, float2 odx, float2 ody, int layers, samp
     float3 nsum = 0.0f.xxx;
     float4 texel;
     [unroll] for (int k = 0; k < layers; k++) {
-        bool wanted = weights[k] != 0 || TESR_TerrainParallaxIso.y < 0.5f;
+        bool wanted = abs(weights[k]) >= 0.005f || TESR_TerrainParallaxIso.y < 0.5f;
         [branch] if (wanted) {
             if (k < TERRAIN_VARIATION_LAYERS) {
                 [branch] if (stochastic.tap1Weight < 0.999f && abs(weights[k]) >= 0.04f) texel = StochasticSampleWith(maps[k], uv, odx, ody, stochastic, tapWeights[k]);
@@ -153,7 +156,7 @@ float3 blendNormalMaps(float2 uv, float2 odx, float2 ody, int layers, sampler2D 
     float3 nsum = 0.0f.xxx;
     float4 texel;
     [unroll] for (int k = 0; k < layers; k++) {
-        bool wanted = weights[k] != 0 || TESR_TerrainParallaxIso.y < 0.5f;	// UNOFFICIAL SkipEmptyLayers (see blendDiffuseMaps)
+        bool wanted = abs(weights[k]) >= 0.005f || TESR_TerrainParallaxIso.y < 0.5f;	// UNOFFICIAL SkipEmptyLayers (see blendDiffuseMaps)
         [branch] if (wanted) {
             texel = tex2Dgrad(maps[k], uv, odx, ody);
             nsum += texel.xyz * weights[k];
@@ -205,6 +208,9 @@ float3 getSunLighting(float3 toSun, float3 sunRadiance, float3 toEye, float3 N, 
     ambient += LinSky(SkyAmbientRadiance(geoNormalWS, TESR_TerrainSkyData.y)) * LinScale(SKY_AMBIENT_STRENGTH);
     float3 graded = lerp(luma(baseColor), baseColor, TESR_TerrainExtraData.y);	// saturation
 
+#ifdef NVR_LIGHT_DEFERRED
+    return max(0, ambient * graded);
+#else
     [branch] if (TESR_TerrainExtraData.x) {
         float r = saturate((1 - glossAmt) * TESR_TerrainData.y);
         float3 pbrLit = PBRSun(saturate(metal * TESR_TerrainData.x), r, graded, N, toEye, toSun, sunLit);
@@ -215,4 +221,5 @@ float3 getSunLighting(float3 toSun, float3 sunRadiance, float3 toEye, float3 N, 
         float3 direct = getVanillaLightingAtt(toSun, 1.0, sunRadiance, toEye, N, baseColor, glossAmt, specPower);
         return direct + ambient * graded;
     }
+#endif
 }

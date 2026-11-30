@@ -54,7 +54,18 @@ float noise(float3 xx)
 VtxVaryings main(VtxAttrs pa) {
     VtxVaryings pr;
 
+    if (TESR_SkyData.w <= 0.0f || pa.f_color_0.a <= 0.0f || pa.f_texcoord_2.x <= 0.0f) {
+        clip(-1);
+        pr.f_color_0 = 0.0f;
+        return pr;
+    }
+
     float4 stars_c = linearize(tex2D(TexMap, pa.f_tex_uv.xy));
+    if (stars_c.a <= 0.001f) {
+        clip(-1);
+        pr.f_color_0 = 0.0f;
+        return pr;
+    }
     float4 loc_skytint = linearize(pa.f_color_0);
 
     float star_flicker = 0.05;

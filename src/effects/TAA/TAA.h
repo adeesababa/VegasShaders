@@ -185,6 +185,7 @@ public:
 	bool				RayReconstruct(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget);
 	// UNOFFICIAL 2026-11-21: native-resolution DLAA / FSR 3.1 / FSR 2 in 16-bit pre-tonemap HDR (when RR did not run).
 	bool				PreTonemapNativeAA(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget);
+	bool				ResolvedPreTonemap() const { return preTonemapRanThisFrame || Up.Upscaled || rrRanThisFrame; }
 	// UNOFFICIAL 2026-11-23: true when RenderScale < 1 is only skipped temporarily (Pip-Boy / menu / scope) so native FSR/DLSS does not reallocate 130+ MB targets.
 	bool				RenderScaleTempSkipped() const;
 
@@ -241,6 +242,24 @@ private:
 	LARGE_INTEGER	fsrLastTime = {};
 	UInt32		fsrFrames = 0;
 	bool		FSRPipelines();			// UNOFFICIAL 2026-10-30: FSRPrep + FSRComposite, made once (FSRDraw's; the RR point shares FSRPrep)
+
+	// Fast native-resolution (RenderScale >= 0.999) Vulkan compute HDR TAA + RCAS (Wave 3)
+	ID3D9NvrExtPipeline*	nativeTaaResolve = nullptr;
+	ID3D9NvrExtPipeline*	nativeTaaRcas = nullptr;
+	ExtUniformBuffer		nativeTaaUniforms;
+	FSRTexture				nativeTaaHistory[2];
+	IDirect3DTexture9*		nativeTaaDummyTex = nullptr;
+	IDirect3DSurface9*		nativeTaaDummySurf = nullptr;
+	int						nativeTaaW = 0, nativeTaaH = 0, nativeTaaHistIdx = 0;
+	bool					nativeTaaTried = false;
+	bool					nativeTaaFailed = false;
+	bool					NativeTaaPipelines();
+	bool					NativeTaaEnsureResources(IDirect3DDevice9* Device, int w, int h);
+	void					NativeTaaReleaseResources();
+	bool					NativeTaaDrawHDR(IDirect3DDevice9* Device, IDirect3DTexture9* colorTex, IDirect3DSurface9* preSurface,
+								IDirect3DTexture9* outTex, IDirect3DBaseTexture9* depth, IDirect3DBaseTexture9* viewModel,
+								const D3DXVECTOR4* projection, const D3DXVECTOR4* view, const D3DXVECTOR4* cameraData,
+								const D3DXVECTOR4& camDelta, float deltaTime, bool reset);
 
 	// --- UNOFFICIAL 2026-10-30 DLSS Ray Reconstruction (effects/TAAFSR.cpp RayReconstruct) ---
 	bool		rrPlanned = false;		// RayReconstructionPlanned said yes this frame (the RR point takes it back)

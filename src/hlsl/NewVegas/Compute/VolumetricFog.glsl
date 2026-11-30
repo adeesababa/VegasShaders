@@ -1043,17 +1043,30 @@ vec3 FogApply(vec3 gammaColor, vec2 coord, bool legacy, bool interior, bool clas
     float depth = saturate(readDepthLod(coord) / farZ);
     float tolerance = max(depth * 0.02, 0.0005);
     vec4 difference = abs(vec4(s00.a, s10.a, s01.a, s11.a) - depth) / tolerance;
-    vec4 spatial = vec4((1.0 - fraction.x) * (1.0 - fraction.y), fraction.x * (1.0 - fraction.y),
-        (1.0 - fraction.x) * fraction.y, fraction.x * fraction.y);
-    vec4 weights = spatial / (1.0 + difference * difference * 8.0);
-    weights /= max(dot(weights, vec4(1.0)), 0.00001);
-    vec3 fogMul = s00.rgb * weights.x + s10.rgb * weights.y + s01.rgb * weights.z + s11.rgb * weights.w;
-    vec3 fogAdd = POINT_LOD(t_fogAdd, uv00).rgb * weights.x + POINT_LOD(t_fogAdd, uv10).rgb * weights.y +
-        POINT_LOD(t_fogAdd, uv01).rgb * weights.z + POINT_LOD(t_fogAdd, uv11).rgb * weights.w;
-    float bestDifference = min(min(difference.x, difference.y), min(difference.z, difference.w));
-    if (bestDifference > 3.0) {
-        float nightAmount;
-        FogTerms(coord, fogMul, fogAdd, nightAmount, legacy, interior, classic);
+    float maxDifference = max(max(difference.x, difference.y), max(difference.z, difference.w));
+    vec3 fogMul;
+    vec3 fogAdd;
+    const float fastThresh = (texel.x > 2.5 * cb.reciprocalResolution.x) ? 1.25 : 0.75;
+    if (maxDifference < fastThresh) {
+        fogMul = mix(mix(s00.rgb, s10.rgb, fraction.x), mix(s01.rgb, s11.rgb, fraction.x), fraction.y);
+        fogAdd = LINEAR_LOD(t_fogAdd, clamp(coord, minUV, maxUV)).rgb;
+    } else {
+        vec4 spatial = vec4((1.0 - fraction.x) * (1.0 - fraction.y), fraction.x * (1.0 - fraction.y),
+            (1.0 - fraction.x) * fraction.y, fraction.x * fraction.y);
+        vec4 weights = spatial / (1.0 + difference * difference * 8.0);
+        weights /= max(dot(weights, vec4(1.0)), 0.00001);
+        fogMul = s00.rgb * weights.x + s10.rgb * weights.y + s01.rgb * weights.z + s11.rgb * weights.w;
+        fogAdd = POINT_LOD(t_fogAdd, uv00).rgb * weights.x + POINT_LOD(t_fogAdd, uv10).rgb * weights.y +
+            POINT_LOD(t_fogAdd, uv01).rgb * weights.z + POINT_LOD(t_fogAdd, uv11).rgb * weights.w;
+        float bestDifference = min(min(difference.x, difference.y), min(difference.z, difference.w));
+        if (bestDifference > 3.0) {
+            int bi = (difference.x <= difference.y && difference.x <= difference.z && difference.x <= difference.w) ? 0
+                   : (difference.y <= difference.z && difference.y <= difference.w) ? 1
+                   : (difference.z <= difference.w) ? 2 : 3;
+            fogMul = (bi == 0) ? s00.rgb : (bi == 1) ? s10.rgb : (bi == 2) ? s01.rgb : s11.rgb;
+            vec2 bUV = (bi == 0) ? uv00 : (bi == 1) ? uv10 : (bi == 2) ? uv01 : uv11;
+            fogAdd = POINT_LOD(t_fogAdd, bUV).rgb;
+        }
     }
 
     vec3 color = linearize(gammaColor);

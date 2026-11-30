@@ -238,10 +238,15 @@ PS_OUTPUT main(PS_INPUT IN) {
     normal.xyz = HandBloodNormal(normal.xyz);
     rough = HudRainRoughness(rough);	// UNOFFICIAL: the rain drops, wet and rounded
     normal.xyz = HudRainNormal(normal.xyz);
+#ifndef NVR_LIGHT_DEFERRED
     SetDiffuseEnergyKeep(normal.xyz, IN.viewDir.xyz, rough);	// UNOFFICIAL 2026-10-16 EnergySplit (Includes/PBR.hlsl): once per pixel, every lamp reuses it
+#endif
+    #if defined(NVR_FOLD) || defined(METAL)
+        const float metalAAKernel = SpecularAAKernel(normal.xyz);
+    #endif
     #ifdef NVR_FOLD
         // UNOFFICIAL FoldHighlights: at top level (ddx/ddy): the metal finish, and the base texture's gradients for the extra-lamp passes.
-        const float foldMetalRoughness = SpecularAA(normal.xyz, getMetalRoughness(normal.a));
+        const float foldMetalRoughness = SpecularAAFromKernel(metalAAKernel, getMetalRoughness(normal.a));
         #ifdef DIFFUSE
             const float2 foldUvDx = ddx(IN.uv.xy), foldUvDy = ddy(IN.uv.xy);
         #endif
@@ -286,7 +291,7 @@ PS_OUTPUT main(PS_INPUT IN) {
     #ifdef METAL
         // UNOFFICIAL: metal (Object.hlsl), only while [Shaders.PBR.Metal] is on for this pass; see the lighting below.
         // Its finish, specular-anti-aliased here at top level (ddx/ddy).
-        float metalRoughness = SpecularAA(normal.xyz, getMetalRoughness(normal.a));
+        float metalRoughness = SpecularAAFromKernel(metalAAKernel, getMetalRoughness(normal.a));
         float metallic = 0.0f;
     #endif
 

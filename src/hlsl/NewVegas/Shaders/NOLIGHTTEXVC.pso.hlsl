@@ -44,6 +44,11 @@ PS_OUTPUT main(PS_INPUT IN) {
     // ones (muzzle and impact flashes, sparks) are additive, which the game marks with the fade-to-black fog mode.
     const bool normallyBlended = Toggles.x < 0.5f && Toggles.y < 0.5f;
     [branch] if (SHADOW_VS_PRESENT(IN.shadowWorldPos.w) && (IN.vertexLight.w < 1.5f || normallyBlended)) {
+        if (normallyBlended) {
+            // Deepen fluorescent cherry-red blood spray mist particles into dark horror crimson (leaves additive flashes/smoke untouched)
+            const float redDom = saturate((base.r - max(base.g, base.b) * 1.8f - 0.12f) * 3.5f);
+            base.rgb = lerp(base.rgb, pow(max(base.rgb, 0.0f), 1.65f) * float3(0.45f, 0.16f, 0.14f), redDom * TESR_ParticleData.x);
+        }
         const bool isBillboard = IN.vertexLight.w < 1.5f;
         float3 shadowPos = IN.shadowWorldPos.xyz;
         if (isBillboard) {

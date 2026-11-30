@@ -747,6 +747,34 @@ void SettingManager::Configuration::UpdateOldDefaults() {
 		moveFloatSaved("Shaders.PBR.EnvMaps", "Strength", 1.8, 1.2);
 		moveFloatSaved("Shaders.PBR.EnvMaps", "WithMetal", 0.85, 0.25);
 	}
+	// 104 (2026-11-29, perf-2x Wave 1+2): enable ParallaxLite + 1280 reach, Grass.LOD.MinPixels 4.5, CachedDistantShadows, CubeFaceCopySkip, LampShadowMoveTolerance 6.0, Atlas Size 4096.
+	if (version < 104) {
+		auto moveFloat104 = [&](const char* section, const char* key, double oldVal, double newVal) {
+			tomlValue* saved = UserSection(section);
+			if (!saved || !saved->contains(key)) return;
+			const tomlValue& cur = saved->at(key);
+			const double v = cur.is_floating() ? cur.as_floating() : cur.is_integer() ? (double)cur.as_integer() : -1.0e9;
+			if (fabs(v - oldVal) < 1e-4) {
+				(*saved)[key] = newVal;
+				changed += std::string(changed.empty() ? "" : ", ") + section + "." + key;
+			}
+		};
+		auto moveBoolTrue104 = [&](const char* section, const char* key) {
+			if (tomlValue* saved = UserSection(section)) {
+				if (saved->contains(key) && saved->at(key).is_boolean() && !saved->at(key).as_boolean()) {
+					(*saved)[key] = true;
+					changed += std::string(changed.empty() ? "" : ", ") + section + "." + key + " false -> true";
+				}
+			}
+		};
+		moveBoolTrue104("Main.Main.ReducedQuality", "ParallaxLite");
+		moveBoolTrue104("Main.Main.ReducedQuality", "CachedDistantShadows");
+		moveBoolTrue104("Main.Main.Performance", "CubeFaceCopySkip");
+		moveFloat104("Main.Main.ReducedQuality", "LampShadowMoveTolerance", 0.0, 6.0);
+		moveFloat104("Shaders.ShadowsInteriors.Atlas", "Size", 8192.0, 4096.0);
+		moveFloat104("Shaders.Terrain.Parallax", "MaxDistance", 2048.0, 1280.0);
+		moveFloat104("Shaders.Grass.LOD", "MinPixels", 3.0, 4.5);
+	}
 	if (!changed.empty())
 		Logger::Log("UNOFFICIAL settings: old defaults saved by an earlier build moved to the new defaults: %s. "
 			"Change them in the menu and press Save if you want the old values back.", changed.c_str());

@@ -14,7 +14,7 @@ layout(set = 1, binding = 3, rgba32f) uniform image2D i_groundOut;
 
 struct PatchInfo {
     vec4 origin; // xy = min world corner, z = anchor Z, w = texelSize
-    vec4 meta;   // xy = seed slope, z = flags, w = atlas slot (0..15)
+    vec4 meta;   // xy = seed slope, z = flags, w = atlas slot (0..63)
 };
 
 struct Emitter {
@@ -28,10 +28,10 @@ struct Wake {
 };
 
 layout(set = 2, binding = 0, std140) uniform SimUBO {
-    vec4 simParams;   // x = dtSub, y = spreadSpeed, z = viscosity, w = dryTime
+    vec4 simParams;   // x = dtSub, spreadSpeed, z = viscosity, w = dryTime
     vec4 simParams2;  // x = pinStrength, y = heightScale, z = activeCount, w = emitterCount
     vec4 simParams3;  // x = wakeCount, y = bMovieMode, z = 0, w = 0
-    PatchInfo patches[16];
+    PatchInfo patches[64];
     Emitter emitters[48];
     Wake wakes[8];
 } cb;
@@ -125,7 +125,7 @@ void main() {
 
     const PatchInfo p = cb.patches[activeIdx];
     const int slot = int(p.meta.w + 0.5);
-    const ivec2 base = ivec2((slot & 3) * 128, (slot >> 2) * 128);
+    const ivec2 base = ivec2((slot & 7) * 128, (slot >> 3) * 128);
     const ivec2 ac = base + ivec2(tx, ty);
 
     const float ts = p.origin.w;

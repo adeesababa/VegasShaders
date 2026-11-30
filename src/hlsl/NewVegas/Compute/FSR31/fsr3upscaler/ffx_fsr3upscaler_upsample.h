@@ -608,7 +608,7 @@ void ComputeUpsampledColorAndWeight(const AccumulationPassCommonParams params, F
             {
                 const FfxFloat32 fRectificationCurveBias = -2.3f;
                 const FfxFloat32 fSrcSampleOffsetSq = dot(fSrcSampleOffset, fSrcSampleOffset);
-                const FfxFloat32 fBoxSampleWeight   = exp(fRectificationCurveBias * fSrcSampleOffsetSq) * fOnScreenFactor;
+                const FfxFloat32 fBoxSampleWeight   = exp2((fRectificationCurveBias * 1.44269504f) * fSrcSampleOffsetSq) * fOnScreenFactor;
 
                 const FfxBoolean bInitialSample = (row == 0) && (col == 0);
                 RectificationBoxAddSample(bInitialSample, data.clippingBox, fSamples[iSampleIndex], fBoxSampleWeight);

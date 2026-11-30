@@ -185,8 +185,9 @@ void AmbientLightEffect::EnsureBuffers() {
 		lowScale = wanted && upscaler && scale > 0.0f && scale <= 0.5f && !effectsAfter;
 	}
 	fullResBuffers = lowScale;
-	const int width = lowScale ? (int)TheRenderManager->width : MaxQuality::Reduced(TheRenderManager->width, 2);
-	const int height = lowScale ? (int)TheRenderManager->height : MaxQuality::Reduced(TheRenderManager->height, 2);
+	const int aoDiv = TheSettingManager->SettingsMain.Main.AOLowRes ? 4 : 2;
+	const int width = lowScale ? (int)TheRenderManager->width : MaxQuality::Reduced(TheRenderManager->width, aoDiv);
+	const int height = lowScale ? (int)TheRenderManager->height : MaxQuality::Reduced(TheRenderManager->height, aoDiv);
 	if (lowScale) Logger::Log("UNOFFICIAL AmbientLight: LowScaleFullRes: buffers made at %d x %d (RenderScale 0.5 or less with LowResEffects: one texel a rendered pixel); "
 		"restart after changing RenderScale", width, height);
 	// UNOFFICIAL 2026-11-09 (rt-review; docs/next/RT-PT-REVIEW-2026-11-09.md section 6) SlimPrep ([Shaders.AmbientLight.Main], read here: restart):
@@ -1089,8 +1090,9 @@ bool AmbientLightEffect::GIActive() {
 		}
 		if (giFiles && !giLightTried) {
 			giLightTried = true;
-			const int width = fullResBuffers ? (int)TheRenderManager->width : MaxQuality::Reduced(TheRenderManager->width, 2);	// the prep's size (EnsureBuffers; 2026-11-01 LowScaleFullRes)
-			const int height = fullResBuffers ? (int)TheRenderManager->height : MaxQuality::Reduced(TheRenderManager->height, 2);
+			const int aoDiv = TheSettingManager->SettingsMain.Main.AOLowRes ? 4 : 2;
+			const int width = fullResBuffers ? (int)TheRenderManager->width : MaxQuality::Reduced(TheRenderManager->width, aoDiv);	// the prep's size (EnsureBuffers; 2026-11-01 LowScaleFullRes)
+			const int height = fullResBuffers ? (int)TheRenderManager->height : MaxQuality::Reduced(TheRenderManager->height, aoDiv);
 			TheTextureManager->InitTexture("NVR_AmbientLightGILight", &giLightTexture, &giLightSurface, width, height, D3DFMT_A8R8G8B8);
 			if (!giLightTexture || !giLightSurface) {
 				Logger::Log("UNOFFICIAL AmbientLight: ComputeGI's light texture could not be made; off for this session.");
@@ -1484,7 +1486,8 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 		"reset: a gap over 0.5 s" : "reset: shared rule (jump / size)");	// UNOFFICIAL 2026-11-01
 	D3DXHANDLE temporalHandle = ParameterHandle(paramTemporal, "NVR_ALTemporal");
 	D3DXHANDLE reprojectHandle = ParameterHandle(paramReproject, "NVR_ALReproject");
-	const int readIndex = historyIndex, writeIndex = historyIndex ^ 1;
+	const int readIndex = historyIndex;
+	const int writeIndex = historyIndex ^ 1;
 	if (temporalHandle && reprojectHandle) {
 		static const float HistoryShare = 0.9f;		// last frame's share for a spot that has not moved
 		static const float MotionPixels = 4.0f;		// half as much for one that moved this many half-resolution pixels

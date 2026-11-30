@@ -23,11 +23,11 @@ void main() {
         // (2026-10-24 charfacets NormalSmoothingWorld, as the .fx) the reach is at least alEdges.z world units, at most 192 texels.
         float texelWorld = 2.0 * viewZ * cb.alLayout.z / max(cb.projectionTransform[0][0], 1.0e-3);
         float reach = clamp(cb.alEdges.z / max(texelWorld, 1.0e-4), cb.alEdges.x, 192.0);
-        float spacing = reach / 3.0;
+        float spacing = reach * 0.5;
         vec2 scale = renderScaleXY();
         vec2 maxUV = max(scale - 0.5 * cb.alLayout.zw, 0.5 * cb.alLayout.zw);
         vec3 sum = normal;
-        for (int k = -3; k <= 3; k++) {
+        for (int k = -2; k <= 2; k++) {
             if (k == 0) continue;
             float dist = abs(float(k)) * spacing;
             vec2 tapUV = uv + axis * (float(k) * spacing) * cb.alLayout.zw;

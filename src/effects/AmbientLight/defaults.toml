@@ -1,7 +1,7 @@
 [_Shaders.AmbientLight.Main]
 Radius = 250.0                      # [10-1000] UNOFFICIAL: how far the occlusion and the bounce reach, in world units (about 70 = 1 m).
 OcclusionStrength = 2.5             # [0-4] How dark creases, corners and the ground under things get.
-DrawDistance = 6000.0               # [500-50000] Distance from the camera where the effect has faded out.
+DrawDistance = 4000.0               # [500-50000] Distance from the camera where the effect has faded out.
 DarkestOcclusion = 0.25             # [0-1] The darkest the occlusion may make a pixel (as AmbientOcclusion's ClampStrength).
 BrightnessFade = 0.7                # [0-4] Bright surfaces keep their light: the occlusion fades out above this brightness (as AmbientOcclusion's LumThreshold).
 BlurRadius = 1.0                    # [0.5-4] Smoothing of the grain, in half-resolution pixels per step (x3 each way).

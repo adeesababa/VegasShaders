@@ -121,7 +121,7 @@ PS_OUTPUT main(PS_INPUT IN) {
     [branch] if (NVR_FlashLamp[0].x > 0.5f) flashLampCone = FlashLampCone(SHADOW_WP_LOAD(IN), SHADOW_WP_VALID(IN));	// UNOFFICIAL 2026-11-04
 #endif
 
-#ifdef LINEAR_LIGHTING
+#if defined(LINEAR_LIGHTING) && !defined(NVR_LIGHT_DEFERRED)
     // UNOFFICIAL linear lighting: as in the LIGHTS < 4 variant.
     #ifdef LIN_PREDECODED	// UNOFFICIAL LinearPreDecode: decoded on the CPU
     [unroll] for (int lightIndex = 0; lightIndex < 10; lightIndex++) PSLightColor[lightIndex] = float4(PSLightColorDec[lightIndex].rgb, PSLightColorIn[lightIndex].a);	// (.a from the game's register: keeps it reserved)
@@ -129,6 +129,8 @@ PS_OUTPUT main(PS_INPUT IN) {
     [unroll] for (int lightIndex = 0; lightIndex < 10; lightIndex++)
         PSLightColor[lightIndex] = float4(LinColor(PSLightColorIn[lightIndex].rgb), PSLightColorIn[lightIndex].a);
     #endif
+#endif
+#ifdef LINEAR_LIGHTING
     #ifdef LIN_PREDECODED
         AmbientColor = float4(AmbientColorDec.rgb, AmbientColorIn.a);
     #else
@@ -170,17 +172,20 @@ PS_OUTPUT main(PS_INPUT IN) {
     #endif
     BridgeSetup(normal.a, glossPow);	// UNOFFICIAL 2026-11-05 VanillaBridge (Object.hlsl; nothing without NVR_VANILLA_BRIDGE)
     float roughness = getRoughness(normal.a);
+    const float specAAKernel4 = SpecularAAKernel(normal.xyz);
     // UNOFFICIAL 2026-10-13 (user: polished marble walls in the casinos flickered round their lamps): the same geometric
     // specular AA as the other path above. This 4+ lamp path had none, so a glossy wall (material rules' stonepolished)
     // with a fine normal map sparkled from pixel to pixel as the view moved.
-    roughness = SpecularAA(normal.xyz, roughness);
+    roughness = SpecularAAFromKernel(specAAKernel4, roughness);
     // UNOFFICIAL 2026-10-13: blood on first-person geometry (Includes/HandBlood.hlsl); derivatives, so at top level.
     HandBlood(IN.uv.xy, SHADOW_WP_LOAD(IN), SHADOW_WP_VALID(IN));
     roughness = HandBloodRoughness(roughness);
     normal.xyz = HandBloodNormal(normal.xyz);
     roughness = HudRainRoughness(roughness);	// UNOFFICIAL: the rain drops, wet and rounded
     normal.xyz = HudRainNormal(normal.xyz);
+#ifndef NVR_LIGHT_DEFERRED
     SetDiffuseEnergyKeep(normal.xyz, float3(IN.lightDir.w, IN.light2.w, IN.light3.w), roughness);	// UNOFFICIAL 2026-10-16 EnergySplit (Includes/PBR.hlsl): once per pixel, every lamp reuses it (view packed in .w)
+#endif
     baseColor.rgb = HandBloodAlbedo(baseColor.rgb);
     const float3 albedoStored = baseColor.rgb;	// UNOFFICIAL linear lighting: as in the LIGHTS < 4 variant
     baseColor.rgb = LinColor(HudRainAlbedo(baseColor.rgb));	// UNOFFICIAL: darker under the rain drops (includes/HudRain.hlsl)
@@ -195,11 +200,15 @@ PS_OUTPUT main(PS_INPUT IN) {
         // the lighting with the metal finish, the others the old lighting exactly (see the lighting below). The vertex
         // shaders here send no world up (no interpolator is spare at MAX_LIGHTS 6), so the reflection has no sky term;
         // indoors that term is off anyway. Finish specular-anti-aliased here at top level (ddx/ddy).
-        float metalRoughness = SpecularAA(normal.xyz, getMetalRoughness(normal.a));
         float metallic = 0.0f;
-        [branch] if (getMetalStrength() > 0.0f)
+        float lightRoughness = roughness;
+        [branch] if (getMetalStrength() > 0.0f) {
             metallic = HAND_BLOOD_METAL(getDerivedMetallic(normal.a, albedoStored) * (SHADOW_WP_VALID(IN) ? getMetalFade(SHADOW_WP_LOAD(IN)) : 1.0f));
-        float lightRoughness = lerp(roughness, metalRoughness, metallic);
+            [branch] if (metallic > 0.0f) {
+                float metalRoughness = SpecularAAFromKernel(specAAKernel4, getMetalRoughness(normal.a));
+                lightRoughness = lerp(roughness, metalRoughness, metallic);
+            }
+        }
         #if defined(RMAOS) && !defined(NVR_SLOT_TIGHT) && !defined(HAIR)
             [branch] if (TESR_SharpSky.y > 0.001f && RMAOS_ACTIVE && metallic > 0.55f) {
                 float3 vTan4 = normalize(viewDir);
@@ -342,18 +351,14 @@ PS_OUTPUT main(PS_INPUT IN) {
         float3 scLost = 0.0f;	// UNOFFICIAL ShadowContrast: the light the lamps' shadows take here (SC_SPLIT)
     #endif
     #ifdef METAL
-    float3 viewNorm4 = normalize(viewDir);
-    float ndv4 = saturate(dot(normal.xyz, viewNorm4));
-    float dielKS4 = 0.0f;
-    #if defined(RMAOS) && !defined(NVR_SLOT_TIGHT)
-        [branch] if (RMAOS_ACTIVE) dielKS4 = getDielectricEnvBRDF(lightRoughness, ndv4);
-    #endif
-    #if defined(RMAOS) && !defined(NVR_SLOT_TIGHT)
-    [branch] if (metallic > 0.0f || RMAOS_ACTIVE)
-    #else
-    [branch] if (metallic > 0.0f)
-    #endif
+    [branch] if (metallic > 0.02f)
     {
+        float3 viewNorm4 = normalize(viewDir);
+        float ndv4 = saturate(dot(normal.xyz, viewNorm4));
+        float dielKS4 = 0.0f;
+        #if defined(RMAOS) && !defined(NVR_SLOT_TIGHT)
+            [branch] if (RMAOS_ACTIVE) dielKS4 = getDielectricEnvBRDF(lightRoughness, ndv4);
+        #endif
         #define LIGHT_FINISH lightRoughness, metallic
         #include "includes/ManyLightsDirect.hlsl"
         #undef LIGHT_FINISH

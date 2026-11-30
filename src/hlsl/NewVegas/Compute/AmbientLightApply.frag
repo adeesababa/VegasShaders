@@ -96,26 +96,50 @@ vec4 Apply(vec2 uv, bool sky) {
     float nearestCloseness = 1.0e9;
     vec4 nearestValue = vec4(0.0, 0.0, 0.0, 1.0);
     vec2 maxHalfUV = max(scale - 0.5 * cb.alLayout.zw, 0.5 * cb.alLayout.zw);
-    for (int y = 0; y < 2; y++) {
-        for (int x = 0; x < 2; x++) {
-            vec2 tapUV = clamp((base + vec2(float(x), float(y)) + 0.5) * cb.alLayout.zw, 0.5 * cb.alLayout.zw, maxHalfUV);
-            vec2 tapDepthUV = tapUV - 0.5 * max(cb.alLayout.zw - cb.reciprocalResolution.xy, vec2(0.0));
-            if (!viewModel && IsViewModel(t_viewModel, tapDepthUV)) continue;
-            float tapDepth = readDepthLod(t_depth, tapDepthUV);
-            float weight = (x != 0 ? fraction.x : 1.0 - fraction.x) * (y != 0 ? fraction.y : 1.0 - fraction.y);
-            float closeness = abs(tapDepth - depth) / tolerance;
-            weight *= mix(1.0 / (1.0 + closeness), saturate(1.0 - closeness), edgeReject);
-            vec4 value = vec4(0.0, 0.0, 0.0, pointLod(t_occlusionHistory, tapUV).r);
+    const bool nearVm = depth < 160.0;
+    bool fastBilinear = false;
+    vec4 ambient;
+    {
+        vec2 uv00 = clamp((base + 0.5) * cb.alLayout.zw, 0.5 * cb.alLayout.zw, maxHalfUV);
+        vec2 uv10 = clamp((base + vec2(1.5, 0.5)) * cb.alLayout.zw, 0.5 * cb.alLayout.zw, maxHalfUV);
+        vec2 uv01 = clamp((base + vec2(0.5, 1.5)) * cb.alLayout.zw, 0.5 * cb.alLayout.zw, maxHalfUV);
+        vec2 uv11 = clamp((base + 1.5) * cb.alLayout.zw, 0.5 * cb.alLayout.zw, maxHalfUV);
+        vec2 dBias = 0.5 * max(cb.alLayout.zw - cb.reciprocalResolution.xy, vec2(0.0));
+        float d00 = readDepthLod(t_depth, uv00 - dBias);
+        float d10 = readDepthLod(t_depth, uv10 - dBias);
+        float d01 = readDepthLod(t_depth, uv01 - dBias);
+        float d11 = readDepthLod(t_depth, uv11 - dBias);
+        float maxDiff = max(max(abs(d00 - depth), abs(d10 - depth)), max(abs(d01 - depth), abs(d11 - depth)));
+        fastBilinear = !nearVm && maxDiff < tolerance * 0.75;
+        if (fastBilinear) {
+            vec2 linUV = clamp(position + 0.5, vec2(0.5), scale / cb.alLayout.zw - 0.5) * cb.alLayout.zw;
+            ambient = vec4(0.0, 0.0, 0.0, linearLod(t_occlusionHistory, linUV).r);
 #ifdef NVR_GI_APPLY
-            value.rgb = pointLod(t_gi, tapUV).rgb;
+            ambient.rgb = linearLod(t_gi, linUV).rgb;
 #endif
-            sum += value * weight;
-            weights += weight;
-            if (closeness < nearestCloseness) { nearestCloseness = closeness; nearestValue = value; }
+        } else {
+            for (int y = 0; y < 2; y++) {
+                for (int x = 0; x < 2; x++) {
+                    vec2 tapUV = (y == 0) ? ((x == 0) ? uv00 : uv10) : ((x == 0) ? uv01 : uv11);
+                    vec2 tapDepthUV = tapUV - dBias;
+                    if (nearVm && !viewModel && IsViewModel(t_viewModel, tapDepthUV)) continue;
+                    float tapDepth = (y == 0) ? ((x == 0) ? d00 : d10) : ((x == 0) ? d01 : d11);
+                    float weight = (x != 0 ? fraction.x : 1.0 - fraction.x) * (y != 0 ? fraction.y : 1.0 - fraction.y);
+                    float closeness = abs(tapDepth - depth) / tolerance;
+                    weight *= mix(1.0 / (1.0 + closeness), saturate(1.0 - closeness), edgeReject);
+                    vec4 value = vec4(0.0, 0.0, 0.0, pointLod(t_occlusionHistory, tapUV).r);
+#ifdef NVR_GI_APPLY
+                    value.rgb = pointLod(t_gi, tapUV).rgb;
+#endif
+                    sum += value * weight;
+                    weights += weight;
+                    if (closeness < nearestCloseness) { nearestCloseness = closeness; nearestValue = value; }
+                }
+            }
+            ambient = sum / weights;
+            if (edgeReject > 0.5 && weights < 0.01) ambient = nearestCloseness < 1.0e8 ? nearestValue : vec4(0.0, 0.0, 0.0, 1.0);
         }
     }
-    vec4 ambient = sum / weights;
-    if (edgeReject > 0.5 && weights < 0.01) ambient = nearestCloseness < 1.0e8 ? nearestValue : vec4(0.0, 0.0, 0.0, 1.0);
 
     vec3 lin = linearize(color.rgb);
     float shadedLuma = luma(lin);
@@ -124,21 +148,16 @@ vec4 Apply(vec2 uv, bool sky) {
     if (!balanced) ao = mix(ao, 1.0, smoothstep(BrightFade * 0.5, BrightFade * 1.5 + 0.15, shadedLuma));
     vec2 px = cb.reciprocalResolution.xy;
     vec2 minFullUV = 0.5 * px, maxFullUV = max(scale - 0.5 * px, minFullUV);
-    float left = readDepthLod(t_depth, clamp(ruv - vec2(px.x, 0.0), minFullUV, maxFullUV));
-    float right = readDepthLod(t_depth, clamp(ruv + vec2(px.x, 0.0), minFullUV, maxFullUV));
-    float up = readDepthLod(t_depth, clamp(ruv - vec2(0.0, px.y), minFullUV, maxFullUV));
-    float down = readDepthLod(t_depth, clamp(ruv + vec2(0.0, px.y), minFullUV, maxFullUV));
-    float bendX = abs(left + right - 2.0 * depth);
-    float bendY = abs(up + down - 2.0 * depth);
-    if (cb.alFlags.y > 0.5) {
-        float left2 = readDepthLod(t_depth, clamp(ruv - vec2(2.0 * px.x, 0.0), minFullUV, maxFullUV));
-        float right2 = readDepthLod(t_depth, clamp(ruv + vec2(2.0 * px.x, 0.0), minFullUV, maxFullUV));
-        float up2 = readDepthLod(t_depth, clamp(ruv - vec2(0.0, 2.0 * px.y), minFullUV, maxFullUV));
-        float down2 = readDepthLod(t_depth, clamp(ruv + vec2(0.0, 2.0 * px.y), minFullUV, maxFullUV));
-        bendX = min(bendX, min(abs(left2 + depth - 2.0 * left), abs(depth + right2 - 2.0 * right)));
-        bendY = min(bendY, min(abs(up2 + depth - 2.0 * up), abs(depth + down2 - 2.0 * down)));
+    float busy = 0.0;
+    if ((!fastBilinear && ao < 0.99) || DebugView > 10.5) {
+        float left = readDepthLod(t_depth, clamp(ruv - vec2(px.x, 0.0), minFullUV, maxFullUV));
+        float right = readDepthLod(t_depth, clamp(ruv + vec2(px.x, 0.0), minFullUV, maxFullUV));
+        float up = readDepthLod(t_depth, clamp(ruv - vec2(0.0, px.y), minFullUV, maxFullUV));
+        float down = readDepthLod(t_depth, clamp(ruv + vec2(0.0, px.y), minFullUV, maxFullUV));
+        float bendX = abs(left + right - 2.0 * depth);
+        float bendY = abs(up + down - 2.0 * depth);
+        busy = saturate((bendX + bendY) / depth * 20.0 - 0.1);
     }
-    float busy = saturate((bendX + bendY) / depth * 20.0 - 0.1);
 #ifdef NVR_GI_APPLY
     vec3 giLight = viewModel ? vec3(0.0) : (ambient.rgb * cb.data.z);
     if (DebugView > 12.5) return delinearize(vec4(giLight, 1.0));   // the light arriving (before the surface colour)
@@ -150,7 +169,8 @@ vec4 Apply(vec2 uv, bool sky) {
     }
     if (DebugView > 10.5) return vec4(vec3(busy), 1.0);
     ao = viewModel ? 1.0 : mix(ao, mix(1.0, ao, 0.25), busy);
-    vec3 albedo = SurfaceAlbedo(t_albedo, ruv, lin);
+    const bool needAlbedo = (cb.gridData.x > 0.0) || (cb.alInterior.x > 0.5) || (cb.alInterior.w > 0.0) || (DebugView > 0.5);
+    vec3 albedo = needAlbedo ? SurfaceAlbedo(t_albedo, ruv, lin) : vec3(0.0);
     vec3 gridBounce = vec3(0.0);
     if (cb.gridData.x > 0.0) {
         vec3 cameraRelative = viewModel ? vec3(0.0) : toWorld(uv) * depth;
@@ -167,7 +187,7 @@ vec4 Apply(vec2 uv, bool sky) {
         gridBounce = GridBounce(t_gridAccum, t_gridAccumColor, cameraRelative, normal) * (cb.gridData.x * ao);
     }
     if (DebugView > 8.5) return delinearize(vec4(DebugView < 9.5 ? gridBounce : albedo, 1.0));
-    if (cb.alInterior.x > 0.5) gridBounce *= pointLod(t_balance, vec2(0.5, 0.5)).x;
+    if (cb.alInterior.x > 0.5 && cb.gridData.x > 0.0) gridBounce *= pointLod(t_balance, vec2(0.5, 0.5)).x;
     if (DebugView > 7.5) {
         vec3 cameraRelative = toWorld(uv) * depth;
         vec3 c = floor((cameraRelative - cb.gridOrigin.xyz) / cb.gridOrigin.w);

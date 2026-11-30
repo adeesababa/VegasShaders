@@ -35,6 +35,12 @@ void SkyShaders::RegisterConstants() {
 		{ "TESR_FogSkyLowColor", &Constants.FogSkyLowColor },
 		{ "TESR_FogHorizonColor", &Constants.FogHorizonColor },
 		{ "TESR_FogWeatherColor", &Constants.FogWeatherColor },				// UNOFFICIAL 2026-10-30 (UpdateFogSky)
+		{ "TESR_SkyColorLin", &Constants.SkyColorLin },
+		{ "TESR_SkyLowColorLin", &Constants.SkyLowColorLin },
+		{ "TESR_HorizonColorLin", &Constants.HorizonColorLin },
+		{ "TESR_SunColorLin", &Constants.SunColorLin },
+		{ "TESR_SunDiskColorLin", &Constants.SunDiskColorLin },
+		{ "TESR_SunsetColorLin", &Constants.SunsetColorLin },
 	};
 	for (const Binding& binding : bindings) TheShaderManager->RegisterConstant(binding.name, binding.value);
 	// UNOFFICIAL 2026-11-03 SkyOnWorker: what the worker's projection writes, Irradiance up to IrradianceTerrain (PhysSky between them)
@@ -255,6 +261,17 @@ Constants.SunsetColor.w = TheShaderManager->Shaders.Tonemapping->Enabled
 	Constants.FogSkyLook = D3DXVECTOR4(Constants.SkyTint.x * Constants.SkyTintHorizon.x, Constants.SkyTint.y * Constants.SkyTintHorizon.y,
 		Constants.SkyTint.z * Constants.SkyTintHorizon.z, Constants.SkyLook.x);
 	Constants.MoonData.x = Settings.MoonBrightness;
+
+	auto storeLin = [](const D3DXVECTOR4& srgb) {
+		const D3DXVECTOR3 l = Linearize(srgb);
+		return D3DXVECTOR4(l.x, l.y, l.z, srgb.w);
+	};
+	Constants.SkyColorLin = storeLin(TheShaderManager->ShaderConst.skyColor);
+	Constants.SkyLowColorLin = storeLin(TheShaderManager->ShaderConst.skyLowColor);
+	Constants.HorizonColorLin = storeLin(TheShaderManager->ShaderConst.horizonColor);
+	Constants.SunColorLin = storeLin(TheShaderManager->ShaderConst.sunColor);
+	Constants.SunDiskColorLin = storeLin(TheShaderManager->ShaderConst.sunDiskColor);
+	Constants.SunsetColorLin = storeLin(Constants.SunsetColor);
 
 	// Order-2 spherical harmonic projection of the sky, convolved with the clamped-cosine
 	// kernel: E(N) = INTEGRAL L(w) max(N.w, 0) dw. The cosine kernel is a severe low-pass

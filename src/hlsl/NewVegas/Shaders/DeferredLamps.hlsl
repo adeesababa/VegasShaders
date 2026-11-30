@@ -19,6 +19,7 @@
 #endif
 #define SPECULAR
 #define PBR_ROUGH_F90 1	// UNOFFICIAL 2026-11-19 (Finding 4.2): roughness-damped grazing F90 parity with RtPathTrace.comp
+#define NVR_PBR_LEAN_F0 1	// Keep D3D9 fallback within ps_3_0 32-temp register limit (DeferredLamps.comp keeps full ReflectivityF0Rough)
 
 // UNOFFICIAL 2026-11-15 fd-lampfit (docs/next/FD-LAMPFIT.md): POINT_SHADOW_RT (RT lamp shadows on the fork, or CapsuleShadows on any runtime)
 // is read by the shadow passes only (DLShadow's traced read, a pixel's first 16 lamps). Every other pass of this file looks lamps past the 16th

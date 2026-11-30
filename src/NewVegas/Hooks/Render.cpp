@@ -1933,6 +1933,20 @@ namespace RmaosDraw {
 		const std::string base = path.substr(0, path.size() - 4);
 		std::vector<std::string> stems = { base };
 		if (base.size() > 2 && base.compare(base.size() - 2, 2, "_d") == 0) stems.push_back(base.substr(0, base.size() - 2));
+		// Fallback for 1st-person viewmodel textures ("1stperson<gun>.dds" or "1stperson_<gun>.dds") whose _rmaos shares the world filename
+		{
+			const size_t slash = base.find_last_of("\\/");
+			const size_t nameStart = (slash == std::string::npos) ? 0 : slash + 1;
+			if (base.compare(nameStart, 9, "1stperson") == 0) {
+				const size_t stripLen = (base.size() > nameStart + 9 && base[nameStart + 9] == '_') ? 10 : 9;
+				if (base.size() > nameStart + stripLen) {
+					const std::string stripped = base.substr(0, nameStart) + base.substr(nameStart + stripLen);
+					stems.push_back(stripped);
+					if (stripped.size() > 2 && stripped.compare(stripped.size() - 2, 2, "_d") == 0)
+						stems.push_back(stripped.substr(0, stripped.size() - 2));
+				}
+			}
+		}
 		std::vector<std::string> candidates;
 		for (const std::string& stem : stems) candidates.push_back(stem + "_rmaos.dds");
 		if (base.compare(0, 13, "textures\\pbr\\") != 0)
@@ -3110,8 +3124,16 @@ namespace GrassFirst {
 		struct ReactiveSpan { bool on; ReactiveSpan(bool main) : on(main && ShaderSplit::CurrentContext == ShaderSplit::World) {}
 			~ReactiveSpan() { if (on) { ShaderSplit::MarkStage("REACTIVE OPQ"); ReactiveMask::NoteOpaque(TheRenderManager->device); ShaderSplit::MarkStage("(post-main)"); } } } reactiveSpan(first == 1 && last == 0x25B && group < 0);
 		// UNOFFICIAL 2026-10-28 LinearScene: the world's main list in linear light, left encoded at its end (core/LinearScene.h).
-		struct LinearSpan { bool on; LinearSpan() : on(ShaderSplit::CurrentContext == ShaderSplit::World) { if (on) LinearScene::BeginSpan(TheRenderManager->device); }
-			~LinearSpan() { if (on) { ShaderSplit::MarkStage("LINEAR END"); LinearScene::EndSpan(TheRenderManager->device); } } } linearSpan;
+		struct LinearSpan { bool on; LinearSpan() : on(ShaderSplit::CurrentContext == ShaderSplit::World) {
+				if (on) {
+					LinearScene::SkipOpaqueConversion =
+						(!TheShaderManager || !TheShaderManager->GameState.isExterior || DeferredSun::ComputeEligible(false))
+						&& DeferredLamps::ComputePossible()
+						&& (!FlashlightDeferred::Wanted() || FlashlightDeferred::ComputeCanRun());
+					LinearScene::BeginSpan(TheRenderManager->device);
+				}
+			}
+			~LinearSpan() { if (on) { ShaderSplit::MarkStage("LINEAR END"); LinearScene::EndSpan(TheRenderManager->device); LinearScene::SkipOpaqueConversion = false; } } } linearSpan;
 		// (UNOFFICIAL 2026-11-14 DeferredDepth, core/DeferredDepth.h: the world depth copied for the deferred passes first, off by default)
 		// UNOFFICIAL 2026-10-31 DeferredLamps (core/DeferredLamps.h): declared between LinearSpan and the CaptureSpans, so its end runs after
 		// CapturedNormals::EndSpan (the G-buffer resolved) and before LinearScene::EndSpan (the encode): the lamps of the deferred pixels.
@@ -3120,7 +3142,7 @@ namespace GrassFirst {
 				if (!on) return;
 				IDirect3DDevice9* dev = TheRenderManager->device;
 				ShaderSplit::MarkStage("DISTANT LAND"); DistantLandTerrain::Render(dev);
-				ShaderSplit::MarkStage("DFR DEPTH"); DeferredDepth::AtSpanEnd(dev); ScreenSpaceShadows::Produce(dev); DeferredRenderer::AtSpanEnd(dev);
+				ShaderSplit::MarkStage("DFR DEPTH"); DeferredDepth::AtSpanEnd(dev); ShaderSplit::MarkStage("DFR SSS"); ScreenSpaceShadows::Produce(dev); DeferredRenderer::AtSpanEnd(dev);
 				ShaderSplit::MarkStage("DFR SKIN PRE"); DeferredSkin::BeforePasses(dev);
 				ShaderSplit::MarkStage("WORLD SURF"); WorldSurface::Apply(dev);
 				ShaderSplit::MarkStage("BLOOD FLUID"); BloodFluid::Apply(dev);
@@ -3128,7 +3150,6 @@ namespace GrassFirst {
 				ShaderSplit::MarkStage("DFR LAMPS"); DeferredLamps::Apply(dev);
 				ShaderSplit::MarkStage("DFR FLASH"); FlashlightDeferred::Apply(dev);
 				ShaderSplit::MarkStage("DFR SKIN SSS"); DeferredSkin::AfterPasses(dev);
-				ShaderSplit::MarkStage("BLOOD JETS"); BloodFluid::ApplyJets(dev);
 				ShaderSplit::MarkStage("GUN FX"); GunFX::ApplyWorldSurface(dev);
 				if (DeferredDepth::SharedWithWorld && DeferredDepth::Ready() && CapturedNormals::Hooked) { SharedDrawState::DepthWrittenSinceCopy = false; SharedDrawState::WatchingDepth = true; }
 			}
@@ -5730,7 +5751,7 @@ void __fastcall RenderFirstPersonHook(Main* This, UInt32 edx, NiDX9Renderer* Ren
 	// UNOFFICIAL 2026-11-20: keep forward 1st-person multi-pass light/specular sums in linear light (same as the world main list),
 	// eliminating gamma-space additive ONLY_SPECULAR desaturation and 1-pass vs multi-pass brightness snaps when crossing light boundaries.
 	const bool fpLinear = !DeferredFirstPerson::Decided;
-	if (fpLinear) LinearScene::BeginSpan(TheRenderManager->device);
+	if (fpLinear) { LinearScene::SkipOpaqueConversion = false; LinearScene::BeginSpan(TheRenderManager->device); }
 	CapturedNormals::BeginViewModelSpan(TheRenderManager->device);
 	DeferredFirstPerson::SpanOpened(TheRenderManager->device);
 	// UNOFFICIAL 2026-11-07/20 perf-mirrorfix: the arms and gun write their own alpha over the world's materials (core/ReflMaterial.h);
@@ -5995,13 +6016,16 @@ UInt32 __fastcall RenderImageSpaceEffectHook(void* This, UInt32 edx, UInt32 aeEf
 
 // UNOFFICIAL 2026-10-27 RenderScale v2: a frame drawn small (world + weapon) is upscaled before the game's image space, also on the
 // paths below that skip NVR's effects. Surface: the scene target when the caller has it, else the game's source target's.
-static void FlushRenderScale(BSRenderedTexture* SourceTarget, IDirect3DSurface9* Surface = nullptr) {
+static void FlushRenderScale(BSRenderedTexture* SourceTarget, IDirect3DSurface9* Surface = nullptr, bool runBloodJets = false) {
 	TAAEffect* taa = TheShaderManager->Effects.TAA;
 	if (!taa || !taa->UpscalePending()) return;
 	IDirect3DSurface9* own = nullptr;
 	if (!Surface && SourceTarget && SourceTarget->GetD3DTexture(0)) SourceTarget->GetD3DTexture(0)->GetSurfaceLevel(0, &own);
 	IDirect3DSurface9* picture = Surface ? Surface : own;
 	taa->UpscaleAfterEffects(picture);
+	if (runBloodJets && picture && TheShaderManager && TheShaderManager->Effects.CombineDepth && TheShaderManager->Effects.CombineDepth->Textures.CombinedDepthTexture) {
+		BloodFluid::ApplyJets(TheRenderManager->device, picture, TheShaderManager->Effects.CombineDepth->Textures.CombinedDepthTexture, false);
+	}
 	FirstPersonNative::Flush(picture);	// UNOFFICIAL 2026-11-13 FirstPersonNativeScale: the held pass, at the screen's size over the upscaled picture
 	if (own) own->Release();
 }
@@ -6128,7 +6152,14 @@ void __cdecl ProcessImageSpaceShadersHook(NiDX9Renderer* Renderer, BSRenderedTex
 
 	}
 	// UNOFFICIAL 2026-10-27 RenderScale v2: the upscale after them (also when the chain did not run); a no-op unless the frame waits for it.
-	FlushRenderScale(SourceTarget, gameSurface);
+	FlushRenderScale(SourceTarget, gameSurface, true);
+	if (!BloodFluid::PendingJets.worldDone && gameSurface && TheShaderManager && TheShaderManager->Effects.CombineDepth && TheShaderManager->Effects.CombineDepth->Textures.CombinedDepthTexture) {
+		TAAEffect* taa = TheShaderManager->Effects.TAA;
+		const bool taaWillRunPost = taa && taa->Enabled && taa->ShouldRender() && !taa->ResolvedPreTonemap();
+		if (!taaWillRunPost) {
+			BloodFluid::ApplyJets(device, gameSurface, TheShaderManager->Effects.CombineDepth->Textures.CombinedDepthTexture, false);
+		}
+	}
 #if NVR_TEST_TOOLS
 	if (SettingShots::WorldCapture && SourceTarget) {	// UNOFFICIAL 2026-11-02, test only: the scene buffer as the game's image space gets it
 		IDirect3DSurface9* scene = nullptr;

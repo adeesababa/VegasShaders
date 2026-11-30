@@ -28,9 +28,11 @@ void main() {
     if (FOG_MODE_IS(2u)) {
         // DedicatedFogCompositeInterior
         color = InteriorStoreRound(ApplyInteriorShadowDepth(ruv, LINEAR_LOD(t_scene, ruv), LINEAR_LOD(t_pointShadow, ruv).r, readDepthLod(ruv)).rgb);
-        color = pows(color, 2.2);
-        if (pc.compositeFlags.y > 0.5) color = CompositeAO(color, ruv);
-        color = pows(color, 1.0 / 2.2);
+        if (pc.compositeFlags.y > 0.5) {
+            color = pows(color, 2.2);
+            color = CompositeAO(color, ruv);
+            color = pows(color, 1.0 / 2.2);
+        }
         color = FogApply(color, ruv, legacy, true, classic);
     }
     else if (FOG_MODE_IS(0u)) {
@@ -40,10 +42,12 @@ void main() {
     else {
         // DedicatedFogComposite (1), ShadowAOApply (3)
         color = LINEAR_LOD(t_scene, ruv).rgb;
-        color = pows(color, 2.2);
-        if (pc.compositeFlags.x > 0.5) color = CompositeSunShadow(color, ruv);
-        if (pc.compositeFlags.y > 0.5) color = CompositeAO(color, ruv);
-        color = pows(color, 1.0 / 2.2);
+        if (pc.compositeFlags.x > 0.5 || pc.compositeFlags.y > 0.5) {
+            color = pows(color, 2.2);
+            if (pc.compositeFlags.x > 0.5) color = CompositeSunShadow(color, ruv);
+            if (pc.compositeFlags.y > 0.5) color = CompositeAO(color, ruv);
+            color = pows(color, 1.0 / 2.2);
+        }
         if (FOG_MODE_IS(3u)) { o_color = vec4(color, 1.0); return; }
         color = FogApply(color, ruv, legacy, false, classic);
     }

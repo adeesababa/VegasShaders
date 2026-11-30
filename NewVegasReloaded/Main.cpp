@@ -14,6 +14,7 @@ void HdrOutputNoteDesktop();	// in Render.cpp (UNOFFICIAL 2026-10-29)
 #include "../src/core/DxvkLoader.h"	// UNOFFICIAL 2026-11-04: the DXVK fork's d3d9.dll from a mod manager's mod
 #include "../src/core/RtCore.h"	// UNOFFICIAL 2026-11-07 (rt-shutdown): RtCore::Shutdown at the game's exit
 #include "../src/core/GunFX.h"	// UNOFFICIAL 2026-11-28: G-buffer Vulkan Compute GunFX
+#include "../src/core/BloodFluid.h"	// UNOFFICIAL 2026-11-28: FP32 Vulkan Compute BloodFluid
 
 namespace {
 	const UInt32 kPluginVersion = 441;
@@ -143,11 +144,13 @@ extern "C" {
 		case Msg::kMessage_PreLoadGame:
 			TheSettingManager->GameLoading = true;
 			GunFX::ResetState();
+			BloodFluid::RequestReset();
 			if (TheShaderManager && TheShaderManager->Effects.WaterLens) TheShaderManager->Effects.WaterLens->Reset();
 			SessionLog::OnEvent("loading a save");	// UNOFFICIAL 2026-11-01 (SessionLog.h; the save's name and path are never logged)
 			return;
 		case Msg::kMessage_PostLoadGame: {
 			TheSettingManager->GameLoading = false;
+			BloodFluid::RequestReset();
 			TheShaderManager->InitializeConstants();
 			const bool loaded = ((UInt32)message->data & 0xFF) != 0;	// (xNVSE passes the bool as the pointer's value)
 			SessionLog::OnEvent(loaded ? "save loaded" : "save load FAILED");
@@ -159,10 +162,12 @@ extern "C" {
 			return;
 		case Msg::kMessage_NewGame:
 			GunFX::ResetState();
+			BloodFluid::RequestReset();
 			if (TheShaderManager && TheShaderManager->Effects.WaterLens) TheShaderManager->Effects.WaterLens->Reset();
 			SessionLog::OnEvent("new game");
 			return;
 		case Msg::kMessage_ExitToMainMenu:
+			BloodFluid::RequestReset();
 			if (TheShaderManager && TheShaderManager->Effects.WaterLens) TheShaderManager->Effects.WaterLens->Reset();
 			SessionLog::OnEvent("exit to the main menu");
 			return;

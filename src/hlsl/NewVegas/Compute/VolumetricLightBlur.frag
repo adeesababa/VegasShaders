@@ -20,11 +20,12 @@ void main() {
     float falloff = -0.5 / (sigma * sigma);
     vec2 sum = centre.rg;
     float weights = 1.0;
-    for (int i = 1; i <= 8; i++) {
-        if (float(i) > BlurRadius) break;
-        float gauss = exp(falloff * float(i) * float(i));
-        vec4 a = POINT_LOD(t_source, clamp((vpos + 0.5 + axis * float(i)) * LowTexel, lo, hi));
-        vec4 b = POINT_LOD(t_source, clamp((vpos + 0.5 - axis * float(i)) * LowTexel, lo, hi));
+    for (int i = 1; i <= 4; i++) {
+        float fi = float(i) * 2.0;
+        if (fi > BlurRadius) break;
+        float gauss = exp(falloff * fi * fi);
+        vec4 a = POINT_LOD(t_source, clamp((vpos + 0.5 + axis * fi) * LowTexel, lo, hi));
+        vec4 b = POINT_LOD(t_source, clamp((vpos + 0.5 - axis * fi) * LowTexel, lo, hi));
         float wa = gauss / (1.0 + abs(a.b - centre.b) / tolerance);
         float wb = gauss / (1.0 + abs(b.b - centre.b) / tolerance);
         sum += a.rg * wa + b.rg * wb;

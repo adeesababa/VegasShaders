@@ -16,6 +16,12 @@
 
 #ifdef VS
 
+#ifdef PSYS
+    #include "includes/Shadow.hlsl"
+    #define PARTICLE_VS
+    #include "includes/ParticleLight.hlsl"
+#endif
+
 row_major float4x4 WorldViewProj : register(c0);
 row_major float3x3 TexCoordTranform : register(c4); // the engine's spelling; rows 0 and 1 (c4, c5) are used
 float4 FogParam : register(c13);                     // x: fog start, y: fog range, z: fog power
@@ -93,11 +99,14 @@ VS_OUTPUT main(VS_INPUT IN) {
 #ifdef VC
     OUT.color = IN.color;
 #endif
+#ifdef PSYS
+    float3 worldPos = GetShadowWorldPos(position);
+    OUT.shadowWorldPos = float4(worldPos, SHADOW_VS_SENTINEL);
+    OUT.vertexLight = float4(ParticleVertexLight(worldPos), 2.0f);
+    OUT.depthSize = float4(position.w, IN.size * NVR_SoftSize.y, IN.uv.xy);
+#else
     OUT.shadowWorldPos = 0.0f;
     OUT.vertexLight = 0.0f;
-#ifdef PSYS
-    OUT.depthSize = float4(position.w, IN.size * NVR_SoftSize.y, 0.5f, 0.5f);
-#else
     OUT.depthSize = float4(position.w, NVR_SoftSize.x, 0.5f, 0.5f);
 #endif
     return OUT;
