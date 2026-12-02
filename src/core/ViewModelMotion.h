@@ -48,8 +48,13 @@ namespace ViewModelMotion {
 	inline IDirect3DSurface9* SceneTarget = nullptr;
 	inline bool TrackProj = false;
 	inline IDirect3DSurface9* ProjTarget = nullptr;
+	inline bool NativeLayer = false;
+	inline UINT ProjW = 0, ProjH = 0;
 	inline bool InvProjSwapped = false;
 	inline D3DXMATRIX SavedWorldInvProj;
+	inline bool InvViewSwapped = false;
+	inline D3DXMATRIX SavedWorldInvView;
+	inline bool VmTanCapturedThisPass = false;
 
 	inline bool Ready() {
 		return !Failed && Data.x > 0.0f && Texture && TheFrameRateManager && ReadyFrame == TheFrameRateManager->FrameNumber;
@@ -137,11 +142,31 @@ namespace ViewModelMotion {
 			f.Bottom += sy;
 			JitterApplied = true;
 		}
-		OriginalDoSetCameraData(This, kWorldLoc, kWorldDir, kWorldUp, kWorldRight, &f, kPort);
+		NiViewport scaledPort;
+		const NiViewport* usePort = kPort;
+		if (kPort && fabsf(kPort->l) < 1e-4f && fabsf(kPort->r - 1.0f) < 1e-4f && fabsf(kPort->t - 1.0f) < 1e-4f && fabsf(kPort->b) < 1e-4f) {
+			unsigned rw = 0, rh = 0;
+			if (RenderRect::SceneRenderSize(true, NativeLayer, ProjW, ProjH, rw, rh) && (rw < ProjW || rh < ProjH)) {
+				scaledPort = *kPort;
+				scaledPort.l = 0.0f;
+				scaledPort.r = ((float)rw + 0.25f) / (float)ProjW;
+				scaledPort.t = 1.0f;
+				scaledPort.b = 1.0f - ((float)rh + 0.25f) / (float)ProjH;
+				usePort = &scaledPort;
+			}
+		}
+		OriginalDoSetCameraData(This, kWorldLoc, kWorldDir, kWorldUp, kWorldRight, &f, usePort);
 
-		const float p11 = fabsf(This->projMatrix._11);
-		if (p11 > 1.0e-5f && TheFrameRateManager)
-			CapturedNormals::SetViewModelTanX(1.0f / p11, TheFrameRateManager->FrameNumber);
+		// Only record the first camera setup of Main::RenderFirstPerson (the actual 1st-person viewmodel camera);
+		// subsequent Do_SetCameraData calls in the same pass (e.g. world camera restore / sun glare) must not
+		// overwrite VmTanX with the world frustum tangent.
+		if (!VmTanCapturedThisPass) {
+			const float p11 = fabsf(This->projMatrix._11);
+			if (p11 > 1.0e-5f && TheFrameRateManager) {
+				CapturedNormals::SetViewModelTanX(1.0f / p11, TheFrameRateManager->FrameNumber);
+				VmTanCapturedThisPass = true;
+			}
+		}
 		D3DXMATRIX fpInvProj;
 		if (TheRenderManager && D3DXMatrixInverse(&fpInvProj, nullptr, &This->projMatrix)) {
 			TheRenderManager->InvProjMatrix = fpInvProj;
@@ -149,12 +174,22 @@ namespace ViewModelMotion {
 			This->device->SetVertexShaderConstantF(240, (const float*)&fpInvProj, 4);
 			InvProjSwapped = true;
 		}
-
-		if (!doCapture || !kWorldLoc) return;
-
 		D3DXMATRIX camRelView = This->viewMatrix;
 		camRelView._41 = camRelView._42 = camRelView._43 = 0.0f;
 		camRelView._44 = 1.0f;
+		D3DXMATRIX fpInvView;
+		if (TheRenderManager && D3DXMatrixInverse(&fpInvView, nullptr, &camRelView)) {
+			fpInvView._14 = fpInvView._24 = fpInvView._34 = 0.0f;
+			fpInvView._41 = fpInvView._42 = fpInvView._43 = 0.0f;
+			fpInvView._44 = 1.0f;
+			TheRenderManager->InvViewMatrix = fpInvView;
+			This->device->SetVertexShaderConstantF(104, (const float*)&fpInvView, 4);
+			This->device->SetVertexShaderConstantF(244, (const float*)&fpInvView, 4);
+			InvViewSwapped = true;
+		}
+
+		if (!doCapture || !kWorldLoc) return;
+
 		const D3DXMATRIX& jitProj = This->projMatrix;
 		D3DXMATRIX unjitProj = This->projMatrix;
 		unjitProj._31 = -(kFrustum->Right + kFrustum->Left) / fw;
@@ -225,6 +260,10 @@ namespace ViewModelMotion {
 		CaptureWanted = false;
 		TrackProj = false;
 		InvProjSwapped = false;
+		InvViewSwapped = false;
+		NativeLayer = false;
+		ProjW = ProjH = 0;
+		VmTanCapturedThisPass = false;
 		if (SceneTarget) { SceneTarget->Release(); SceneTarget = nullptr; }
 		if (ProjTarget) { ProjTarget->Release(); ProjTarget = nullptr; }
 		if (Failed || !TheFrameRateManager) return;
@@ -259,13 +298,26 @@ namespace ViewModelMotion {
 		CurrentCamIndex = -1;
 		TrackProj = false;
 		InvProjSwapped = false;
+		InvViewSwapped = false;
+		NativeLayer = false;
+		ProjW = ProjH = 0;
+		VmTanCapturedThisPass = false;
 		if (SceneTarget) { SceneTarget->Release(); SceneTarget = nullptr; }
 		if (ProjTarget) { ProjTarget->Release(); ProjTarget = nullptr; }
 
 		if (HooksInstalled && d && TheRenderManager && Player && Player->IsDrawnFirstPerson() &&
 			!InterfaceManager->IsPipBoyOpen() && !TheShaderManager->GameState.PipBoyIsOn && !TheShaderManager->GameState.OverlayIsOn) {
 			SavedWorldInvProj = TheRenderManager->InvProjMatrix;
-			if (SUCCEEDED(d->GetRenderTarget(0, &ProjTarget)) && ProjTarget) TrackProj = true;
+			SavedWorldInvView = TheRenderManager->InvViewMatrix;
+			if (SUCCEEDED(d->GetRenderTarget(0, &ProjTarget)) && ProjTarget) {
+				D3DSURFACE_DESC pDesc = {};
+				if (SUCCEEDED(ProjTarget->GetDesc(&pDesc))) {
+					ProjW = pDesc.Width;
+					ProjH = pDesc.Height;
+				}
+				NativeLayer = nativeLayer;
+				TrackProj = true;
+			}
 		}
 
 		if (Failed || !HooksInstalled || !d || !wantCapture || nativeLayer) return;
@@ -363,6 +415,12 @@ namespace ViewModelMotion {
 			TheRenderManager->device->SetVertexShaderConstantF(100, (const float*)&SavedWorldInvProj, 4);
 			TheRenderManager->device->SetVertexShaderConstantF(240, (const float*)&SavedWorldInvProj, 4);
 			InvProjSwapped = false;
+		}
+		if (InvViewSwapped && TheRenderManager && TheRenderManager->device) {
+			TheRenderManager->InvViewMatrix = SavedWorldInvView;
+			TheRenderManager->device->SetVertexShaderConstantF(104, (const float*)&SavedWorldInvView, 4);
+			TheRenderManager->device->SetVertexShaderConstantF(244, (const float*)&SavedWorldInvView, 4);
+			InvViewSwapped = false;
 		}
 		if (SceneTarget) { SceneTarget->Release(); SceneTarget = nullptr; }
 		if (ProjTarget) { ProjTarget->Release(); ProjTarget = nullptr; }

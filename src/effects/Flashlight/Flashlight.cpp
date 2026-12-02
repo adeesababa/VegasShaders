@@ -226,7 +226,9 @@ void FlashlightEffect::UpdateConstants() {
 	// splits that object's lamps into passes differently each time, and the raster shading under the traced picture changes shape;
 	// PTDetail (and the pixels that keep the game's own) carry that into the path traced frame. The path tracer has the flashlight as
 	// its own lamp, so while its picture replaces the scene the game lamp steps aside (as GameLight off), unless this key is on.
-	const bool drive = FlashlightDeferred::Usable() && Deferred.GameLight && (Deferred.GameLightUnderPT || !RtPathTrace::Replacing());
+	// GameLight omni Pip-Boy hijacking retired: always cull and darken the vanilla Pip-Boy NiPointLight while the flashlight is active
+	// so it never leaks a 360-degree omni halo onto nearby rocks/walls; Deferred.GameLight is still read for config compatibility.
+	const bool drive = false;
 	for (UINT32 i = 0; playerNode && i < playerNode->m_children.capacity; i++) {
 		NiAVObject* child = playerNode->m_children.data[i];
 		if (!child || child->GetRTTI() != (void*)0x11F4A98) continue;

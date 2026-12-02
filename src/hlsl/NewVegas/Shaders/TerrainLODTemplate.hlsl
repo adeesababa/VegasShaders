@@ -156,21 +156,27 @@ static const float fNoiseScale = 0.8f, fNoiseOffset = 0.55f;
 PS_OUTPUT main(PS_INPUT pin) {
     PS_OUTPUT po;
 
+    const float2 lodGradX = ddx(pin.landUV);
+    const float2 lodGradY = ddy(pin.landUV);
     float4 nrm = tex2D(NormalMap, pin.landUV);
-    float4 parentNrm = tex2D(LODParentNormals, (pin.landUV * 0.5f) + LODTexParams.xy);
-
     float noiseSample = tex2D(LODLandNoise, pin.landUV * TESR_TerrainExtraData.w).r;
-
-    nrm.rgba = LODTexParams.w >= 1 ? nrm.rgba : lerp(parentNrm, nrm.rgba, LODTexParams.w);
+    [branch] if (LODTexParams.w < 1.0f) {
+        float4 parentNrm = tex2Dgrad(LODParentNormals, (pin.landUV * 0.5f) + LODTexParams.xy, lodGradX * 0.5f, lodGradY * 0.5f);
+        nrm.rgba = lerp(parentNrm, nrm.rgba, LODTexParams.w);
+    }
     nrm.rgb = expand(nrm.rgb);
     nrm.rgb = normalize(nrm.rgb);
     nrm.a *= LandLODSpec.x > 0.0f ? 1.0f : 0.0f;
 
     float2 tileUV = (pin.landUV * fUVScaleQuant) + fUVOffset;
-    float3 parentTex = tex2D(LODParentTex, (0.5f * tileUV) + lerp(LODTexParams.xy, 0.25f, fUVScale)).rgb;
+    const float2 tileGradX = lodGradX * fUVScaleQuant;
+    const float2 tileGradY = lodGradY * fUVScaleQuant;
     float3 albedo = tex2D(BaseMap, tileUV).rgb;
-
-    albedo = LODTexParams.w >= 1 ? albedo : lerp(parentTex, albedo, LODTexParams.w);
+    [branch] if (LODTexParams.w < 1.0f) {
+        float2 pUV = (0.5f * tileUV) + lerp(LODTexParams.xy, 0.25f, fUVScale);
+        float3 parentTex = tex2Dgrad(LODParentTex, pUV, tileGradX * 0.5f, tileGradY * 0.5f).rgb;
+        albedo = lerp(parentTex, albedo, LODTexParams.w);
+    }
     // UNOFFICIAL 2026-10-19 LOD Blending ([Shaders.Terrain.LODBlending]; after Community Shaders' LOD Blending, GPL-3.0): the far
     // land's colour by a gamma and a brightness, to match the near land. Skipped while off.
     [branch] if (TESR_LODBlendData.w > 0.0f) albedo = pow(abs(albedo), TESR_LODBlendData.y) * TESR_LODBlendData.x;
@@ -243,13 +249,6 @@ PS_OUTPUT main(PS_INPUT pin) {
         // (2026-11-16 batch D, DEFERRED-GAPS-AUDIT item 11) the far land's mark in r's fraction (Includes/DeferredPixel.hlsl
         // FD_FAR_LAND_MARK): still model 4; DeferredSun gives it no ShadowBounce, which this shader's forward record never had
         po.capturedPad2.r += FD_FAR_LAND_MARK;
-        #endif
-        #if CAPTURED_NORMALS_ON == 3
-        {
-            const float2 fdOct = ShadowEncodeNormal(normalize(nrm.xyz));
-            po.capturedPad2.g = fdOct.x;
-            po.capturedPad2.a = 1.01f + 0.49f * (fdOct.y + 1.0f);
-        }
         #endif
     #endif
     // COLOR3: the far land has no vertex normal (its normal map is in world axes): the triangle's face normal, with the camera distance

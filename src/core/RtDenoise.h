@@ -89,6 +89,7 @@ namespace RtDenoise {
 										// than this many standard errors of the fresh mean the light changed (a lamp out / moved, a door, a turning
 										// object) and the history there is cut to confidence^2 x MaxHistory (RtDenoiseTemporalRgb-conf.spv). 0 = off
 										// (the plain pass, as before). The path tracer: PTDenoiseConfidence; RT GI: GIDenoiseConfidence
+		int		Interleave = 1;			// 1, 2 or 4: caller sample interleave factor (scales AntiLag fastFrames so reused frames do not shrink fast history window)
 	};
 	struct Denoiser;
 

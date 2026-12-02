@@ -32,7 +32,7 @@ namespace ScreenSpaceShadows {
 
 	// Startup (TextureManager::Initialize, DeferredDepth::ReadStartup): the switch and the deferred renderer that reads the result
 	inline bool WantedAtStart() {
-		return TheSettingManager->GetSettingI(kSection, "Enabled") != 0 && TheSettingManager->GetSettingI("Main.Main.Quality", "DeferredRenderer") > 0;
+		return TheSettingManager->GetSettingI(kSection, "Enabled") != 0;
 	}
 
 	inline IDirect3DTexture9* Texture = nullptr;	// TESR_ScreenSpaceShadows (G16R16F, r: 1 lit .. 0 shadowed)
@@ -72,12 +72,12 @@ namespace ScreenSpaceShadows {
 		Logger::Log("UNOFFICIAL Screen-Space Shadows (Bottled Shaders port): %s (%ux%u)", Texture ? "mask made" : "the mask was REFUSED: off", w, h);
 	}
 
-	// Their GetScaledSampleCount: SampleCount x 60 at 1920x1080, by the square root of the drawn area, rounded, up to a multiple of 8
+	// SampleCount x 40 at 1920x1080, by the square root of the drawn area, rounded, up to a multiple of 8
 	// (at least 8). The shader's groupshared arrays hold 512 (SampleCount 4 at 4K).
 	inline UINT32 Samples(UINT w, UINT h) {
 		const int multiplier = std::clamp(TheSettingManager->GetSettingI(kSection, "SampleCount"), 1, 4);
 		const float areaScale = sqrtf(((float)w * (float)h) / (1920.0f * 1080.0f));
-		UINT32 samples = (UINT32)lroundf((float)multiplier * 60.0f * areaScale);
+		UINT32 samples = (UINT32)lroundf((float)multiplier * 40.0f * areaScale);
 		samples = ((samples + 7u) / 8u) * 8u;
 		samples = (std::max<UINT32>)(samples, 8u);
 		return (std::min<UINT32>)(samples, 512u);
@@ -104,25 +104,30 @@ namespace ScreenSpaceShadows {
 
 		// Their light projection: the direction toward the sun (w 0) through the camera's view and projection, not divided
 		const D3DXVECTOR4& sun = TheShaderManager->ShaderConst.SunDir;
+		if (sun.z <= 0.055f) return false;
 		const D3DXVECTOR4 towardSun(sun.x, sun.y, sun.z, 0.0f);
 		D3DXVECTOR4 view, clip;
 		D3DXVec4Transform(&view, &towardSun, &TheRenderManager->viewMatrix);
 		D3DXVec4Transform(&clip, &view, &TheRenderManager->projMatrix);
 		if (D3DXVec4LengthSq(&view) < 0.25f || !_finite(clip.x) || !_finite(clip.y) || !_finite(clip.z) || !_finite(clip.w)) return false;
 
-		const UINT w = RenderRect::Width(TheRenderManager->width), h = RenderRect::Height(TheRenderManager->height);
+		D3DVIEWPORT9 vp = {};
+		RenderRect::ResolveSceneViewport(Device, false, false, vp);
+		const UINT w = (vp.Width > 0 && vp.Height > 0) ? vp.Width : RenderRect::Width(TheRenderManager->width);
+		const UINT h = (vp.Width > 0 && vp.Height > 0) ? vp.Height : RenderRect::Height(TheRenderManager->height);
 		const int size[2] = { (int)w, (int)h }, minBounds[2] = { 0, 0 };
 		const float lightProjection[4] = { clip.x, clip.y, clip.z, clip.w };
 		const Bend::DispatchList list = Bend::BuildDispatchList(lightProjection, size, minBounds, size);
 
 		// Theirs: FarDepthValue 1, NearDepthValue 0 (the game's depth); swapped for a reversed depth buffer
 		const bool reversed = TheRenderManager->IsReversedDepth();
+		const float lowSunT = std::clamp((0.28f - sun.z) / 0.225f, 0.0f, 1.0f);
 		Push push = {};
 		for (int i = 0; i < 4; i++) push.lightCoordinate[i] = list.LightCoordinate_Shader[i];
 		push.size[0] = size[0]; push.size[1] = size[1];
 		push.farDepthValue = reversed ? 0.0f : 1.0f;
 		push.nearDepthValue = reversed ? 1.0f : 0.0f;
-		push.surfaceThickness = std::clamp(TheSettingManager->GetSettingF(kSection, "SurfaceThickness"), 0.005f, 0.05f);
+		push.surfaceThickness = std::clamp(TheSettingManager->GetSettingF(kSection, "SurfaceThickness") * (1.0f + 0.85f * lowSunT), 0.005f, 0.09f);
 		push.bilinearThreshold = std::clamp(TheSettingManager->GetSettingF(kSection, "BilinearThreshold"), 0.02f, 1.0f);
 		push.shadowContrast = std::clamp(TheSettingManager->GetSettingF(kSection, "ShadowContrast"), 0.0f, 4.0f);
 		push.sampleCount = Samples(w, h);
@@ -137,7 +142,7 @@ namespace ScreenSpaceShadows {
 				if (same) { Device->SetTexture(13, nullptr); TheRenderManager->renderState->NoteDeviceTexture(13, nullptr); }
 			}
 		}
-		// Their Prepass: the mask cleared to 1 (lit) first
+		// Clear the mask to 1 (lit) first so no pixel outside wave coverage can read 0.0.
 		Device->ColorFill(Surface, nullptr, D3DCOLOR_ARGB(255, 255, 255, 255));
 
 		NVR_EXT_RESOURCE_BINDING bindings[] = {

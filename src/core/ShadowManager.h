@@ -40,6 +40,7 @@ public:
 	// SunCastView the cascades culled against the view slice's sides and their own sphere, SunCovering their earlier cascades drawn
 	// fresh this frame (centre camera-relative, w the radius they alone answer for), set by RenderShadowMaps around WalkSunCascades.
 	unsigned				SunCastView = 0, SunCastAny = 0;
+	unsigned				SunCastFresh = 0;	// UNOFFICIAL 2026-11-29 Occlusion: the cascades drawn fresh this frame (its casters may be left out)
 	D3DXVECTOR4				SunCastSphere[4] = {};
 	D3DXVECTOR4				SunCovering[4][4] = {};
 	int						SunCoveringCount[4] = {};
@@ -47,6 +48,7 @@ public:
 	float					SunCastPerHeight = 1.0f;						// a shadow's length per unit of height
 	UInt32					SunCastersCulled = 0, SunCastersCovered = 0;
 	unsigned				SunCastMask(const NiBound* Bound, unsigned mask);
+	unsigned				SunOcclusionMask(NiAVObject* Node, const NiBound* Bound, unsigned mask);	// UNOFFICIAL 2026-11-29 Occlusion: casters whose shadow lands only on hidden ground
 	void					WalkSunCascades(unsigned mask);
 	void					WalkSunCell(TESObjectCELL* Cell, unsigned mask);
 	void					WalkSunChildren(NiAVObject* Object, unsigned mask, bool isLand, bool isLOD);

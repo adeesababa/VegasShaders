@@ -103,8 +103,8 @@ void main() {
 
     imageStore(o_motion, pixel, vec4(motion, 0.0, 0.0));
     // UNOFFICIAL 2026-10-30 ReactiveMask: smoke, fire, glass and other alpha draws over the world are reactive too
-    // (only nearer than ReactiveMaxDistance: the sky and the distant land are drawn after the main list too, and change only with the camera)
-    float reactive = cb.extra.x > 0.5 && z < cb.extra.y ? texelFetch(sampler2D(t_reactive, POINT_S), pixel, 0).x : 0.0;
+    // (only nearer than ReactiveMaxDistance and never on the sky plane itself: the sky is drawn after the main list too)
+    float reactive = cb.extra.x > 0.5 && linear01 < 0.999 && z < cb.extra.y ? texelFetch(sampler2D(t_reactive, POINT_S), pixel, 0).x : 0.0;
     float outReactive = weapon ? (cb.extra.z > 0.5 ? weaponReactive : max(cb.size.w, reactive)) : reactive;
     imageStore(o_depth, pixel, vec4(outDepth, outReactive, 0.0, 0.0));
 }

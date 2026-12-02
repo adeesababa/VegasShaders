@@ -4,6 +4,7 @@
 #include "../../core/DxvkCompute.h"	// UNOFFICIAL 2026-10-25 (NVR DXVK)
 #include "../../core/RenderRect.h"	// UNOFFICIAL 2026-10-27 RenderScale v2
 #include "../../core/RtFogVisibility.h"	// UNOFFICIAL 2026-11-12 LampHazeShadows (RtFogLamps)
+#include "../../core/TemporalBackbone.h"
 
 // UNOFFICIAL 2026-11-13 (rtvol2) [Shaders.VolumetricLight.RT] Expanded: while the volumetric light's expanded look is in use, its own grid
 // composite draws the light (its height falloff and sun glow; this .fx has no constant register left for them), so the fog leaves its
@@ -86,9 +87,11 @@ void VolumetricFogEffect::UpdateConstants() {
 
 	Constants.Weather.x = Constants.WeatherFilterAnimator.GetValue();
 	Constants.Weather.y = game.isExterior ? 1.0f : 0.0f;
-	// SkyAmbientRadiance's TESR_SkyIrradiance is only refreshed while Shaders.Sky is enabled;
-	// fall back to flat sky color in the shader when it's off rather than reading stale/zero data.
-	Constants.Weather.z = TheShaderManager->Shaders.Sky->Enabled ? 1.0f : 0.0f;
+	const TESObjectCELL* cell = Player ? Player->parentCell : nullptr;
+	const bool skyIndoors = !game.isExterior && cell && (cell->flags0 & TESObjectCELL::kFlags0_BehaveLikeExterior);
+	// SkyAmbientRadiance's TESR_SkyIrradiance is only refreshed while Shaders.Sky is enabled outdoors (or in sky-enabled interiors);
+	// fall back to flat fog/sky color in enclosed interiors rather than sampling outdoor blue sky SH.
+	Constants.Weather.z = ((game.isExterior || skyIndoors) && TheShaderManager->Shaders.Sky->Enabled) ? 1.0f : 0.0f;
 
 	// Moon-phase-driven night ambient ceiling, mirroring ShadowsExterior.cpp's own moon-phase
 	// shadow-fade formula (same day-count/phaseLength inputs, same cosine curve) so fog's night
@@ -134,8 +137,6 @@ void VolumetricFogEffect::UpdateConstants() {
 	// at 2000 units, so the cut showed as a flat wall. Indoors the shader fades into the cell's fog colour along the cell's own curve
 	// (ending at min(fog far, clip)) over the outer half of the way from its fog near to there, times this (no night scale indoors).
 	// Not in an interior that behaves like an exterior (a real sky drawn past its walls: the fade would paint that sky the fog colour).
-	const TESObjectCELL* cell = Player ? Player->parentCell : nullptr;
-	const bool skyIndoors = !TheShaderManager->GameState.isExterior && cell && (cell->flags0 & TESObjectCELL::kFlags0_BehaveLikeExterior);
 	if (gameFogFloor > 0.0f && !skyIndoors) {
 		float scale = gameFogFloor;
 		if (TheShaderManager->GameState.isExterior) {
@@ -157,6 +158,29 @@ void VolumetricFogEffect::UpdateConstants() {
 		const float fogEnd = (std::min)(TheShaderManager->ShaderConst.fogData.y, TheRenderManager->CameraData.y);
 		const float range = fogEnd - Constants.Sun.w;
 		Constants.Sun.x = (TheShaderManager->ShaderConst.fogData.y > Constants.Sun.w + 1.0f && range > 1.0f) ? 1.0f / range : 0.0f;
+	}
+
+	if (TheShaderManager->GameState.isExterior && nearFogEnabled && nearFogOpacity > 0.0001f) {
+		const float t = std::clamp((TheShaderManager->ShaderConst.SunAmount.x - 0.4f) / 0.4f, 0.0f, 1.0f);
+		const float night = 1.0f - t * t * (3.0f - 2.0f * t);
+		const float nightMul = 1.0f + (nearFogNightScale - 1.0f) * night;
+		float weatherT = 0.0f;
+		if (Tes->sky && clearFar > foggyFar + 1.0f) {
+			const float far_ = (std::max)(foggyFar, (std::min)(clearFar, Tes->sky->fogFarPlane));
+			weatherT = logf(clearFar / far_) / logf(clearFar / foggyFar);
+			weatherT = std::clamp(weatherT, 0.0f, 1.0f);
+			weatherT = weatherT * weatherT * (3.0f - 2.0f * weatherT);
+		}
+		if (game.isRainy) weatherT = (std::max)(weatherT, 0.65f);
+		else if (game.isCloudy) weatherT = (std::max)(weatherT, 0.25f);
+		const float weatherMul = nearFogClearScale + (nearFogFoggyScale - nearFogClearScale) * weatherT;
+		const float effOpacity = std::clamp(nearFogOpacity * nightMul * weatherMul, 0.0f, 0.85f);
+		Constants.Near = D3DXVECTOR4(effOpacity, nearFogStart, 1.0f / (std::max)(nearFogRange, 200.0f), nearFogHeightFalloff);
+		Constants.Near2 = D3DXVECTOR4(nearFogSunScatter, nearFogNoise, nearFogSaturation, 0.0f);
+	}
+	else {
+		Constants.Near = D3DXVECTOR4(0.0f, 0.0f, 0.0f, 0.0f);
+		Constants.Near2 = D3DXVECTOR4(0.0f, 0.0f, 0.0f, 0.0f);
 	}
 
 	// FogWall diagnostic, once per interior cell: what the indoor fade is built from (the clip as the camera's far plane, the sky's fog
@@ -379,6 +403,24 @@ void VolumetricFogEffect::UpdateSettings(){
 		lampHazeShadowTemporal = lampF("LampHazeShadowTemporal", 0.8f, 0.0f, 0.95f);
 	}
 
+	{
+		SettingManager::Configuration::ConfigNode nearNode;
+		auto nearF = [&](const char* key, float fallback, float lo, float hi) {
+			return std::clamp(TheSettingManager->Config.FillNode(&nearNode, "Shaders.VolumetricFog.NearFog", key) ? nearNode.FloatValue : fallback, lo, hi);
+		};
+		nearFogEnabled = TheSettingManager->Config.FillNode(&nearNode, "Shaders.VolumetricFog.NearFog", "Enabled") && nearNode.BoolValue;
+		nearFogOpacity = nearF("Opacity", 0.18f, 0.0f, 0.85f);
+		nearFogStart = nearF("StartDistance", 250.0f, 0.0f, 10000.0f);
+		nearFogRange = nearF("Range", 4500.0f, 200.0f, 40000.0f);
+		nearFogHeightFalloff = nearF("HeightFalloff", 0.45f, 0.0f, 1.0f);
+		nearFogSunScatter = nearF("SunScatter", 0.45f, 0.0f, 2.0f);
+		nearFogNoise = nearF("NoiseStrength", 0.35f, 0.0f, 1.0f);
+		nearFogNightScale = nearF("NightScale", 0.65f, 0.0f, 2.0f);
+		nearFogClearScale = nearF("ClearWeatherScale", 0.15f, 0.0f, 1.0f);
+		nearFogFoggyScale = nearF("FoggyWeatherScale", 1.6f, 0.0f, 3.0f);
+		nearFogSaturation = nearF("Saturation", 0.85f, 0.0f, 2.0f);
+	}
+
 	// Own section (not Main/Interiors-switched via SettingCategory), so it gets its own settings-UI
 	// tab instead of crowding Main. Harmless to read unconditionally for interiors too -- the shader
 	// gates its actual effect on isExterior the same way it already does for MorningFogDip's
@@ -491,6 +533,8 @@ void VolumetricFogEffect::RegisterConstants(){
 		{ "TESR_VolumetricFogHeight", &Constants.LegacyHeight },
 		{ "TESR_VolumetricFogData", &Constants.LegacyData },
 		{ "TESR_VolumetricFogLamps", &Constants.Lamps },	// UNOFFICIAL 2026-11-03 LampHaze (SetLampHaze)
+		{ "TESR_VolumetricFogNear", &Constants.Near },
+		{ "TESR_VolumetricFogNear2", &Constants.Near2 },
 	};
 	for (const Binding& binding : bindings) TheShaderManager->RegisterConstant(binding.name, binding.value);
 }
@@ -590,8 +634,9 @@ bool VolumetricFogEffect::ShouldRender()
 };
 
 void VolumetricFogEffect::RegisterTextures() {
-	const int width = MaxQuality::Reduced(TheRenderManager->width, 2);
-	const int height = MaxQuality::Reduced(TheRenderManager->height, 2);
+	const int fogDiv = TheSettingManager->SettingsMain.Main.AOLowRes ? 4 : 2;
+	const int width = MaxQuality::Reduced(TheRenderManager->width, fogDiv);
+	const int height = MaxQuality::Reduced(TheRenderManager->height, fogDiv);
 	TheTextureManager->InitTexture("NVR_FogBuffer0", &fogTexture[0], &fogSurface[0], width, height, D3DFMT_A16B16G16R16F);
 	TheTextureManager->InitTexture("NVR_FogBuffer1", &fogTexture[1], &fogSurface[1], width, height, D3DFMT_A16B16G16R16F);
 }
@@ -807,7 +852,8 @@ bool VolumetricFogEffect::RenderDedicated(IDirect3DDevice9* Device, IDirect3DSur
 		original.X || original.Y ||
 		((original.Width != target.Width || original.Height != target.Height) && !RenderRect::Active()) ||
 		scratch.Width != target.Width || scratch.Height != target.Height ||
-		fog.Width != MaxQuality::Reduced(target.Width, 2) || fog.Height != MaxQuality::Reduced(target.Height, 2) ||
+		fog.Width != MaxQuality::Reduced(target.Width, TheSettingManager->SettingsMain.Main.AOLowRes ? 4 : 2) ||
+		fog.Height != MaxQuality::Reduced(target.Height, TheSettingManager->SettingsMain.Main.AOLowRes ? 4 : 2) ||
 		fogAdd.Width != fog.Width || fogAdd.Height != fog.Height || fogAdd.Format != fog.Format ||
 		target.MultiSampleType != D3DMULTISAMPLE_NONE)
 		return false;
@@ -1146,7 +1192,7 @@ namespace {
 		"TESR_VolumetricFogLow", "TESR_VolumetricFogHigh", "TESR_VolumetricFogSimple", "TESR_VolumetricFogBlend", "TESR_VolumetricFogHeight",
 		"TESR_VolumetricFogData",
 		"TESR_ShadowData", "TESR_WaterSettings", "TESR_AmbientOcclusionAOData", "TESR_AmbientOcclusionData",
-		"TESR_CameraData", "TESR_CameraPosition" };
+		"TESR_CameraData", "TESR_CameraPosition", "TESR_VolumetricFogNear", "TESR_VolumetricFogNear2" };
 	struct FogExtConstants {
 		D3DXMATRIX	Matrices[_countof(FogExtMatrixNames)];
 		D3DXVECTOR4	Vectors[_countof(FogExtVectorNames)];
@@ -1165,7 +1211,7 @@ namespace {
 	float FogLinear(float c) { return c <= 0.04045f ? c / 12.92f : powf(fabsf((c + 0.055f) / 1.055f), 2.4f); }
 
 	bool FogExtCopy(void* to, size_t bytes, const char* name) {
-		auto found = TheShaderManager->ConstantsTable.find(name);
+		auto found = TheShaderManager->FindConstant(name);
 		if (found == TheShaderManager->ConstantsTable.end() || !found->second) {
 			static bool logged = false;
 			if (!logged) {
@@ -1347,10 +1393,31 @@ bool VolumetricFogEffect::ExtDedicated(IDirect3DDevice9* Device, IDirect3DSurfac
 		fogVp.bottom = (LONG)RenderRect::Height(fogDesc.Height);
 		pFogVp = &fogVp;
 	}
+	static UInt32 fogEstFrame = 0xFFFFFFFF;
+	static D3DXVECTOR3 fogEstCamPos = { 0.0f, 0.0f, 0.0f }, fogEstCamFwd = { 0.0f, 0.0f, 0.0f };
+	static UInt32 fogEstModeKey = 0;
+	static IDirect3DTexture9* fogEstTex0 = nullptr;
+	static IDirect3DTexture9* fogEstTex1 = nullptr;
+	const UInt32 frame = TheFrameRateManager->FrameNumber;
+	const UInt32 modeKey = (push.legacy & 1u) | ((push.classic & 3u) << 1) | ((push.interior & 1u) << 3) | ((push.physicalSky & 1u) << 4) | (grid ? 32u : 0u);
+	const D3DXVECTOR3 camPos(TheRenderManager->CameraPosition.x, TheRenderManager->CameraPosition.y, TheRenderManager->CameraPosition.z);
+	const D3DXVECTOR3 camFwd(TheRenderManager->CameraForward.x, TheRenderManager->CameraForward.y, TheRenderManager->CameraForward.z);
+	const D3DXVECTOR3 dPos = camPos - fogEstCamPos;
+	const bool steadyCam = (D3DXVec3LengthSq(&dPos) < 4.0f) && (D3DXVec3Dot(&camFwd, &fogEstCamFwd) > 0.9999f);
+	const bool reuseFogEst = TemporalBackbone::HistoryValid() && fogEstFrame != 0xFFFFFFFF && fogEstFrame + 1 == frame &&
+		modeKey == fogEstModeKey && steadyCam && fogTexture[0] && fogTexture[1] &&
+		fogTexture[0] == fogEstTex0 && fogTexture[1] == fogEstTex1 && ((frame & 1u) == 1u);
+
 	GpuTimer* passTimers = FogPassTimers();
-	{
+	if (!reuseFogEst) {
 		GpuProfileScope gpuPass(passTimers[0], Device);
 		if (!ExtDrawTo(estimate, fogSurface, 2, resources, count, &push, sizeof(push), pFogVp)) return false;
+		fogEstFrame = frame;
+		fogEstCamPos = camPos;
+		fogEstCamFwd = camFwd;
+		fogEstModeKey = modeKey;
+		fogEstTex0 = fogTexture[0];
+		fogEstTex1 = fogTexture[1];
 	}
 	inputs[8] = fogTexture[0];
 	inputs[9] = fogTexture[1];

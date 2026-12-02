@@ -100,14 +100,13 @@ void storeSigmaNone(ivec2 pixel) { for (int k = 0; k < sigmaLayers(); k++) image
 #ifdef EXTERIOR
 layout(set = 0, binding = 6, r32f) uniform writeonly image2D maskImage;
 // PointShadows.fx: LampAmount (GetPointLightAtten / LampReach) x EdgeWindow, per lamp, for a distance normalised by the lamp's reach
-float lampAmount(vec3 toLamp, float distance, vec3 normal, float weight) {
+float lampAmount(vec3 dir, float distance, float s, vec3 normal, float weight) {
 	if (!(distance < 1.0) || weight <= 0.0) return 0.0;
 	float amount;
 	if (p.mask.y > 0.0) amount = 1.0 - smoothstep(p.mask.y, 1.0, distance);
 	else {
-		float s = clamp(distance * distance, 0.0, 1.0);
 		float atten = clamp((1.0 - s) * (1.0 - s) / (1.0 + 5.0 * s), 0.0, 1.0);
-		float diffuse = p.mask.y < 0.0 ? 1.0 : mix(1.0, dot(normalize(toLamp), normal), smoothstep(0.0, 0.2, distance));
+		float diffuse = p.mask.y < 0.0 ? 1.0 : mix(1.0, dot(dir, normal), smoothstep(0.0, 0.2, distance));
 		amount = clamp(diffuse * atten, 0.0, 1.0);
 	}
 	float edge = p.mask.x > 0.0 ? 1.0 - smoothstep(1.0 - p.mask.x, 1.0, distance) : 1.0;
@@ -235,7 +234,11 @@ void main() {
 		if (d2 >= la.w * la.w) continue;
 #ifdef EXTERIOR
 		// the mask's amount for this lamp (reach = the mask's radius, intensity = its weight); it ranks the lamps too
-		float w = lampAmount(toLamp, sqrt(d2) / la.w, normal, lb.x);
+		float invDist = inversesqrt(max(d2, 1.0e-8));
+		float invReach = 1.0 / la.w;
+		float distN = (d2 * invDist) * invReach;
+		float distS = min(d2 * invReach * invReach, 1.0);
+		float w = lampAmount(toLamp * invDist, distN, distS, normal, lb.x);
 		total += w;
 		if (!(w > 0.0)) continue;
 #else

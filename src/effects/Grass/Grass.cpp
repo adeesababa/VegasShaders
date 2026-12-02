@@ -123,7 +123,7 @@ void GrassShaders::UpdateLights() {
 	// UNOFFICIAL 2026-11-04 the deferred flashlight: the G-buffer holds no grass, so the grass shaders light it by the same beam themselves
 	// (its shadow below), whether or not the lamps are on. At 0.375 of the beam's light, fixed (user 2026-11-04: 1 looked twice as bright as
 	// the ground, 0.5 still too bright; then "hardcode the brightness on grass to the light": no setting)
-	static const float FlashlightGrassStrength = 0.375f;
+	static const float FlashlightGrassStrength = 0.42f;
 	float spotStrength = TheShaderManager->Effects.Flashlight ? FlashlightGrassStrength : 0.0f;
 	// times the lamps' light scale, as the light pass's diffuse takes it (Object.hlsl LIN_SCALE_LIGHT: TESR_LinearScales.x, PBR.cpp)
 	if (const PBRShaders* pbr = TheShaderManager->Shaders.PBR) if (pbr->Constants.LinearScales.x > 0.0f) spotStrength *= pbr->Constants.LinearScales.x;
@@ -140,7 +140,8 @@ void GrassShaders::UpdateLights() {
 	}
 	// UNOFFICIAL 2026-11-12 CapturedGrass: while the grass lights itself by this beam, its records are not written for the raster frame's
 	// RT GI (core/CapturedNormals.h BeginFrame: the light pass lights everything the records hold, the grass would get the beam twice)
-	CapturedNormals::GrassOwnBeam = Spot[0].w > 0.0f;
+	// Near grass is always DeferredFoliage and lit by unified FlashlightDeferred.comp; only distant/fading forward grass uses Spot.
+	CapturedNormals::GrassOwnBeam = false;
 	// UNOFFICIAL 2026-11-20 grass lamp blowout fix: clear every slot first so shrinking counts never leave stale lamps behind,
 	// and walk the world ShadowSceneNode's active point lights directly instead of ShadowLightPosition / LightPosition (which carry
 	// LightRadiusMult = 1.5x inflated radii and raw Dimmer without fLODDimmer, !bHDR clamp, or active/hidden flags).

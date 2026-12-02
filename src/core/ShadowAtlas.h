@@ -168,6 +168,42 @@ namespace ShadowAtlas {
 	inline void Update(IDirect3DDevice9* d, int liveSlots) {
 		if (!CompiledIn() || !Ensure(d)) return;
 		LastLiveSlots = liveSlots;
+		auto uv = [&](PointShadowForward::Slot& slot, UINT x, UINT y, UINT n) {
+			slot.tile[0] = (x + 0.5f) / Size; slot.tile[1] = (y + 0.5f) / Size; slot.tile[2] = (n - 1.0f) / Size;
+		};
+		bool anyDirty = false;
+		for (int s = 0; s < PointShadowForward::SlotCount; s++) {
+			PointShadowForward::Slot& slot = PointShadowForward::Slots[s];
+			slot.tile[0] = slot.tile[1] = slot.tile[2] = 0.0f;
+			if (!slot.cube) continue;
+			UINT x, y, n;
+			if (slot.slot < ShadowCubeMapsMax) {
+				if (!LiveRect(slot.slot, liveSlots, x, y, n)) { if (GpuTimer::Enabled) StatNoTile++; continue; }
+				LiveTile& t = LiveTiles[slot.slot];
+				if (LiveRedrawn[slot.slot] || t.light != slot.light || t.texture != slot.cube) anyDirty = true;
+				uv(slot, x, y, n);
+			} else {
+				const int index = slot.slot - ShadowCubeMapsMax;
+				if (index >= ShadowPoolMax || !PoolRect(index, liveSlots, x, y, n)) { if (GpuTimer::Enabled) StatNoTile++; continue; }
+				PoolTile& t = PoolTiles[index];
+				const ShadowPool::Cube* cube = index < (int)ShadowPool::Cubes.size() ? &ShadowPool::Cubes[index] : nullptr;
+				const UInt32 drawn = cube ? cube->drawn : 0;
+				if (t.light != slot.light || t.texture != slot.cube || t.drawn != drawn || t.x != slot.position.x || t.y != slot.position.y ||
+					t.z != slot.position.z || t.radius != slot.radius) anyDirty = true;
+				uv(slot, x, y, n);
+				if (GpuTimer::Enabled) StatPool++;
+			}
+		}
+		const bool dumpRequested = TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Atlas", "Dump") != 0;
+		if (!anyDirty && !dumpRequested) {
+			if (GpuTimer::Enabled && ++StatFrames >= 240) {
+				const double f = 1.0 / StatFrames;
+				Logger::Log("SHADOW ATLAS per frame: %.2f live tiles converted, %.1f pool tiles used (%.2f converted), %.2f lamps without a tile",
+					StatLive * f, StatPool * f, StatPoolConverted * f, StatNoTile * f);
+				StatFrames = 0; StatLive = StatPool = StatPoolConverted = StatNoTile = 0;
+			}
+			return;
+		}
 		static GpuTimer convertTimer("Shadow atlas convert");
 		GpuProfileScope gpu(convertTimer, d);
 		NiDX9RenderState* state = TheRenderManager->renderState;
@@ -207,16 +243,12 @@ namespace ShadowAtlas {
 			const V quad[4] = { { x0, y0, 0, 1, 0, 0 }, { x1, y0, 0, 1, 1, 0 }, { x0, y1, 0, 1, 0, 1 }, { x1, y1, 0, 1, 1, 1 } };
 			d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(V));
 		};
-		auto uv = [&](PointShadowForward::Slot& slot, UINT x, UINT y, UINT n) {
-			slot.tile[0] = (x + 0.5f) / Size; slot.tile[1] = (y + 0.5f) / Size; slot.tile[2] = (n - 1.0f) / Size;
-		};
 		for (int s = 0; s < PointShadowForward::SlotCount; s++) {
 			PointShadowForward::Slot& slot = PointShadowForward::Slots[s];
-			slot.tile[0] = slot.tile[1] = slot.tile[2] = 0.0f;
 			if (!slot.cube) continue;
 			UINT x, y, n;
 			if (slot.slot < ShadowCubeMapsMax) {
-				if (!LiveRect(slot.slot, liveSlots, x, y, n)) { if (GpuTimer::Enabled) StatNoTile++; continue; }
+				if (!LiveRect(slot.slot, liveSlots, x, y, n)) continue;
 				LiveTile& t = LiveTiles[slot.slot];
 				if (LiveRedrawn[slot.slot] || t.light != slot.light || t.texture != slot.cube) {
 					// UNOFFICIAL 2026-11-01: a re-convert without a redraw (the slot's lamp or cube changed) is an event worth a journal line
@@ -229,11 +261,10 @@ namespace ShadowAtlas {
 					LiveRedrawn[slot.slot] = false;
 					if (GpuTimer::Enabled) StatLive++;
 				}
-				uv(slot, x, y, n);
 			}
 			else {
 				const int index = slot.slot - ShadowCubeMapsMax;
-				if (index >= ShadowPoolMax || !PoolRect(index, liveSlots, x, y, n)) { if (GpuTimer::Enabled) StatNoTile++; continue; }
+				if (index >= ShadowPoolMax || !PoolRect(index, liveSlots, x, y, n)) continue;
 				PoolTile& t = PoolTiles[index];
 				const ShadowPool::Cube* cube = index < (int)ShadowPool::Cubes.size() ? &ShadowPool::Cubes[index] : nullptr;
 				const UInt32 drawn = cube ? cube->drawn : 0;
@@ -245,8 +276,6 @@ namespace ShadowAtlas {
 					t = { slot.light, slot.cube, drawn, slot.position.x, slot.position.y, slot.position.z, slot.radius };
 					if (GpuTimer::Enabled) StatPoolConverted++;
 				}
-				uv(slot, x, y, n);
-				if (GpuTimer::Enabled) StatPool++;
 			}
 		}
 

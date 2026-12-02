@@ -1045,12 +1045,13 @@ float SunCascadeTapOld(float c, float3 worldPos, float3 worldNormal, float offse
 float GetOldSunShadowPass(float3 P, float3 Nw, out float covered) {
     float nDL = dot(Nw, TESR_ShadowCrossFade.yzw);	// the sun the kept maps were drawn for
     float offS = saturate(1.0f - nDL);
+    float grazeBoost = 1.0f + 1.35f * smoothstep(0.25f, 0.04f, nDL);
     float4 rad = float4(TESR_ShadowOldNearCenter.w, TESR_ShadowOldMiddleCenter.w, TESR_ShadowOldFarCenter.w, TESR_ShadowOldLodCenter.w);
     float4 tw = 4.0f * rad * max(TESR_ShadowBlur.x, 1.0f / 16384.0f);
     float4 offD = offS * SHADOW_NORMAL_BIAS_TEXELS * tw;
-    offD = max(offD, offS * 1.5f * tw);
+    offD = max(offD, offS * 1.5f * grazeBoost * tw);
     float slopeBiasLive = ShadowSlopeBias;
-    ShadowSlopeBias = 2.0f * TESR_ShadowBlur.x * min(sqrt(saturate(1.0f - nDL * nDL)) / max(nDL, 0.05f), 5.0f);
+    ShadowSlopeBias = 2.0f * TESR_ShadowBlur.x * min(sqrt(saturate(1.0f - nDL * nDL)) / max(nDL, 0.035f), 14.0f);
 #if SHADOW_SLACK_CAP
     float slackCapLive = ShadowSlackCap;
     [flatten] if (SHADOW_CHARACTER_REACH > 0.0f) {
@@ -1058,7 +1059,7 @@ float GetOldSunShadowPass(float3 P, float3 Nw, out float covered) {
         ShadowSlackCap = SHADOW_CHARACTER_REACH / (2.0f * max(rad.x, 0.001f) * ((SHADOW_REACH_ALONG_RAY) ? max(nDL, 0.2f) : 1.0f));
     }
 #endif
-    float bi = 0.0002f * (1.0f + SHADOW_SLOPE_BIAS * offS);
+    float bi = 0.0002f * (1.0f + SHADOW_SLOPE_BIAS * offS) * grazeBoost;
     float4 st = rad - ShadowCascadeBands(rad);
     float4 dst;
     dst.x = length(P - TESR_ShadowOldNearCenter.xyz);
@@ -1198,15 +1199,16 @@ float GetSunShadowMaps(float3 P, float3 Nw) {
     // The floor keeps a zero constant from producing an infinite offset.
     float4 tw = 4.0f * rad * max(TESR_ShadowBlur.x, 1.0f / 16384.0f);
     float4 offD = offS * SHADOW_NORMAL_BIAS_TEXELS * tw;
+    float grazeBoost = 1.0f;
 #if SHADOW_FIXED_MODE == 3
     // UNOFFICIAL 2026-10-14 (user: fine stripes over the power armour with PCF): plain depth compared over a 3 x 3 footprint
     // catches the receiver's own surface wherever it slopes away from the sun (shadow acne; the variance maps tolerated it).
     // Push the lookup off the surface along its normal, 1.5 map texels at a glancing sun (none facing it), as is usual for PCF.
-    offD = max(offD, offS * 1.5f * tw);
-    // Receiver-plane slack (see ShadowSlopeBias): tan of the sun's angle to the face, capped at 5 (about 79 degrees, where the
-    // face is barely lit anyway), times one texel of light-space depth (the cascades are 2 radii deep and 2 radii / (0.5 /
-    // TESR_ShadowBlur.x) texels wide, so a texel is 2 * TESR_ShadowBlur.x of depth in every cascade).
-    ShadowSlopeBias = 2.0f * TESR_ShadowBlur.x * min(sqrt(saturate(1.0f - nDL * nDL)) / max(nDL, 0.05f), 5.0f);
+    grazeBoost = 1.0f + 1.35f * smoothstep(0.25f, 0.04f, nDL);
+    offD = max(offD, offS * 1.5f * grazeBoost * tw);
+    // Receiver-plane slack (see ShadowSlopeBias): tan of the sun's angle to the face, capped at 14 (grazing night/dusk terrain),
+    // times one texel of light-space depth.
+    ShadowSlopeBias = 2.0f * TESR_ShadowBlur.x * min(sqrt(saturate(1.0f - nDL * nDL)) / max(nDL, 0.035f), 14.0f);
 #if SHADOW_SLACK_CAP
     // CharacterShadowReach (see ShadowSlackCap): the normal offset capped at the reach, in world units on Near and growing with
     // the map's texel on the coarser cascades; the depth slacks capped at the reach along the sun's ray (reach / N.L) in Near's
@@ -1228,7 +1230,7 @@ float GetSunShadowMaps(float3 P, float3 Nw) {
 
     // Slope-scaled variance floor: bias drives minVariance, the slack Chebyshev gets before
     // calling a texel occluded.
-    float bi = bBase * (1.0f + SHADOW_SLOPE_BIAS * offS);
+    float bi = bBase * (1.0f + SHADOW_SLOPE_BIAS * offS) * grazeBoost;
 
     // UNOFFICIAL 2026-10-21 HandoverBlend (P82 tester: the hair's shadow on the brow popping in and out as the third-person camera
     // zooms): the cross-fade into the next cascade covered the outer tenth of each cascade's radius, 7 cm at the tester's
@@ -1402,8 +1404,9 @@ float GetSunShadowMaps(float3 P, float3 Nw) {
         sh = CharacterMapShadow(P, Nw, nDL, sh);
 #endif
 
-    // Fade out as the sun approaches the horizon, matching SunShadows.fx.
-    sh = lerp(sh, 1.0f, saturate(TESR_ShadowFade.x));
+    // Fade out as the sun approaches the horizon, matching SunShadows.fx, plus grazing cascade resolution floor.
+    float horizonFade = 1.0f - smoothstep(0.02f, 0.085f, TESR_SmoothedSunDir.z);
+    sh = lerp(sh, 1.0f, max(saturate(TESR_ShadowFade.x), horizonFade));
 
     // UNOFFICIAL 2026-11-04 ForwardCloudShadows (above): the clouds' share, after the cascades' fade (their strength has its own low-sun fade).
 #if SHADOW_CLOUD_SAMPLE

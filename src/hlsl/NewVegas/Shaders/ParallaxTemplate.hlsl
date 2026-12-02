@@ -142,12 +142,6 @@
 #if defined(LAMPS_DEFERRED) && LAMPS_DEFERRED
     #include "includes/DeferredPixel.hlsl"	// UNOFFICIAL 2026-11-14 DeferredSun: the deferred records' codes in COLOR1.a (values 1, 2, 3: see the outputs)
 #endif
-// UNOFFICIAL 2026-11-14 full deferred renderer, phase 2 (ObjectTemplate.hlsl NVR_LAMPS_OUT, docs/next/FD-INTERIORS-RESULTS.md): LAMPS_DEFERRED 3 =
-// the lamps-deferred record: the lamps (lights 1-9) compiled out, the sun slot kept; with 2 and 3 the record writes the deferred mark for
-// the lamp pass (COLOR2.g / .a). Without it nothing below changes.
-#if defined(LAMPS_DEFERRED) && LAMPS_DEFERRED == 3
-    #define NVR_LAMPS_OUT
-#endif
 #if defined(LAMPS_DEFERRED) && LAMPS_DEFERRED >= 2
     #define NVR_GBUFFER_LIT
 #endif
@@ -181,6 +175,13 @@
 #elif defined(PS) && defined(ONLY_SPECULAR) && HIGHLIGHT_SUMS_ON && LINEAR_LIGHTING_ON
     #define NVR_LAMP_SUMS
     sampler2D NVR_LampRunStart : register(s6);
+#endif
+// UNOFFICIAL material rules (Object.hlsl): per-texture classes in c197-c199, compiled in when [Shaders.PBR.MaterialRules] Enabled is on.
+#ifndef MATERIAL_RULES_ON
+    #define MATERIAL_RULES_ON 0
+#endif
+#if defined(PS) && MATERIAL_RULES_ON
+    #define MATERIAL_RULES
 #endif
 // UNOFFICIAL _rmaos maps (Object.hlsl): the main lit passes only (the lamp-only and specular-only passes take s2 for the height
 // map). Compiled in only when [Shaders.PBR.Rmaos] Enabled is on at startup (RMAOS_ON, ShaderRecord::LoadShader).
@@ -701,6 +702,14 @@ PS_OUTPUT main(PS_INPUT pin)
         PSLightColor[lightIndex] = float4(LinColor(PSLightColorIn[lightIndex].rgb), PSLightColorIn[lightIndex].a);
     #ifdef PAR_AMBIENT
         AmbientColor = float4(LinColor(AmbientColorIn.rgb), AmbientColorIn.a);
+        [branch] if (TESR_SharpSky.w > 0.5f && TESR_PBRExtraData.y <= 1.0e-4f && TESR_LinearLighting.x > 1.0f) {
+            const float ambLum = dot(max(AmbientColor.rgb, 0.0f), float3(0.2126f, 0.7152f, 0.0722f));
+            if (ambLum > 1.0e-6f) {
+                const float3 softAmb = pow(max(AmbientColor.rgb, 0.0f), 0.56f);
+                const float softLum = dot(softAmb, float3(0.2126f, 0.7152f, 0.0722f));
+                AmbientColor.rgb = softAmb * (ambLum / max(softLum, 1.0e-6f));
+            }
+        }
     #endif
 #endif
 #if defined(NVR_LIGHT_DEFERRED) && !defined(NO_LIGHT)
@@ -709,11 +718,6 @@ PS_OUTPUT main(PS_INPUT pin)
     float4 nvrNoDirect[10];
     [unroll] for (int nvrLight = 0; nvrLight < 10; nvrLight++) nvrNoDirect[nvrLight] = float4(0.0f, 0.0f, 0.0f, PSLightColor[nvrLight].a);
     #define PSLightColor nvrNoDirect
-#elif defined(NVR_LAMPS_OUT) && !defined(NO_LIGHT)
-    // UNOFFICIAL 2026-11-14 the lamps-deferred record (LAMPS_DEFERRED 3): the lamps' colours (lights 1-9) a compile-time 0, the sun kept
-    float4 nvrNoLamps[10];
-    [unroll] for (int nvrLamp = 0; nvrLamp < 10; nvrLamp++) nvrNoLamps[nvrLamp] = float4(nvrLamp < 1 ? PSLightColor[nvrLamp].rgb : (0.0f).xxx, PSLightColor[nvrLamp].a);
-    #define PSLightColor nvrNoLamps
 #endif
     
     #ifdef PAR_FULL
@@ -740,7 +744,8 @@ PS_OUTPUT main(PS_INPUT pin)
     gx = ddx(pin.texc.xy);
     gy = ddy(pin.texc.xy);
     
-    float2 offsetUV = getParallaxCoords(viewDist, pin.texc.xy, gx, gy, viewDir.xyz, HeightMap);
+    float2 offsetUV = pin.texc.xy;
+    [branch] if (TESR_ParallaxData.x > 0.0f) offsetUV = getParallaxCoords(viewDist, pin.texc.xy, gx, gy, viewDir.xyz, HeightMap);
     // UNOFFICIAL 2026-11-04: rain drops (includes/HudRain.hlsl), placed on the surface itself: the relief flattened under them.
     HudRain(pin.texc.xy, pin.shadowWorldPos.xyz, PAR_WP_PRESENT(pin.shadowWorldPos.w));
     offsetUV = lerp(offsetUV, pin.texc.xy, hudRainStrength) + hudRainOffset;
@@ -784,7 +789,8 @@ PS_OUTPUT main(PS_INPUT pin)
     #endif
     
     #ifdef PAR_LIT
-        const float parSelfShadow = getParallaxShadowMultipler(viewDist, offsetUV, gx, gy, normalize(pin.lightDir.xyz), HeightMap);
+        float parSelfShadow = 1.0f;
+        [branch] if (TESR_ParallaxData.x > 0.0f) parSelfShadow = getParallaxShadowMultipler(viewDist, offsetUV, gx, gy, normalize(pin.lightDir.xyz), HeightMap);
         sunAndProj *= parSelfShadow;	// (2026-11-16 fd-sunvis: named, the lighting-free record records it for DeferredSun)
     #endif
 
@@ -952,6 +958,7 @@ PS_OUTPUT main(PS_INPUT pin)
     #endif
     litSum.rgb = outCol;
     litSum.rgb = RmaosDebug(litSum.rgb, albedoPx.rgb);	// UNOFFICIAL [Shaders.PBR.Rmaos] DebugView
+    litSum.rgb = MaterialRulesDebug(litSum.rgb, albedoPx.rgb);	// UNOFFICIAL [Shaders.PBR.MaterialRules] DebugView
 
     // Fog.
     #ifdef PAR_FOG
@@ -1068,31 +1075,6 @@ PS_OUTPUT main(PS_INPUT pin)
             po.capturedPad1.a = FD_LF_CODE(FD_LF_MATTE, FD_LF_KEEP);
         #endif
         #undef FD_LF_KEEP
-    #elif defined(NVR_LAMPS_OUT) && CAPTURED_NORMALS_ON >= 3 && !defined(DIFFUSE) && !defined(ONLY_SPECULAR)
-        // UNOFFICIAL 2026-11-14 the lamps-deferred record (LAMPS_DEFERRED 3): the "sun kept" code (ObjectTemplate.hlsl, Includes/DeferredPixel.hlsl)
-        #if defined(PAR_FOG) && defined(PAR_TOGGLES)
-            #define FD_LD_KEEP (useFog <= 0.0 ? 1.0f : 1.0f - pin.fogColor.a)
-        #elif defined(PAR_FOG)
-            #define FD_LD_KEEP (1.0f - pin.fogColor.a)
-        #elif defined(PAR_AD_GBUFFER) && defined(AD_FOG_KEEP_ON)
-            #define FD_LD_KEEP (1.0f - pin.adExtra.a)	// UNOFFICIAL 2026-11-16 fd-batchE: AD's fog comes in the game's later FOG pass (see the top)
-        #else
-            #define FD_LD_KEEP 1.0f
-        #endif
-        #if FD_GBUFFER_V2
-            po.capturedPad1.a = po.capturedPad1.a > 0.5f ? FD_LAMPS_CODE(FD_LD_KEEP) : 0.0f;
-        #else
-            po.capturedPad1.a *= FD_LD_KEEP;
-        #endif
-        #undef FD_LD_KEEP
-    #endif
-    #if defined(NVR_LAMPS_OUT) && CAPTURED_NORMALS_ON == 3 && !defined(DIFFUSE) && !defined(ONLY_SPECULAR)	// (G-buffer v2, CAPTURED_NORMALS_ON 4: its own mark, COLOR1.a in (1, 2])
-        // UNOFFICIAL 2026-11-14 (LAMPS_DEFERRED 2 / 3) the deferred mark (ObjectTemplate.hlsl): COLOR2.g / .a = the recorded normal, a in
-        // 1.01..1.99. FD_SHADING_NORMAL hook: G-buffer v2's shading normal (claude/fd-gbuffer) replaces the smooth one here.
-        [flatten] if (po.capturedNormal.a > 0.5f) {
-            po.capturedPad2.g = po.capturedNormal.r;
-            po.capturedPad2.a = 1.01f + 0.49f * (po.capturedNormal.g + 1.0f);
-        }
     #endif
     // UNOFFICIAL 2026-11-12 CapturedCoverage (Includes/CapturedNormals.hlsl): a blended draw records only where its own alpha is 0.5 or
     // more; below, alpha 0 = the texels stay as they were. An opaque draw: x 1, as before.

@@ -432,8 +432,10 @@ float3 terrainBlendObject(float2 uv, float3 landPos, float landViewDepth, float3
 // ddx/ddy (taken at the top level); normal: the land's normal.
 TerrainBlendGap terrainBlendGap(float2 screenPos, float3 landPos, float landViewDepth, float3 dPx, float3 dPy, float dZx, float dZy, float3 eye, float3 normal) {
     TerrainBlendGap gap;
+    gap.covered = -1.0f;
     gap.width = 0.0f;
     gap.tangent = 0.0f;
+    [branch] if (TESR_TerrainBlendData.x <= 0.0f) return gap;
     float2 texel = TESR_TerrainBlendExtra.xy;
     float2 uv = (screenPos + 0.5f) * texel;
     float3 o = terrainBlendObject(uv, landPos, landViewDepth, eye);
@@ -446,19 +448,20 @@ TerrainBlendGap terrainBlendGap(float2 screenPos, float3 landPos, float landView
     float tolerance = 1.0f + landViewDepth * 0.001f;
     float blendDistance = 1.0f / TESR_TerrainBlendData.y;
     float limit = blendDistance * 4.0f * max(1.0f, TESR_TerrainBlendShape.z);
-    [branch] if (TESR_TerrainBlendData.x > 0.0f && gap.covered > -tolerance && gap.covered < limit) {
+    [branch] if (gap.covered > -tolerance && gap.covered < limit) {
         gap.covered = max(gap.covered, 0.0f);
         float3 oR = terrainBlendObject(uv + float2(texel.x, 0.0f), landPos + dPx, landViewDepth + dZx, eye);
         float3 oL = terrainBlendObject(uv - float2(texel.x, 0.0f), landPos - dPx, landViewDepth - dZx, eye);
         float3 oD = terrainBlendObject(uv + float2(0.0f, texel.y), landPos + dPy, landViewDepth + dZy, eye);
         float3 oU = terrainBlendObject(uv - float2(0.0f, texel.y), landPos - dPy, landViewDepth - dZy, eye);
         float3 eR = oR - o, eL = o - oL, eD = oD - o, eU = o - oU;
-        float3 ex = length(eR) < length(eL) ? eR : eL;   // the side without a jump
-        float3 ey = length(eD) < length(eU) ? eD : eU;
+        float lenR = length(eR), lenL = length(eL), lenD = length(eD), lenU = length(eU);
+        float3 ex = lenR < lenL ? eR : eL;   // the side without a jump
+        float3 ey = lenD < lenU ? eD : eU;
         // Both sides of an axis where neither jumps (within 2x of each other): at a crease the sides lie on different
         // faces, so every pairing is tried and the flattest kept.
-        float3 ex2 = (length(eR) < 2.0f * length(eL) && length(eL) < 2.0f * length(eR)) ? (length(eR) < length(eL) ? eL : eR) : ex;
-        float3 ey2 = (length(eD) < 2.0f * length(eU) && length(eU) < 2.0f * length(eD)) ? (length(eD) < length(eU) ? eU : eD) : ey;
+        float3 ex2 = (lenR < 2.0f * lenL && lenL < 2.0f * lenR) ? (lenR < lenL ? eL : eR) : ex;
+        float3 ey2 = (lenD < 2.0f * lenU && lenU < 2.0f * lenD) ? (lenD < lenU ? eU : eD) : ey;
         float3 facet = normalize(cross(dPx, dPy));
         float3 n1 = normalize(cross(ex, ey)), n2 = normalize(cross(ex2, ey)), n3 = normalize(cross(ex, ey2)), n4 = normalize(cross(ex2, ey2));
         float sineFacet = min(min(length(cross(n1, facet)), length(cross(n2, facet))), min(length(cross(n3, facet)), length(cross(n4, facet))));
@@ -626,6 +629,11 @@ PS_OUTPUT main(PS_INPUT pin) {
     float2 offsetUV = pin.texc.xy;
     [branch] if (parallax) offsetUV = getParallaxCoords(viewDist, pin.texc.xy, gradX, gradY, toEye, texLayers, BaseMap, blendW, hStat, wts);
     else wts = blendW;
+#if TERRAIN_BLEND_ACTIVE
+    // Fade parallax UV shift to zero across the object-blend band so POM depth offset never pulls ground away from the mesh seam.
+    if (terrainKeep >= 0.0f && terrainKeep < 1.0f)
+        offsetUV = lerp(pin.texc.xy, offsetUV, terrainKeep);
+#endif
 
     float glossV = 0.0f;
     float specPow = 0.0f;
@@ -633,6 +641,7 @@ PS_OUTPUT main(PS_INPUT pin) {
     // UNOFFICIAL 2026-10-19 LOD Blending (DisableVertexColors): the near land without its vertex colours, to match far land generated
     // without them (xLODGen's Vertex Color Intensity 0), as Community Shaders' DisableTerrainVertexColors. z is 0 (off): unchanged.
     float3 landVertexColor = lerp(pin.vcol, 1.0f, TESR_LODBlendData.z);
+    float surfaceHeight = 0.5f;
 #if TERRAIN_VARIATION
     // UNOFFICIAL 2026-10-19 Terrain Variation (Includes/TerrainVariation.hlsl; after Conor's port of Community Shaders' Terrain
     // Variation). Keep stochastic.tap1Weight unmodified (0.5 at cell borders) and crossfade between plain and varied lookups
@@ -643,24 +652,27 @@ PS_OUTPUT main(PS_INPUT pin) {
     float tapWeights[7] = { 1, 1, 1, 1, 1, 1, 1 };
     float3 baseColor;
     [branch] if (varFade >= 0.999f)
-        baseColor = LinColor(blendDiffuseMapsVaried(landVertexColor, offsetUV, odx, ody, texLayers, BaseMap, wts, stochastic, tapWeights));
+        baseColor = LinColor(blendDiffuseMapsVaried(landVertexColor, offsetUV, odx, ody, texLayers, BaseMap, wts, stochastic, tapWeights, hStat, surfaceHeight));
     else if (varFade <= 0.001f)
-        baseColor = LinColor(blendDiffuseMaps(landVertexColor, offsetUV, odx, ody, texLayers, BaseMap, wts));
-    else
+        baseColor = LinColor(blendDiffuseMaps(landVertexColor, offsetUV, odx, ody, texLayers, BaseMap, wts, hStat, surfaceHeight));
+    else {
+        float h0 = 0.5f, h1 = 0.5f;
         baseColor = lerp(
-            LinColor(blendDiffuseMaps(landVertexColor, offsetUV, odx, ody, texLayers, BaseMap, wts)),
-            LinColor(blendDiffuseMapsVaried(landVertexColor, offsetUV, odx, ody, texLayers, BaseMap, wts, stochastic, tapWeights)),
+            LinColor(blendDiffuseMaps(landVertexColor, offsetUV, odx, ody, texLayers, BaseMap, wts, hStat, h0)),
+            LinColor(blendDiffuseMapsVaried(landVertexColor, offsetUV, odx, ody, texLayers, BaseMap, wts, stochastic, tapWeights, hStat, h1)),
             varFade);
+        surfaceHeight = lerp(h0, h1, varFade);
+    }
 #else
-    float3 baseColor = LinColor(blendDiffuseMaps(landVertexColor, offsetUV, odx, ody, texLayers, BaseMap, wts));	// UNOFFICIAL linear lighting: decoded
+    float3 baseColor = LinColor(blendDiffuseMaps(landVertexColor, offsetUV, odx, ody, texLayers, BaseMap, wts, hStat, surfaceHeight));	// UNOFFICIAL linear lighting: decoded
 #endif
 #if TERRAIN_MACRO
     baseColor = MacroVary(baseColor, camPos);	// 2026-11-04 macro variation (Includes/TerrainMacro.hlsl)
 #endif
 #if TERRAIN_BLEND_ACTIVE
-    // The land texture's height shapes the blend's edge (HeightBlend); the dither, if used, cuts on the shaped edge.
+    // The land texture's height shapes the blend's edge (HeightBlend); reuse surfaceHeight already sampled by blendDiffuseMaps*.
     [branch] if (terrainKeep >= 0.0f && terrainKeep < 1.0f && TESR_TerrainBlendShape.y != 0.0f)   // < 0: HeightEdge 1
-        terrainKeep = terrainBlendEdge(terrainKeep, terrainBlendHeight(offsetUV, gradX, gradY, texLayers, BaseMap, wts, hStat));
+        terrainKeep = terrainBlendEdge(terrainKeep, surfaceHeight);
     if (TESR_TerrainBlendData.w <= 0.0f && TESR_TerrainBlendExtra.w <= 0.5f && terrainKeep >= 0.0f && terrainKeep < 1.0f)
         clip(terrainKeep - terrainBlendNoise(screenPos));
 #endif
@@ -685,7 +697,18 @@ PS_OUTPUT main(PS_INPUT pin) {
 
     float3 sunTS = mul(tbnMat, SunDir.xyz);
     float sunMul = 1.0;
-    [branch] if (parallax) sunMul = getParallaxShadowMultipler(viewDist, offsetUV, gradX, gradY, sunTS, texLayers, blendW, hStat, BaseMap);
+#if TERRAIN_VARIATION
+    [branch] if (parallax && varFade < 0.999f && viewDist < 640.0f) sunMul = getParallaxShadowMultipler(viewDist, offsetUV, gradX, gradY, sunTS, texLayers, blendW, hStat, BaseMap);
+#else
+    [branch] if (parallax && viewDist < 640.0f) sunMul = getParallaxShadowMultipler(viewDist, offsetUV, gradX, gradY, sunTS, texLayers, blendW, hStat, BaseMap);
+#endif
+#if TERRAIN_BLEND_ACTIVE
+    if (terrainKeep >= 0.0f && terrainKeep < 1.0f)
+        sunMul = lerp(1.0f, sunMul, terrainKeep);
+#endif
+    #if TERRAIN_VARIATION
+        sunMul = lerp(sunMul, 1.0f, varFade);
+    #endif
     const float crackShadow = sunMul;	// UNOFFICIAL 2026-11-12 ShadowBounce: the self-shadow alone, before the cast shadows fold in
 
     // Forward sun shadows. Folded into sunMul, which getSunLighting
@@ -700,32 +723,27 @@ PS_OUTPUT main(PS_INPUT pin) {
 
     #ifdef TERRAIN_WETNESS	// UNOFFICIAL 2026-11-04 Wetness Effects: the albedo darkens before any light sees it (land is porous: full darkening)
         float3 wetWorldNormal = normalize(mul(combinedNormal, tbnMat));	// tangent space -> the land piece's (world-aligned) space
-        // The surface's height where it is seen (the parallax's coordinates): the layers' height maps (their diffuse alpha, where
-        // LandHeight says they have one; flat 0.5 where not), blended by the same weights as the colour. The textures were just read
-        // there, so these reads hit the cache.
-        float surfaceHeight = 0.0f;
-        float heightWeight = 0.0f;
-        [unroll] for (int wh = 0; wh < texLayers; wh++) {
-            surfaceHeight += wts[wh] * (hStat[wh] > 0.0f ? tex2Dgrad(BaseMap[wh], offsetUV, odx, ody).a : 0.5f);
-            heightWeight += wts[wh];
-        }
-        surfaceHeight = heightWeight > 0.0f ? surfaceHeight / heightWeight : 0.5f;
+        // surfaceHeight was already accumulated from the BaseMap fetches inside blendDiffuseMaps* above.
         #ifdef PUDDLES_COMPILED
         // 2026-11-11 Puddles (user: puddles jumped at the land's quad seams, a wet quad beside a dry one): each layer's height counts
         // against its OWN average (its last mip), so only its cracks and bumps matter, not how high its height map sits overall; a layer
         // without one adds nothing. Only while there is water (the field reads the height only then).
         [branch] if (TESR_PuddleData.x > 0.001f && PUDDLES_ON) {
             float detail = 0.0f;
+            float heightWeight = 0.0f;
             // 2026-11-12: a layer without a height map gives its colour's brightness detail instead (dark cracks and gaps read as low)
             [unroll] for (int wa = 0; wa < texLayers; wa++) {
-            #ifdef PUDDLES_LEAN	// (the lamp record: height maps only)
-                if (hStat[wa] > 0.0f) detail += wts[wa] * (tex2Dgrad(BaseMap[wa], offsetUV, odx, ody).a - tex2Dlod(BaseMap[wa], float4(offsetUV, 0.0f, 14.0f)).a);
-            #else
-                float4 here = tex2Dgrad(BaseMap[wa], offsetUV, odx, ody);
-                float4 mean = tex2Dlod(BaseMap[wa], float4(offsetUV, 0.0f, 14.0f));
-                const float3 lumW = float3(0.3f, 0.59f, 0.11f);
-                detail += wts[wa] * (hStat[wa] > 0.0f ? here.a - mean.a : 0.6f * (dot(here.rgb, lumW) - dot(mean.rgb, lumW)));
-            #endif
+                [branch] if (wts[wa] != 0 || TESR_TerrainParallaxIso.y < 0.5f) {
+                    heightWeight += wts[wa];
+                #ifdef PUDDLES_LEAN	// (the lamp record: height maps only)
+                    if (hStat[wa] > 0.0f) detail += wts[wa] * (tex2Dgrad(BaseMap[wa], offsetUV, odx, ody).a - tex2Dlod(BaseMap[wa], float4(offsetUV, 0.0f, 14.0f)).a);
+                #else
+                    float4 here = tex2Dgrad(BaseMap[wa], offsetUV, odx, ody);
+                    float4 mean = tex2Dlod(BaseMap[wa], float4(offsetUV, 0.0f, 14.0f));
+                    const float3 lumW = float3(0.3f, 0.59f, 0.11f);
+                    detail += wts[wa] * (hStat[wa] > 0.0f ? here.a - mean.a : 0.6f * (dot(here.rgb, lumW) - dot(mean.rgb, lumW)));
+                #endif
+                }
             }
             surfaceHeight = saturate(0.5f + (heightWeight > 0.0f ? detail / heightWeight : 0.0f));
         }
@@ -751,8 +769,10 @@ PS_OUTPUT main(PS_INPUT pin) {
     // day.) Not inside a cast shadow (castSun). 0 = as before.
     // (First try the same day: the parallax self-shadow alone. It changed nothing visible on the bench: the dark parts were the bumps'
     // shaded sides.)
+#ifndef NVR_LIGHT_DEFERRED
     const float reliefLoss = max(0.0f, saturate(sunTS.z) - crackShadow * saturate(dot(combinedNormal, sunTS)));
     litCol += TERRAIN_SUN_RGB * LinScale(TESR_TerrainData.z) * baseColor * (reliefLoss * castSun * TESR_TerrainParallaxIso.z);
+#endif
     #ifdef TERRAIN_WETNESS	// the water film: the sun's highlight on it and its reflection of the sky, over the land
         [branch] if (wet.gloss > 0.001f) {
             float3 wetV = -normalize(camPos);
@@ -872,33 +892,15 @@ PS_OUTPUT main(PS_INPUT pin) {
     // land texel). Not the 6- and 7-layer shaders (no temp register left: see CapturedCoverage's note below): their land stays smooth there.
     #if CAPTURED_NORMALS_ON >= 4
         // UNOFFICIAL 2026-11-14 GBufferV2 (Includes/CapturedNormals.hlsl): the blended layers' normal-mapped normal in world axes (exact: the land
-        // is not rotated, tbnMat is its own frame), in g / a. (CAPTURED_PT 2's land code is not compiled with it: ShaderRecord caps CAPTURED_PT at 1.)
-        // (2026-11-18: one normal for both, the one the forward lighting uses: with the water layer it is combinedNormal AFTER standing
-        // water flattened it (above, Puddles). wetWorldNormal is the normal before that, and the deferred sun, lamps and reflections lit
-        // a puddle with the ground's bumps showing through the water.)
+        // is not rotated, tbnMat is its own frame), in g / a.
         po.capturedPad2 = CapturedShadingNormal(po.capturedPad2, mul(combinedNormal, tbnMat));
-    #elif defined(CAPTURED_PT) && CAPTURED_PT >= 2 && CAPTURED_NORMALS_ON >= 3 && TEX_COUNT <= 5
-        po.capturedPad2 = CapturedLandBumpOut(mul(combinedNormal, tbnMat));	// (2026-11-18: after the standing water's flatten, as above)
     #endif
     #if defined(NVR_LIGHT_DEFERRED) && CAPTURED_NORMALS_ON >= 3
         // UNOFFICIAL 2026-11-14 DeferredSun (Includes/DeferredPixel.hlsl; Shaders/DeferredSun.hlsl's land model): the lighting-free code
         // (the land lights its sun with PBRSun: base 3), and in COLOR2.b the roughness the land's PBR sun takes (Terrain.hlsl getSunLighting:
-        // (1 - the layers' gloss) x RoughnessScale), which the land's record had none of (-1). Without GBufferV2 (which writes it in g / a)
-        // also the layers' normal-mapped normal in world axes, in the older deferred code (g oct.x, a 1.01 + 0.49 (oct.y + 1)).
+        // (1 - the layers' gloss) x RoughnessScale).
         po.capturedPad1.a = FD_LF_CODE(FD_LF_SPEC, 1.0f - fogTerm.a);	// (the lighting-free record's COLOR1.a, its one writer: 1 - fog + the code)
         po.capturedPad2.b = saturate((1.0f - glossV) * TESR_TerrainData.y);
-        #if CAPTURED_NORMALS_ON == 3
-        {
-            const float2 fdOct = ShadowEncodeNormal(normalize(mul(combinedNormal, tbnMat)));
-            po.capturedPad2.g = fdOct.x;
-            po.capturedPad2.a = 1.01f + 0.49f * (fdOct.y + 1.0f);
-        }
-        #endif
-    #endif
-    // (test-after-110 merge) only with the MaterialBuffer's first layout: 3 / 4 (AlbedoBuffer, GBufferV2, the deferred renderer) use a for the normal
-    #if defined(TERRAIN_WETNESS) && defined(PUDDLES_COMPILED) && CAPTURED_NORMALS_ON == 2
-        // 2026-11-12 Puddles: the standing water drawn here, for the SSR/RT reflection pass (Reflections.glsl PuddleStanding: a - 1)
-        po.capturedPad2.a += PuddleStandingOut;
     #endif
     // UNOFFICIAL 2026-10-28 CapturedNormals: the land's interpolated vertex normal (the land is not rotated: object space is world space;
     // with tessellation the normal its evaluation shader passes on), before the layers' normal maps. Alpha 1 also with terrain blending's

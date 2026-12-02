@@ -1,8 +1,7 @@
-// UNOFFICIAL 2026-10-26 (NVR DXVK): AMD FidelityFX Super Resolution 2 (FSR 2.2.1) as TAA's resolve, at native resolution.
+// UNOFFICIAL 2026-10-26 (NVR DXVK): AMD FidelityFX Super Resolution 3.1 as TAA's resolve, at native resolution.
 //
-// CREDIT: FSR 2 is AMD's (FidelityFX Super Resolution 2.2.1, GPUOpen, https://github.com/GPUOpen-Effects/FidelityFX-FSR2),
-// MIT licence: src\hlsl\NewVegas\Compute\FSR2\LICENSE-FidelityFX-FSR2.txt. AMD's passes and their CPU side live in
-// core\Upscaler.cpp since 2026-10-27 (shared with RenderScale, effects\TAAUpscale.cpp); this file builds NVR's inputs for them
+// CREDIT: FSR 3.1 is AMD's (FidelityFX SDK 1.1.4, GPUOpen, MIT). AMD's passes and their CPU side live in
+// core\UpscalerFsr31.cpp (shared with RenderScale, effects\TAAUpscale.cpp); this file builds NVR's inputs for them
 // at native resolution and puts the result into the frame.
 //
 // Needs NVR DXVK (compute through the extension). Without it, or after any failure (logged once), TAA's own resolve runs.
@@ -11,7 +10,7 @@
 // Per frame, all at the render (= display) resolution, after TAA's usual inputs are ready (post-tonemap frame in
 // TESR_SourceBuffer, the world jittered by BeginJitter):
 //   FSRPrep        NVR: camera motion vectors from depth (TAA's reprojection) + FSR-style device depth + reactive (weapon)
-//   Upscaler::Fsr2()->Evaluate: FSRLumaMip (NVR), then AMD's FSR2Reconstruct, FSR2DepthClip, FSR2Lock, FSR2Accumulate[Sharpen], FSR2RCAS
+//   Upscaler::Fsr31()->Evaluate: AMD's FSR 3.1 upscaler passes
 //   FSRComposite   NVR: FSR's output into the game target, the first-person weapon put back as rendered
 // What FSR does not get (yet): motion of skinned characters and other moving objects (camera motion only; FSR's depth clip and
 // luma locks handle what they can), a reactive mask for particles/transparencies. Real upscaling: RenderScale (TAAUpscale.cpp).
@@ -59,8 +58,15 @@ namespace {
 #define UAV(b)      { 1, b, NVR_EXT_BIND_STORAGE_IMAGE, b, NVR_EXT_VIEW_2D, TRUE, 0 }
 #define CB(s, b)    { s, b, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 }
 #define POINTS      { 0, 0, NVR_EXT_BIND_SAMPLER, 0, NVR_EXT_VIEW_2D, FALSE, 0 }
+#define LINEARS     { 0, 0, NVR_EXT_BIND_SAMPLER, 1, NVR_EXT_VIEW_2D, FALSE, 4 }
 	const NVR_EXT_BINDING_DESC PrepBindings[] = { IMG(0), IMG(1), UAV(2), UAV(3), CB(2, 0), POINTS, IMG(4), IMG(5), IMG(6) };	// IMG(4): TESR_ObjectMotionBuffer; IMG(5): ReactiveMask; IMG(6): TESR_ViewModelMotionBuffer
 	const NVR_EXT_BINDING_DESC CompositeBindings[] = { IMG(0), IMG(1), IMG(2), IMG(3), IMG(4), POINTS };
+	const NVR_EXT_BINDING_DESC NativeTaaResolveBindings[] = { IMG(0), IMG(1), IMG(2), IMG(3), IMG(4), IMG(5), IMG(6), UAV(7), UAV(8), CB(2, 0), POINTS, LINEARS };
+	const NVR_EXT_BINDING_DESC NativeTaaRcasBindings[] = { IMG(0), IMG(1), IMG(2), UAV(3) };
+	struct NativeTaaConstants {
+		D3DXMATRIX	projection, view, prevView;
+		D3DXVECTOR4	cameraData, prevProjection, cameraDelta, size, extra, jitter;
+	};
 	// UNOFFICIAL 2026-10-30 DLSS Ray Reconstruction: DlssRRGuides.comp (colour, normals, depth, material; the five guides; the constants)
 	// and DlssRRComposite.frag (RR's output, the frame before RR, the weapon's depth). Same conventions as above.
 	const NVR_EXT_BINDING_DESC RRGuidesBindings[] = { IMG(0), IMG(1), IMG(2), IMG(3), UAV(4), UAV(5), UAV(6), UAV(7), UAV(8), CB(2, 0), POINTS, IMG(9),
@@ -73,9 +79,10 @@ namespace {
 #undef UAV
 #undef CB
 #undef POINTS
+#undef LINEARS
 
 	const D3DXVECTOR4* Registered(const char* name) {
-		auto found = TheShaderManager->ConstantsTable.find(name);
+		auto found = TheShaderManager->FindConstant(name);
 		return found == TheShaderManager->ConstantsTable.end() ? nullptr : found->second;
 	}
 	IDirect3DBaseTexture9* SlotTexture(const char* name) {
@@ -144,12 +151,6 @@ namespace {
 		outInputs.Reset = reset;
 		Upscaler::IUpscaler* upscaler = Upscaler::Choose(upscalerId);
 		bool evaluated = upscaler->Evaluate(Device, outInputs);
-		if (!evaluated && upscaler == Upscaler::Fsr31() && upscaler->Failed()) {
-			// UNOFFICIAL 2026-10-28: FSR 3.1 failing (logged by it) hands this frame and the rest of the session to FSR 2.
-			upscaler = Upscaler::Choose(upscalerId);
-			outInputs.Reset = true;
-			evaluated = upscaler->Evaluate(Device, outInputs);
-		}
 		return evaluated ? upscaler : nullptr;
 	}
 }
@@ -178,7 +179,7 @@ bool TAAEffect::FSREnsureResources() {
 	}
 	fsrWidth = width;
 	fsrHeight = height;
-	Logger::Log("UNOFFICIAL Vegas Shaders DXVK: TAA FSR 2 inputs made (%ix%i, about %u MB)", width, height, (UInt32)((UInt64)width * height * 12 / (1024 * 1024)));
+	Logger::Log("UNOFFICIAL Vegas Shaders DXVK: TAA FSR 3.1 inputs made (%ix%i, about %u MB)", width, height, (UInt32)((UInt64)width * height * 12 / (1024 * 1024)));
 	return true;
 }
 
@@ -189,7 +190,7 @@ bool TAAEffect::FSRWanted() {
 		fsrMissingLogged = true;
 		return false;
 	}
-	if (Upscaler::Fsr2()->Failed()) return false;
+	if (Upscaler::Fsr31()->Failed()) return false;
 	return true;
 }
 
@@ -303,7 +304,7 @@ bool TAAEffect::FSRDraw(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarge
 	}
 	EffectStatus::Level("TAA upscaler in use (native)", upscaler->Name(), true);	// UNOFFICIAL 2026-11-01 (the REPORT's path; a fallback shows as its own line)
 	// UNOFFICIAL 2026-11-01 (Diagnostics.h part 5): this frame's state for the log lines (Render adds the frame count and probes the output)
-	Diag.path = FSRSettings.Upscaler == 1 ? "DLSS at native resolution (FSR 2 while the helper cannot run)" : FSRSettings.Upscaler == 2 ? "FSR 3.1 at native resolution" : "FSR 2 at native resolution";
+	Diag.path = FSRSettings.Upscaler == 1 ? "DLSS at native resolution (FSR 3.1 while the helper cannot run)" : "FSR 3.1 at native resolution";
 	Diag.upscaler = std::string(upscaler->Name()) + ": " + upscaler->DiagText();
 	Diag.reset = in.Reset;
 	Diag.jitter = jitterIndex;
@@ -332,6 +333,208 @@ bool TAAEffect::FSRDraw(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarge
 	return true;
 }
 
+void TAAEffect::NativeTaaReleaseResources() {
+	for (FSRTexture& t : nativeTaaHistory) {
+		if (t.Surface) { t.Surface->Release(); t.Surface = nullptr; }
+		if (t.Texture) { t.Texture->Release(); t.Texture = nullptr; }
+	}
+	if (nativeTaaDummySurf) { nativeTaaDummySurf->Release(); nativeTaaDummySurf = nullptr; }
+	if (nativeTaaDummyTex) { nativeTaaDummyTex->Release(); nativeTaaDummyTex = nullptr; }
+	nativeTaaW = nativeTaaH = 0;
+}
+
+bool TAAEffect::NativeTaaEnsureResources(IDirect3DDevice9* Device, int w, int h) {
+	if (nativeTaaW == w && nativeTaaH == h && nativeTaaHistory[0].Surface && nativeTaaHistory[1].Surface && nativeTaaDummySurf) return true;
+	NativeTaaReleaseResources();
+	TheTextureManager->InitTexture("TESR_NativeTaaHist0", &nativeTaaHistory[0].Texture, &nativeTaaHistory[0].Surface, w, h, D3DFMT_A16B16G16R16F);
+	TheTextureManager->InitTexture("TESR_NativeTaaHist1", &nativeTaaHistory[1].Texture, &nativeTaaHistory[1].Surface, w, h, D3DFMT_A16B16G16R16F);
+	if (FAILED(Device->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &nativeTaaDummyTex, nullptr)) ||
+		FAILED(nativeTaaDummyTex->GetSurfaceLevel(0, &nativeTaaDummySurf))) {
+		NativeTaaReleaseResources();
+		return false;
+	}
+	if (!nativeTaaHistory[0].Surface || !nativeTaaHistory[1].Surface) {
+		NativeTaaReleaseResources();
+		return false;
+	}
+	Device->ColorFill(nativeTaaHistory[0].Surface, nullptr, D3DCOLOR_ARGB(0, 0, 0, 0));
+	Device->ColorFill(nativeTaaHistory[1].Surface, nullptr, D3DCOLOR_ARGB(0, 0, 0, 0));
+	nativeTaaW = w;
+	nativeTaaH = h;
+	nativeTaaHistIdx = 0;
+	return true;
+}
+
+bool TAAEffect::NativeTaaPipelines() {
+	if (nativeTaaFailed) return false;
+	if (!nativeTaaTried) {
+		nativeTaaTried = true;
+		if (!DxvkCompute::HasSpirv("NativeTaaResolve") || !DxvkCompute::HasSpirv("NativeTaaRcas")) {
+			nativeTaaFailed = true;
+			return false;
+		}
+		nativeTaaResolve = DxvkCompute::CreatePipeline("NativeTaaResolve", NativeTaaResolveBindings, _countof(NativeTaaResolveBindings), 16, true);
+		nativeTaaRcas = DxvkCompute::CreatePipeline("NativeTaaRcas", NativeTaaRcasBindings, _countof(NativeTaaRcasBindings), 16, false);
+		if (!nativeTaaResolve || !nativeTaaRcas) {
+			Logger::Log("[WARNING] NativeTaaHdr compute pipelines could not be made; falling back to FSR 3.1");
+			nativeTaaFailed = true;
+			return false;
+		}
+	}
+	return nativeTaaResolve && nativeTaaRcas;
+}
+
+bool TAAEffect::NativeTaaDrawHDR(IDirect3DDevice9* Device, IDirect3DTexture9* colorTex, IDirect3DSurface9* preSurface,
+	IDirect3DTexture9* outTex, IDirect3DBaseTexture9* depth, IDirect3DBaseTexture9* viewModel,
+	const D3DXVECTOR4* projection, const D3DXVECTOR4* view, const D3DXVECTOR4* cameraData,
+	const D3DXVECTOR4& camDelta, float deltaTime, bool reset)
+{
+	if (!outTex || !NativeTaaPipelines()) return false;
+	D3DSURFACE_DESC cd = {};
+	if (FAILED(colorTex->GetLevelDesc(0, &cd))) return false;
+	const int width = (int)cd.Width, height = (int)cd.Height;
+	if (!NativeTaaEnsureResources(Device, width, height)) return false;
+
+	ID3D9NvrExtSampler* point = DxvkCompute::PointClamp();
+	ID3D9NvrExtSampler* linear = DxvkCompute::LinearClamp();
+	if (!point || !linear) return false;
+
+	const bool objectMotion = ObjectMotion::Ready();
+	const bool vmMotion = ViewModelMotion::Ready();
+	const bool vmJittered = ViewModelMotion::JitteredThisFrame();
+	const bool reactive = ReactiveMask::Ready();
+	const bool reversedDepth = TheRenderManager->IsReversedDepth();
+	const bool sharpen = FSRSettings.Sharpness > 0.0f;
+
+	NativeTaaConstants c = {};
+	memcpy(&c.projection, projection, sizeof(D3DXMATRIX));
+	memcpy(&c.view, view, sizeof(D3DXMATRIX));
+	c.prevView = Constants.PrevViewTransform;
+	c.cameraData = *cameraData;
+	c.prevProjection = Constants.PrevProjection;
+	c.cameraDelta = D3DXVECTOR4(camDelta.x, camDelta.y, camDelta.z, objectMotion ? 1.0f : 0.0f);
+	c.size = D3DXVECTOR4((float)width, (float)height, 1.0f / (float)width, 1.0f / (float)height);
+	c.extra = D3DXVECTOR4(reactive ? 1.0f : 0.0f, ReactiveMask::MaxDistance(), vmMotion ? 1.0f : 0.0f, FSRSettings.WeaponReactive);
+	c.jitter = D3DXVECTOR4(frameJittered ? -frameJitterX : 0.0f, frameJittered ? frameJitterY : 0.0f, Settings.HistoryWeight, Settings.ClipGamma);
+
+	ID3D9NvrExtBuffer* ubo = ExtUniforms(nativeTaaUniforms, &c, sizeof(c));
+	if (!ubo) return false;
+
+	const int srv = nativeTaaHistIdx;
+	const int uav = nativeTaaHistIdx ^ 1;
+	const UINT gx = ((UINT)width + 7u) / 8u, gy = ((UINT)height + 7u) / 8u;
+
+	IDirect3DSurface9* oldRt0 = nullptr;
+	Device->GetRenderTarget(0, &oldRt0);
+	Device->SetRenderTarget(0, nativeTaaDummySurf);
+
+	bool ok = true;
+	{
+		NVR_EXT_RESOURCE_BINDING b[] = {
+			Image(0, colorTex),
+			Image(1, nativeTaaHistory[srv].Texture),
+			Image(2, depth),
+			Image(3, viewModel),
+			Image(4, objectMotion ? (IUnknown*)ObjectMotion::Texture : (IUnknown*)depth),
+			Image(5, reactive ? (IUnknown*)ReactiveMask::Texture : (IUnknown*)depth),
+			Image(6, vmMotion ? (IUnknown*)ViewModelMotion::Texture : (IUnknown*)depth),
+			Image(7, nativeTaaHistory[uav].Texture, true),
+			Image(8, sharpen ? (IUnknown*)nativeTaaDummyTex : (IUnknown*)outTex, true),
+			Buffer(0, NVR_EXT_BIND_UNIFORM_BUFFER, ubo),
+			Sampler(0, point),
+			Sampler(1, linear)
+		};
+		struct { UInt32 pointIndex, linearIndex, flags, pad; } push = {
+			0, 0,
+			(sharpen ? 0u : 1u) | (vmJittered ? 2u : 0u) | (reversedDepth ? 4u : 0u) | (reset ? 8u : 0u),
+			0u
+		};
+		static GpuTimer resolveTimer("  Native TAA resolve");
+		GpuProfileScope gpu(resolveTimer, Device);
+		NVR_EXT_DISPATCH_DESC d = {};
+		d.pPipeline = nativeTaaResolve;
+		d.BindingCount = _countof(b);
+		d.pBindings = b;
+		d.pPushData = &push;
+		d.PushDataSize = sizeof(push);
+		d.GroupsX = gx;
+		d.GroupsY = gy;
+		d.GroupsZ = 1;
+		DxvkCompute::PreLoad(b, _countof(b));
+		if (FAILED(DxvkCompute::Extension()->Dispatch(&d))) ok = false;
+	}
+
+	if (ok && sharpen) {
+		NVR_EXT_RESOURCE_BINDING b[] = {
+			Image(0, nativeTaaHistory[uav].Texture),
+			Image(1, colorTex),
+			Image(2, viewModel),
+			Image(3, outTex, true)
+		};
+		const float stops = -2.0f * FSRSettings.Sharpness + 2.0f;
+		struct { float rcasScale; UInt32 flags, width, height; } push = {
+			exp2f(-stops),
+			(vmJittered ? 1u : 0u) | (reversedDepth ? 2u : 0u),
+			(UInt32)width,
+			(UInt32)height
+		};
+		static GpuTimer rcasTimer("  Native TAA RCAS");
+		GpuProfileScope gpu(rcasTimer, Device);
+		NVR_EXT_DISPATCH_DESC d = {};
+		d.pPipeline = nativeTaaRcas;
+		d.BindingCount = _countof(b);
+		d.pBindings = b;
+		d.pPushData = &push;
+		d.PushDataSize = sizeof(push);
+		d.GroupsX = gx;
+		d.GroupsY = gy;
+		d.GroupsZ = 1;
+		DxvkCompute::PreLoad(b, _countof(b));
+		if (FAILED(DxvkCompute::Extension()->Dispatch(&d))) ok = false;
+	}
+
+	Device->SetRenderTarget(0, oldRt0);
+	if (oldRt0) oldRt0->Release();
+	if (!ok) { nativeTaaFailed = true; return false; }
+
+	nativeTaaHistIdx = uav;
+	TheShaderManager->Chain.Commit();
+
+	EffectStatus::Level("TAA upscaler in use (native)", "Native HDR TAA", true);
+	Diag.path = "Native HDR TAA (compute)";
+	Diag.upscaler = "Native HDR TAA + RCAS";
+	Diag.reset = reset;
+	Diag.sinceReset = reset ? 0 : Diag.sinceReset + 1;
+	Diag.jitter = jitterIndex;
+	Diag.jitterX = frameJittered ? -frameJitterX : 0.0f;
+	Diag.jitterY = frameJittered ? frameJitterY : 0.0f;
+	Diag.deltaMs = deltaTime * 1000.0f;
+	Diag.inW = Diag.outW = (UINT)width;
+	Diag.inH = Diag.outH = (UINT)height;
+	Diag.hdr = true;
+	Diag.output = outTex;
+	Diag.frame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0;
+
+	IDirect3DSurface9* probeOut = nullptr;
+	if (SUCCEEDED(outTex->GetSurfaceLevel(0, &probeOut)) && probeOut) {
+		Diagnostics::HistoryProbe("TAA / upscaler at native resolution", preSurface, 0, 0, probeOut, &TAAEffect::DiagTextStatic);
+		probeOut->Release();
+	}
+
+	RememberCamera();
+	historyValid = true;
+	lastPathFSR = true;
+	lastPathPreTonemap = true;
+	preTonemapRanThisFrame = true;
+	preLastWidth = width;
+	preLastHeight = height;
+
+	if (++fsrPreFrames == 1)
+		Logger::Log("UNOFFICIAL Vegas Shaders DXVK: TAA runs Native HDR TAA compute at %ix%i in pre-tonemap HDR (sharpness %.2f).",
+			width, height, FSRSettings.Sharpness);
+	return true;
+}
+
 // UNOFFICIAL 2026-11-21: native-resolution DLAA / FSR 3.1 / FSR 2 in 16-bit pre-tonemap HDR (step 38, when RR did not run).
 // Runs before exposure, bloom, ISHDRBLENDINSHADERCIN tonemapping, and AtToneMap dithering so custom LUT/tonemap/dither presets cannot degrade DLAA/FSR.
 bool TAAEffect::PreTonemapNativeAA(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget) {
@@ -351,8 +554,7 @@ bool TAAEffect::PreTonemapNativeAA(IDirect3DDevice9* Device, IDirect3DSurface9* 
 	if (FAILED(color->GetLevelDesc(0, &colorDesc))) return false;
 	if (colorDesc.Format != D3DFMT_A16B16G16R16F && colorDesc.Format != D3DFMT_A32B32G32R32F) return false;
 
-	if (!FSRPipelines() || !FSREnsureResources()) return false;
-	const int width = fsrWidth, height = fsrHeight;
+	const int width = TheRenderManager->width, height = TheRenderManager->height;
 	if (colorDesc.Width != (UINT)width || colorDesc.Height != (UINT)height) return false;
 
 	const D3DXVECTOR4* projection = Registered("TESR_ProjectionTransform");
@@ -389,6 +591,14 @@ bool TAAEffect::PreTonemapNativeAA(IDirect3DDevice9* Device, IDirect3DSurface9* 
 	GpuProfileScope gpu(preTaaTimer, Device);
 
 	const D3DXVECTOR4 delta = TheRenderManager->CameraPosition - prevCameraPosition;
+	if (FSRSettings.Upscaler == 0 && Settings.DebugView == 0 && chain.OutputTexture()) {
+		if (NativeTaaDrawHDR(Device, color, TheTextureManager->RenderedSurface, chain.OutputTexture(),
+			depth, viewModel, projection, view, cameraData, delta, deltaTime, reset)) {
+			return true;
+		}
+	}
+
+	if (!FSRPipelines() || !FSREnsureResources()) return false;
 	const bool objectMotion = ObjectMotion::Ready();
 	const bool vmMotion = ViewModelMotion::Ready();
 	const bool vmJittered = ViewModelMotion::JitteredThisFrame();
@@ -444,8 +654,7 @@ bool TAAEffect::PreTonemapNativeAA(IDirect3DDevice9* Device, IDirect3DSurface9* 
 	chain.Commit();
 
 	EffectStatus::Level("TAA upscaler in use (native)", upscaler->Name(), true);
-	Diag.path = FSRSettings.Upscaler == 1 ? "DLSS at native resolution (pre-tonemap HDR; FSR 2 while the helper cannot run)" :
-		FSRSettings.Upscaler == 2 ? "FSR 3.1 at native resolution (pre-tonemap HDR)" : "FSR 2 at native resolution (pre-tonemap HDR)";
+	Diag.path = FSRSettings.Upscaler == 1 ? "DLSS at native resolution (pre-tonemap HDR; FSR 3.1 while the helper cannot run)" : "FSR 3.1 at native resolution (pre-tonemap HDR)";
 	Diag.upscaler = std::string(upscaler->Name()) + ": " + upscaler->DiagText();
 	Diag.reset = in.Reset;
 	Diag.sinceReset = in.Reset ? 0 : Diag.sinceReset + 1;

@@ -4,9 +4,9 @@
 #include "PointShadowForward.h"
 #include "FlashlightLamp.h"	// UNOFFICIAL 2026-11-04 (the table leaves the flashlight's game lamp out)
 #include "LampTableCore.h"	// UNOFFICIAL 2026-11-14 LampTableFast (the table's data work, shared with tests/lamp_table_bench.cpp)
-#include "LampTableThread.h"	// UNOFFICIAL 2026-11-14 LampTableThread (the binning on FrameWorker's thread, shared with the bench)
 #include "ForwardPlusHeader.h"	// UNOFFICIAL 2026-11-15 DeferredTransparents (the forward+ records' header texels; nothing while it is off)
 #include "PortalVisibility.h"	// UNOFFICIAL 2026-11-24 PortalVisibility (culls hidden-room lamps from froxel table indoors)
+#include "Occlusion.h"
 #include <unordered_map>
 
 // Ported 2026-10-28 from Conor (mrfury97)'s fork onto P84 v3 (github.com/mrfury97/NVR-Unofficial-Optimized pull request 1, branch
@@ -134,7 +134,7 @@ namespace ManyLamps {
 	// (DeferredLamps, stage 3). Nothing reads it yet on its own: the picture is unchanged, the F10 line gives its CPU cost. Off: as before.
 	inline int StandaloneWanted = -1;
 	inline bool StandaloneAtStartup() {
-		if (StandaloneWanted < 0) StandaloneWanted = TheSettingManager->GetSettingI("Main.Main.Misc", "LampTableStandalone") != 0;
+		if (StandaloneWanted < 0) StandaloneWanted = 1;	// Main.Main.Misc.LampTableStandalone locked on for DeferredRenderer = 2
 		return StandaloneWanted != 0;
 	}
 	inline bool StandaloneLive = false;	// the same setting, read once a frame (BeginFrame): 0 live skips the standalone make (the CPU A/B)
@@ -155,9 +155,7 @@ namespace ManyLamps {
 	inline bool DeferredAtStartup() {
 		// UNOFFICIAL 2026-11-14 full deferred renderer (core/DeferredRenderer.h): with [Main.Main.Quality] DeferredRenderer on, on any runtime
 		// (native D3D9 too): the table then comes from LampTableStandalone, the atlas from PointShadowForward::AtlasRuns; not ManyLampsOnePass.
-		if (DeferredWanted < 0) DeferredWanted = TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Deferred", "Enabled") != 0 &&
-			(SettingForce::Mode() > 0 || (ShadersWant() && TableAtStartup())) && PointShadowForward::AtlasRuns() &&
-			TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "Enabled") != 0;
+		if (DeferredWanted < 0) DeferredWanted = PointShadowForward::AtlasRuns() ? 1 : 0;	// Shaders.ShadowsInteriors.Deferred.Enabled locked on for DeferredRenderer = 2
 		return DeferredWanted != 0;
 	}
 	inline bool TileRowsWanted() { return TileRowsAtStartup() || DeferredAtStartup(); }
@@ -171,7 +169,7 @@ namespace ManyLamps {
 	inline bool Active() {
 		if (State < 0 && TheRenderManager && TheRenderManager->device) {
 			State = ShadersWant() ? 1 : 0;
-			LinearCompiled = TheSettingManager->GetSettingI("Shaders.PBR.Linear", "Enabled") != 0;
+			LinearCompiled = true;	// Shaders.PBR.Linear.Enabled locked on for DeferredRenderer = 2
 			if (WantedAtStartup())
 				Logger::Log(State ? "UNOFFICIAL ManyLampsOnePass: on (shiny objects with up to %d lamps in one pass; lamps in c37-c63, c76-c87, c98-c107)"
 					: "UNOFFICIAL ManyLampsOnePass: off (needs DXVK; the shaders keep 6 lamp slots)", (int)MaxLamps);
@@ -271,16 +269,6 @@ namespace ManyLamps {
 	}
 	inline double StatWalkMs = 0, StatRowMs = 0, StatUploadMs = 0;
 	inline unsigned long long StatActive = 0, StatChecks = 0, StatCheckRow = 0, StatCheckLists = 0, StatCheckCounts = 0;
-	// UNOFFICIAL 2026-11-14 LampTableThread ([Main.Main.Misc], live, read once a frame in BeginFrame, default false; docs/next/FD-LAMPTHREAD-RESULTS.md):
-	// with LampTableFast, the froxel binning (BinFast: plain data) runs on FrameWorker's thread while the game goes on drawing; the table stays
-	// locked until FinishTable (the first reader: DeferredLamps::Apply; else the end of the game's render call), which waits for the job if it
-	// is not done and unlocks. Only where no draw reads the table before that (Active() off: native D3D9, or ManyLampsOnePass off): with
-	// ManyLampsOnePass the frame's first world draw binds the table at once, so the binning stays in place there. Same lists, same counts.
-	inline bool ThreadLive = false;
-	inline LampTableThread::Job TableJob;
-	inline bool JobCheck = false;	// LampTableCheck when the job was started (its comparison runs at the finish, the lists complete)
-	inline double StatThreadWorkerMs = 0, StatThreadWaitMs = 0;
-	inline unsigned long long StatThreadJobs = 0, StatThreadInPlace = 0;
 	static_assert(LampTableCore::TableLamps == 1024 && LampTableCore::TilePx == 64 && LampTableCore::MaxTilesX == 40 && LampTableCore::MaxTilesY == 24 &&
 		LampTableCore::Slices == 8, "LampTableCore.h's grid is ManyLamps' (LightCommon.hlsl)");
 
@@ -310,6 +298,7 @@ namespace ManyLamps {
 	// dimmers are this frame's: the scene walk sets them). Position in the world (the draw adds its lighting offset), reach, colour as Put.
 	// UNOFFICIAL 2026-10-30 ClusteredLamps: the active lamps into the froxel lists (rows 1+ of the locked table; pitch in floats).
 	// standalone (LampTableStandalone): the lists made whatever ClusteredLamps says live; ClusterLive (the shaders' c46.w) still follows it.
+	inline int LastFroxelEntries = -1;
 	inline void CheckLists(const LampTableCore::View& v, const float* lists, int pitch, UInt32 serial, const LampTableCore::BinStats& stats);	// (below)
 	inline void BinFroxels(float* t, int pitch, bool standalone = false) {
 		const bool live = ClusterAtStartup() && TheSettingManager->GetSettingI("Main.Main.Misc", "ClusteredLamps") != 0;
@@ -355,24 +344,11 @@ namespace ManyLamps {
 			if (FastLive) { if (RefLastSerial + 1 != serial) LampTableCore::SeedRefFromFast(*BinFastState, serial, BinRefState); }
 			else if (BinFastState->lastSerial + 1 != serial) LampTableCore::SeedFastFromRef(BinRefState, serial, *BinFastState);
 		}
-		// UNOFFICIAL 2026-11-14 LampTableThread: the binning onto the worker (FinishTable takes its counts, runs the check and unlocks)
-		if (FastLive && ThreadLive) {
-			LampTableThread::Job& j = TableJob;
-			j.view = v; j.table = SceneLamps.data(); j.active = ActiveIndex.data(); j.nActive = active;
-			j.lists = lists; j.pitch = pitch; j.serial = serial; j.state = BinFastState;
-			if (!Active() && LampTableThread::Start(j)) {
-				JobCheck = CheckLive;
-				CountsFast = true; CountsFrame = FrameId;	// UNOFFICIAL 2026-11-15 DeferredTiledLight (complete after FinishTable)
-				QueryPerformanceCounter(&c1);
-				StatClusterMs += 1000.0 * (c1.QuadPart - c0.QuadPart) / freq.QuadPart;	// (+ the wait, at the finish)
-				return;
-			}
-			StatThreadInPlace++;	// ManyLampsOnePass's draws read the table at once, or the worker holds another job (SkyOnWorker): in place
-		}
 		LampTableCore::BinStats stats;
 		if (FastLive) LampTableCore::BinFast(v, SceneLamps.data(), ActiveIndex.data(), active, lists, pitch, serial, *BinFastState, stats);
 		else { LampTableCore::BinReference(v, SceneLamps.data(), ActiveIndex.data(), active, lists, pitch, serial, BinRefState, stats); RefLastSerial = serial; }
 		CountsFast = FastLive; CountsFrame = FrameId;	// UNOFFICIAL 2026-11-15 DeferredTiledLight
+		LastFroxelEntries = (int)stats.entries;
 		StatClusterLamps += stats.lamps; StatClusterEntries += stats.entries; StatClusterOver += stats.over;
 		QueryPerformanceCounter(&c1);
 		StatClusterMs += 1000.0 * (c1.QuadPart - c0.QuadPart) / freq.QuadPart;
@@ -392,30 +368,6 @@ namespace ManyLamps {
 		StatChecks++;
 		if (LampTableCore::ListsEqual(v, lists, pitch, CheckRows.data(), checkPitch) >= 0) StatCheckLists++;
 		if (other.lamps != stats.lamps || other.entries != stats.entries || other.over != stats.over) StatCheckCounts++;
-	}
-
-	// UNOFFICIAL 2026-11-14 LampTableThread: the table's make finished: the worker's binning waited for (if not done yet), its counts, the
-	// check, the unlock. Called before anything reads the table or the make's data: DeferredLamps::Apply, SetForPass's bind, BuildTable,
-	// BeginFrame, and the end of the game's render call (Render.cpp: the table never stays locked past the frame). Nothing pending: one test.
-	inline void FinishTable() {
-		if (!TableJob.pending) return;
-		LARGE_INTEGER freq, c0, c1, c2, c3; QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&c0);
-		const double wait = LampTableThread::Finish(TableJob);
-		const LampTableCore::BinStats& stats = TableJob.stats;
-		StatClusterLamps += stats.lamps; StatClusterEntries += stats.entries; StatClusterOver += stats.over;
-		StatThreadJobs++;
-		StatThreadWorkerMs += TableJob.workerMs;
-		StatThreadWaitMs += wait;
-		QueryPerformanceCounter(&c1);
-		if (JobCheck) CheckLists(TableJob.view, TableJob.lists, TableJob.pitch, TableJob.serial, stats);
-		JobCheck = false;
-		QueryPerformanceCounter(&c2);
-		if (Table) Table->UnlockRect(0);
-		QueryPerformanceCounter(&c3);
-		const double ms = 1000.0 / freq.QuadPart;
-		StatClusterMs += ms * (c1.QuadPart - c0.QuadPart);	// the wait (the binning's part of the main thread)
-		StatUploadMs += ms * (c3.QuadPart - c2.QuadPart);	// the unlock
-		StatBuildMs += ms * ((c1.QuadPart - c0.QuadPart) + (c3.QuadPart - c2.QuadPart));	// (the check is not timed, as in place)
 	}
 
 	// UNOFFICIAL 2026-10-31 TableLamps: each table lamp's shadow-atlas tile (rows TileRow(), TileRow() + 1; zeros = no tile, unshadowed), from
@@ -453,7 +405,6 @@ namespace ManyLamps {
 	}
 
 	inline void BuildTable() {
-		FinishTable();	// UNOFFICIAL 2026-11-14 LampTableThread: a make still on the worker finished first (its own timing)
 		LARGE_INTEGER freq, c0, c1, c2, c3, c4, c5; QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&c0);
 		TableFrame = FrameId;
 		TableIndex.clear();
@@ -471,6 +422,8 @@ namespace ManyLamps {
 		if (SceneLamps.size() != (size_t)TableLamps) SceneLamps.resize(TableLamps);
 		ActiveIndex.clear();
 		const bool portalCull = WorldDraw && TheShaderManager && !TheShaderManager->GameState.isExterior && PortalVisibility::Active(SceneNode);
+		const bool occlCull = WorldDraw && TheShaderManager && !TheShaderManager->GameState.isExterior && Occlusion::Mode == 1;
+		const float occlMult = (occlCull && TheSettingManager) ? (std::max)(1.0f, TheSettingManager->GetSettingF("Shaders.ShadowsInteriors.Main", "LightRadiusMult")) : 1.0f;
 		if (TheFrameRateManager) PortalVisibility::OnFrame((UInt32)TheFrameRateManager->FrameNumber);
 		int n = 0;
 		for (NiTList<ShadowSceneLight>::Entry* e = SceneNode ? SceneNode->lights.start : nullptr; e && n < TableLamps; e = e->next) {
@@ -497,6 +450,9 @@ namespace ManyLamps {
 					binInFroxels = false;
 					PortalVisibility::NoteFroxelCulled();
 				}
+			}
+			if (occlCull && binInFroxels && Occlusion::IsLampHidden(light, l.pos, l.reach * occlMult)) {
+				binInFroxels = false;
 			}
 			if (binInFroxels) ActiveIndex.push_back(n);
 			order.push_back(light);
@@ -544,6 +500,7 @@ namespace ManyLamps {
 		ClusterLive = false;
 		// (the lists only at a world-scene draw: an earlier draw of the frame may be a reflection or a cube map, with its own camera and size)
 		if (WorldBuild() && WorldDraw) ListsFrame = FrameId;
+		LastFroxelEntries = -1;
 		if (FroxelRows() && WorldDraw) BinFroxels(t, pitch, StandaloneAtStartup() || DeferredAtStartup());
 		if (TileRowsWanted()) PutTiles(t, pitch, order);
 		if (TileRowsWanted() && ForwardPlusHeader::Enabled) {	// UNOFFICIAL 2026-11-15 DeferredTransparents: the forward+ records' camera and grid (ForwardPlusHeader.h)
@@ -554,7 +511,7 @@ namespace ManyLamps {
 				BinWidth / (float)TileSize, BinHeight / (float)TileSize, TilesX, TilesY, WorldDraw && FroxelRows() && ListsFrame == FrameId);
 		}
 		QueryPerformanceCounter(&c4);
-		if (!TableJob.pending) Table->UnlockRect(0);	// (LampTableThread: the binning on the worker: FinishTable unlocks)
+		Table->UnlockRect(0);
 		QueryPerformanceCounter(&c5);
 		StatTableLamps = n;
 		StatActive += ActiveIndex.size();
@@ -571,25 +528,17 @@ namespace ManyLamps {
 	inline void LogTableCpu(unsigned frames) {
 		if (!StatBuilds || !frames) {
 			StatWalkMs = StatRowMs = StatUploadMs = 0; StatActive = StatChecks = StatCheckRow = StatCheckLists = StatCheckCounts = 0;
-			StatThreadWorkerMs = StatThreadWaitMs = 0; StatThreadJobs = StatThreadInPlace = 0;
 			return;
 		}
 		const double b = (double)StatBuilds, cf = StatClusterFrames ? (double)StatClusterFrames : 1.0;
 		char check[192] = "";
 		if (CheckLive || StatChecks || StatCheckRow) sprintf_s(check, " | CHECK against the %s path: %llu binnings, row 0 differed %llu, lists %llu, counts %llu",
 			FastLive ? "old" : "fast", StatChecks, StatCheckRow, StatCheckLists, StatCheckCounts);
-		// UNOFFICIAL 2026-11-14 LampTableThread: everything above is main-thread time (the make, and in its froxel binning the hand-off plus
-		// the wait at the finish); the worker's own time apart. "in place": wanted, but the worker held another job (or ManyLampsOnePass on).
-		char thread[256] = "";
-		if (ThreadLive || StatThreadJobs || StatThreadInPlace) sprintf_s(thread, " | THREAD %llu of %llu binnings on the worker (%llu in place): worker %.3f ms a binning, main thread waited %.3f ms a binning, %.3f ms a frame",
-			StatThreadJobs, StatClusterFrames, StatThreadInPlace, StatThreadJobs ? StatThreadWorkerMs / StatThreadJobs : 0.0,
-			StatThreadJobs ? StatThreadWaitMs / StatThreadJobs : 0.0, StatThreadWaitMs / frames);
 		Logger::Log("LAMP TABLE CPU %u frames, %s path: made %.2f a frame; a make %.3f ms = walk %.3f + row 0 %.3f + froxel binning %.3f + lock/unlock %.3f (+ tile rows); "
-			"%u lamps, %.1f active, %.1f binned, %.0f list entries, %dx%dx%d froxels x %d texels%s%s",
+			"%u lamps, %.1f active, %.1f binned, %.0f list entries, %dx%dx%d froxels x %d texels%s",
 			frames, FastLive ? "fast" : "old", b / frames, StatBuildMs / b, StatWalkMs / b, StatRowMs / b, StatClusterMs / cf, StatUploadMs / b,
-			StatTableLamps, StatActive / b, StatClusterLamps / cf, StatClusterEntries / cf, TilesX, TilesY, (int)Slices, ListTexelsNow(), check, thread);
+			StatTableLamps, StatActive / b, StatClusterLamps / cf, StatClusterEntries / cf, TilesX, TilesY, (int)Slices, ListTexelsNow(), check);
 		StatWalkMs = StatRowMs = StatUploadMs = 0; StatActive = StatChecks = StatCheckRow = StatCheckLists = StatCheckCounts = 0;
-		StatThreadWorkerMs = StatThreadWaitMs = 0; StatThreadJobs = StatThreadInPlace = 0;
 	}
 
 	inline int TableSlot(const ShadowSceneLight* light) {
@@ -677,7 +626,6 @@ namespace ManyLamps {
 			BlockRegisters = 11;
 		}
 		Upload();
-		FinishTable();	// UNOFFICIAL 2026-11-14 LampTableThread (never pending here: the binning stays in place while Active(); a backstop)
 		TheRenderManager->renderState->SetTexture(3, Table);	// through the game's state cache, so its own binds there still happen
 		for (DWORD s : { D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER }) TheRenderManager->renderState->SetSamplerState(3, (D3DSAMPLERSTATETYPE)s, D3DTEXF_POINT, false);
 		TheRenderManager->renderState->SetSamplerState(3, D3DSAMP_MIPFILTER, D3DTEXF_NONE, false);
@@ -921,17 +869,15 @@ namespace ManyLamps {
 
 	// Once a frame (Render.cpp). restoreHooked: ConstantFilter's pixel hook is in (without it the game's zeros stay and the lamps are lost).
 	inline void BeginFrame(bool restoreHooked) {
-		FinishTable();	// UNOFFICIAL 2026-11-14 LampTableThread (Render.cpp finishes it at the end of the render call; this is the backstop)
 		FrameId++;
 		SteadyShadows = TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "SteadyLampShadows") != 0;	// UNOFFICIAL 2026-10-31
 		if ((FrameId & 255) == 0 || !SteadyShadows) {	// objects not drawn for a while (or the setting off): their kept lamps forgotten
 			if (!SteadyShadows) SteadyMemory.clear();
 			else for (auto it = SteadyMemory.begin(); it != SteadyMemory.end();) it = FrameId - it->second.frame > 64 ? SteadyMemory.erase(it) : std::next(it);
 		}
-		StandaloneLive = StandaloneAtStartup() && TheSettingManager->GetSettingI("Main.Main.Misc", "LampTableStandalone") != 0;
-		FastLive = TheSettingManager->GetSettingI("Main.Main.Misc", "LampTableFast") != 0;	// UNOFFICIAL 2026-11-14
+		StandaloneLive = StandaloneAtStartup();
+		FastLive = true;	// Main.Main.Misc.LampTableFast locked on for DeferredRenderer = 2
 		CheckLive = TheSettingManager->GetSettingI("Main.Main.Misc", "LampTableCheck") != 0;
-		ThreadLive = TheSettingManager->GetSettingI("Main.Main.Misc", "LampTableThread") != 0;	// UNOFFICIAL 2026-11-14
 		if (!Active()) {
 			// UNOFFICIAL 2026-10-31 LampTableStandalone: the table's cost where nothing else here runs (native D3D9, ManyLampsOnePass off)
 			if (!StandaloneAtStartup() || !GpuTimer::Enabled) { StatFrames = 0; return; }

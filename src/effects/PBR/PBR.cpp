@@ -34,6 +34,11 @@ void PBRShaders::RegisterConstants() {
 // The first-person model's metal strength and grey parts' metal (GreyMetal) for its pass; the world's (World, WorldGreyMetal)
 // after it. Shaders upload their constants when bound, so the one still bound from the world pass gets it directly (c34:
 // TESR_PBRMetal in Object.hlsl).
+static bool IsEnvTemplateBound() {
+	const char* name = ShaderRecordPixel::Current ? ShaderRecordPixel::Current->Name : nullptr;
+	return name && (!strcmp(name, "SLS2057.pso") || !strcmp(name, "SLS2058.pso"));
+}
+
 void PBRShaders::BeginFirstPerson(IDirect3DDevice9* Device) {
 	FirstPersonActive = true;
 	FirstPersonWeapon = false;
@@ -43,7 +48,7 @@ void PBRShaders::BeginFirstPerson(IDirect3DDevice9* Device) {
 	Constants.MetalLook.z = MetalSettings.Reflections * reflectivity;
 	if (Device) {
 		Device->SetPixelShaderConstantF(34, (const float*)&Constants.Metal, 1);
-		Device->SetPixelShaderConstantF(36, (const float*)&Constants.MetalLook, 1);
+		if (!IsEnvTemplateBound()) Device->SetPixelShaderConstantF(36, (const float*)&Constants.MetalLook, 1);
 	}
 }
 
@@ -64,7 +69,7 @@ void PBRShaders::SetFirstPersonWeapon(IDirect3DDevice9* Device, bool isWeapon) {
 	}
 	if (Device) {
 		Device->SetPixelShaderConstantF(34, (const float*)&Constants.Metal, 1);
-		Device->SetPixelShaderConstantF(36, (const float*)&Constants.MetalLook, 1);
+		if (!IsEnvTemplateBound()) Device->SetPixelShaderConstantF(36, (const float*)&Constants.MetalLook, 1);
 	}
 }
 
@@ -77,7 +82,7 @@ void PBRShaders::EndFirstPerson(IDirect3DDevice9* Device) {
 	Constants.MetalLook.z = MetalSettings.Reflections * reflectivity;
 	if (Device) {
 		Device->SetPixelShaderConstantF(34, (const float*)&Constants.Metal, 1);
-		Device->SetPixelShaderConstantF(36, (const float*)&Constants.MetalLook, 1);
+		if (!IsEnvTemplateBound()) Device->SetPixelShaderConstantF(36, (const float*)&Constants.MetalLook, 1);
 	}
 }
 
@@ -160,11 +165,11 @@ void PBRShaders::UpdateSettings() {
 	}
 	Constants.SharpSky.y = MetalSettings.Clearcoat;
 	Constants.SharpSky.z = MetalSettings.Pearlescence;
-	Constants.SharpSky.w = 0.0f;
+	Constants.SharpSky.w = TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0 ? 1.0f : 0.0f;
 
-	// UNOFFICIAL linear lighting (Includes/LinearLight.hlsl: ObjectTemplate, TerrainTemplate). Enabled is read at startup
-	// (ShaderRecord::LoadShader compiles it in); Gamma is live, and 1 returns every colour unchanged.
-	LinearSettings.Enabled = TheSettingManager->GetSettingI("Shaders.PBR.Linear", "Enabled") != 0;
+	// UNOFFICIAL linear lighting (Includes/LinearLight.hlsl: ObjectTemplate, TerrainTemplate). Always compiled in for DeferredRenderer = 2;
+	// Gamma is live, and 1.0 or below floors to 2.2 in SettingManager::GetSettingF.
+	LinearSettings.Enabled = true;
 	LinearSettings.Gamma = std::clamp(TheSettingManager->GetSettingF("Shaders.PBR.Linear", "Gamma"), 1.0f, 3.0f);
 	// UNOFFICIAL 2026-10-20 NightGamma (user request): the gamma outside at night, live; 0 = the same as Gamma.
 	const float nightGamma = TheSettingManager->GetSettingF("Shaders.PBR.Linear", "NightGamma");
@@ -246,7 +251,6 @@ void PBRShaders::UpdateSettings() {
 		SettingManager* cfg = TheSettingManager;
 		PBRSettings& out = *g.into;
 		out.Saturation = cfg->GetSettingF(g.section, "Saturation");
-		out.Metallicness = cfg->GetSettingF(g.section, "Metallicness");
 		out.Roughness = cfg->GetSettingF(g.section, "Roughness");
 		out.LightScale = cfg->GetSettingF(g.section, "LightingScale");
 		out.AmbientScale = cfg->GetSettingF(g.section, "AmbientScale");
@@ -255,7 +259,7 @@ void PBRShaders::UpdateSettings() {
 		out.SkylightingSaturation = cfg->GetSettingF(g.section, "SkylightingSaturation");
 		out.RmaosMetalnessScale = std::clamp(RmaosScaleOr1(g.section, "MetalnessScale"), 0.0f, 1.0f);	// UNOFFICIAL 2026-10-18 (_rmaos maps)
 		out.RmaosAOScale = std::clamp(RmaosScaleOr1(g.section, "AOScale"), 0.0f, 1.0f);
-		out.RmaosRoughnessScale = std::clamp(cfg->GetSettingF(g.section, "RoughnessScale"), 1.0f, 2.0f);
+		out.RmaosRoughnessScale = std::clamp(RmaosScaleOr1(g.section, "RoughnessScale"), 0.25f, 2.0f);
 	}
 }
 
@@ -266,8 +270,12 @@ void PBRShaders::UpdateSettings() {
 void PBRShaders::ApplyLinearGamma() {
 	float gamma = 1.0f;
 	if (LinearSettings.Enabled) {
-		gamma = LinearSettings.NightGamma > 0.0f ?
-			TheShaderManager->GetTransitionValue(LinearSettings.Gamma, LinearSettings.NightGamma, LinearSettings.Gamma) : LinearSettings.Gamma;
+		if (TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0) {
+			gamma = 2.2f;	// PBR v2 Phase 1: lock physical linear sRGB decode/encode to 2.2 when PbrV2 is on
+		} else {
+			gamma = LinearSettings.NightGamma > 0.0f ?
+				TheShaderManager->GetTransitionValue(LinearSettings.Gamma, LinearSettings.NightGamma, LinearSettings.Gamma) : LinearSettings.Gamma;
+		}
 	}
 	Constants.Linear.x = gamma;
 	Constants.Linear.y = 1.0f / gamma;
@@ -346,8 +354,16 @@ void PBRShaders::UpdateConstants() {
 	// without it), so the shaders never read a stale or missing cube.
 	const ReflectionsEffect* reflections = TheShaderManager->Effects.Reflections;
 	const bool cube = reflections && reflections->CubeReady();
-	Constants.EnvCube = D3DXVECTOR4(cube ? MetalSettings.CubeReflections : 0.0f, cube ? MetalSettings.EnvCubeReflections : 0.0f,
-		(float)(reflections ? (reflections->cubeLevels - 1) : 7), 0.0f);
+	// (2026-11-27 cube-visible) [Shaders.Reflections.Main] CubeStrength k: the shares times min(k, 1); w = 1 / max(k, 1) (LiveCube.hlsl:
+	// above 1 the blur on smooth metal cut by k; Object.hlsl: the metal's dimming to the local light eased by k). 1 while the cube is not kept up.
+	const float cubeStrength = cube ? reflections->Settings.CubeStrength : 1.0f;
+	const float cubeShare = (std::min)(cubeStrength, 1.0f);
+	Constants.EnvCube = D3DXVECTOR4(cube ? MetalSettings.CubeReflections * cubeShare : 0.0f, cube ? MetalSettings.EnvCubeReflections * cubeShare : 0.0f,
+		(float)(reflections ? (reflections->cubeLevels - 1) : 7), 1.0f / (std::max)(cubeStrength, 1.0f));
+	IblEnvCube = (cube && reflections->Cubes.Env) ? static_cast<IDirect3DBaseTexture9*>(reflections->Cubes.Env) : nullptr;
+	const bool pbrV2Live = TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0;
+	Constants.SharpSky.w = pbrV2Live ? 1.0f : 0.0f;
+	LinearPreDecode::SoftenAmbientChroma = pbrV2Live && !TheShaderManager->GameState.isExterior;
 
 	// UNOFFICIAL foliage translucency (see UpdateSettings), live.
 	Constants.Translucency.x = FoliageSettings.Translucency;
@@ -404,13 +420,18 @@ void PBRShaders::UpdateConstants() {
 	Constants.LinearScales = D3DXVECTOR4(linScale(Constants.Data.z), linScale(Constants.Data.w), linScale(Constants.ExtraData.y),
 		DecoupleGlowMaps ? (linScale(GlowScale) + 1e-4f) : 0.0f);
 
-	// UNOFFICIAL 2026-10-18 per-weather scales for materials with an _rmaos map (idea from Physically-Based-Reloaded (Balebandro), GPL-3.0,
-	// commit c1415cb8; Object.hlsl RmaosRead): blended over day / night / interiors and rain like the values above. TESR_PBRMath z and w
-	// carry MetalnessScale - 1 and RoughnessScale - 1 (0 = the map as it is, also for a register never written); AOScale scales the
-	// Occlusion that RmaosDraw sends per object (c220.y). All 1.0 by default: the picture exactly as without them.
-	Constants.Math.z = std::clamp(weather(&PBRSettings::RmaosMetalnessScale), 0.0f, 1.0f) - 1.0f;
-	Constants.Math.w = std::clamp(weather(&PBRSettings::RmaosRoughnessScale), 1.0f, 2.0f) - 1.0f;
-	RmaosSettings.OcclusionNow = RmaosSettings.Occlusion * std::clamp(weather(&PBRSettings::RmaosAOScale), 0.0f, 1.0f);
+	// UNOFFICIAL 2026-10-18 per-weather scales (updated 2026-12-01 for universal deferred + forward wiring):
+	// TESR_PBRMath.z and .w carry MetalnessScale - 1 ([0, 2] -> [-1, 1]) and RoughnessScale - 1 ([0.25, 2] -> [-0.75, 1]);
+	// AOScaleNow and OcclusionNow carry [0, 2] universal AO scale.
+	Constants.Math.z = std::clamp(weather(&PBRSettings::RmaosMetalnessScale), 0.0f, 2.0f) - 1.0f;
+	Constants.Math.w = std::clamp(weather(&PBRSettings::RmaosRoughnessScale), 0.25f, 2.0f) - 1.0f;
+	if (!FirstPersonActive) {
+		Constants.Metal.x = MetalSettings.World;
+		Constants.Metal.y = MetalSettings.WorldGreyMetal;
+	}
+	const float aoScale = std::clamp(weather(&PBRSettings::RmaosAOScale), 0.0f, 2.0f);
+	RmaosSettings.AOScaleNow = aoScale;
+	RmaosSettings.OcclusionNow = RmaosSettings.Occlusion * aoScale;
 
 	// UNOFFICIAL 2026-10-25 Reflectivity ([Shaders.PBR.Main] ReflectivityExterior / ReflectivityInterior): the highlights (TESR_PBRMath.y,
 	// Includes/PBR.hlsl ReflectivityF0), metal's reflections of its surroundings and the env-map pass (TESR_PBREnv.w). 1 = as before.
@@ -418,4 +439,33 @@ void PBRShaders::UpdateConstants() {
 	Constants.Math.y = reflectivity - 1.0f;
 	Constants.MetalLook.z = MetalSettings.Reflections * reflectivity;
 	Constants.Env.w = reflectivity - 1.0f;
+	IblParams = D3DXVECTOR4(
+		IblEnvCube ? cubeShare : 0.0f,
+		(float)(reflections ? (reflections->cubeLevels - 1) : 7),
+		Constants.MetalLook.z,
+		1.0f / (std::max)(cubeStrength, 1.0f));
+	D3DXVECTOR4 cellAmb = TheShaderManager->ShaderConst.sunAmbient;
+	if (!TheShaderManager->GameState.isExterior && Player && Player->parentCell && Player->parentCell->IsInterior() && Player->parentCell->lighting) {
+		TESObjectCELL* cell = Player->parentCell;
+		cellAmb = cell->lighting->ambient.toD3DXVECTOR4();
+		if (cell->lightingTemplate && (cell->unk0DC & 1)) {
+			TESObjectCELL::LightingData* tmpl = (TESObjectCELL::LightingData*)((char*)cell->lightingTemplate + sizeof(TESForm));
+			cellAmb = tmpl->ambient.toD3DXVECTOR4();
+		}
+	}
+	const float ambG = Constants.Linear.x > 1.0f ? Constants.Linear.x : 2.2f;
+	const float ambScale = Constants.LinearScales.y;
+	float ambLin[3] = {
+		powf((std::max)(cellAmb.x, 0.0f), ambG),
+		powf((std::max)(cellAmb.y, 0.0f), ambG),
+		powf((std::max)(cellAmb.z, 0.0f), ambG)
+	};
+	if (pbrV2Live && !TheShaderManager->GameState.isExterior) {
+		LinearPreDecode::SoftenChromaPreserveLuma(ambLin, 0.56f);
+	}
+	IblAmbient = D3DXVECTOR4(
+		ambLin[0] * ambScale,
+		ambLin[1] * ambScale,
+		ambLin[2] * ambScale,
+		std::clamp(reflectivity, 0.0f, 2.0f));
 };

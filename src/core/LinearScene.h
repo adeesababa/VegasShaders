@@ -19,6 +19,7 @@
 // game's texture multiply runs in the stored curve as before. LampSums / HighlightSums / ExactPassSums are off while this is on.
 // Off (default; compiled in only when on at startup, ShaderRecord LINEAR_SCENE_ON): nothing hooked, the shaders as before.
 #include <d3dx9.h>
+#include "DxvkCompute.h"
 #include "LinearSceneShaders.h"
 #include "DrawState.h"	// UNOFFICIAL 2026-10-29 SharedDrawState: CapturedNormals' tracked device state
 #include "MergeCopies.h"	// UNOFFICIAL 2026-11-14 MergeCopies (test only): its merged draw / checks in the innermost draw hook
@@ -31,6 +32,7 @@ namespace LinearScene {
 	inline bool Live = false;					// this frame: compiled, on, linear lighting's gamma above 1
 	inline bool InSpan = false;					// inside the world's main list
 	inline bool Linear = false;					// the frame is in linear light now (only ever inside the span)
+	inline bool SkipOpaqueConversion = false;	// when DXVK compute deferred passes handle stored curve natively, keep opaque draws stored
 	inline IDirect3DSurface9* SpanTarget = nullptr;	// the scene target the span began with (draws into other targets are left alone)
 	inline float Gamma = 1.0f;
 	inline bool Hooked = false;
@@ -42,6 +44,10 @@ namespace LinearScene {
 	inline IDirect3DTexture9* CopyTex = nullptr;  inline IDirect3DSurface9* Copy = nullptr;
 	inline D3DSURFACE_DESC Made = {};
 	inline IDirect3DPixelShader9* ConvertPS = nullptr;
+	inline ID3D9NvrExtPipeline* ConvertComputePipe = nullptr;
+	inline bool ConvertComputeTried = false, ConvertComputeFailed = false;
+	inline IDirect3DTexture9* ConvertDummyTex = nullptr;
+	inline IDirect3DSurface9* ConvertDummySurf = nullptr;
 	inline IDirect3DPixelShader9* LastPS = nullptr;  inline bool LastCapable = false;
 	inline UInt32 Frames = 0, Conversions = 0, LinearDraws = 0, StoredDraws = 0, OtherTarget = 0;
 	// UNOFFICIAL 2026-10-29 SharedDrawState ([Main.Main.Quality], live, NVR DXVK; ROOTPLAN round 4 step 11): CapturedNormals' lean hook
@@ -68,12 +74,12 @@ namespace LinearScene {
 		}
 		Made = t;
 		if (!ConvertPS) {
-			// c0: x the exponent, y 1 = the target is multisampled (add the difference to every sample instead of writing).
+			// c0.x: gamma exponent
 			static const char* kPS =
 				"sampler2D S : register(s0); float4 E : register(c0);"
 				"float4 main(float2 uv : TEXCOORD0) : COLOR0 {"
 				"  float4 c = tex2D(S, uv); float3 v = max(c.rgb, 0.0); float3 f = pow(v, E.x);"
-				"  return E.y > 0.5 ? float4(f - v, 0.0) : float4(f, c.a); }";
+				"  return float4(f, c.a); }";
 			ID3DXBuffer* code = nullptr; ID3DXBuffer* errors = nullptr;
 			if (FAILED(D3DXCompileShader(kPS, (UINT)strlen(kPS), NULL, NULL, "main", "ps_3_0", 0, &code, &errors, NULL)) || !code ||
 				FAILED(d->CreatePixelShader((const DWORD*)code->GetBufferPointer(), &ConvertPS))) {
@@ -84,7 +90,59 @@ namespace LinearScene {
 			if (code) code->Release();
 			if (!ConvertPS) return false;
 		}
-		Logger::Log("UNOFFICIAL LinearScene: on (frame copy %ux%u format %u, msaa %u)", t.Width, t.Height, (unsigned)t.Format, (unsigned)t.MultiSampleType);
+		Logger::Log("UNOFFICIAL LinearScene: on (frame copy %ux%u format %u)", t.Width, t.Height, (unsigned)t.Format);
+		return true;
+	}
+
+	inline bool TryConvertCompute(IDirect3DDevice9* d, IDirect3DSurface9* target, const D3DSURFACE_DESC& t, const D3DVIEWPORT9& vp, bool toLinear) {
+		if (ConvertComputeFailed || t.Format != D3DFMT_A16B16G16R16F || t.MultiSampleType != D3DMULTISAMPLE_NONE || !DxvkCompute::Available()) return false;
+		if (!ConvertComputePipe) {
+			if (ConvertComputeTried) return false;
+			ConvertComputeTried = true;
+			if (!DxvkCompute::HasSpirv("LinearConvert")) { ConvertComputeFailed = true; return false; }
+			static const NVR_EXT_BINDING_DESC kBindings[] = {
+				{ 1, 0, NVR_EXT_BIND_STORAGE_IMAGE, 0, NVR_EXT_VIEW_2D, TRUE, 0 },
+			};
+			ConvertComputePipe = DxvkCompute::CreatePipeline("LinearConvert", kBindings, _countof(kBindings), 20, false);
+			if (!ConvertComputePipe) { ConvertComputeFailed = true; return false; }
+		}
+		if (!ConvertDummySurf) {
+			if (FAILED(d->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &ConvertDummyTex, NULL)) ||
+				FAILED(ConvertDummyTex->GetSurfaceLevel(0, &ConvertDummySurf))) {
+				ConvertComputeFailed = true;
+				return false;
+			}
+		}
+		if (vp.Width == 0 || vp.Height == 0) return false;
+		const bool shared = SharedWanted && SharedDrawState::Valid;
+		IDirect3DSurface9* rt[4] = {};
+		for (DWORD i = 1; i < 4; i++) {
+			IDirect3DSurface9* s = shared ? SharedDrawState::T.rt[i] : nullptr;
+			if (!shared) { if (FAILED(d->GetRenderTarget(i, &s))) s = nullptr; }
+			else if (s) s->AddRef();
+			rt[i] = s;
+			if (rt[i]) d->SetRenderTarget(i, nullptr);
+		}
+		d->SetRenderTarget(0, ConvertDummySurf);
+		struct { int x, y; UINT w, h; float expVal; } push = { (int)vp.X, (int)vp.Y, vp.Width, vp.Height, toLinear ? Gamma : 1.0f / Gamma };
+		NVR_EXT_RESOURCE_BINDING bind = { 0, NVR_EXT_BIND_STORAGE_IMAGE, target, 0, 0, 0, FALSE };
+		NVR_EXT_DISPATCH_DESC desc = {};
+		desc.pPipeline = ConvertComputePipe;
+		desc.BindingCount = 1;
+		desc.pBindings = &bind;
+		desc.pPushData = &push;
+		desc.PushDataSize = sizeof(push);
+		desc.GroupsX = (vp.Width + 7u) / 8u;
+		desc.GroupsY = (vp.Height + 7u) / 8u;
+		desc.GroupsZ = 1;
+		DxvkCompute::PreLoad(&bind, 1);
+		const HRESULT hr = DxvkCompute::Extension()->Dispatch(&desc);
+		d->SetRenderTarget(0, target);
+		for (DWORD i = 1; i < 4; i++) if (rt[i]) { d->SetRenderTarget(i, rt[i]); rt[i]->Release(); }
+		d->SetViewport(&vp);
+		if (FAILED(hr)) { ConvertComputeFailed = true; return false; }
+		Linear = toLinear;
+		Conversions++;
 		return true;
 	}
 
@@ -92,12 +150,13 @@ namespace LinearScene {
 	// put back exactly (it is called from inside that draw).
 	inline bool Convert(IDirect3DDevice9* d, IDirect3DSurface9* target, bool toLinear) {
 		D3DSURFACE_DESC t = {};
-		if (Fail.failed || !target || FAILED(target->GetDesc(&t)) || !MakeResources(d, t)) return false;
+		if (Fail.failed || !target || FAILED(target->GetDesc(&t))) return false;
 		D3DVIEWPORT9 vp = {};
 		d->GetViewport(&vp);
-		// (2026-11-16 fd-batchB) a refused copy: the latch (FdTestFault 903 forces one, test only)
-		if (FdTestFault::Take(903) || FAILED(d->StretchRect(target, NULL, Copy, NULL, D3DTEXF_NONE))) { Logger::Log("UNOFFICIAL LinearScene: frame copy failed"); Fail.Set("its frame copy failed"); return false; }
-		const bool msaa = t.MultiSampleType != D3DMULTISAMPLE_NONE;
+		if (FdTestFault::Take(903)) { Logger::Log("UNOFFICIAL LinearScene: frame copy failed"); Fail.Set("its frame copy failed"); return false; }
+		if (TryConvertCompute(d, target, t, vp, toLinear)) return true;
+		if (!MakeResources(d, t)) return false;
+		if (FAILED(d->StretchRect(target, NULL, Copy, NULL, D3DTEXF_NONE))) { Logger::Log("UNOFFICIAL LinearScene: frame copy failed"); Fail.Set("its frame copy failed"); return false; }
 
 		// Save what the draw needs.
 		IDirect3DVertexShader9* vs = nullptr; IDirect3DPixelShader9* ps = nullptr; IDirect3DVertexDeclaration9* decl = nullptr;
@@ -110,8 +169,8 @@ namespace LinearScene {
 		static const D3DRENDERSTATETYPE kRS[] = { D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ALPHABLENDENABLE, D3DRS_SRCBLEND, D3DRS_DESTBLEND,
 			D3DRS_BLENDOP, D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_ALPHATESTENABLE, D3DRS_STENCILENABLE, D3DRS_SCISSORTESTENABLE, D3DRS_CULLMODE,
 			D3DRS_COLORWRITEENABLE, D3DRS_FILLMODE, D3DRS_SRGBWRITEENABLE, D3DRS_FOGENABLE, D3DRS_CLIPPLANEENABLE };
-		const DWORD want[] = { FALSE, FALSE, msaa ? TRUE : FALSE, D3DBLEND_ONE, D3DBLEND_ONE, D3DBLENDOP_ADD, FALSE, FALSE, FALSE, FALSE, D3DCULL_NONE,
-			msaa ? 7u : 0xFu, D3DFILL_SOLID, FALSE, FALSE, 0 };
+		const DWORD want[] = { FALSE, FALSE, FALSE, D3DBLEND_ONE, D3DBLEND_ONE, D3DBLENDOP_ADD, FALSE, FALSE, FALSE, FALSE, D3DCULL_NONE,
+			0xFu, D3DFILL_SOLID, FALSE, FALSE, 0 };
 		static_assert(sizeof(kRS) / sizeof(kRS[0]) == sizeof(want) / sizeof(want[0]), "one value per state");
 		DWORD saved[sizeof(kRS) / sizeof(kRS[0])];
 		for (unsigned i = 0; i < sizeof(kRS) / sizeof(kRS[0]); i++) { if (FAILED(d->GetRenderState(kRS[i], &saved[i]))) saved[i] = want[i]; if (saved[i] != want[i]) d->SetRenderState(kRS[i], want[i]); }
@@ -122,7 +181,7 @@ namespace LinearScene {
 
 		d->SetVertexShader(nullptr);
 		d->SetPixelShader(ConvertPS);
-		const float e[4] = { toLinear ? Gamma : 1.0f / Gamma, msaa ? 1.0f : 0.0f, 0.0f, 0.0f };
+		const float e[4] = { toLinear ? Gamma : 1.0f / Gamma, 0.0f, 0.0f, 0.0f };
 		d->SetPixelShaderConstantF(0, e, 1);
 		d->SetTexture(0, CopyTex);
 		d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
@@ -179,7 +238,7 @@ namespace LinearScene {
 			if (blend) { d->GetRenderState(D3DRS_SRCBLEND, &src); d->GetRenderState(D3DRS_DESTBLEND, &dst); }
 		}
 		const bool additive = blend && dst == D3DBLEND_ONE && (src == D3DBLEND_ONE || src == D3DBLEND_SRCALPHA);
-		const bool wantLinear = LastCapable && (!blend || additive);
+		const bool wantLinear = LastCapable && (SkipOpaqueConversion ? additive : (!blend || additive));
 		if (wantLinear != Linear && !Convert(d, rt0, wantLinear)) { Live = false; if (LastCapable) SetFlag(d, false); return; }
 		if (LastCapable) SetFlag(d, wantLinear);
 		if (wantLinear) LinearDraws++; else StoredDraws++;
@@ -232,12 +291,12 @@ namespace LinearScene {
 	inline void BeginFrame(IDirect3DDevice9* d) {
 		if (!Checked) {
 			Checked = true;
-			Compiled = TheSettingManager->GetSettingI("Shaders.PBR.Linear", "Enabled") && TheSettingManager->GetSettingI("Shaders.PBR.Linear", "LinearScene");
-			Logger::Log("UNOFFICIAL LinearScene: %s", Compiled ? "compiled into the lit shaders (the world's main list is kept in linear light)" : "off (not compiled into the shaders)");
+			Compiled = true;
+			Logger::Log("UNOFFICIAL LinearScene: compiled into the lit shaders (the world's main list is kept in linear light)");
 		}
 		const D3DXVECTOR4& l = TheShaderManager->Shaders.PBR->Constants.Linear;
 		Gamma = l.x;
-		Live = Compiled && !Fail.Blocked() && Gamma > 1.0f && TheSettingManager->GetSettingI("Shaders.PBR.Linear", "LinearScene") != 0;
+		Live = Compiled && !Fail.Blocked() && Gamma > 1.0f;
 		SharedWanted = TheSettingManager->GetSettingI("Main.Main.Quality", "SharedDrawState") != 0;
 		if (Live && !Hooked) Hook(d);
 		if (Live && ++Frames >= 600) {

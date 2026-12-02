@@ -277,12 +277,13 @@ namespace GameShaderPairs {
 		return verdict;
 	}
 
-	// SetShadersHook, right before the game binds the pass's shaders.
-	inline void BeforeBind(NiD3DVertexShaderEx* vs, NiD3DPixelShaderEx* ps) {
+	// SetShadersHook, right before the game binds the pass's shaders. UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): bothOurs = 1 / 0,
+	// SetShadersHook's own ShaderOwnership answers for this pair (asked a moment before, nothing made or freed between); -1 = ask here.
+	inline void BeforeBind(NiD3DVertexShaderEx* vs, NiD3DPixelShaderEx* ps, int bothOurs = -1) {
 		BoundNote = "";
 		BoundVertex = nullptr; BoundPixel = nullptr;
 		if (!Check || !vs || !ps || !vs->ShaderHandle || !ps->ShaderHandle || !vs->ShaderHandleBackup || !ps->ShaderHandleBackup) return;
-		if (!ShaderOwnership::Ours(vs) || !ShaderOwnership::Ours(ps)) return;
+		if (bothOurs >= 0 ? !bothOurs : (!ShaderOwnership::Ours(vs) || !ShaderOwnership::Ours(ps))) return;
 		if ((void*)vs->ShaderHandle != (void*)vs->ShaderHandleBackup && (void*)ps->ShaderHandle != (void*)ps->ShaderHandleBackup) return;	// both this mod's
 		const unsigned long long key = ((unsigned long long)(UInt32)(uintptr_t)vs->ShaderHandle << 32) | (UInt32)(uintptr_t)ps->ShaderHandle;
 		if (key != LastKey || !Last) {

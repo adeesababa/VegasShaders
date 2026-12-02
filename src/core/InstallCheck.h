@@ -42,6 +42,8 @@ namespace InstallCheck {
 	void Note(Level level, const char* group, const std::string& title, const std::string& fix);
 	// UNOFFICIAL 2026-11-23: replace all existing results in a group (e.g. runtime guard escalations without duplicate entries)
 	void Replace(Level level, const char* group, const std::string& title, const std::string& fix);
+	// UNOFFICIAL 2026-11-28: clear all results in a group (e.g. before publishing grouped dynamic hook-conflict entries)
+	void ClearGroup(const char* group);
 	const char* LevelName(Level level);
 
 	// The whole report, scrubbed, ready for the clipboard

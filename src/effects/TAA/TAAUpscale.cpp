@@ -81,10 +81,94 @@ namespace {
 #define CB(s, b)    { s, b, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 }
 #define POINTS      { 0, 0, NVR_EXT_BIND_SAMPLER, 0, NVR_EXT_VIEW_2D, FALSE, 0 }
 	const NVR_EXT_BINDING_DESC UpPrepBindings[] = { IMG(0), IMG(1), UAV(2), UAV(3), CB(2, 0), POINTS, IMG(4), IMG(5), IMG(6) };	// IMG(1): v2's viewmodel depth; IMG(5): ReactiveMask; IMG(6): ViewModelMotion
+	const NVR_EXT_BINDING_DESC TsrResolveBindings[] = { IMG(0), IMG(1), IMG(2), IMG(3), IMG(4), IMG(5), IMG(6), UAV(7), UAV(8), CB(2, 0), POINTS, { 0, 0, NVR_EXT_BIND_SAMPLER, 1, NVR_EXT_VIEW_2D, FALSE, 4 } };
+	const NVR_EXT_BINDING_DESC TsrRcasBindings[] = { IMG(0), IMG(1), IMG(2), UAV(3) };
+	struct TsrConstants {
+		D3DXMATRIX  projection, view, prevView;
+		D3DXVECTOR4 cameraData, prevProjection, cameraDelta, displaySize, renderSize, extra, jitter;
+	};
+	struct TsrPush { UInt32 pointIndex, linearIndex, flags, pad; };
+	struct TsrRcasPush { float rcasScale; UInt32 flags, width, height; };
+	struct TsrState {
+		ID3D9NvrExtPipeline* Resolve = nullptr;
+		ID3D9NvrExtPipeline* Rcas = nullptr;
+		ID3D9NvrExtBuffer* Ubo = nullptr;
+		IDirect3DTexture9* HistoryTex[2] = {};
+		IDirect3DSurface9* HistorySurf[2] = {};
+		IDirect3DTexture9* OutTex = nullptr;
+		IDirect3DSurface9* OutSurf = nullptr;
+		IDirect3DTexture9* DummyTex = nullptr;
+		IDirect3DSurface9* DummySurf = nullptr;
+		UINT W = 0, H = 0;
+		int HistIdx = 0;
+		bool Tried = false, Failed = false;
+	} Tsr;
 #undef IMG
 #undef UAV
 #undef CB
 #undef POINTS
+
+	static void TsrRelease() {
+		for (int i = 0; i < 2; i++) {
+			if (Tsr.HistorySurf[i]) { Tsr.HistorySurf[i]->Release(); Tsr.HistorySurf[i] = nullptr; }
+			if (Tsr.HistoryTex[i]) { Tsr.HistoryTex[i]->Release(); Tsr.HistoryTex[i] = nullptr; }
+		}
+		if (Tsr.OutSurf) { Tsr.OutSurf->Release(); Tsr.OutSurf = nullptr; }
+		if (Tsr.OutTex) { Tsr.OutTex->Release(); Tsr.OutTex = nullptr; }
+		if (Tsr.DummySurf) { Tsr.DummySurf->Release(); Tsr.DummySurf = nullptr; }
+		if (Tsr.DummyTex) { Tsr.DummyTex->Release(); Tsr.DummyTex = nullptr; }
+		Tsr.W = Tsr.H = 0;
+	}
+
+	static bool TsrEnsure(IDirect3DDevice9* d, UINT w, UINT h) {
+		if (Tsr.Failed || !DxvkCompute::Available()) return false;
+		if (!Tsr.Resolve || !Tsr.Rcas || !Tsr.Ubo) {
+			if (Tsr.Tried) return false;
+			Tsr.Tried = true;
+			if (!DxvkCompute::HasSpirv("TsrUpscaleResolve") || !DxvkCompute::HasSpirv("NativeTaaRcas")) {
+				Tsr.Failed = true;
+				return false;
+			}
+			Tsr.Resolve = DxvkCompute::CreatePipeline("TsrUpscaleResolve", TsrResolveBindings, _countof(TsrResolveBindings), sizeof(TsrPush), true);
+			Tsr.Rcas = Tsr.Resolve ? DxvkCompute::CreatePipeline("NativeTaaRcas", TsrRcasBindings, _countof(TsrRcasBindings), sizeof(TsrRcasPush), false) : nullptr;
+			Tsr.Ubo = Tsr.Rcas ? DxvkCompute::CreateBuffer(sizeof(TsrConstants), NVR_EXT_BUFFER_UNIFORM | NVR_EXT_BUFFER_TRANSFER_DST, "TSR UBO") : nullptr;
+			if (!Tsr.Resolve || !Tsr.Rcas || !Tsr.Ubo) {
+				DxvkCompute::Drop(Tsr.Resolve);
+				DxvkCompute::Drop(Tsr.Rcas);
+				DxvkCompute::Drop(Tsr.Ubo);
+				Tsr.Failed = true;
+				return false;
+			}
+		}
+		if (Tsr.W != w || Tsr.H != h || !Tsr.HistorySurf[0] || !Tsr.HistorySurf[1] || !Tsr.OutSurf || !Tsr.DummySurf) {
+			TsrRelease();
+			TheTextureManager->InitTexture("TESR_TsrHist0", &Tsr.HistoryTex[0], &Tsr.HistorySurf[0], w, h, D3DFMT_A16B16G16R16F);
+			TheTextureManager->InitTexture("TESR_TsrHist1", &Tsr.HistoryTex[1], &Tsr.HistorySurf[1], w, h, D3DFMT_A16B16G16R16F);
+			TheTextureManager->InitTexture("TESR_TsrOut", &Tsr.OutTex, &Tsr.OutSurf, w, h, D3DFMT_A16B16G16R16F);
+			if (FAILED(d->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &Tsr.DummyTex, nullptr)) ||
+				FAILED(Tsr.DummyTex->GetSurfaceLevel(0, &Tsr.DummySurf)) ||
+				!Tsr.HistorySurf[0] || !Tsr.HistorySurf[1] || !Tsr.OutSurf) {
+				TsrRelease();
+				Tsr.Failed = true;
+				return false;
+			}
+			d->ColorFill(Tsr.HistorySurf[0], nullptr, 0);
+			d->ColorFill(Tsr.HistorySurf[1], nullptr, 0);
+			Tsr.W = w; Tsr.H = h; Tsr.HistIdx = 0;
+		}
+		return true;
+	}
+
+	static NVR_EXT_RESOURCE_BINDING TsrBuffer(ID3D9NvrExtBuffer* buf) {
+		NVR_EXT_RESOURCE_BINDING b = {};
+		b.Slot = 0; b.Type = NVR_EXT_BIND_UNIFORM_BUFFER; b.pResource = buf;
+		return b;
+	}
+	static NVR_EXT_RESOURCE_BINDING TsrSampler(UINT slot, ID3D9NvrExtSampler* smp) {
+		NVR_EXT_RESOURCE_BINDING b = {};
+		b.Slot = slot; b.Type = NVR_EXT_BIND_SAMPLER; b.pResource = smp;
+		return b;
+	}
 
 	NVR_EXT_RESOURCE_BINDING Image(UINT slot, IUnknown* resource, bool storage = false) {
 		NVR_EXT_RESOURCE_BINDING b = {};
@@ -192,9 +276,7 @@ namespace {
 }
 
 bool TAAEffect::IsDeferredV1Unsafe() {
-	return TheSettingManager &&
-		TheSettingManager->GetSettingI("Main.Main.Quality", "DeferredRenderer") > 0 &&
-		TheSettingManager->GetSettingI("Main.Main.Misc", "ForceMSAA") == 0;
+	return true;	// DeferredRenderer is always active and MSAA is always off
 }
 
 void TAAEffect::ForceRenderScaleV1(const char* reason) {
@@ -282,6 +364,17 @@ bool TAAEffect::WorldDrawnSmall(UINT& renderWidth, UINT& renderHeight, D3DXVECTO
 	renderWidth = taa->Up.RenderWidth;
 	renderHeight = taa->Up.RenderHeight;
 	jitterUV = taa->Up.Jittered ? D3DXVECTOR2(taa->Up.JitterX / (float)taa->Up.RenderWidth, -taa->Up.JitterY / (float)taa->Up.RenderHeight) : D3DXVECTOR2(0.0f, 0.0f);
+	return true;
+}
+
+bool TAAEffect::SceneRenderRect(bool firstPerson, UINT targetW, UINT targetH, UINT& renderWidth, UINT& renderHeight) {
+	TAAEffect* taa = TheShaderManager ? TheShaderManager->Effects.TAA : nullptr;
+	const bool active = taa && (firstPerson ? taa->Up.Deferred : (taa->Up.Active || taa->Up.Deferred)) &&
+		taa->Up.RenderWidth > 0 && taa->Up.RenderHeight > 0;
+	if (!active || targetW != taa->Up.Width || targetH != taa->Up.Height) return false;
+	if (taa->Up.RenderWidth > targetW || taa->Up.RenderHeight > targetH) return false;
+	renderWidth = taa->Up.RenderWidth;
+	renderHeight = taa->Up.RenderHeight;
 	return true;
 }
 
@@ -730,6 +823,130 @@ bool TAAEffect::UpscaleRun(IDirect3DDevice9* Device, bool resolveDepth, bool has
 		}
 	}
 
+	// Fast Compute TSR path when Upscaler == 0 (FSR) and DebugView == 0
+	if (FSRSettings.Upscaler == 0 && FSRSettings.DebugView == 0 && Settings.DebugView == 0 && Up.Hdr && TsrEnsure(Device, Up.Width, Up.Height)) {
+		const D3DXVECTOR4 delta = TheRenderManager->CameraPosition - Up.PrevCameraPosition;
+		const bool objectMotion = ObjectMotion::Ready();
+		const bool vmMotion = hasViewModel && ViewModelMotion::Ready();
+		const bool vmJittered = ViewModelMotion::JitteredThisFrame();
+		const bool reactive = ReactiveMask::Ready();
+		const float weaponFallback = FSRSettings.WeaponReactive;
+		const float jx = Up.Jittered ? -Up.JitterX : 0.0f;
+		const float jy = Up.Jittered ? Up.JitterY : 0.0f;
+		const bool sharpen = FSRSettings.Sharpness > 0.0f;
+
+		TsrConstants cb = {};
+		cb.projection = TheRenderManager->projMatrix;
+		cb.view = TheRenderManager->viewMatrix;
+		cb.prevView = Up.PrevView;
+		cb.cameraData = TheRenderManager->CameraData;
+		cb.prevProjection = Up.PrevProjection;
+		cb.cameraDelta = D3DXVECTOR4(delta.x, delta.y, delta.z, objectMotion ? 1.0f : 0.0f);
+		cb.displaySize = D3DXVECTOR4((float)Up.Width, (float)Up.Height, 1.0f / (float)Up.Width, 1.0f / (float)Up.Height);
+		cb.renderSize = D3DXVECTOR4((float)renderWidth, (float)renderHeight, 1.0f / (float)renderWidth, 1.0f / (float)renderHeight);
+		cb.extra = D3DXVECTOR4(reactive ? 1.0f : 0.0f, ReactiveMask::MaxDistance(), vmMotion ? 1.0f : 0.0f, hasViewModel ? weaponFallback : -1.0f);
+		cb.jitter = D3DXVECTOR4(jx, jy, Settings.HistoryWeight, Settings.ClipGamma);
+
+		ID3D9NvrExt* ext = DxvkCompute::Extension();
+		ID3D9NvrExtSampler* pointS = DxvkCompute::PointClamp();
+		ID3D9NvrExtSampler* linearS = DxvkCompute::LinearClamp();
+		if (pointS && linearS && SUCCEEDED(ext->UpdateBuffer(Tsr.Ubo, 0, sizeof(cb), &cb))) {
+			const int srv = Tsr.HistIdx;
+			const int uav = Tsr.HistIdx ^ 1;
+			const bool tsrReset = reset || lastPathFSR;
+			const UINT flags = (sharpen ? 0u : 1u) | (vmJittered ? 2u : 0u) |
+				(TheRenderManager->IsReversedDepth() ? 4u : 0u) | (tsrReset ? 8u : 0u) | (hasViewModel ? 16u : 0u);
+			IDirect3DTexture9* depthTex = TheTextureManager->DepthTexture;
+			IDirect3DTexture9* vmTex = TheTextureManager->DepthTextureViewModel ? TheTextureManager->DepthTextureViewModel : depthTex;
+			NVR_EXT_RESOURCE_BINDING b[] = {
+				Image(0, Up.Input.Texture),
+				Image(1, Tsr.HistoryTex[srv]),
+				Image(2, depthTex),
+				Image(3, vmTex),
+				Image(4, objectMotion ? (IUnknown*)ObjectMotion::Texture : (IUnknown*)depthTex),
+				Image(5, reactive ? (IUnknown*)ReactiveMask::Texture : (IUnknown*)depthTex),
+				Image(6, vmMotion ? (IUnknown*)ViewModelMotion::Texture : (IUnknown*)depthTex),
+				Image(7, Tsr.HistoryTex[uav], true),
+				Image(8, sharpen ? (IUnknown*)Tsr.DummyTex : (IUnknown*)Tsr.OutTex, true),
+				TsrBuffer(Tsr.Ubo),
+				TsrSampler(0, pointS),
+				TsrSampler(1, linearS),
+			};
+			TsrPush push = { 0, 0, flags, 0 };
+			NVR_EXT_DISPATCH_DESC d = {};
+			d.pPipeline = Tsr.Resolve;
+			d.BindingCount = _countof(b);
+			d.pBindings = b;
+			d.pPushData = &push;
+			d.PushDataSize = sizeof(push);
+			d.GroupsX = (Up.Width + 7u) / 8u;
+			d.GroupsY = (Up.Height + 7u) / 8u;
+			d.GroupsZ = 1u;
+
+			bool ok = false;
+			{
+				static GpuTimer resolveTimer("  TSR compute resolve");
+				GpuProfileScope gpu(resolveTimer, Device);
+				DxvkCompute::PreLoad(b, _countof(b));
+				ok = SUCCEEDED(ext->Dispatch(&d));
+			}
+			if (ok && sharpen) {
+				NVR_EXT_RESOURCE_BINDING rb[] = {
+					Image(0, Tsr.HistoryTex[uav]),
+					Image(1, Up.Input.Texture),
+					Image(2, vmTex),
+					Image(3, Tsr.OutTex, true),
+				};
+				const float rcasScale = exp2f(-(-2.0f * FSRSettings.Sharpness + 2.0f));
+				TsrRcasPush rp = { rcasScale, 1u | (TheRenderManager->IsReversedDepth() ? 2u : 0u), Up.Width, Up.Height };
+				NVR_EXT_DISPATCH_DESC rd = {};
+				rd.pPipeline = Tsr.Rcas;
+				rd.BindingCount = _countof(rb);
+				rd.pBindings = rb;
+				rd.pPushData = &rp;
+				rd.PushDataSize = sizeof(rp);
+				rd.GroupsX = d.GroupsX;
+				rd.GroupsY = d.GroupsY;
+				rd.GroupsZ = 1u;
+				static GpuTimer rcasTimer("  TSR compute RCAS");
+				GpuProfileScope gpu(rcasTimer, Device);
+				DxvkCompute::PreLoad(rb, _countof(rb));
+				ok = SUCCEEDED(ext->Dispatch(&rd));
+			}
+			if (ok) {
+				Tsr.HistIdx = uav;
+				{
+					static GpuTimer compositeTimer("  RenderScale composite + depth");
+					GpuProfileScope gpu(compositeTimer, Device);
+					if (!UpscaleComposite(Device, Tsr.OutTex)) { fail("the composite pass failed"); return false; }
+				}
+				Diag.path = resolveDepth ? "RenderScale upscale of the world (v1: before the weapon and the effects)"
+					: (hasViewModel ? "RenderScale upscale after the pre-tonemap effects (v2)" : "RenderScale early mid-frame upscale (before external ImageSpace effect)");
+				Diag.upscaler = "NativeTSR compute";
+				Diag.reset = tsrReset;
+				Diag.sinceReset = tsrReset ? 0 : Diag.sinceReset + 1;
+				Diag.jitter = Up.JitterIndex;
+				Diag.jitterX = jx;
+				Diag.jitterY = jy;
+				Diag.deltaMs = deltaTime * 1000.0f;
+				Diag.inW = renderWidth; Diag.inH = renderHeight; Diag.outW = Up.Width; Diag.outH = Up.Height;
+				Diag.hdr = Up.Hdr;
+				Diag.output = Tsr.OutTex;
+				Diag.frame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0;
+				Up.PrevView = TheRenderManager->viewMatrix;
+				Up.PrevProjection = D3DXVECTOR4(TheRenderManager->projMatrix._11, TheRenderManager->projMatrix._22, 0.0f, 0.0f);
+				Up.PrevCameraPosition = TheRenderManager->CameraPosition;
+				Up.LastRenderWidth = renderWidth;
+				Up.LastRenderHeight = renderHeight;
+				Up.HistoryValid = true;
+				Up.JitterIndex = (Up.JitterIndex + 1) % (std::max)(1, (int)Up.JitterPhases);
+				Up.Upscaled = true;
+				return true;
+			}
+			Tsr.Failed = true;
+		}
+	}
+
 	// 3. FSR's inputs: camera motion vectors and FSR's depth from the world's depth buffer.
 	UpPrepConstants prep = {};
 	prep.projection = TheRenderManager->projMatrix;
@@ -800,13 +1017,7 @@ bool TAAEffect::UpscaleRun(IDirect3DDevice9* Device, bool resolveDepth, bool has
 	in.Hdr = Up.Hdr;
 	in.Reset = reset || lastPathFSR;	// after FSR at native resolution the shared history is that path's
 	Upscaler::IUpscaler* upscaler = Upscaler::Choose(FSRSettings.Upscaler);
-	bool evaluated = upscaler->Evaluate(Device, in);
-	if (!evaluated && upscaler == Upscaler::Fsr31() && upscaler->Failed()) {
-		// UNOFFICIAL 2026-10-28: FSR 3.1 failing (logged by it) hands this frame and the rest of the session to FSR 2.
-		upscaler = Upscaler::Choose(FSRSettings.Upscaler);
-		in.Reset = true;
-		evaluated = upscaler->Evaluate(Device, in);
-	}
+	const bool evaluated = upscaler->Evaluate(Device, in);
 	if (!evaluated) { fail("the upscaler failed"); return false; }
 
 	// 5. Into the world's targets.

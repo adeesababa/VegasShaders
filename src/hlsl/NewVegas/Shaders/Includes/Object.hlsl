@@ -187,14 +187,24 @@ void RmaosRead(float2 uv) {
     float2 dx = ddx(uv), dy = ddy(uv);
     [branch] if (RMAOS_ACTIVE) {
         RmaosValue = tex2Dgrad(NVR_RmaosMap, uv, dx, dy);
-        RmaosValue.rg = saturate(RmaosValue.rg + RmaosValue.rg * TESR_PBRMath.wz);
+        #if !defined(NVR_LIGHT_DEFERRED)
+            // Deferred compute passes apply RoughnessScale / MetalnessScale uniformly across all surfaces; keep G-buffer unscaled.
+            RmaosValue.rg = saturate(RmaosValue.rg + RmaosValue.rg * TESR_PBRMath.wz);
+        #endif
+        #if defined(MATERIAL_RULES) && !defined(NVR_SLOT_TIGHT)
+            if (TESR_MaterialRule.x > 0.0f && TESR_MaterialRule.y <= 0.0f) {
+                if (RmaosValue.g > 0.10f && RmaosValue.g < 0.62f && TESR_MaterialRough.x > 0.0f)
+                    RmaosValue.r = max(RmaosValue.r, TESR_MaterialRough.x * 0.85f);
+                RmaosValue.g *= smoothstep(0.58f, 0.75f, RmaosValue.g);
+            }
+        #endif
         #ifdef RMAOS_SPEC
             RmaosSpecular = RMAOS_FADING ? lerp(1.0f, RmaosValue.a, NVR_Rmaos.x) : RmaosValue.a;	// (FadeIn: from the plain 0.04)
         #endif
         #ifdef MICRO_SHADOW_ACTIVE
             // 2026-11-04 (user: "no visible change between 0-1 or 1-2"): the formula only bites below an occlusion of about 0.7, and
             // generated maps are mostly lighter; Strength above 1 deepens the map's occlusion (2: twice as far from white) before it.
-            MicroShadowAO = saturate(1.0f - (1.0f - RmaosValue.b) * TESR_MicroShadow.x * (RMAOS_FADING ? NVR_Rmaos.x : 1.0f));
+            MicroShadowAO = saturate(1.0f - (1.0f - RmaosValue.b) * TESR_MicroShadow.x * max(NVR_Rmaos.y, 0.0f) * (RMAOS_FADING ? NVR_Rmaos.x : 1.0f));
         #endif
     }
     #ifdef ENV_FROM_DATA
@@ -496,10 +506,12 @@ float3 getAmbientLighting(float3 gameAmbient, float3 baseColor, float3 geoNormal
     // AmbientScale (TESR_PBRData.w) scales the weather ambient above but not this: the sky is a
     // second, independent light source, so SkylightingScale is its only strength knob and it
     // survives AmbientScale = 0.
-    float3 skyTerm = LinSky(SkyAmbientRadiance(geoNormalWS, TESR_PBRExtraData.z)) * LIN_SCALE_SKY;
+    float3 skyTerm = 0.0f;
+    [branch] if (LIN_SCALE_SKY > 0.0f && normalKnown > 0.0f)
+        skyTerm = LinSky(SkyAmbientRadiance(geoNormalWS, TESR_PBRExtraData.z)) * LIN_SCALE_SKY;
 
     // normalKnown is 0 under a vanilla vertex shader, which carries no world position.
-    return (flatAmbient + skyTerm * normalKnown) * baseColor * RmaosAmbient();
+    return (flatAmbient + skyTerm) * baseColor * RmaosAmbient();
 }
 
 // ---- Metal (UNOFFICIAL) ----------------------------------------------------------------------------------------------
@@ -521,7 +533,7 @@ float getMetalMask(float specMask) {
 // Uniform over the draw, so the metal branches on it stay cheap.
 float getMetalStrength() {
     #ifdef RMAOS
-        if (RMAOS_ACTIVE) return 1.0f;	// the map says where the metal is
+        if (RMAOS_ACTIVE) return TESR_PBRMetal.x > 0.0f ? 1.0f : 0.0f;	// respects MetalOn / FirstPerson / World == 0; otherwise 1:1 authored _rmaos metallic
     #endif
     #if defined(ENV_FROM_DATA) && defined(NVR_SLOT_TIGHT)
         return NVR_EnvData.y * TESR_PBRMetal.x;	// UNOFFICIAL 2026-11-09 FromGameData (slot-tight SLS2035: the game's data only, see getDerivedMetallic)
@@ -595,8 +607,11 @@ float getMetalRoughness(float specMask) {
     return roughness;
 }
 
-// The metal's reflections of its surroundings, times the rule's (1 without one).
+// The metal's reflections of its surroundings, times the rule's (1 without one). Authored _rmaos assets bypass MaterialRules overrides.
 float getMaterialReflections() {
+    #ifdef RMAOS
+        if (RMAOS_ACTIVE && RmaosValue.g > 0.65f) return 1.0f;
+    #endif
     #ifdef MATERIAL_RULES
         if (TESR_MaterialRule.x > 0.0f) return TESR_MaterialRule.w;
     #endif
@@ -644,33 +659,30 @@ float3 getMetalSkyDirection(float3 worldPos, float3 worldNormal, float upReflect
     return float3(bearing * sqrt(saturate(1.0f - upReflect * upReflect)), upReflect);
 }
 
-// What metal reflects in place of the diffuse light it lacks: the weather ambient and the sky along the reflected view
-// (upReflect: that view's world up component; skyValid 0 when it is unknown), weighted by the split-sum response for
-// the metal's colour (F0) and roughness. getAmbientLighting's terms, with the reflection for the normal.
-// UNOFFICIAL SharpSky: with it on and the sky known, the sky is taken along the reflected direction (getMetalSkyDirection, from
-// worldPos and the geometric worldNormal), blended from the plain sky. Off, this is the plain sky exactly.
-// UNOFFICIAL 2026-11-26 Dual-Normal Clearcoat: the base metallic layer uses perturbed worldNormal / NdotV (tilted glitter facets
-// & smoky marble waves), while the 0.06 top clearcoat lobe uses smooth coatWorldNormal / coatNdotV + Beer-Lambert candy absorption.
-float3 getMetalAmbient(float3 ambient, float3 f0, float roughness, float NdotV, float upReflect, float skyValid,
-                       float3 worldPos, float3 worldNormal, float3 coatWorldNormal, float coatNdotV) {
+// Dielectric split-sum environment reflectance (Karis EnvBRDFApprox with F0 = ReflectivityF0(PBR_DIELECTRIC_F0)):
+// used for _rmaos dielectrics so non-metallic paints/wood/polymers get proper roughness-filtered sky/cube specular and diffuse (1 - kS) energy balance.
+float getDielectricEnvBRDF(float roughness, float NdotV) {
+    const float dielF0 = ReflectivityF0Rough(PBR_DIELECTRIC_F0.xxx, roughness).x;
+    const float4 k0 = float4(-1.0f, -0.0275f, -0.572f, 0.022f);
+    const float4 k1 = float4(1.0f, 0.0425f, 1.04f, -0.04f);
+    const float4 mixed = roughness * k0 + k1;
+    const float bias0 = min(mixed.x * mixed.x, exp2(-9.28f * NdotV)) * mixed.x + mixed.y;
+    const float2 scaleBias = float2(-1.04f, 1.04f) * bias0 + mixed.zw;
+    const float smoothF = 1.0f - saturate(roughness);
+    return saturate(dielF0 * scaleBias.x + scaleBias.y * smoothF * saturate(50.0f * dielF0));
+}
+
+// Unified surface IBL for metallic conductors and authored (_rmaos) dielectrics: the weather ambient and the sky along the
+// reflected view (roughness-blended between diffuse irradiance along worldNormal and sharp directional sky along the reflection),
+// weighted by multi-scatter-compensated split-sum EnvBRDF and optional live cubemap.
+float3 getSurfaceIBL(float3 ambient, float3 f0, float roughness, float NdotV, float upReflect, float skyValid,
+                     float3 worldPos, float3 worldNormal, float3 coatWorldNormal, float coatNdotV,
+                     float metallic, float dielKS) {
     float3 metalF0 = f0;
     float metalRough = roughness;
     float3 pearlF90 = 1.0f.xxx;
-    #if !defined(NVR_SLOT_TIGHT)
-        #ifdef RMAOS
-        if (!RMAOS_ACTIVE)
-        #endif
-        {
-            float3 pCol = sqrt(saturate(f0));
-            float pMax = max(pCol.r, max(pCol.g, pCol.b));
-            float3 rawHue = pMax > 1.0e-4f ? pCol / pMax : (1.0f).xxx;
-            float3 hue = lerp((1.0f).xxx, rawHue, smoothstep(0.08f, 0.35f, pMax));
-            float brightMetal = smoothstep(0.22f, 0.72f, pMax);
-            metalF0 = hue * (pMax * lerp(0.18f, 0.90f, brightMetal));
-            metalRough = lerp(max(roughness, 0.34f), min(roughness, 0.18f), brightMetal);
-        }
-        #if !defined(NVR_PEARL_AMBIENT_LEAN)
-        [branch] if (TESR_SharpSky.z > 0.001f) {
+    #if !defined(NVR_SLOT_TIGHT) && !defined(NVR_PEARL_AMBIENT_LEAN)
+        [branch] if (metallic > 0.0f && TESR_SharpSky.z > 0.001f) {
             float pearl = saturate(TESR_SharpSky.z);
             float omv = saturate(1.0f - NdotV);
             float graze = pow(omv, 1.15f);
@@ -690,33 +702,51 @@ float3 getMetalAmbient(float3 ambient, float3 f0, float roughness, float NdotV, 
             float pTop = max(metalF0.r, max(metalF0.g, metalF0.b));
             pearlF90 = lerp(1.0f.xxx, saturate(metalF0 / max(pTop, 0.25f)), pearl * 0.75f);
         }
-        #endif
     #endif
-    float3 sky = SkyAmbientElevation(upReflect);
-    [branch] if (TESR_SharpSky.x > 0.0f && skyValid > 0.0f)
-        sky = SkyAmbientSharpened(getMetalSkyDirection(worldPos, worldNormal, upReflect), sky);
-    float3 localEnv = ambient * LIN_SCALE_AMBIENT + LinSky(sky) * LIN_SCALE_SKY * skyValid;
+    float skySharpness = 1.0f - saturate(metalRough);
+    skySharpness *= skySharpness;
+    const float skyZ = lerp(worldNormal.z, upReflect, skySharpness);
+    float indoorHemi = (skyValid > 0.0f && TESR_PBRExtraData.y <= 1.0e-4f)
+        ? (0.65f + 0.55f * saturate(skyZ * 0.5f + 0.5f))
+        : 1.0f;
+    float3 localEnv = ambient * (LIN_SCALE_AMBIENT * indoorHemi);
+    [branch] if (LIN_SCALE_SKY > 0.0f && skyValid > 0.0f) {
+        float3 sky = SkyAmbientElevation(skyZ);
+        [branch] if (TESR_SharpSky.x > 0.0f) {
+            float3 skySharp = SkyAmbientSharpened(getMetalSkyDirection(worldPos, worldNormal, upReflect), sky);
+            sky = lerp(sky, skySharp, skySharpness);
+        }
+        localEnv += LinSky(sky) * LIN_SCALE_SKY;
+    }
     float3 env = localEnv;
-    // UNOFFICIAL CubeReflections ([Shaders.PBR.Metal], ObjectTemplate defines NVR_LIVE_CUBE): what the camera saw round it
-    // along the reflected view (includes/LiveCube.hlsl) in place of the ambient and sky, as far as the cube has seen that
-    // direction. Needs the direction, so only where the sky is known (skyValid).
     #ifdef NVR_LIVE_CUBE
-    [branch] if (TESR_EnvCube.x > 0.0f && skyValid > 0.0f) {
+    [branch] if (TESR_EnvCube.x > 0.0f && skyValid > 0.0f && metallic > 0.20f) {
         float4 live = LiveCube(getMetalSkyDirection(worldPos, worldNormal, upReflect), metalRough);
         float3 liveLin = LinSky(live.rgb);
+        liveLin /= 1.0f + max(liveLin.r, max(liveLin.g, liveLin.b)) * 0.25f;
         float localLum = dot(localEnv, float3(0.2126f, 0.7152f, 0.0722f));
         float liveLum = dot(liveLin, float3(0.2126f, 0.7152f, 0.0722f));
-        float occ = lerp(1.0f, saturate((localLum * 2.5f) / max(liveLum, 1.0e-4f)), 0.65f);
+        // (2026-11-27 cube-visible) at most 2.5 x the local light, eased to 2.5 x CubeStrength above 1 (TESR_EnvCube.w = 1 / max(k, 1)):
+        // a metal in shade keeps from glowing with a bright cube, but bright windows and lamps in it stay visible.
+        float occ = lerp(1.0f, saturate((localLum * 2.5f) / max(liveLum * TESR_EnvCube.w, 1.0e-4f)), 0.88f);
         env = lerp(localEnv, liveLin * occ, TESR_EnvCube.x * live.a);
     }
     #endif
+    float3 iblOut = (1.0f - metallic) * dielKS * env;
+    [branch] if (metallic > 0.0f) {
     #if !defined(NVR_SLOT_TIGHT)
         const float4 k0 = float4(-1.0f, -0.0275f, -0.572f, 0.022f);
         const float4 k1 = float4(1.0f, 0.0425f, 1.04f, -0.04f);
         float4 mixed = metalRough * k0 + k1;
         float bias0 = min(mixed.x * mixed.x, exp2(-9.28f * NdotV)) * mixed.x + mixed.y;
         float2 scaleBias = float2(-1.04f, 1.04f) * bias0 + mixed.zw;
-        float3 totalRefl = (metalF0 * scaleBias.x + pearlF90 * scaleBias.y) * env;
+        float ess = max(scaleBias.x + scaleBias.y, 0.15f);
+        float3 msBoost = min(1.0f + metalF0 * (1.0f / ess - 1.0f), 2.0f);
+        float f0Top = max(metalF0.r, max(metalF0.g, metalF0.b));
+        float3 metalHue = saturate(metalF0 / max(f0Top, 0.18f));
+        float3 baseF90 = lerp(metalHue, 1.0f.xxx, 0.35f);
+        pearlF90 = max(pearlF90 * baseF90 * saturate(1.0f - metalRough * 0.85f), metalF0);
+        float3 totalRefl = (metalF0 * scaleBias.x + pearlF90 * max(scaleBias.y, 0.0f)) * msBoost * env;
         [branch] if (TESR_SharpSky.y > 0.001f) {
             totalRefl *= CandyCoatAbsorption(metalF0, coatNdotV, TESR_SharpSky.y, 1.0f);
             float coatO = 1.0f - saturate(coatNdotV);
@@ -737,9 +767,10 @@ float3 getMetalAmbient(float3 ambient, float3 f0, float roughness, float NdotV, 
                 [branch] if (TESR_EnvCube.x > 0.0f && skyValid > 0.0f) {
                     float4 coatLive = LiveCube(getMetalSkyDirection(worldPos, coatWorldNormal, coatUp), 0.06f);
                     float3 coatLin = LinSky(coatLive.rgb);
+                    coatLin /= 1.0f + max(coatLin.r, max(coatLin.g, coatLin.b)) * 0.25f;
                     float coatLocLum = dot(coatLocalEnv, float3(0.2126f, 0.7152f, 0.0722f));
                     float coatLiveLum = dot(coatLin, float3(0.2126f, 0.7152f, 0.0722f));
-                    float coatOcc = lerp(1.0f, saturate((coatLocLum * 2.5f) / max(coatLiveLum, 1.0e-4f)), 0.65f);
+                    float coatOcc = lerp(1.0f, saturate((coatLocLum * 2.5f) / max(coatLiveLum * TESR_EnvCube.w, 1.0e-4f)), 0.88f);
                     coatEnv = lerp(coatLocalEnv, coatLin * coatOcc, TESR_EnvCube.x * coatLive.a);
                 }
                 #endif
@@ -748,8 +779,15 @@ float3 getMetalAmbient(float3 ambient, float3 f0, float roughness, float NdotV, 
                 totalRefl = totalRefl * (1.0f - coatF) + env * (coatF * 1.15f);
             #endif
         }
-        return totalRefl * TESR_PBRMetalLook.z * getMaterialReflections() * RmaosAmbient();
+        iblOut += metallic * totalRefl * TESR_PBRMetalLook.z * getMaterialReflections();
     #else
-        return EnvBRDFApprox(metalF0, metalRough, NdotV) * env * TESR_PBRMetalLook.z * getMaterialReflections() * RmaosAmbient();
+        iblOut += metallic * EnvBRDFApprox(metalF0, metalRough, NdotV) * env * TESR_PBRMetalLook.z * getMaterialReflections();
     #endif
+    }
+    return iblOut * RmaosAmbient();
+}
+
+float3 getMetalAmbient(float3 ambient, float3 f0, float roughness, float NdotV, float upReflect, float skyValid,
+                       float3 worldPos, float3 worldNormal, float3 coatWorldNormal, float coatNdotV) {
+    return getSurfaceIBL(ambient, f0, roughness, NdotV, upReflect, skyValid, worldPos, worldNormal, coatWorldNormal, coatNdotV, 1.0f, 0.0f);
 }

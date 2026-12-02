@@ -40,12 +40,14 @@ namespace FdIndirectShaders {
 		"  float d = length(vp);"
 		"  float ndv = dot(vn, vp);"
 		"  float distTol = vm ? (d * max(G.x, 0.12f) + max(G.y, 4.0f)) : (d * G.x + G.y);"
+		"  bool vmValid = vm && c.a > 0.99f && abs(c.b - d) <= distTol;"
+		"  float3 smoothFallback = vmValid ? vs : vb;"
 		"  bool take = m.r > 0.5f && abs(m.g) <= 1.001f && c.a > 0.99f && abs(c.b - d) <= distTol && z < P.w * 0.99f &&"
-		"    dot(vb, vs) > P.z && ndv < -0.02f * d;"
+		"    (vmValid || dot(vb, vs) > P.z) && ndv < -0.02f * d;"
 		"  float fade = G.w > G.z ? max(smoothstep(G.z, G.w, d), smoothstep(-0.12f, -0.02f, ndv / max(d, 1e-4f))) : 0.0f;"
-		"  float3 bl = fade > 0.0f ? lerp(vn, vb, fade) : vn;"
-		"  float3 outN = fade > 0.0f ? (dot(bl, bl) > 1e-5f ? normalize(bl) : vb) : vn;"
-		"  return take ? float4(outN * 0.5f + 0.5f, nb.a) : nb; }";
+		"  float3 bl = fade > 0.0f ? lerp(vn, smoothFallback, fade) : vn;"
+		"  float3 outN = fade > 0.0f ? (dot(bl, bl) > 1e-5f ? normalize(bl) : smoothFallback) : vn;"
+		"  return take ? float4(outN * 0.5f + 0.5f, nb.a) : (vmValid ? float4(vs * 0.5f + 0.5f, nb.a) : nb); }";
 
 	// The reflections' own material copy (Reflections' 8-bit target: r roughness, g metal, b 1 = reflects by its smoothness whatever way it
 	// faces (MaterialAware's rule), b 0.5 = the floor guess with this roughness and metal; alpha 0) from G-buffer v2, blended

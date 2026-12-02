@@ -585,7 +585,7 @@ void ShadowsExteriorEffect::UpdateSettings() {
 	{	// UNOFFICIAL: [Shaders.ShadowsInteriors.Forward], read once per settings change
 		InteriorsStruct::ForwardStruct& forward = interiors.Forward;
 		const char* section = "Shaders.ShadowsInteriors.Forward";
-		forward.Enabled = ShadowSettingI(section, "Enabled") != 0;
+		forward.Enabled = true;	// Shaders.ShadowsInteriors.Forward.Enabled locked on for DeferredRenderer = 2
 		forward.KeepDarkening = ShadowSettingI(section, "KeepDarkening") != 0;
 		forward.DarkeningBlur = ShadowSettingI(section, "DarkeningBlur") != 0;
 		forward.FirstPerson = ShadowSettingI(section, "FirstPerson") != 0;
@@ -709,7 +709,7 @@ struct ShadowsExteriorPush {
 
 // The constant registered under a name: the memory the D3D9 path uploads (SetCT reads it at each draw). Null if absent.
 static const D3DXVECTOR4* ShadowConstant(const char* name) {
-	auto found = TheShaderManager->ConstantsTable.find(name);
+	auto found = TheShaderManager->FindConstant(name);
 	return found == TheShaderManager->ConstantsTable.end() ? nullptr : found->second;
 }
 

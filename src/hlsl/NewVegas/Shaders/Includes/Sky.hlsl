@@ -1,29 +1,30 @@
 // Sky colour model shared by the sky and object shaders. Colours arrive in sRGB (game values) and are worked in linear.
 
 // Sun disc colour: brighter as the sun climbs, plus the sunset colour near the horizon (only by day, scaled by the haze amount).
-float3 GetSunColor(float elevation, float haze, float dayFactor, float3 sunTint, float3 sunsetTint ){
-    float3 sunLin = linearize(sunTint);
-    float3 sunsetLin = linearize(sunsetTint);
-
+float3 GetSunColorLin(float elevation, float haze, float dayFactor, float3 sunLin, float3 sunsetLin) {
     float3 result = (1 + elevation) * sunLin;
     float lowSun = saturate(pows(1 - elevation, 8.0)) * dayFactor;
     result += sunsetLin.rgb * lowSun * haze;
     return result;
 }
 
+float3 GetSunColor(float elevation, float haze, float dayFactor, float3 sunTint, float3 sunsetTint ){
+    return GetSunColorLin(elevation, haze, dayFactor, linearize(sunTint), linearize(sunsetTint));
+}
+
 // Sky dome colour for one view direction: low-to-high gradient by verticality, pulled toward the horizon colour where the haze is
 // (more on the sun's side), and by day a sun glow that fades out as the sun rises.
-float3 GetSkyColor(float verticality, float haze, float elevation, float sunSide, float glowStrength, float3 skyTop, float3 skyLow, float3 skyHorizon, float3 sunTint){
-    float3 topLin = linearize(skyTop);
-    float3 lowLin = linearize(skyLow);
-    float3 horizonLin = linearize(skyHorizon);
-
+float3 GetSkyColorLin(float verticality, float haze, float elevation, float sunSide, float glowStrength, float3 topLin, float3 lowLin, float3 horizonLin, float3 sunTint) {
     float byDay = smoothstep(0, 0.5, TESR_SunAmount.x);
 
     float3 result = lerp(lowLin.rgb, topLin.rgb, verticality);
     result = lerp(result, horizonLin.rgb, saturate(haze * (0.5 + sunSide * 0.5)));
     result += lerp(0.0, sunTint * sunSide * (1.0 - elevation) * (haze) * glowStrength, byDay);
     return result;
+}
+
+float3 GetSkyColor(float verticality, float haze, float elevation, float sunSide, float glowStrength, float3 skyTop, float3 skyLow, float3 skyHorizon, float3 sunTint){
+    return GetSkyColorLin(verticality, haze, elevation, sunSide, glowStrength, linearize(skyTop), linearize(skyLow), linearize(skyHorizon), sunTint);
 }
 
 // UNOFFICIAL 2026-10-26: the true world direction of a sky pixel, for SkyLook's horizon fade. The sky shaders' own eye direction is

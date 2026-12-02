@@ -29,6 +29,9 @@ public:
 		D3DXVECTOR4	Body;	// xy: the picture's shift (uv; the chest bobbing and the gun's jolt), z: its roll (radians), w: zoom that hides the edges
 		D3DXVECTOR4	Flash;	// x: muzzle-flash overload now (0-1), y: exposure dip after it (0-1), z: low-light mode, w: light smear
 		D3DXVECTOR4	Glitch;	// x: broken-block burst now (0-1), y: its seed, z: autofocus strength, w: seconds this frame
+		D3DXVECTOR4	Optics;	// x: NearBlur, y: NearDistance, z: VeilingGlare, w: BorderShape
+		D3DXVECTOR4	Codec;	// x: ChromaSubsample, y: MosquitoNoise, z: ColourSplit, w: reserved
+		D3DXVECTOR4	Sensor;	// x: ColumnNoise, y: PFrameTrails, z: HoldValid (0/1), w: MotionLevel
 	};
 	BodycamStruct	Constants;
 
@@ -36,7 +39,9 @@ public:
 	// 2026-10-13 (user: the whole suite per lighting condition, not only the grade). Kept as one array so they blend alike.
 	enum LookKey { Fisheye, FitEdges, Border, Fringe, EdgeBlur, LensBlur, Vignette, Sharpen, Exposure, Contrast, Saturation, Lift, Cool,
 		Glow, Grain, Blocks, MotionBlur, LensDirt, Tint, Text, VideoFps, AutoExposure, ExposureSpeed, Breakup, RollingShutter,
-		Bounce, GunJolt, Overload, LowLight, LightSmear, Hiccups, Autofocus, LookKeys };
+		Bounce, GunJolt, Overload, LowLight, LightSmear, Hiccups, Autofocus,
+		NearBlur, NearDistance, VeilingGlare, BorderShape, ChromaSubsample, MosquitoNoise, ColumnNoise, PFrameTrails, Breathing, CameraInertia, ColourSplit,
+		LookKeys };
 	struct LookStruct { float v[LookKeys]; };
 	LookStruct		Day = {}, Night = {}, Interiors = {};
 	float			LastYaw = 0.0f, LastPitch = 0.0f;	// the view's turn last frame (degrees), for the motion blur
@@ -67,6 +72,14 @@ public:
 	// ammo count, the flash and the exposure dip after it, encoder hiccups (a frozen picture or a burst of broken blocks).
 	float				StepPhase = 0.0f, StepAmount = 0.0f;
 	D3DXVECTOR3			Jolt = D3DXVECTOR3(0.0f, 0.0f, 0.0f), JoltSpeed = D3DXVECTOR3(0.0f, 0.0f, 0.0f);	// x, y (uv), z roll
+	D3DXVECTOR2			SmoothTurn1 = D3DXVECTOR2(0.0f, 0.0f), SmoothTurn2 = D3DXVECTOR2(0.0f, 0.0f);
+	D3DXVECTOR3			Inertia = D3DXVECTOR3(0.0f, 0.0f, 0.0f), InertiaVel = D3DXVECTOR3(0.0f, 0.0f, 0.0f);
+	int					OsdStyle = 1;
+	bool				MinimalHud = false;
+	float				MinimalHudOpacity = 0.22f;
+	bool				MinimalHudAutoFade = true;
+	static bool			ShouldHideDefaultHud(bool abPipboyVisible = false);
+	static void			DrawMinimalHud();
 	float				TurnRoll = 0.0f;
 	const void*			AmmoType = nullptr;
 	int					AmmoCount = -1;
@@ -92,6 +105,8 @@ private:
 	// Two samplers in one pass (ExtTexturePass has one): slot 0 LINEAR/CLAMP, slot 1 POINT/CLAMP, heap indices at samplerPushOffset
 	// and samplerPushOffset + 4 of the push block; the textures bind in order (set 1, binding i).
 	bool	ExtTwoSamplers(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* RenderedSurface, IDirect3DSurface9* SourceBuffer,
-				ExtPass& pass, const char* spvName, IDirect3DBaseTexture9* const* textures, UINT count, const void* push, UINT pushSize, UINT samplerPushOffset);
+				ExtPass& pass, const char* spvName, IDirect3DBaseTexture9* const* textures, UINT count, const void* push, UINT pushSize, UINT samplerPushOffset,
+				ID3D9NvrExtBuffer* uniforms = nullptr);
 	ExtPass	extPass, extMeasure;
+	ExtUniformBuffer extUniforms;
 };

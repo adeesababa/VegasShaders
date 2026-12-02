@@ -83,8 +83,8 @@ vec3 FireflyExcess(vec3 excess, vec3 kept) {
 // into the history. So the light of rare bright paths (a glow panel only bounces find) is kept as a soft spread instead of white dots.
 // The anti-lag's fast history then takes the clamped sample (fed the raw one, a firefly pulled the long history up to it: a dot).
 float FireflyLimit(vec2 at, float viewZ, out bool actorNear) {
-    float m = 0.0;
-    bool anyMatch = false;
+    float m1 = 0.0, m2 = 0.0, m3 = 0.0;
+    int count = 0;
     actorNear = false;
     const vec2 lo = 0.5 * pc.params.zw, hi = max(pc.rect.xy - 0.5 * pc.params.zw, lo);
     for (int dy = -1; dy <= 1; dy++)
@@ -95,11 +95,16 @@ float FireflyLimit(vec2 at, float viewZ, out bool actorNear) {
                 const float qZ = (qLin > 0.0 && qLin < 0.999) ? min(qLin * pc.forward.w, 60000.0) : 0.0;
                 if (viewZ > 0.0 && (qZ <= 0.0 || abs(qZ - viewZ) > max(0.08 * viewZ, 6.0))) continue;
                 const vec4 q = textureLod(sampler2D(t_noisy, NVR_SAMPLER(pc.samplerIndex)), quv, 0.0);
-                m = max(m, luma(q.rgb));
-                anyMatch = true;
+                const float ql = luma(q.rgb);
+                if (ql >= m1) { m3 = m2; m2 = m1; m1 = ql; }
+                else if (ql >= m2) { m3 = m2; m2 = ql; }
+                else if (ql > m3) { m3 = ql; }
+                count++;
                 if (q.a < 0.0) actorNear = true;
             }
-    return anyMatch ? m : 1.0e30;
+    // Use 3rd-brightest neighbor when >= 4 valid neighbors exist so paired hits on bright neon still get clamped
+    // while genuine step edges (>= 3 lit neighbors) stay intact; persistent thin details remain protected by hb.a.
+    return count >= 4 ? m3 : count >= 2 ? m2 : count >= 1 ? m1 : 1.0e30;
 }
 
 // (2026-11-07 ptaaa-denoiser) last frame's A and B at the screen point prevUv: 2 x 2 bilinear over the texels of the same surface (each
@@ -174,7 +179,7 @@ void main() {
             : vec4(textureLod(sampler2D(t_soft, NVR_SAMPLER(pc.samplerIndex)), uv, 0.0).a);
         soft = dot(step(written, vec4(0.5)), vec4(1.0)) >= 2.0;
     }
-    const bool fresh = !soft && pc.backbone.y > 0.5 && (halfSize
+    const bool fresh = pc.backbone.y > 0.5 && (halfSize
         ? any(greaterThan(textureGather(sampler2D(t_backbone, NVR_SAMPLER(pc.samplerIndex)), uv, 2), vec4(0.5)))
         : textureLod(sampler2D(t_backbone, NVR_SAMPLER(pc.samplerIndex)), uv, 0.0).b > 0.5);
     if (pc.move.w < 0.5 && viewZ > 0.0 && !fresh) {

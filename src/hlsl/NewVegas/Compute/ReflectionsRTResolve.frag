@@ -20,12 +20,13 @@ layout(location = 1) out vec4 o_spread;   // 2026-10-29: x the hit's distance sh
 // the camera is the back of what the screen shows there (a mirror sees a sphere's far side; within the depth tolerance near its outline
 // it took the front's colour). And MetalBounce (hit flag 256): the hit is smooth metal; its colour is the tint x what the helper's one
 // mirror ray from it met (bounce): the screen there, else that hit's estimate (normal: facing the bounce ray), or the sky along it.
-bool RtScreenShows(vec3 hitW, vec3 facing, bool facingKnown, out vec2 at) {
+bool RtScreenShows(vec3 hitW, vec3 facing, bool facingKnown, out vec2 at, out bool inView) {
     vec3 hitV = WorldToViewDir(hitW);   // camera-relative: a direction transform is the whole move
     at = ToScreen(hitV);
-    bool inView = hitV.z > nearZ && all(greaterThan(at, vec2(0.0))) && all(lessThan(at, cb.renderScale.xy));   // (2026-11-03: the drawn part)
+    inView = hitV.z > nearZ && all(greaterThan(at, vec2(0.0))) && all(lessThan(at, cb.renderScale.xy));   // (2026-11-03: the drawn part)
+    if (!inView) return false;
     if (facingKnown && dot(facing, -normalize(hitW)) < -0.15) return false;   // (a normal map may tilt the front a little away)
-    return inView && abs(readDepthLod(at) - hitV.z) < max(hitV.z * RtTolerance, 8.0) && !IsWeapon(at);
+    return abs(readDepthLod(at) - hitV.z) < max(hitV.z * RtTolerance, 8.0) && !IsWeapon(at);
 }
 void UnpackBounceNormalVis(float packedA, vec3 fallbackN, out vec3 n, out bool normalKnown, out float visible) {
     visible = packedA >= 0.0 ? 1.0 : 0.0;
@@ -58,7 +59,8 @@ vec3 RtBounceColour(vec3 hitW, vec4 hitData, vec4 shade, vec4 bounce, float roug
     float h2Visible;
     UnpackBounceNormalVis(shade.a, -d2, h2Normal, h2NormalKnown, h2Visible);
     vec2 at;
-    if (RtScreenShows(p2, h2Normal, h2NormalKnown, at)) {
+    bool unusedInView;
+    if (RtScreenShows(p2, h2Normal, h2NormalKnown, at, unusedInView)) {
         source = vec2(1.0, 0.0);
         return bounce.rgb * linearize(textureLod(sampler2D(t_rendered, LINEAR_S), at, 0.0).rgb);
     }
@@ -70,10 +72,9 @@ vec3 RtBounceColour(vec3 hitW, vec4 hitData, vec4 shade, vec4 bounce, float roug
 vec3 RtHitColour(vec3 hitW, vec4 hitData, vec4 shade, vec4 bounce, vec3 worldR, float roughness, out vec2 source) {
     uint hitFlags = uint(hitData.y + 0.5);
     if ((hitFlags & 256u) != 0u) return RtBounceColour(hitW, hitData, shade, bounce, roughness, source);
-    vec3 hitV = WorldToViewDir(hitW);
     vec2 at;
-    bool inView = hitV.z > nearZ && all(greaterThan(ToScreen(hitV), vec2(0.0))) && all(lessThan(ToScreen(hitV), cb.renderScale.xy));
-    if (RtScreenShows(hitW, OctDecode(hitData.zw), (hitFlags & 4u) != 0u, at)) {
+    bool inView;
+    if (RtScreenShows(hitW, OctDecode(hitData.zw), (hitFlags & 4u) != 0u, at, inView)) {
         source = vec2(1.0, 0.0);
         return linearize(textureLod(sampler2D(t_rendered, LINEAR_S), at, 0.0).rgb);
     }
@@ -171,16 +172,16 @@ void main() {
             // bilinear rebuild of each direction's picture), so their mean is smooth, and still the same every frame (no test-11 shimmer).
             // The first-hit test widened to 25 % of the distance + 32 units: the hits two texels apart on a sphere seen in a curved metal lie
             // further apart (another thing met first is still told apart by the bounce class, the surface depth and the hit flags).
+            const ivec2 activeTexels = min(textureSize(sampler2D(t_rtRay, POINT_S), 0), ivec2(floor(cb.renderScale.xy / LowTexel + 0.5)));
             const uint bounceClass = (hitFlags & 256u) != 0u ? (hitFlags & 1u) | ((hitFlags >> 1u) & 2u) : 0u;
             if (bounceClass > 0u && !borrowed && !weaponRay) {
                 vec3 total = hitColour * 9.0;
                 float count = 9.0;
-                const ivec2 rayTexels = textureSize(sampler2D(t_rtRay, POINT_S), 0);
                 for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++) {
                     if (dx == 0 && dy == 0) continue;
                     const float w = float((3 - abs(dx)) * (3 - abs(dy)));
                     const ivec2 nb = texel + ivec2(dx, dy);
-                    if (any(lessThan(nb, ivec2(0))) || any(greaterThanEqual(nb, rayTexels))) continue;   // (off the image: texelFetch is undefined there)
+                    if (any(lessThan(nb, ivec2(0))) || any(greaterThanEqual(nb, activeTexels))) continue;   // (off the active rect / image: texelFetch is undefined there)
                     const vec2 nRay = texelFetch(sampler2D(t_rtRay, POINT_S), nb, 0).xy;
                     if (nRay.x <= 0.0 || nRay.y < 1.5 || nRay.y > 3.5) continue;          // (no own ray there: a borrower, a weapon pixel, nothing)
                     if (abs(nRay.x - ray.x) > ray.x * 0.05 + 4.0) continue;              // another surface
@@ -218,6 +219,7 @@ void main() {
                     ivec2 o = turn == 0 ? ivec2(k < 2 ? (k == 0 ? 1 : -1) : 0, k < 2 ? 0 : (k == 2 ? 1 : -1))
                                         : ivec2(k == 0 || k == 3 ? 1 : -1, k < 2 ? 1 : -1);
                     ivec2 nb = texel + o * spread;
+                    if (any(lessThan(nb, ivec2(0))) || any(greaterThanEqual(nb, activeTexels))) continue;
                     vec2 nRay = texelFetch(sampler2D(t_rtRay, POINT_S), nb, 0).xy;
                     if (nRay.x <= 0.0 || nRay.y < 1.5 || nRay.y > 3.5) continue;   // no own ray there this frame (or a weapon / borrower)
                     if (abs(nRay.x - ray.x) > ray.x * 0.05 + 4.0) continue;        // another surface (depth stop)
@@ -255,7 +257,10 @@ void main() {
     // reaches the far shore and the LOD land; before, the far cliffs of og-lake came out as the sky panorama (they are past Distance).
     // (2026-11-05 rtfull-lake2: not with WaterSkipPlanar: the planar map is not drawn then and the water shader paints the horizon
     // colour there, so every missed ray (the sky, the far cliffs) turned the whole lake one flat pale colour: a miss takes the sky)
-    bool waterMiss = WaterRtOn && !WaterPlanarSkipped && rtOpen && abs(cb.cameraPosition.z + surfaceW.z - cb.waterSettings.x) < max(2.0, ray.x * 0.002);
+    bool isWaterPx = WaterRtOn && !weaponRay &&
+        abs(cb.cameraPosition.z + surfaceW.z - cb.waterSettings.x) < max(2.0, ray.x * 0.002) &&
+        ViewToWorldDir(ViewNormal(pixelUV)).z > 0.75;
+    bool waterMiss = isWaterPx && !WaterPlanarSkipped && rtOpen;
     vec4 grid = vec4(0.0), env = vec4(0.0);
     // UNOFFICIAL 2026-10-31 SkyPanorama: a ray that met nothing on its way out is the sky (or something past Distance in the haze):
     // the panorama as seen, all of the missing share, no horizon fade; not the cube (seen from the camera, it holds whatever lay
@@ -335,7 +340,8 @@ void main() {
     // Fireflies: a lower cap on rough surfaces; everything after this pass averages in the compressed space (Tame).
     float brightest = max(colour.r, max(colour.g, colour.b));
     colour *= min(1.0, mix(BrightestReflection, 3.0, saturate(roughness * 2.0)) / max(brightest, 1.0e-4));
-    o_color = vec4(Tame(colour) * confidence, confidence);
+    float outAlpha = isWaterPx ? -(1.0 + confidence) : confidence;
+    o_color = vec4(Tame(colour) * confidence, outAlpha);
     // UNOFFICIAL 2026-10-30: never hand a non-finite value on (the temporal history would keep it: the weapon's history is screen-locked).
     if (any(isnan(o_color)) || any(isinf(o_color))) o_color = vec4(0.0);
 }

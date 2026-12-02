@@ -62,8 +62,9 @@ namespace EffectPrecompile {
 			return;	// LoadEffect preprocesses it again and reports the error
 		}
 		if (errors) { errors->Release(); errors = nullptr; }
-		bool fresh = EffectCompiler47::CacheFresh(job->Preprocessed.c_str(), source) && ShaderProgram::FileExists(job->Compiled.c_str());
-		if (!fresh) fresh = ShaderProgram::SeedFromShipped(job->Preprocessed.c_str(), job->Compiled.c_str(), EffectCompiler47::CacheText(source));	// UNOFFICIAL 2026-11-10 shipped cache
+		const std::string cacheText = EffectCompiler47::CacheText(source);
+		bool fresh = ShaderProgram::CheckCacheEntry(job->Preprocessed.c_str(), job->Compiled.c_str(), cacheText, false, nullptr);
+		if (!fresh) fresh = ShaderProgram::SeedFromShipped(job->Preprocessed.c_str(), job->Compiled.c_str(), cacheText, false);	// UNOFFICIAL 2026-11-10 shipped cache
 		if (!fresh) {
 			const size_t slash = job->Source.find_last_of("\\/");
 			CompileProgress::NoteCurrent(slash != std::string::npos ? job->Source.c_str() + slash + 1 : job->Source.c_str());
@@ -73,9 +74,7 @@ namespace EffectPrecompile {
 			ID3DXBuffer* newErrors = nullptr;
 			CompileProgress::CompileGate gate(WorkerMaxSlots.load(std::memory_order_relaxed));
 			if (EffectCompiler47::Compile(source, job->Source.c_str(), &binary, &newErrors)) {
-				const std::string portable = EffectCompiler47::CacheText(source);
-				if (WriteFile(job->Compiled, binary->GetBufferPointer(), binary->GetBufferSize()))
-					WriteFile(job->Preprocessed, portable.data(), portable.size());
+				ShaderProgram::WriteCachePair(job->Compiled, binary->GetBufferPointer(), binary->GetBufferSize(), job->Preprocessed, cacheText);
 				CompiledCount++;
 				CompileProgress::EffectsCompiled.fetch_add(1);
 				binary->Release();
@@ -86,9 +85,7 @@ namespace EffectPrecompile {
 				if (SUCCEEDED(D3DXCreateEffectCompiler((const char*)source->GetBufferPointer(), source->GetBufferSize(), NULL, NULL, NULL, &compiler, &errors)) && compiler) {
 					if (errors) { errors->Release(); errors = nullptr; }
 					if (SUCCEEDED(compiler->CompileEffect(NULL, &binary, &errors)) && binary) {
-						const std::string portable = EffectCompiler47::CacheText(source);
-						if (WriteFile(job->Compiled, binary->GetBufferPointer(), binary->GetBufferSize()))
-							WriteFile(job->Preprocessed, portable.data(), portable.size());
+						ShaderProgram::WriteCachePair(job->Compiled, binary->GetBufferPointer(), binary->GetBufferSize(), job->Preprocessed, cacheText);
 						CompiledCount++;
 						CompileProgress::EffectsCompiled.fetch_add(1);
 					}

@@ -7,6 +7,7 @@
 #include "BackDepth.h"	// UNOFFICIAL 2026-10-31 BackDepth
 #include "RenderRect.h"	// UNOFFICIAL 2026-11-12 (memleak) idle targets: ForgetSurface
 #include "DeferredDepth.h"	// UNOFFICIAL 2026-11-14 DeferredDepth
+#include "Occlusion.h"	// UNOFFICIAL 2026-11-29 Occlusion: the occluder grid and its copies
 #include "ScreenSpaceShadows.h"	// UNOFFICIAL 2026-11-26 Bottled Shaders Screen-Space Shadows (GPL-3.0 + Bend Apache-2.0)
 
 namespace {
@@ -93,6 +94,8 @@ void TextureManager::Initialize() {
 	}
 
 	// UNOFFICIAL 2026-11-26 Screen-Space Shadows mask (ScreenSpaceShadows.h): screen sized, after DeferredDepth
+	// UNOFFICIAL 2026-11-29 Occlusion (core/Occlusion.h): the occluder grid, made from the depth copy's view z
+	if (DeferredDepth::Texture && DeferredDepth::LinearSurface) Occlusion::MakeTextures(dev, screenW, screenH);
 	ScreenSpaceShadows::MakeTextures(mgr, screenW, screenH);
 
 	// UNOFFICIAL 2026-11-04 soft particles (Particles.h): with lit particles on at startup, as their vertices carry the size (ParticleSize.h).
@@ -173,7 +176,7 @@ void TextureManager::ReadTargetSettings() {
 	SettingManager::Configuration::ConfigNode node;
 	// (a build whose defaults lack the keys: 20 s, no inventory)
 	TargetReleaseSeconds = TheSettingManager->Config.FillNode(&node, "Main.Main.Performance", "TargetReleaseSeconds") ?
-		std::clamp(TheSettingManager->GetSettingF("Main.Main.Performance", "TargetReleaseSeconds"), 0.0f, 3600.0f) : 20.0f;
+		std::clamp(TheSettingManager->GetSettingF("Main.Main.Performance", "TargetReleaseSeconds"), 0.0f, 3600.0f) : 0.0f;
 	TargetInventory = TheSettingManager->Config.FillNode(&node, "Main.Develop.Main", "TargetInventory") && node.BoolValue;
 }
 

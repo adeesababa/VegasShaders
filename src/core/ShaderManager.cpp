@@ -18,6 +18,7 @@
 #include "PointShadowForward.h"
 #include "DeferredLamps.h"	// UNOFFICIAL 2026-10-31 DeferredLamps (the deferred records)
 #include "DeferredDepth.h"	// UNOFFICIAL 2026-11-14 DeferredDepth
+#include "Occlusion.h"	// UNOFFICIAL 2026-11-29 Occlusion: the grid pass
 #include "DeferredSun.h"	// UNOFFICIAL 2026-11-14 DeferredSun
 #include "LightFreeRecords.h"	// UNOFFICIAL 2026-11-14 full deferred renderer phase 0 (the lighting-free records)
 #include "DeferredRenderer.h"	// UNOFFICIAL 2026-11-14 full deferred renderer phase 2
@@ -45,8 +46,214 @@
 #include "ShelvedEffects.h"	// UNOFFICIAL 2026-11-16 BloodFlow and DustMotes are left out of release builds
 #include "ShaderPrecompile.h"	// UNOFFICIAL 2026-11-16 fast-restart (LateInteriors: the workers' jobs still running)
 #include "LateInteriors.h"	// UNOFFICIAL 2026-11-16 fast-restart
+#include "Branding.h"
+#include "InstallCheck.h"
+#include "TestTools.h"
+#include <fstream>
 #include <unordered_map>	// UNOFFICIAL 2026-10-27 RenderScale v2 (RenderRect::RescaleRegistered)
 extern D3DXVECTOR4 NvrGameMultisample;	// UNOFFICIAL 2026-11-04 Hooks/Settings.cpp (TESR_GameMultisample)
+extern "C" IMAGE_DOS_HEADER __ImageBase;
+
+// Clears live shader/effect Cache directories once when a new VegasShaders.dll build runs,
+// leaving CacheShipped\ untouched so prebuilt default shaders remain ready.
+static std::string ReadCacheStampTrimmed(const std::string& path) {
+	HANDLE file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (file == INVALID_HANDLE_VALUE) return {};
+	char buf[256] = {};
+	DWORD read = 0;
+	const BOOL ok = ReadFile(file, buf, sizeof(buf) - 1, &read, nullptr);
+	CloseHandle(file);
+	if (!ok || read == 0) return {};
+	std::string text(buf, read);
+	while (!text.empty() && (text.back() == '\r' || text.back() == '\n' || text.back() == ' ' || text.back() == '\t'))
+		text.pop_back();
+	return text;
+}
+
+static bool EnsureCacheFolders(const std::string& path) {
+	for (size_t at = path.find_first_of("\\/"); at != std::string::npos; at = path.find_first_of("\\/", at + 1)) {
+		if (at > 0 && path[at - 1] != ':') CreateDirectoryA(path.substr(0, at).c_str(), nullptr);
+	}
+	if (CreateDirectoryA(path.c_str(), nullptr)) return true;
+	const DWORD attr = GetFileAttributesA(path.c_str());
+	return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static bool WriteCacheStampVerified(const std::string& path, const char* text) {
+	HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+		nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (file == INVALID_HANDLE_VALUE) {
+		Logger::Log("[WARNING] Shader cache: failed to open stamp %s for write (err=%lu)", path.c_str(), GetLastError());
+		return false;
+	}
+	const DWORD len = (DWORD)strlen(text);
+	DWORD written = 0;
+	const BOOL ok = WriteFile(file, text, len, &written, nullptr);
+	const DWORD err = ok ? 0 : GetLastError();
+	CloseHandle(file);
+	if (!ok || written != len) {
+		Logger::Log("[WARNING] Shader cache: failed to write stamp %s (err=%lu)", path.c_str(), err);
+		return false;
+	}
+	if (ReadCacheStampTrimmed(path) != text) {
+		Logger::Log("[WARNING] Shader cache: build stamp read-back mismatch at %s", path.c_str());
+		return false;
+	}
+	return true;
+}
+
+struct ClearStats {
+	size_t cleared = 0;
+	size_t failed = 0;
+	std::string firstFailed;
+	DWORD firstErr = 0;
+};
+
+static ClearStats DeleteDirectoryTreeContents(const std::string& dir, const char* keepFileName) {
+	ClearStats stats;
+	std::vector<std::string> files;
+	std::vector<std::string> subdirs;
+	WIN32_FIND_DATAA entry = {};
+	const HANDLE search = FindFirstFileA((dir + "\\*").c_str(), &entry);
+	if (search == INVALID_HANDLE_VALUE) {
+		const DWORD err = GetLastError();
+		if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+			stats.failed = 1;
+			stats.firstFailed = dir;
+			stats.firstErr = err;
+		}
+		return stats;
+	}
+	do {
+		const char* name = entry.cFileName;
+		if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+		if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+			subdirs.emplace_back(dir + "\\" + name);
+		}
+		else if (!keepFileName || _stricmp(name, keepFileName) != 0) {
+			files.emplace_back(dir + "\\" + name);
+		}
+	} while (FindNextFileA(search, &entry));
+	FindClose(search);
+
+	for (const std::string& file : files) {
+		SetFileAttributesA(file.c_str(), FILE_ATTRIBUTE_NORMAL);
+		if (DeleteFileA(file.c_str())) {
+			stats.cleared++;
+		}
+		else {
+			if (stats.failed == 0) {
+				stats.firstFailed = file;
+				stats.firstErr = GetLastError();
+			}
+			stats.failed++;
+		}
+	}
+	for (const std::string& sub : subdirs) {
+		const ClearStats subStats = DeleteDirectoryTreeContents(sub, nullptr);
+		stats.cleared += subStats.cleared;
+		if (subStats.failed > 0) {
+			if (stats.failed == 0) {
+				stats.firstFailed = subStats.firstFailed;
+				stats.firstErr = subStats.firstErr;
+			}
+			stats.failed += subStats.failed;
+		}
+		SetFileAttributesA(sub.c_str(), FILE_ATTRIBUTE_NORMAL);
+		if (RemoveDirectoryA(sub.c_str())) {
+			stats.cleared++;
+		}
+		else {
+			const DWORD err = GetLastError();
+			if (subStats.failed == 0 || err != ERROR_DIR_NOT_EMPTY) {
+				if (stats.failed == 0) {
+					stats.firstFailed = sub;
+					stats.firstErr = err;
+				}
+				stats.failed++;
+			}
+		}
+	}
+	return stats;
+}
+
+static std::string AbsoluteCacheDir(const char* baseDir) {
+	std::string s = std::string(baseDir ? baseDir : "") + "Cache";
+	if (s.size() >= 2 && (s[1] == ':' || (s[0] == '\\' && s[1] == '\\'))) return s;
+	return Paths::GameRoot() + "\\" + s;
+}
+
+static void AutoClearStaleShaderCache() {
+	const auto* base = reinterpret_cast<const unsigned char*>(&__ImageBase);
+	const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + __ImageBase.e_lfanew);
+	char stamp[96];
+	snprintf(stamp, sizeof(stamp), "%s_%08X_%08X",
+		Branding::Version,
+		static_cast<unsigned>(nt->FileHeader.TimeDateStamp),
+		static_cast<unsigned>(nt->OptionalHeader.SizeOfImage));
+
+	static const char* const kStampName = "vs_build_stamp.txt";
+	static const char* const kLegacyStampName = ".vs-build-stamp";
+	const std::string backupStampPath = Paths::PluginsDir() + "VegasShaders.cache.stamp";
+	const std::string backupPrev = ReadCacheStampTrimmed(backupStampPath);
+	bool allClean = true;
+
+	const std::string cacheDirs[2] = {
+		AbsoluteCacheDir(ShadersPath),
+		AbsoluteCacheDir(EffectsPath),
+	};
+	for (const std::string& cacheDir : cacheDirs) {
+		const std::string stampPath = cacheDir + "\\" + kStampName;
+		const std::string legacyStampPath = cacheDir + "\\" + kLegacyStampName;
+		const std::string prev = ReadCacheStampTrimmed(stampPath);
+		if (prev == stamp) {
+			if (GetFileAttributesA(legacyStampPath.c_str()) != INVALID_FILE_ATTRIBUTES)
+				DeleteFileA(legacyStampPath.c_str());
+			continue;
+		}
+		const std::string legacyPrev = prev.empty() ? ReadCacheStampTrimmed(legacyStampPath) : std::string();
+		if (legacyPrev == stamp) {
+			EnsureCacheFolders(cacheDir);
+			if (!WriteCacheStampVerified(stampPath, stamp)) allClean = false;
+			DeleteFileA(legacyStampPath.c_str());
+			continue;
+		}
+
+		const ClearStats stats = DeleteDirectoryTreeContents(cacheDir, kStampName);
+		const std::string& oldStamp = !prev.empty() ? prev : !legacyPrev.empty() ? legacyPrev : backupPrev;
+		if (stats.failed > 0) {
+			allClean = false;
+			if (GetFileAttributesA(stampPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+				SetFileAttributesA(stampPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+				DeleteFileA(stampPath.c_str());
+			}
+			if (GetFileAttributesA(legacyStampPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+				SetFileAttributesA(legacyStampPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+				DeleteFileA(legacyStampPath.c_str());
+			}
+			Logger::Log("[WARNING] Shader cache: new build detected (%s -> %s); cleared %zu entr%s in %s, but %zu failed (first: %s, err=%lu) -- stamp NOT updated",
+				oldStamp.empty() ? "none" : oldStamp.c_str(), stamp,
+				stats.cleared, stats.cleared == 1 ? "y" : "ies",
+				cacheDir.c_str(), stats.failed, stats.firstFailed.c_str(), stats.firstErr);
+			InstallCheck::Note(InstallCheck::Level::Warning, "shadercache",
+				"Could not auto-clear stale shader cache in " + cacheDir,
+				"Close the game and manually delete the Cache folder (" + cacheDir + ") so old compiled shaders do not cause visual glitches.");
+			continue;
+		}
+		if (stats.cleared > 0) {
+			Logger::Log("Shader cache: new build detected (%s -> %s); cleared %zu stale entr%s in %s",
+				oldStamp.empty() ? "none" : oldStamp.c_str(), stamp, stats.cleared, stats.cleared == 1 ? "y" : "ies", cacheDir.c_str());
+		}
+		EnsureCacheFolders(cacheDir);
+		if (!WriteCacheStampVerified(stampPath, stamp)) allClean = false;
+	}
+
+	if (allClean && backupPrev != stamp) {
+		EnsureCacheFolders(Paths::PluginsDir());
+		WriteCacheStampVerified(backupStampPath, stamp);
+	}
+}
 
 /**
 * Initializes the Shader Manager Singleton.
@@ -80,6 +287,8 @@ void ShaderManager::Initialize() {
 
 	sm->PreviousCell = nullptr;
 	sm->IsMenuSwitch = false;
+
+	if constexpr (!NVR_TEST_TOOLS) AutoClearStaleShaderCache();
 
 	// Cache folders the shader and effect code writes into, created in this order; a failure is logged and skipped.
 	// The folders are Paths.h's (Data\Shaders\VegasShaders, Data\Textures\VegasShaders, or the old ones of an older install).
@@ -139,7 +348,6 @@ void ShaderManager::Initialize() {
 	EnrollEffect<VolumetricFogEffect>(sm, sm->Effects.VolumetricFog);
 	EnrollEffect<WaterLensEffect>(sm, sm->Effects.WaterLens);
 	EnrollEffect<WetWorldEffect>(sm, sm->Effects.WetWorld);
-	EnrollEffect<BarrelHazeEffect>(sm, sm->Effects.BarrelHaze);
 	EnrollEffect<HeatHazeEffect>(sm, sm->Effects.HeatHaze);
 	EnrollEffect<SandstormEffect>(sm, sm->Effects.Sandstorm);
 	EnrollEffect<VolumetricLightEffect>(sm, sm->Effects.VolumetricLight);
@@ -154,9 +362,6 @@ void ShaderManager::Initialize() {
 	EnrollEffect<WetnessReflectionsEffect>(sm, sm->Effects.WetnessReflections);	// UNOFFICIAL 2026-11-04 Wetness Effects
 	EnrollEffect<HudRaindropsEffect>(sm, sm->Effects.HudRaindrops);
 	EnrollEffect<VolumetricCloudsEffect>(sm, sm->Effects.VolumetricClouds);
-	sm->Effects.BarrelHaze->Enabled = sm->Effects.BarrelHaze->Effect != nullptr;
-	EnrollEffect<VolumetricSmokeEffect>(sm, sm->Effects.VolumetricSmoke);
-	sm->Effects.VolumetricSmoke->Enabled = sm->Effects.VolumetricSmoke->Effect != nullptr;
 	EnrollEffect<DitherBusterEffect>(sm, sm->Effects.DitherBuster);
 	EnrollEffect<SMAAEffect>(sm, sm->Effects.SMAA);
 	EnrollEffect<FXAAEffect>(sm, sm->Effects.FXAA);
@@ -248,6 +453,7 @@ void ShaderManager::Initialize() {
 	sm->RegisterConstant("TESR_DeferredDepthFrame", DeferredDepth::Frame);	// UNOFFICIAL 2026-11-14 DeferredDepth (Includes/DeferredDepth.hlsl)
 	sm->InitializeConstants();
 	DeferredDepth::LoadShaders();	// UNOFFICIAL 2026-11-14 DeferredDepth: its linear pass and the probe, at startup (nothing when off)
+	if (Occlusion::GridSurface[0]) Occlusion::LoadShaders();	// UNOFFICIAL 2026-11-29 Occlusion: the grid pass
 	DeferredSun::LoadShaders();	// UNOFFICIAL 2026-11-14 DeferredSun: the sun pass, at startup (only with the lighting-free records)
 	DeferredFirstPerson::Load();	// UNOFFICIAL 2026-11-15 DeferredFirstPerson / GearWeather: their passes, at startup (nothing when off)
 	WorldSurface::Load();	// UNOFFICIAL 2026-11-24 WorldSurface: world-space surface detail & weathering pass
@@ -331,6 +537,49 @@ void RenderRect::WholeViewport(IDirect3DDevice9* Device, D3DVIEWPORT9& Viewport)
 	if (got && ScreenShaped(desc.Width, desc.Height) && Viewport.Width == Width(desc.Width) && Viewport.Height == Height(desc.Height)) {
 		Viewport.Width = desc.Width;
 		Viewport.Height = desc.Height;
+	}
+}
+
+bool RenderRect::SceneRenderSize(bool firstPerson, bool nativeLayer, unsigned targetW, unsigned targetH, unsigned& outW, unsigned& outH) {
+	outW = targetW;
+	outH = targetH;
+	if (firstPerson && nativeLayer) return false;
+	UINT rw = targetW, rh = targetH;
+	if (TAAEffect::SceneRenderRect(firstPerson, targetW, targetH, rw, rh)) {
+		outW = rw;
+		outH = rh;
+		return true;
+	}
+	if (On && ScreenShaped(targetW, targetH)) {
+		outW = Width(targetW);
+		outH = Height(targetH);
+		return true;
+	}
+	return false;
+}
+
+void RenderRect::ResolveSceneViewport(IDirect3DDevice9* Device, bool firstPerson, bool nativeLayer, D3DVIEWPORT9& Viewport) {
+	Viewport = {};
+	if (!Device) return;
+	Device->GetViewport(&Viewport);
+	IDirect3DSurface9* rt0 = nullptr;
+	D3DSURFACE_DESC desc = {};
+	const bool got = SUCCEEDED(Device->GetRenderTarget(0, &rt0)) && rt0 && SUCCEEDED(rt0->GetDesc(&desc));
+	if (rt0) rt0->Release();
+	if (!got) return;
+	unsigned rw = desc.Width, rh = desc.Height;
+	if (SceneRenderSize(firstPerson, nativeLayer, desc.Width, desc.Height, rw, rh)) {
+		Viewport.X = 0;
+		Viewport.Y = 0;
+		Viewport.Width = rw;
+		Viewport.Height = rh;
+	} else if (Viewport.Width == 0 || Viewport.Height == 0) {
+		Viewport.X = 0;
+		Viewport.Y = 0;
+		Viewport.Width = desc.Width;
+		Viewport.Height = desc.Height;
+		Viewport.MinZ = 0.0f;
+		Viewport.MaxZ = 1.0f;
 	}
 }
 
@@ -494,6 +743,55 @@ void ShaderManager::ClearShaderSamplers(const char* textureName, size_t byteCoun
 
 // A TESR_ constant of that name reads the value at this address from now on (a later call for the name wins).
 void ShaderManager::RegisterConstant(const char* constantName, D3DXVECTOR4* value) { ConstantsTable[constantName] = value; }
+
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): FindConstant's lean path. A name pointer into this DLL's read-only .rdata (a string literal:
+// the same pointer is always the same text) that the table holds is kept with its map node, on the frame thread only. ConstantsTable never
+// loses a node (RegisterConstant and AmbientOcclusion's operator[] only add names or rewrite a value, which keeps the node), so the kept
+// iterator is the one find(name) returns, and its value is read live through it: no generation needed. Absent names are never kept, so a
+// name registered later is found then. Other pointers, other threads, a full table: find(name). Wiped when LeanHooks flips.
+__declspec(noinline) ShaderManager::ConstantIt ShaderManager::FindConstantLean(const char* name) {
+	constexpr unsigned kSlots = 4096, kMax = kSlots / 2;	// open addressing, never more than half full, no eviction
+	if (ConstantMemoBroken || !LeanHooks::OnFrameThread() || !LeanHooks::InRdata(name)) {
+		if (GpuTimer::Enabled) LeanSettingsStats::ConstBypassed++;
+		return ConstantsTable.find(name);
+	}
+	if (!ConstantMemo || ConstantMemoFlips != LeanHooks::Flips) {
+		if (!ConstantMemo) ConstantMemo = new ConstantMemoSlot[kSlots]();
+		else for (unsigned n = 0; n < kSlots; n++) ConstantMemo[n] = ConstantMemoSlot();
+		ConstantMemoUsed = 0;
+		ConstantMemoFlips = LeanHooks::Flips;
+	}
+	for (unsigned at = ((UInt32)(uintptr_t)name * 0x9E3779B1u) >> 20;; at = (at + 1) & (kSlots - 1)) {
+		ConstantMemoSlot& slot = ConstantMemo[at];
+		if (slot.name == name) {
+			if (GpuTimer::Enabled) {
+				LeanSettingsStats::ConstHits++;
+				if ((++ConstantMemoTick & 1023) == 0) {	// F10 self-check, 1 hit in 1024: the caller gets find's answer
+					LeanSettingsStats::ConstChecks++;
+					const ConstantIt found = ConstantsTable.find(name);
+					if (found != slot.node) {
+						LeanSettingsStats::ConstMismatches++;
+						ConstantMemoBroken = true;
+						Logger::Log("LEAN HOOKS settings: FindConstant self-check: %s differs from the table's find: the memo is off for the rest of the session", name);
+					}
+					return found;
+				}
+			}
+			return slot.node;
+		}
+		if (!slot.name) {
+			if (GpuTimer::Enabled) LeanSettingsStats::ConstMisses++;
+			const ConstantIt found = ConstantsTable.find(name);
+			if (found != ConstantsTable.end() && ConstantMemoUsed < kMax) {
+				slot.name = name;
+				slot.node = found;
+				ConstantMemoUsed++;
+				LeanSettingsStats::ConstKept = ConstantMemoUsed;
+			}
+			return found;
+		}
+	}
+}
 
 
 // UNOFFICIAL 2026-11-12 [Main.Main.Scope] OwnCamera (core/ScopeCamera.h; Render.cpp ScopeScene calls these round the scene).
@@ -1335,8 +1633,7 @@ static void LoadLampShadowRecords(NiD3DPixelShaderEx* pixel, const ShaderTemplat
 	// from their own source with INTERIOR_SHADOWS, the sun's code compiled out (it never runs indoors). Only with the
 	// setting on at startup; exteriors keep their records.
 	if (!pixel->ShaderProg[ShaderRecordType::Interior] && pixel->ShaderProg[ShaderRecordType::Default] &&
-		PointShadowForward::Eligible(pixel->Name, tmpl) &&
-		TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "Enabled")) {
+		PointShadowForward::Eligible(pixel->Name, tmpl)) {
 		// UNOFFICIAL 2026-10-20 (P82 tester): when the GPU refuses a record (too long), shorter ones in turn (PointShadowForward.hlsl
 		// POINT_SHADOW_FIT, each with its own cache folder; the first is the old one exactly, also what ShaderPrecompile makes), and
 		// PointShadowForward::FitLevel / Refused keep every object to what the shortest one loaded can do.
@@ -1386,8 +1683,6 @@ static void LoadLampShadowRecords(NiD3DPixelShaderEx* pixel, const ShaderTemplat
 			}
 			record->PointShadowForward = true;
 			pixel->ShaderProg[ShaderRecordType::Interior] = record;
-			if (!level) DeferredLamps::LoadRecord(pixel, pixel->Name, tmpl, overrides[0], record);	// UNOFFICIAL 2026-10-31 DeferredLamps (the many-lamp family's deferred record)
-			DeferredRenderer::LoadInterior(pixel, pixel->Name, tmpl, overrides[0], record);	// UNOFFICIAL 2026-11-14 full deferred renderer 1 (LAMPS_DEFERRED 3; off: nothing)
 			DeferredTransparents::Load(pixel, pixel->Name, tmpl, overrides[0]);	// UNOFFICIAL 2026-11-15 forward+ for blended draws (LAMPS_DEFERRED 4; off: nothing)
 			PointShadowForward::CompiledIn = true;
 			PointShadowForward::CompiledCount++;
@@ -1498,10 +1793,7 @@ namespace LateInteriors {
 
 	bool Wanted() {
 		if (WantedState < 0) {
-			WantedState = TheSettingManager->GetSettingI("Main.Main.Performance", "ParallelShaderCompile") != 0 &&
-				TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "Enabled") != 0 && DeferredRenderer::Mode() != 1 ? 1 : 0;
-			// (DeferredRenderer 1: DeferredRenderer::Load, run at load, would make its LAMPS_DEFERRED 3 record from the default overrides for a
-			// shader whose Interior record is not there yet, and LoadInterior would then keep that one: that mode keeps the old order)
+			WantedState = TheSettingManager->GetSettingI("Main.Main.Performance", "ParallelShaderCompile") != 0 ? 1 : 0;
 		}
 		return WantedState == 1;
 	}
@@ -1586,77 +1878,100 @@ bool ShaderManager::LoadShader(NiD3DPixelShader* Shader) {
 	const bool familyOn = family->Enabled;
 	ShaderTemplate tmpl = family->GetTemplate(pixel->Name);
 
-	// generic, exterior, interior: each where its file exists
-	static const char* const variantFolders[3] = { NULL, "Exteriors\\", "Interiors\\" };
-	// 2026-11-12 Puddles (combined puddles + sun-GI test): with puddles AND the albedo buffer compiled in, SLS2027's main record ran out of
-	// temp registers in game (it fits offline) and did not load at all: its objects fell back to the game's shader. A main record that
-	// does not load with puddles compiled in is made again with the lean puddle path (PUDDLES_LEAN, Cache\PuddlesLean); its copy, newer than
-	// the full one and than the sources, says the full one failed last time (the failed compile is not cached): straight to it then.
-	static D3DXMACRO puddlesLean[3] = { { "PUDDLES_LEAN", "1" }, { "PUDDLES_NOMAP", "1" }, { NULL, NULL } };	// (map mode: the in-shader lean path for this record)
+	static const auto BaseInteriorOverrides = []() -> const D3DXMACRO* {
+		static D3DXMACRO overrides[7] = {
+			{ "INTERIOR_SHADOWS", "1" }, { "FORWARD_SHADOWS", "0" },
+			{ "SUN_CROSSFADE", "0" }, { "CONTACT_HARDENING", "0" },
+			{ NULL, NULL }, { NULL, NULL }
+		};
+		static const bool init = [] {
+			if (const char* value = PBRShaders::LampFalloffInteriorDefine()) overrides[4] = { "LAMP_FALLOFF_ON", value };
+			return true;
+		}();
+		(void)init;
+		return overrides;
+	};
+
 	const bool puddlesIn = TheSettingManager->GetSettingI("Shaders.Puddles.Status", "Enabled") && TheSettingManager->GetSettingI("Shaders.WetnessEffects.Status", "Enabled");
-	bool leanFirst = false;
-	if (puddlesIn) {
-		const std::string cache = std::string(ShadersPath) + "Cache\\";
-		WIN32_FILE_ATTRIBUTE_DATA lean = {}, full = {};
-		const bool hasLean = GetFileAttributesExA((cache + "PuddlesLean\\" + pixel->Name).c_str(), GetFileExInfoStandard, &lean) != 0;
-		const bool hasFull = GetFileAttributesExA((cache + pixel->Name).c_str(), GetFileExInfoStandard, &full) != 0;
-		leanFirst = hasLean && (!hasFull || CompareFileTime(&lean.ftLastWriteTime, &full.ftLastWriteTime) > 0) &&
-			FallbackNewerThanSources(lean.ftLastWriteTime, tmpl.Name, "Includes\\Wetness.hlsl");
+	if (DeferredSkin::IsOpaqueDeferredManaged(pixel->Name, tmpl)) {
+		// DeferredRenderer 2 lights opaque world/skin pixels in deferred passes; compile only a lean fallback forward record (stripping
+		// heavy cascade/cloud/wetness bloat to avoid SM 3.0 X4505) plus Forward+ glass records when enabled.
+		pixel->ShaderProg[ShaderRecordType::Default] = (ShaderRecordPixel*)ShaderRecord::LoadShader(pixel->Name, NULL, tmpl, "Deferred\\Fallback\\", DeferredSkin::LeanFallbackOverrides());
+		if (PointShadowForward::Eligible(pixel->Name, tmpl))
+			DeferredTransparents::Load(pixel, pixel->Name, tmpl, BaseInteriorOverrides());
 	}
-	for (int variant = ShaderRecordType::Default; variant <= ShaderRecordType::Interior; variant++)
-		pixel->ShaderProg[variant] = variant == ShaderRecordType::Default && leanFirst ? nullptr :
-			(ShaderRecordPixel*)ShaderRecord::LoadShader(pixel->Name, variantFolders[variant], tmpl);
-	if (!pixel->ShaderProg[ShaderRecordType::Default] && puddlesIn) {
-		pixel->ShaderProg[ShaderRecordType::Default] = (ShaderRecordPixel*)ShaderRecord::LoadShader(pixel->Name, NULL, tmpl, "PuddlesLean\\", puddlesLean);
-		if (pixel->ShaderProg[ShaderRecordType::Default]) {
-			if (!leanFirst) TouchCacheCopy("PuddlesLean\\", pixel->Name);
-			Logger::Log("UNOFFICIAL Puddles: %s's main record did not fit with the full puddles: made with the lean path (PUDDLES_LEAN).", pixel->Name);
+	else {
+		// generic, exterior, interior: each where its file exists
+		static const char* const variantFolders[3] = { NULL, "Exteriors\\", "Interiors\\" };
+		// 2026-11-12 Puddles (combined puddles + sun-GI test): with puddles AND the albedo buffer compiled in, SLS2027's main record ran out of
+		// temp registers in game (it fits offline) and did not load at all: its objects fell back to the game's shader. A main record that
+		// does not load with puddles compiled in is made again with the lean puddle path (PUDDLES_LEAN, Cache\PuddlesLean); its copy, newer than
+		// the full one and than the sources, says the full one failed last time (the failed compile is not cached): straight to it then.
+		static D3DXMACRO puddlesLean[3] = { { "PUDDLES_LEAN", "1" }, { "PUDDLES_NOMAP", "1" }, { NULL, NULL } };	// (map mode: the in-shader lean path for this record)
+		bool leanFirst = false;
+		if (puddlesIn) {
+			const std::string cache = std::string(ShadersPath) + "Cache\\";
+			WIN32_FILE_ATTRIBUTE_DATA lean = {}, full = {};
+			const bool hasLean = GetFileAttributesExA((cache + "PuddlesLean\\" + pixel->Name).c_str(), GetFileExInfoStandard, &lean) != 0;
+			const bool hasFull = GetFileAttributesExA((cache + pixel->Name).c_str(), GetFileExInfoStandard, &full) != 0;
+			leanFirst = hasLean && (!hasFull || CompareFileTime(&lean.ftLastWriteTime, &full.ftLastWriteTime) > 0) &&
+				FallbackNewerThanSources(lean.ftLastWriteTime, tmpl.Name, "Includes\\Wetness.hlsl");
 		}
-	}
-	// UNOFFICIAL 2026-11-16 fast-restart (LateInteriors below): while the start's shaders load, the lamp-shadow records wait for LateInteriors'
-	// attach (their compiles run on the worker threads after everything the start needs); any other time, and with ParallelShaderCompile
-	// off or DeferredRenderer 1, right here as before.
-	if (!LateInteriors::Defer(pixel, tmpl)) LoadLampShadowRecords(pixel, tmpl);
-	// UNOFFICIAL 2026-10-30 RT lamp shadows ExteriorForward on the land: the land shaders with lamps (TerrainTemplate, NUM_PT_LIGHTS) get an
-	// outdoor record with TERRAIN_LAMP_RT (their lamps matched by position to the traced entries). Only with terrain blending off: its
-	// depth takes s15, the one stage the land has left (register audit 2026-10-30).
-	if (pixel->ShaderProg[ShaderRecordType::Default] && tmpl.Name && !strcmp(tmpl.Name, "TerrainTemplate") &&
-		TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.RT", "Enabled") && TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.RT", "ExteriorForward")) {
-		bool lamps = false;
-		for (const D3DXMACRO& d : tmpl.Defines) if (d.Name && !strcmp(d.Name, "NUM_PT_LIGHTS")) lamps = true;
-		if (lamps && TheSettingManager->GetSettingI("Shaders.Terrain.Blending", "Enabled")) {
-			static bool told = false;
-			if (!told) { told = true; Logger::Log("UNOFFICIAL RT lamp shadows: the land gets no outdoor lamp shadows: Terrain Blending is on (it takes s15, the land's last free stage)."); }
+		for (int variant = ShaderRecordType::Default; variant <= ShaderRecordType::Interior; variant++)
+			pixel->ShaderProg[variant] = variant == ShaderRecordType::Default && leanFirst ? nullptr :
+				(ShaderRecordPixel*)ShaderRecord::LoadShader(pixel->Name, variantFolders[variant], tmpl);
+		if (!pixel->ShaderProg[ShaderRecordType::Default] && puddlesIn) {
+			pixel->ShaderProg[ShaderRecordType::Default] = (ShaderRecordPixel*)ShaderRecord::LoadShader(pixel->Name, NULL, tmpl, "PuddlesLean\\", puddlesLean);
+			if (pixel->ShaderProg[ShaderRecordType::Default]) {
+				if (!leanFirst) TouchCacheCopy("PuddlesLean\\", pixel->Name);
+				Logger::Log("UNOFFICIAL Puddles: %s's main record did not fit with the full puddles: made with the lean path (PUDDLES_LEAN).", pixel->Name);
+			}
 		}
-		else if (lamps) {
-			static D3DXMACRO terrainLamps[2] = { { "TERRAIN_LAMP_RT", "1" }, { NULL, NULL } };
-			// 2026-11-12: a dry copy newer than the fitted one and than the sources = it did not fit last time (a failed compile is not
-			// cached; each retry cost seconds at every start): straight to the dry one
-			bool skipWet = false;
-			const bool landWet = TheSettingManager->GetSettingI("Shaders.WetnessEffects.Status", "Enabled") && TheSettingManager->GetSettingI("Shaders.Puddles.Status", "Enabled");	// (2026-11-13 fork port: Puddles only)
-			if (landWet) {
-				const std::string cache = std::string(ShadersPath) + "Cache\\";
-				WIN32_FILE_ATTRIBUTE_DATA dry = {}, wet = {};
-				const bool hasDry = GetFileAttributesExA((cache + "ExteriorLampsDry\\" + pixel->Name).c_str(), GetFileExInfoStandard, &dry) != 0;
-				const bool hasWet = GetFileAttributesExA((cache + "ExteriorLamps\\" + pixel->Name).c_str(), GetFileExInfoStandard, &wet) != 0;
-				skipWet = hasDry && (!hasWet || CompareFileTime(&dry.ftLastWriteTime, &wet.ftLastWriteTime) > 0) &&
-					FallbackNewerThanSources(dry.ftLastWriteTime, tmpl.Name, "Includes\\Wetness.hlsl");
+		// UNOFFICIAL 2026-11-16 fast-restart (LateInteriors below): while the start's shaders load, the lamp-shadow records wait for LateInteriors'
+		// attach (their compiles run on the worker threads after everything the start needs); any other time, and with ParallelShaderCompile
+		// off or DeferredRenderer 1, right here as before.
+		if (!LateInteriors::Defer(pixel, tmpl)) LoadLampShadowRecords(pixel, tmpl);
+		// UNOFFICIAL 2026-10-30 RT lamp shadows ExteriorForward on the land: the land shaders with lamps (TerrainTemplate, NUM_PT_LIGHTS) get an
+		// outdoor record with TERRAIN_LAMP_RT (their lamps matched by position to the traced entries). Only with terrain blending off: its
+		// depth takes s15, the one stage the land has left (register audit 2026-10-30).
+		if (pixel->ShaderProg[ShaderRecordType::Default] && tmpl.Name && !strcmp(tmpl.Name, "TerrainTemplate") &&
+			TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.RT", "Enabled") && TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.RT", "ExteriorForward")) {
+			bool lamps = false;
+			for (const D3DXMACRO& d : tmpl.Defines) if (d.Name && !strcmp(d.Name, "NUM_PT_LIGHTS")) lamps = true;
+			if (lamps && TheSettingManager->GetSettingI("Shaders.Terrain.Blending", "Enabled")) {
+				static bool told = false;
+				if (!told) { told = true; Logger::Log("UNOFFICIAL RT lamp shadows: the land gets no outdoor lamp shadows: Terrain Blending is on (it takes s15, the land's last free stage)."); }
 			}
-			ShaderRecordPixel* record = skipWet ? nullptr : (ShaderRecordPixel*)ShaderRecord::LoadShader(pixel->Name, NULL, tmpl, "ExteriorLamps\\", terrainLamps);
-			// 2026-11-09 Puddles: the land's lamp record carries the water layer on its own registers (TerrainTemplate WETNESS_ALT_REGS); if that
-			// does not fit, the record is made again without it rather than losing the lamp shadows (as the objects' above).
-			if (!record && landWet) {
-				static D3DXMACRO terrainLampsDry[3] = { { "TERRAIN_LAMP_RT", "1" }, { "WETNESS_OFF", "1" }, { NULL, NULL } };
-				record = (ShaderRecordPixel*)ShaderRecord::LoadShader(pixel->Name, NULL, tmpl, "ExteriorLampsDry\\", terrainLampsDry);
-				if (record && !skipWet) TouchCacheCopy("ExteriorLampsDry\\", pixel->Name);	// 2026-11-12: the note that the wet one failed
-				if (record) Logger::Log("UNOFFICIAL RT lamp shadows: %s (land)'s outdoor lamp-shadow record did not fit with the water layer: made without it.", pixel->Name);
+			else if (lamps) {
+				static D3DXMACRO terrainLamps[2] = { { "TERRAIN_LAMP_RT", "1" }, { NULL, NULL } };
+				// 2026-11-12: a dry copy newer than the fitted one and than the sources = it did not fit last time (a failed compile is not
+				// cached; each retry cost seconds at every start): straight to the dry one
+				bool skipWet = false;
+				const bool landWet = TheSettingManager->GetSettingI("Shaders.WetnessEffects.Status", "Enabled") && TheSettingManager->GetSettingI("Shaders.Puddles.Status", "Enabled");	// (2026-11-13 fork port: Puddles only)
+				if (landWet) {
+					const std::string cache = std::string(ShadersPath) + "Cache\\";
+					WIN32_FILE_ATTRIBUTE_DATA dry = {}, wet = {};
+					const bool hasDry = GetFileAttributesExA((cache + "ExteriorLampsDry\\" + pixel->Name).c_str(), GetFileExInfoStandard, &dry) != 0;
+					const bool hasWet = GetFileAttributesExA((cache + "ExteriorLamps\\" + pixel->Name).c_str(), GetFileExInfoStandard, &wet) != 0;
+					skipWet = hasDry && (!hasWet || CompareFileTime(&dry.ftLastWriteTime, &wet.ftLastWriteTime) > 0) &&
+						FallbackNewerThanSources(dry.ftLastWriteTime, tmpl.Name, "Includes\\Wetness.hlsl");
+				}
+				ShaderRecordPixel* record = skipWet ? nullptr : (ShaderRecordPixel*)ShaderRecord::LoadShader(pixel->Name, NULL, tmpl, "ExteriorLamps\\", terrainLamps);
+				// 2026-11-09 Puddles: the land's lamp record carries the water layer on its own registers (TerrainTemplate WETNESS_ALT_REGS); if that
+				// does not fit, the record is made again without it rather than losing the lamp shadows (as the objects' above).
+				if (!record && landWet) {
+					static D3DXMACRO terrainLampsDry[3] = { { "TERRAIN_LAMP_RT", "1" }, { "WETNESS_OFF", "1" }, { NULL, NULL } };
+					record = (ShaderRecordPixel*)ShaderRecord::LoadShader(pixel->Name, NULL, tmpl, "ExteriorLampsDry\\", terrainLampsDry);
+					if (record && !skipWet) TouchCacheCopy("ExteriorLampsDry\\", pixel->Name);	// 2026-11-12: the note that the wet one failed
+					if (record) Logger::Log("UNOFFICIAL RT lamp shadows: %s (land)'s outdoor lamp-shadow record did not fit with the water layer: made without it.", pixel->Name);
+				}
+				if (record) {
+					PointShadowForward::ExteriorRecords[pixel] = record;
+					PointShadowForward::TerrainRecords.insert(pixel);
+					Logger::Log("UNOFFICIAL RT lamp shadows: %s (land) has an outdoor lamp-shadow record (ExteriorForward).", pixel->Name);
+				}
+				else Logger::Log("[ERROR] UNOFFICIAL RT lamp shadows: %s (land) with outdoor lamp shadows did not load (ExteriorForward).", pixel->Name);
 			}
-			if (record) {
-				PointShadowForward::ExteriorRecords[pixel] = record;
-				PointShadowForward::TerrainRecords.insert(pixel);
-				Logger::Log("UNOFFICIAL RT lamp shadows: %s (land) has an outdoor lamp-shadow record (ExteriorForward).", pixel->Name);
-			}
-			else Logger::Log("[ERROR] UNOFFICIAL RT lamp shadows: %s (land) with outdoor lamp shadows did not load (ExteriorForward).", pixel->Name);
 		}
 	}
 	{	// UNOFFICIAL 2026-11-14 full deferred renderer phase 0 (mode 2's lighting-free records)
@@ -1674,7 +1989,7 @@ bool ShaderManager::LoadShader(NiD3DPixelShader* Shader) {
 		if (LightFreeRecords::Load(pixel, pixel->Name, tmpl, lightFreeLeanFirst) && !lightFreeLeanFirst) TouchCacheCopy(LightFreeRecords::kLeanCache, pixel->Name);
 	}
 	// (2026-11-15) the lamp pass may be compiled at the first record, before any Interior record handed DeferredLamps its lamp shape: take it here
-	if (DeferredRenderer::On() && !DeferredLamps::LampFalloffOverride) DeferredLamps::LampFalloffOverride = PBRShaders::LampFalloffInteriorDefine();
+	if (!DeferredLamps::LampFalloffOverride) DeferredLamps::LampFalloffOverride = PBRShaders::LampFalloffInteriorDefine();
 	DeferredRenderer::Load(pixel, pixel->Name, tmpl);	// UNOFFICIAL 2026-11-14 full deferred renderer phase 2 ([Main.Main.Quality] DeferredRenderer; off: nothing)
 	DeferredFoliage::Load(pixel, pixel->Name, tmpl);	// UNOFFICIAL 2026-11-14 phase 3 foliage ([Main.Main.Quality] DeferredFoliage; off: nothing)
 	DeferredSkin::Load(pixel, pixel->Name, tmpl);	// UNOFFICIAL 2026-11-15 phase 4 skin ([Main.Main.Quality] DeferredSkin; off: nothing)
@@ -1686,7 +2001,7 @@ bool ShaderManager::LoadShader(NiD3DPixelShader* Shader) {
 		family->PixelShaderList.push_back(pixel);
 		Logger::Log("Loaded %s Pixel Shader %s", family->Name, pixel->Name);
 	}
-	else if (DeferredRenderer::Records.count(pixel)) {	// (2026-11-18 DeferredStandalone: its deferred record only; listed so a reload or a family switch reaches it)
+	else if (DeferredRenderer::Records.count(pixel) || DeferredSkin::Records.count(pixel)) {	// (2026-11-18 DeferredStandalone: its deferred record only; listed so a reload or a family switch reaches it)
 		family->PixelShaderList.push_back(pixel);
 		Logger::Log("Loaded %s Pixel Shader %s (deferred record only: its forward record did not load)", family->Name, pixel->Name);
 	}
@@ -1834,6 +2149,9 @@ void ShaderManager::GetNearbyLights(ShadowSceneLight* ShadowLightsList[], NiPoin
 				if (tier == 1) key += 1.0e5f;
 				else if (tier >= 2) key += 1.0e6f;
 			}
+			if (!GameState.isExterior && Occlusion::Mode == 1 && Occlusion::IsLampHidden(node->data, &lampAt.x, lampReach)) {
+				key += 2.0e6f;
+			}
 			rankedLamps.insert({ key, node->data });
 			note(node->data, 0, lampDistance, key, lamp);
 		}
@@ -1855,7 +2173,10 @@ void ShaderManager::GetNearbyLights(ShadowSceneLight* ShadowLightsList[], NiPoin
 		wants.reserve(rankedLamps.size());
 		for (const auto& e : rankedLamps) {
 			NiPointLight* L = e.second->sourceLight;
-			if (L) wants.push_back({ e.second, D3DXVECTOR3(L->m_worldTransform.pos.x, L->m_worldTransform.pos.y, L->m_worldTransform.pos.z), L->Spec.r * lampCfg->LightRadiusMult });
+			if (!L) continue;
+			const float reach = L->Spec.r * lampCfg->LightRadiusMult;
+			if (!GameState.isExterior && Occlusion::Mode == 1 && Occlusion::IsLampHidden(e.second, &L->m_worldTransform.pos.x, reach)) continue;
+			wants.push_back({ e.second, D3DXVECTOR3(L->m_worldTransform.pos.x, L->m_worldTransform.pos.y, L->m_worldTransform.pos.z), reach });
 		}
 		LampVisibility::Request(wants);
 	}
@@ -2641,10 +2962,6 @@ bool ShaderManager::PostTonemapNeedsNormals() {
 }
 
 bool ShaderManager::PostTonemapNeedsViewModelDepth() {
-	VolumetricSmoke::SyncFrame();
-	if (Effects.VolumetricSmoke && Effects.VolumetricSmoke->Effect && Effects.VolumetricSmoke->ShouldRender() &&
-		TheSettingManager->GetSettingI("Main.GunFX.Main", "VolumetricSmokeTest") != 4)
-		return true;
 	auto renders = [](EffectRecord* e) { return e && e->Enabled && e->Effect && e->ShouldRender(); };
 	if (renders(Effects.Snow) && Effects.Snow->Technique() == 2) return true;
 	return false;
@@ -2653,9 +2970,10 @@ bool ShaderManager::PostTonemapNeedsViewModelDepth() {
 bool ShaderManager::PostUpscaleNeedsDepth(bool beforeLuma) {
 	if (beforeLuma && avglumaRequired) return true;
 	if (PostTonemapNeedsNormals() || PostTonemapNeedsViewModelDepth()) return true;
+	if (!beforeLuma && TheSettingManager && TheSettingManager->GetSettingI("Shaders.BloodFluid.Status", "Enabled") != 0) return true;
 	auto renders = [](EffectRecord* e) { return e && e->Enabled && e->Effect && e->ShouldRender(); };
 	if (renders(Effects.Rain) || renders(Effects.Snow) || GpuParticles::Wanted() ||
-		renders(Effects.HeatHaze) || renders(Effects.BarrelHaze) || renders(Effects.DepthOfField) ||
+		renders(Effects.HeatHaze) || renders(Effects.DepthOfField) ||
 		renders(Effects.Bodycam))
 		return true;
 	if (renders(Effects.Sharpening) && Effects.Sharpening->Constants.Data.z > 0.0f) return true;
@@ -2843,7 +3161,6 @@ static void LogActiveSwitches(bool force) {
 void ShaderManager::RenderEffects(IDirect3DSurface9* RenderTarget) {
 	SharedDrawState::OwnPass ownPass;	// UNOFFICIAL 2026-11-11 (as RenderEffectsPreTonemapping: the effects' constants are their own)
 	SkyProjection::Join();	// UNOFFICIAL 2026-11-03 SkyOnWorker (as RenderEffectsPreTonemapping)
-	VolumetricSmoke::SyncFrame();   // the smoke is fetched once a frame (VolumetricSmoke::Fetch)
 	SessionLog::OnFrame();	// UNOFFICIAL 2026-11-01: heartbeat, cell / weather / loading lines, setting changes, the frame journal switch (SessionLog.h)
 	{	// UNOFFICIAL 2026-10-31 register-clash guard: the total once, 300 frames into the first loaded game (the startup shaders are in; core/RegisterClash.h)
 		static unsigned clashFrames = 0;

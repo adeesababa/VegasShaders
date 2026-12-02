@@ -3,6 +3,8 @@
 #include "ShaderTemplate.h"
 #include <mutex>
 #include <unordered_set>
+#include <atomic>	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): ShaderOwnership::Gen
+#include "LeanHooks.h"	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): ShaderOwnership::OursLean
 
 // How LoadShader treats the compiled-shader cache.
 enum ShaderCompileType { AlwaysOff, AlwaysOn, RecompileChanged, RecompileInMenu, RecompileAbsent };
@@ -53,9 +55,14 @@ public:
 	static bool				FileExists(const char* FilePath);
 	static bool				CheckPreprocessResult(const char* CachedPath, ID3DXBuffer* Source);
 	static std::string		PortableSource(ID3DXBuffer* Source);
+	static uint64_t			HashBinary(const void* Data, size_t Size);
+	static std::string		FormatSidecarWithHash(const std::string& SourceText, const void* BinData, size_t BinSize);
+	static bool				ParseSidecarHash(const std::string& Cached, std::string& OutSourceText, uint64_t& OutHash, size_t& OutSize);
+	static bool				WriteCachePair(const std::string& BinaryPath, const void* BinData, size_t BinSize, const std::string& PreprocessedPath, const std::string& SourceText);
+	static bool				CheckCacheEntry(const char* PreprocessedPath, const char* BinaryPath, const std::string& ExpectedText, bool RequireShaderShape = false, ID3DXBuffer** OutBinary = nullptr);
 	// UNOFFICIAL 2026-11-10 shipped shader cache (ShaderRecord.cpp): a stale or missing cache entry is filled from the release's own
 	// read-only copy (...\CacheShipped\) when that one was made from exactly this source. True = the cache entry is now fresh.
-	static bool				SeedFromShipped(const char* PreprocessedPath, const char* CompiledPath, const std::string& Text);
+	static bool				SeedFromShipped(const char* PreprocessedPath, const char* CompiledPath, const std::string& Text, bool RequireShaderShape = false);
 	static long				ShippedSeeds();
 	// UNOFFICIAL 2026-11-16: makes every missing level of a folder path (CreateDirectoryA makes only the last one).
 	static void				CreateFolders(const std::string& Path);
@@ -106,7 +113,6 @@ public:
 	bool					HasDisplaceDepth = false;		// UNOFFICIAL 2026-10-27: land pixel shaders with displacement ObjectBlend's s6 (Terrain.h)
 	bool					ClearSamplers;
 	bool					PointShadowForward = false;	// UNOFFICIAL: compiled with INTERIOR_SHADOWS (PointShadowForward.h)
-	bool					UsedOnce = false;			// UNOFFICIAL: SetCT ran once this session (ShaderWarmUp.h)
 	bool					IsLandLight = false;			// UNOFFICIAL 2026-10-25: a land pixel shader reading the game's SunDir in c18 (LandLight.h)
 	bool					CloudSunReg = false;
 	bool					CloudSunFoliage = false;		// UNOFFICIAL 2026-11-16 fast-restart: ... and it is a grass or SpeedTree leaf pixel shader (its strength follows PlantShadows)			// UNOFFICIAL 2026-11-04 ForwardCloudShadows: declares NVR_CloudSun (c169, pixel) or NVR_CloudSunVS (c240-c241, vertex)
@@ -173,12 +179,32 @@ inline bool Menu3DGuardInstalled = false;
 namespace ShaderOwnership {
 	inline std::unordered_set<const void*> Prepared;
 	inline std::mutex Lock;
-	inline void Mark(const void* shader) { std::lock_guard<std::mutex> hold(Lock); Prepared.insert(shader); }
-	inline void Forget(const void* shader) { std::lock_guard<std::mutex> hold(Lock); Prepared.erase(shader); }
+	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, bind-name-flags-and-handle-sets (c), its ShaderOwnership part): Prepared's generation,
+	// moved under Lock by every change of Prepared (whatever LeanHooks is: a new atomic only), so a slot of OursLean taken at generation g
+	// holds Prepared's answer for as long as the generation is g.
+	inline std::atomic<unsigned> Gen{ 1 };
+	inline void Mark(const void* shader) { std::lock_guard<std::mutex> hold(Lock); Prepared.insert(shader); Gen.fetch_add(1, std::memory_order_release); }
+	inline void Forget(const void* shader) { std::lock_guard<std::mutex> hold(Lock); Prepared.erase(shader); Gen.fetch_add(1, std::memory_order_release); }
 	inline bool Ours(const void* shader) { std::lock_guard<std::mutex> hold(Lock); return Prepared.count(shader) != 0; }
+	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): Ours through a direct-mapped table of the frame thread's (keyed by the shader OBJECT,
+	// tagged with Gen as read under Lock with the answer): a slot whose shader and generation match answers without the lock and the set;
+	// a miss asks under Lock as Ours does. Only the frame thread reads or writes the table (MaySetUp below); the Free hooks keep Ours.
+	struct OursSlot { const void* shader; unsigned gen; bool ours; };
+	inline OursSlot OursSlots[4096] = {};
+	inline bool OursLean(const void* shader) {
+		OursSlot& slot = OursSlots[((unsigned)(((uintptr_t)shader >> 4) * 2654435761u)) >> 20];
+		if (slot.shader == shader && slot.gen == Gen.load(std::memory_order_acquire)) {
+			if (LeanHooks::Sample(LeanHooks::CheckOwner)) LeanHooks::Count(LeanHooks::CheckOwner, slot.ours == Ours(shader));
+			return slot.ours;
+		}
+		bool ours; unsigned gen;
+		{ std::lock_guard<std::mutex> hold(Lock); ours = Prepared.count(shader) != 0; gen = Gen.load(std::memory_order_relaxed); }
+		slot.shader = shader; slot.gen = gen; slot.ours = ours;
+		return ours;
+	}
 	// true when NVR may set this shader up; false (named in the log the first time) for another plugin's
 	inline bool MaySetUp(const void* shader, const char* kind) {
-		if (Ours(shader)) return true;
+		if (LeanHooks::On && LeanHooks::OnFrameThread() ? OursLean(shader) : Ours(shader)) return true;	// (2026-11-30 LeanHooks: OursLean = Ours)
 		static std::unordered_set<const void*> named;
 		if (named.size() < 64 && named.insert(shader).second)
 			Logger::Log("UNOFFICIAL shaders: a %s shader Vegas Shaders did not make is in a game pass (another plugin's, e.g. Real Time Reflections): left as its owner set it", kind);

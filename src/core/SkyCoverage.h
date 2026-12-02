@@ -106,8 +106,8 @@ namespace SkyCoverage {
 				d->SetRenderTarget(0, target);
 				for (DWORD i = 1; i < 4; i++) if (extra[i - 1]) { d->SetRenderTarget(i, extra[i - 1]); extra[i - 1]->Release(); }
 				d->SetDepthStencilSurface(depth);
-				d->SetViewport(&viewport);	// (SetRenderTarget resets it)
 				State->Apply();
+				d->SetViewport(&viewport);	// (State->Apply / SetRenderTarget can reset it)
 				// 2026-11-04: CapturedNormals' lean hook re-reads the state: the block put COLORWRITEENABLE back without a Set call, so after
 				// FixBlendDepth's quads every land draw read as depth-only and the land never reached the G-buffer (terrain blending on)
 				if (PassSums::AfterStateBlock) PassSums::AfterStateBlock(d);

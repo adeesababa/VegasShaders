@@ -21,7 +21,7 @@ NearBlurCutOff = 100                   # Close up range that doesn't get blurred
 Radius = 1.5                           # Radius for the bokeh blur.
 
 [_Shaders.DepthOfField.Status]
-Enabled = true                         # Depth of Field blurriness with animated autofocus. Simulates a real camera autofocus with a focus on playability.
+Enabled = false                        # Depth of Field blurriness with animated autofocus. Simulates a real camera autofocus with a focus on playability.
 JitterFix = true                       # UNOFFICIAL (2026-11-01), BUG FIX, applies immediately: with TAA, FSR or DLSS at native size the blur read the depth a fraction of a pixel off the picture (the depth keeps the frame's jitter), so blocks flickered along roofs and the skyline. On: the depth is read where the picture is. Off: as before.
 
 [_Shaders.DepthOfField.ThirdPersonView]

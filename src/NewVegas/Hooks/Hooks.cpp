@@ -3,11 +3,12 @@
 #include "../../core/ClothWind.h"	// UNOFFICIAL 2026-10-19 cloth round 5: the partition draw hook
 #include "../../core/ParticleSize.h"	// UNOFFICIAL 2026-11-04 soft particles
 #include "../../core/GrassTiming.h"	// UNOFFICIAL 2026-11-09 grass-cache study (test builds, GrassTiming key)
-#include "../../core/DeferredDistant.h"	// UNOFFICIAL 2026-11-14 DeferredDistant: the RenderGeometryGroup detour (only with the switch on at startup)
-#include "../../core/ForwardLightKill.h"	// UNOFFICIAL 2026-11-24 fd-complete: the measure of done (test only)
+#include "../../core/DeferredDistant.h"	// UNOFFICIAL 2026-11-14 DeferredDistant: the RenderGeometryGroup detour
 #include "../../core/BoneMatrixBatch.h"	// UNOFFICIAL 2026-11-24 batched bone-matrix uploads
+#include "../../core/Occlusion.h"	// UNOFFICIAL 2026-11-29 occlusion culling of the main view
 #include "../../core/ConstantMapSort.h"	// UNOFFICIAL 2026-11-24 refcount-free constant-map partition
 #include "../../core/DistantLandTier2.h"	// UNOFFICIAL 2026-11-25 Phase 4 Distant Land Tier-2 load suppression
+#include "../../core/HookConflict.h"		// UNOFFICIAL 2026-11-28 dynamic runtime xNVSE plugin hook conflict detection
 
 void AttachScopeCameraHooks();	// Render.cpp (UNOFFICIAL 2026-11-12 [Main.Main.Scope] Detect: a plugin's extra-camera scene of the world)
 
@@ -35,6 +36,7 @@ namespace {
 			const UInt8* b = (const UInt8*)target;
 			Logger::Log("[ERROR] AttachHooks: detour failed for %s (%08X, first bytes %02X %02X %02X %02X, attach %ld, commit %ld) -- another plugin (e.g. NVAC) may have patched this function",
 				r.name, (UInt32)target, b ? b[0] : 0, b ? b[1] : 0, b ? b[2] : 0, b ? b[3] : 0, attached, committed);
+			HookConflict::OnDetourFailed((SIZE_T)target, r.name, !strcmp(r.name, "InitializeRenderer"));
 			return false;
 		}
 		return true;
@@ -92,6 +94,7 @@ namespace {
 		for (size_t i = 0; i < 8; ++i) sprintf_s(found + 3 * i, 4, "%02X ", now[i]);
 		Logger::Log("[WARN] AttachHooks: %s at %08X is not the game's code (found %s; another plugin?): %s", what, site, found,
 			mode == IfChanged::Skip ? "left alone, this VS patch is off" : "VS's patch is written anyway (as VS always did)");
+		HookConflict::OnSiteMismatch(site, what, mode == IfChanged::Skip);
 		return mode == IfChanged::WriteAnyway;
 	}
 
@@ -114,7 +117,10 @@ namespace {
 	// An existing call retargeted: only over a call instruction.
 	void CallChecked(UInt32 site, UInt32 target, const char* what) {
 		if (*(const UInt8*)site == 0xE8) WriteRelCall(site, target);
-		else Logger::Log("[WARN] AttachHooks: %s at %08X is not a call (byte %02X; another plugin?): left alone, this VS patch is off", what, site, *(const UInt8*)site);
+		else {
+			Logger::Log("[WARN] AttachHooks: %s at %08X is not a call (byte %02X; another plugin?): left alone, this VS patch is off", what, site, *(const UInt8*)site);
+			HookConflict::OnSiteMismatch(site, what, true);
+		}
 	}
 
 	// BSShaderManager::GetFogProperty (0x00B55520, cdecl, 18 bytes): the fog the renderer and Atmosphere::Update ask for. VS's
@@ -169,7 +175,6 @@ void AttachHooks() {
 	if (!RunDetourGroup("GrassFirst", [] { AttachGrassFirstRenderPassHook(); })) ClearGrassFirstInstalled();	// UNOFFICIAL 2026-10-17 GrassFirst (Render.cpp): pass-through unless DrawFirst is on
 	if (!RunDetourGroup("DeferredDistant", [] { DeferredDistant::Attach(); })) DeferredDistant::Installed = false;	// UNOFFICIAL 2026-11-14 [Main.Main.Quality] DeferredDistant
 	if (!RunDetourGroup("DistantLandTier2", [] { DistantLandTier2::Attach(); })) DistantLandTier2::Installed = false;	// UNOFFICIAL 2026-11-25 [Main.Main.Quality] DistantLandSuppressVanilla
-	if (!RunDetourGroup("ForwardLightKill", [] { ForwardLightKill::Attach(); })) ForwardLightKill::Installed = false;	// UNOFFICIAL 2026-11-24 fd-complete: [Main.Main.Misc] ForwardLightKill (test only)
 	if (!RunDetourGroup("ScopeCamera", [] { AttachScopeCameraHooks(); })) ClearScopeCameraHooks();	// UNOFFICIAL 2026-11-12 [Main.Main.Scope] Detect (Render.cpp ScopeScene)
 	LampReachMargin = (std::max)(0.0f, TheSettingManager->GetSettingF("Main.Main.Misc", "LampReachMargin"));
 	if (LampReachMargin > 0.0f) {	// UNOFFICIAL, Render.cpp
@@ -204,8 +209,7 @@ void AttachHooks() {
 
 	// UNOFFICIAL KeepLampsInView (PointShadowForward.h): the game's one lamp view test call, with forward shadows, unless another
 	// plugin has taken it.
-	if (TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "Enabled") ||
-		TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "KeepLampsInView")) {
+	{
 		const UInt32 site = PointShadowForward::kTestFrustumCallSite;
 		if (*(UInt8*)site == 0xE8 && site + 5 + *(SInt32*)(site + 1) == PointShadowForward::kTestFrustumCull) {
 			WriteRelCall(site, (UInt32)&PointShadowForward::TestFrustumCullHook);
@@ -302,6 +306,7 @@ void AttachHooks() {
 	InstallDoFDepthGuardHooks();
 	BoneMatrixBatch::Enabled = settings->Main.BatchBoneUploads;
 	BoneMatrixBatch::Install();
+	Occlusion::Install();	// UNOFFICIAL 2026-11-29 (core/Occlusion.h): pass-through while [Main.Main.Performance] Occlusion is 0
 	ConstantMapSort::Enabled = settings->Main.FastConstantMapSort;
 	ConstantMapSort::Install();
 	PatchChecked({ Branch::Jump, Jumpers::Shadows::LeavesNodeNameHook, (UInt32)&LeavesNodeNameHook },
@@ -329,9 +334,12 @@ void AttachHooks() {
 
 	// The old project's own intro, menu video and menu music only with ReplaceIntro (off by default): otherwise the game's own
 	// (2026-11-02: the music redirect used to be patched in always, so the menu played NVRMainMenu.mp3 even with it off).
+	// UNOFFICIAL 2026-11-28: always hook TileShader::SetupGeometryConstants so Bodycam MinimalHud can suppress HUD tiles cleanly
+	// without skipping BSShaderAccumulator drain; ReplaceIntro menu video tint runs inside SetTileShaderConstants only when ReplaceIntro is on.
+	PatchChecked({ Branch::Jump, Jumpers::SetTileShaderConstants::Hook, (UInt32)&SetTileShaderConstantsHook },
+		{ 0x80, 0xBE, 0xAC, 0x00, 0x00 }, "TileShader::SetupGeometryConstants", IfChanged::Skip);
+
 	if (settings->Main.ReplaceIntro) {
-		PatchChecked({ Branch::Jump, Jumpers::SetTileShaderConstants::Hook, (UInt32)&SetTileShaderConstantsHook },
-			{ 0x80, 0xBE, 0xAC, 0x00, 0x00 }, "ReplaceIntro menu video (TileShader::SetupGeometryConstants)", IfChanged::Skip);
 		CallChecked(Jumpers::MainMenuMusic::Fix1, (UInt32)&MainMenuMusicFix, "ReplaceIntro menu music (1)");
 		CallChecked(Jumpers::MainMenuMusic::Fix2, (UInt32)&MainMenuMusicFix, "ReplaceIntro menu music (2)");
 	}

@@ -105,7 +105,7 @@ namespace RtLampShadows {
 			gSettings.capsulesEnabled = TheSettingManager->GetSettingI(kScreenSection, "Enabled") != 0;
 			gSettings.capsules = TheSettingManager->GetSettingI(kScreenSection, "Capsules") != 0;
 			gSettings.capsulesContact = TheSettingManager->GetSettingI(kScreenSection, "Contact") != 0;
-			gSettings.forwardEnabled = TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "Enabled") != 0;
+			gSettings.forwardEnabled = true;	// Shaders.ShadowsInteriors.Forward.Enabled locked on for DeferredRenderer = 2
 			gSettings.manyLightsMax = TheSettingManager->GetSettingI(kSection, "ManyLightsMax");
 			gSettings.maxLamps = TheSettingManager->GetSettingI(kSection, "MaxLamps");
 			gSettings.debugView = TheSettingManager->GetSettingI(kSection, "DebugView");
@@ -491,7 +491,7 @@ namespace RtLampShadows {
 	}
 
 	inline const D3DXVECTOR4* Constant(const char* name) {
-		auto found = TheShaderManager->ConstantsTable.find(name);
+		auto found = TheShaderManager->FindConstant(name);
 		return found == TheShaderManager->ConstantsTable.end() ? nullptr : found->second;
 	}
 	inline IDirect3DBaseTexture9* Texture(const char* name) {

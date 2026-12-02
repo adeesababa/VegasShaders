@@ -68,7 +68,7 @@ bool SnowEffect::ShouldRender() {
 // UNOFFICIAL 2026-10-25 (NVR DXVK): the constants are read from the same registered memory the D3D9 path uploads
 // (ConstantsTable; SetPixelShaderConstantF copies it raw), so the pass sees the registers the technique sees.
 static const D3DXVECTOR4* RegisteredConstant(const char* name) {
-	auto found = TheShaderManager->ConstantsTable.find(name);
+	auto found = TheShaderManager->FindConstant(name);
 	return found == TheShaderManager->ConstantsTable.end() ? nullptr : found->second;
 }
 

@@ -25,6 +25,7 @@
 #include <cctype>
 #include <algorithm>
 #include "SkinBones.h"	// 2026-11-18: a skin's bone slots may be stale (crash fix)
+#include "LeanHooks.h"	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): FindNamedLean
 
 namespace PipboyFit {
 
@@ -62,7 +63,29 @@ namespace PipboyFit {
 	inline const char* const kBoneNames[3] = { "Bip01 L ForeTwist", "Bip01 L Forearm", "Bip01 L Hand" };
 	inline const NiAVObject* PlayerBones[3][8] = {};	// [L ForeTwist, L Forearm, L Hand][up to 8 nodes of that name]
 	inline int PlayerBoneCount[3] = {};
+	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the same walk, one CRT _strnicmp(name, "Bip01 L ", 8) per named node in front of
+	// the three _stricmp (which then compare the names' rest). Exact by construction: all three kBoneNames start with those 8 bytes (none a
+	// NUL; checked once, else today's walk), _stricmp(n, K) == 0 exactly when the first 8 bytes and the rest both match under the same CRT
+	// case map, so the same nodes are kept in the same order; the 8-per-name cap, the null name test and the child push are unchanged.
+	inline int LeftPrefixShared = -1;	// -1 not checked yet
+	inline void FindNamedLean(const NiAVObject* root) {
+		const NiAVObject* stack[512];
+		int top = 0;
+		if (root) stack[top++] = root;
+		while (top) {
+			const NiAVObject* o = stack[--top];
+			if (o->m_pcName && !_strnicmp(o->m_pcName, "Bip01 L ", 8))
+				for (int k = 0; k < 3; k++)
+					if (PlayerBoneCount[k] < 8 && !_stricmp(o->m_pcName + 8, kBoneNames[k] + 8)) PlayerBones[k][PlayerBoneCount[k]++] = o;
+			if (NiNode* n = const_cast<NiAVObject*>(o)->IsNiNode())
+				for (UInt32 i = 0; i < n->m_children.end && top < 512; i++) if (n->m_children.data[i]) stack[top++] = n->m_children.data[i];
+		}
+	}
 	inline void FindNamed(const NiAVObject* root) {
+		if (LeanHooks::On) {	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): see FindNamedLean
+			if (LeftPrefixShared < 0) LeftPrefixShared = !strncmp(kBoneNames[0], "Bip01 L ", 8) && !strncmp(kBoneNames[1], "Bip01 L ", 8) && !strncmp(kBoneNames[2], "Bip01 L ", 8);
+			if (LeftPrefixShared) { FindNamedLean(root); return; }
+		}
 		const NiAVObject* stack[512];
 		int top = 0;
 		if (root) stack[top++] = root;

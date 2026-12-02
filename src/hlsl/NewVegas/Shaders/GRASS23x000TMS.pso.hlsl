@@ -169,68 +169,10 @@ PixResult main(PixVaryings pa, float2 vpos_s : VPOS) {
     // flow control.
     float3 dp1 = ddx(pa.f_shadow_world_pos.xyz), dp2 = ddy(pa.f_shadow_world_pos.xyz);
     float2 duv1 = ddx(pa.f_uv), duv2 = ddy(pa.f_uv);
-    float4 normal = float4(normalize(pa.f_light_normal.xyz), 1.0f);   // w the specular mask
-    float sun_base = pa.f_amount.y;
-    [branch] if (GrassMaterial.x > 0.0f && nvr_vs) {
-        normal = GrassMappedNormal(normal.xyz, pa.f_uv, dp1, dp2, duv1, duv2);
-        sun_base = pa.f_amount.z * (saturate(dot(pa.f_sun_dir, normal.xyz)) + pa.f_amount.w);
-    }
-
-    // Outside the guard: the skylight needs this normal whether or not forward shadows
-    // are compiled in, and ForwardShadows is a live setting that can switch them off.
-    float3 shadow_normal = GetShadowGeometricNormal(pa.f_shadow_world_pos.xyz);
-    float sun_shadow = 1.0f;
-#if FORWARD_SHADOWS
-    // UNOFFICIAL 2026-10-27 ShadowFix (tester: zebra stripes on each tuft, shaded as if the sun came from the other side): the
-    // derivative normal is turned to face the CAMERA, and a grass card is two-sided, so seen with the sun behind it the normal
-    // points away from the sun and the normal offset pushes the lookup into the tuft's own shadow (mirrored), and the per-triangle
-    // derivatives of thin, swaying blades flip from blade to blade (stripes). Grass has no surface of its own to bias from: take the
-    // ground's up normal, the same for the whole tuft, as the ground it stands on. Off: as before.
-    float3 lookup_normal = fmod(TESR_GrassScale.w, 2.0f) > 0.5f ? float3(0.0f, 0.0f, 1.0f) : shadow_normal;
-    // ddx/ddy must stay at top level, outside dynamic flow control.
-    sun_shadow = nvr_vs ? GetSunShadow(pa.f_shadow_world_pos.xyz, lookup_normal) : 1.0f;
-#endif
-    float sun_amount = sun_base * sun_shadow;
-
-    // Same split getSunLighting/getAmbientLighting apply on the object path.
-    // UNOFFICIAL linear lighting (2026-10-14): only the colours are decoded; the amounts multiply after (see the VS).
-    // UNOFFICIAL 2026-10-27 SkyLightScale (tester: grass in shadow a little too bright): the game darkens each tuft's ambient by its
-    // own light scale (0.25-1, IN.f_amount.x, packed per tuft), but the sky light NVR adds took the full amount. In shadow the sky is
-    // most of what is left, so shaded tufts came out brighter than the game's own balance. Off: the full sky light, as before.
-    float sky_scale = TESR_GrassScale.w > 1.5f ? pa.f_amount.x : 1.0f;
-    float3 light_term = PBRLight(pa.f_sun.xyz) * sun_amount + PBRAmbient(pa.f_ambient.xyz) * pa.f_amount.x + SkyAmbient(shadow_normal, nvr_vs ? sky_scale : 0.0f);
-
-    // The sun's highlight (Blinn-Phong), masked by the normal map's alpha where there is one. The camera sits at the origin of the
-    // camera-relative position, which only NVR's VS hands over.
-    float3 specular = 0.0f;
-    [branch] if (GrassMaterial.z > 0.0f && nvr_vs) {
-        float3 L = normalize(pa.f_sun_dir);
-        float3 H = normalize(L - normalize(pa.f_shadow_world_pos.xyz));
-        float highlight = pow(saturate(dot(normal.xyz, H)), GrassMaterial.w) * saturate(dot(normal.xyz, L));
-        specular = PBRLight(pa.f_sun.xyz) * (pa.f_amount.z * sun_shadow * highlight * GrassMaterial.z * normal.w);
-    }
-
-    // The night brightness ([Shaders.Grass.Main] NightBrightness), on the sun/moon and ambient only: lamps keep theirs.
-    light_term *= TESR_GrassBrightness.y;
-    specular *= TESR_GrassBrightness.y;
-    [branch] if (TESR_GrassLightData.x > 0.0f && nvr_vs)
-        light_term += GrassLamps(pa.f_shadow_world_pos.xyz, normal.xyz) * pa.f_amount.x;
-    [branch] if (TESR_GrassSpot[0].w > 0.0f && nvr_vs)	// (linear light already: no PBRLight)
-        light_term += GrassSpot(pa.f_shadow_world_pos.xyz, normal.xyz);
 
     float4 base_rgb = tex2D(DiffuseMap, pa.f_uv.xy);
-    float3 lit_color = LinEncode((light_term * LinColor(base_rgb.rgb) + specular) * TESR_GrassBrightness.x);	// UNOFFICIAL linear lighting: decoded albedo, encoded result (PBRScale.hlsl decodes the light)
-
-    pr.f_color.rgb = lerp(lit_color, pa.f_fog.rgb, pa.f_fog.w);
-    // UNOFFICIAL grass fade: the game fades grass by scaling its alpha with distance (TEXCOORD5.w from the VS,
-    // fGrassStartFadeDistance / fGrassFadeRange), but grass is alpha-TESTED, so a tuft keeps its full cut-out until
-    // the scaled alpha crosses the test threshold and then vanishes in one step: the pop at the fade distance.
-    // Dissolve with a screen-space dither instead: the share of pixels that survive follows the fade, so a tuft
-    // thins out across the whole fade range. The cut-out alpha itself is unchanged.
-    float dither_v = frac(52.9829189f * frac(dot(vpos_s, float2(0.06711056f, 0.00583715f))));
-    clip(pa.f_sun.w - dither_v);
 #ifdef GRASS_ALPHA_TEST
-    pr.f_color.a = base_rgb.a > AlphaTestRef.x ? 1.0f : 0.0f;	// the game's cut (its fade is the dither above, as in the TMS build)
+    pr.f_color.a = base_rgb.a > AlphaTestRef.x ? 1.0f : 0.0f;	// the game's cut (its fade is the dither below, as in the TMS build)
 #ifdef ALPHA_HASH_ON
     // UNOFFICIAL 2026-11-03 SmoothCutouts (Includes/AlphaHash.hlsl): on a hashed draw the cut takes noise; mode 2 softens the
     // blade edge around AlphaTestRef while zeroing transparent DXT5 background fringe texels (prevents off-color chroma fireflies).
@@ -250,6 +192,110 @@ PixResult main(PixVaryings pa, float2 vpos_s : VPOS) {
 #else
     pr.f_color.a = saturate(base_rgb.a * 1.75f);
 #endif
+
+    // UNOFFICIAL grass fade + early cutout discard: discard invisible/transparent texels before normal-map, shadow, and light work.
+    float dither_v = frac(52.9829189f * frac(dot(vpos_s, float2(0.06711056f, 0.00583715f))));
+    clip(pa.f_sun.w - dither_v);
+#ifdef GRASS_ALPHA_TEST
+    clip(pr.f_color.a - 0.5f);
+#endif
+
+    float3 grassFace = normalize(cross(dp1, dp2));
+    float3 shadow_normal = grassFace * sign(dot(grassFace, -pa.f_shadow_world_pos.xyz));
+    const float grassDistSq = dot(pa.f_shadow_world_pos.xyz, pa.f_shadow_world_pos.xyz);
+    float4 normal = float4(normalize(pa.f_light_normal.xyz), 1.0f);   // w the specular mask
+    float sun_base = pa.f_amount.y;
+    [branch] if (GrassMaterial.x > 0.0f && nvr_vs && grassDistSq < 62500.0f) {
+        normal = GrassMappedNormal(normal.xyz, pa.f_uv, dp1, dp2, duv1, duv2);
+        sun_base = pa.f_amount.z * (saturate(dot(pa.f_sun_dir, normal.xyz)) + pa.f_amount.w);
+    }
+
+    float sky_scale = TESR_GrassScale.w > 1.5f ? pa.f_amount.x : 1.0f;
+    float3 sunCol = PBRLight(pa.f_sun.xyz);
+    float sunLum = dot(sunCol, float3(0.2126f, 0.7152f, 0.0722f));
+    float sunNightScale = lerp(1.0f, TESR_GrassBrightness.y, saturate(1.0f - sunLum * 2.5f));
+
+#if defined(CAPTURED_FOLIAGE) && defined(FOLIAGE_DEFERRED) && FOLIAGE_DEFERRED && CAPTURED_NORMALS_ON >= 4
+    const float grass_written = nvr_vs && pr.f_color.a > (1.0f / 255.0f) ? 1.0f : 0.0f;
+    const float grass_shade = lerp(pa.f_amount.x, 1.0f, saturate(TESR_GrassBrightness.z));
+    const float grass_class = TESR_GrassBrightness.w > 0.5f ? TESR_GrassBrightness.w : 7.0f;
+    float3 grass_n = pa.f_light_normal.xyz * rsqrt(max(dot(pa.f_light_normal.xyz, pa.f_light_normal.xyz), 1.0e-12f));
+    const float3 grass_v = -pa.f_shadow_world_pos.xyz * rsqrt(max(grassDistSq, 1.0e-12f));
+    grass_n += grass_v * max(0.15f - dot(grass_n, grass_v), 0.0f);
+    pr.capturedPad2 = float4(grass_class * grass_written, 4.5f, 0.9f, grass_written);
+    pr.capturedNormal = CapturedFoliageNormal(grass_n, pa.f_shadow_world_pos.xyz, grass_written);
+
+    [branch] if (grass_written > 0.5f) {
+        float3 fdSpec = 0.0f;
+        [branch] if (GrassMaterial.z > 0.0f && grassDistSq < 62500.0f) {
+            const float3 fdL = normalize(pa.f_sun_dir);
+            const float3 fdH = normalize(fdL - normalize(pa.f_shadow_world_pos.xyz));
+            fdSpec = sunCol * (pa.f_amount.z * pow(saturate(dot(normal.xyz, fdH)), GrassMaterial.w) * saturate(dot(normal.xyz, fdL)) * GrassMaterial.z * normal.w);
+        }
+        float3 fdRest = (PBRAmbient(pa.f_ambient.xyz) * pa.f_amount.x + SkyAmbient(shadow_normal, sky_scale)) * TESR_GrassBrightness.y;
+        [branch] if (TESR_GrassLightData.x > 0.0f)
+            fdRest += GrassLamps(pa.f_shadow_world_pos.xyz, normal.xyz) * pa.f_amount.x;
+        const float3 fdSun = sunCol * (sun_base * sunNightScale);
+        const float3 fdBase = LinColor(base_rgb.rgb);
+        const float fdKeep = FDFoliageGrassKeepQ(1.0f - pa.f_fog.w);
+        pr.f_color.rgb = lerp(LinEncode(fdRest * fdBase * TESR_GrassBrightness.x), pa.f_fog.rgb, 1.0f - fdKeep);
+        const float3 fdSunBaseCol = PBRLight(pa.f_sun_colour);
+        const float3 fdHue = FoliageHue(fdSunBaseCol);
+        const float3 fdAlbedo = saturate(fdBase * TESR_GrassBrightness.x * saturate(sunCol / max(fdSunBaseCol, 1.0e-6f)) * grass_shade);
+        pr.capturedPad1 = float4(fdAlbedo, grass_written);
+        pr.capturedPad2.b = FoliageSunCode(FoliageFit(fdSun * fdBase * TESR_GrassBrightness.x, fdAlbedo * fdHue));
+        pr.capturedPad2.g = FDFoliageGrassCode(fdKeep, FoliageHighlightEnc(FoliageFit(fdSpec * (sunNightScale * TESR_GrassBrightness.x), fdHue)));
+    } else {
+        float3 fdRest = (PBRAmbient(pa.f_ambient.xyz) * pa.f_amount.x + SkyAmbient(shadow_normal, 0.0f)) * TESR_GrassBrightness.y;
+        const float3 fdSun = sunCol * (sun_base * sunNightScale);
+        const float3 fdBase = LinColor(base_rgb.rgb);
+        pr.f_color.rgb = lerp(LinEncode((fdRest + fdSun) * fdBase * TESR_GrassBrightness.x), pa.f_fog.rgb, pa.f_fog.w);
+        float3 grass_colour = fdBase * (TESR_GrassBrightness.x * grass_shade);
+        grass_colour = lerp(dot(grass_colour, float3(0.2126f, 0.7152f, 0.0722f)), grass_colour, saturate(TESR_GrassRecord.y)) * TESR_GrassRecord.x;
+        pr.capturedPad1 = float4(saturate(grass_colour), grass_written);
+    }
+    return pr;
+#else
+
+    float sun_shadow = 1.0f;
+#if FORWARD_SHADOWS
+    // UNOFFICIAL 2026-10-27 ShadowFix (tester: zebra stripes on each tuft, shaded as if the sun came from the other side): the
+    // derivative normal is turned to face the CAMERA, and a grass card is two-sided, so seen with the sun behind it the normal
+    // points away from the sun and the normal offset pushes the lookup into the tuft's own shadow (mirrored), and the per-triangle
+    // derivatives of thin, swaying blades flip from blade to blade (stripes). Grass has no surface of its own to bias from: take the
+    // ground's up normal, the same for the whole tuft, as the ground it stands on. Off: as before.
+    float3 lookup_normal = fmod(TESR_GrassScale.w, 2.0f) > 0.5f ? float3(0.0f, 0.0f, 1.0f) : shadow_normal;
+    sun_shadow = nvr_vs ? GetSunShadow(pa.f_shadow_world_pos.xyz, lookup_normal) : 1.0f;
+#endif
+    float sun_amount = sun_base * sun_shadow;
+
+    // Same split getSunLighting/getAmbientLighting apply on the object path.
+    // UNOFFICIAL linear lighting (2026-10-14): only the colours are decoded; the amounts multiply after (see the VS).
+    // UNOFFICIAL 2026-10-27 SkyLightScale (tester: grass in shadow a little too bright): the game darkens each tuft's ambient by its
+    // own light scale (0.25-1, IN.f_amount.x, packed per tuft), but the sky light NVR adds took the full amount. In shadow the sky is
+    // most of what is left, so shaded tufts came out brighter than the game's own balance. Off: the full sky light, as before.
+    float3 light_term = sunCol * (sun_amount * sunNightScale)
+        + (PBRAmbient(pa.f_ambient.xyz) * pa.f_amount.x + SkyAmbient(shadow_normal, nvr_vs ? sky_scale : 0.0f)) * TESR_GrassBrightness.y;
+
+    // The sun's highlight (Blinn-Phong), masked by the normal map's alpha where there is one. The camera sits at the origin of the
+    // camera-relative position, which only NVR's VS hands over.
+    float3 specular = 0.0f;
+    [branch] if (GrassMaterial.z > 0.0f && nvr_vs && grassDistSq < 62500.0f) {
+        float3 L = normalize(pa.f_sun_dir);
+        float3 H = normalize(L - normalize(pa.f_shadow_world_pos.xyz));
+        float highlight = pow(saturate(dot(normal.xyz, H)), GrassMaterial.w) * saturate(dot(normal.xyz, L));
+        specular = sunCol * (pa.f_amount.z * sun_shadow * highlight * GrassMaterial.z * normal.w * sunNightScale);
+    }
+
+    // The night brightness ([Shaders.Grass.Main] NightBrightness) is applied above to ambient+sky (and dark-night sun/moon via sunNightScale): lamps keep theirs.
+    [branch] if (TESR_GrassLightData.x > 0.0f && nvr_vs)
+        light_term += GrassLamps(pa.f_shadow_world_pos.xyz, normal.xyz) * pa.f_amount.x;
+    [branch] if (TESR_GrassSpot[0].w > 0.0f && nvr_vs)	// (linear light already: no PBRLight)
+        light_term += GrassSpot(pa.f_shadow_world_pos.xyz, normal.xyz);
+
+    float3 lit_color = LinEncode((light_term * LinColor(base_rgb.rgb) + specular) * TESR_GrassBrightness.x);	// UNOFFICIAL linear lighting: decoded albedo, encoded result (PBRScale.hlsl decodes the light)
+
+    pr.f_color.rgb = lerp(lit_color, pa.f_fog.rgb, pa.f_fog.w);
 
 #ifdef CAPTURED_FOLIAGE
     // UNOFFICIAL 2026-11-12 grass records (audit item 1: under the path tracer each blade was a per-pixel mix of the ground's record, the
@@ -320,39 +366,8 @@ PixResult main(PixVaryings pa, float2 vpos_s : VPOS) {
         pr.capturedPad2 = float4(grass_class * grass_written, 0.5f, 0.9f, grass_written);
     #endif
     pr.capturedNormal = CapturedFoliageNormal(grass_n, pa.f_shadow_world_pos.xyz, grass_written);
-    #if defined(FOLIAGE_DEFERRED) && FOLIAGE_DEFERRED && CAPTURED_NORMALS_ON >= 4
-    {
-        // UNOFFICIAL 2026-11-14 full deferred renderer, phase 3: the grass's DEFERRED record (FOLIAGE_DEFERRED 1, made by core/DeferredFoliage.h
-        // only with [Main.Main.Quality] DeferredFoliage and GBufferV2 at startup; the model: Includes/FoliageDeferred.hlsl). The same light as
-        // above, the sun's part kept apart and left unshadowed (the shadow lookup above is then unused and compiled away): COLOR0 without the
-        // sun, COLOR2.b the sun's light for DeferredSun (g its keep and highlight: Includes/DeferredPixel.hlsl FDFoliageGrassCode). The flashlight's beam (TESR_GrassSpot) is left to FlashlightDeferred, which lights these
-        // records like any other (the forward grass lit itself by it because nothing else could). The grass's own lamps stay here, as drawn.
-        float3 fdSpec = 0.0f;	// the sun's highlight as above, without the shadow
-        [branch] if (GrassMaterial.z > 0.0f && nvr_vs) {
-            const float3 fdL = normalize(pa.f_sun_dir);
-            const float3 fdH = normalize(fdL - normalize(pa.f_shadow_world_pos.xyz));
-            fdSpec = PBRLight(pa.f_sun.xyz) * (pa.f_amount.z * pow(saturate(dot(normal.xyz, fdH)), GrassMaterial.w) * saturate(dot(normal.xyz, fdL)) * GrassMaterial.z * normal.w);
-        }
-        float3 fdRest = (PBRAmbient(pa.f_ambient.xyz) * pa.f_amount.x + SkyAmbient(shadow_normal, nvr_vs ? sky_scale : 0.0f)) * TESR_GrassBrightness.y;
-        [branch] if (TESR_GrassLightData.x > 0.0f && nvr_vs)
-            fdRest += GrassLamps(pa.f_shadow_world_pos.xyz, normal.xyz) * pa.f_amount.x;
-        const float3 fdSun = PBRLight(pa.f_sun.xyz) * (sun_base * TESR_GrassBrightness.y);
-        const float3 fdBase = LinColor(base_rgb.rgb);
-        const float fdKeep = FDFoliageGrassKeepQ(1.0f - pa.f_fog.w);	// (2026-11-14 fog: the keep the code holds, so DeferredSun's FDAddFogged is exact)
-        const float3 fdWithout = lerp(LinEncode(fdRest * fdBase * TESR_GrassBrightness.x), pa.f_fog.rgb, 1.0f - fdKeep);
-        const float3 fdWith = lerp(LinEncode(((fdRest + fdSun) * fdBase + fdSpec * TESR_GrassBrightness.y) * TESR_GrassBrightness.x), pa.f_fog.rgb, pa.f_fog.w);
-        // the albedo: the texture x Brightness x the vertex colour's share of the sun (f_sun / f_sun_colour, decoded: exact, the decode is a
-        // power) x the tuft's shade; the sun's hue is the vertex shader's sun colour
-        const float3 fdHue = FoliageHue(PBRLight(pa.f_sun_colour));
-        const float3 fdAlbedo = saturate(fdBase * TESR_GrassBrightness.x * saturate(PBRLight(pa.f_sun.xyz) / max(PBRLight(pa.f_sun_colour), 1.0e-6f)) * grass_shade);
-        pr.f_color.rgb = grass_written > 0.5f ? fdWithout : fdWith;
-        pr.capturedPad1.rgb = grass_written > 0.5f ? fdAlbedo : pr.capturedPad1.rgb;
-        // the sun's light (unshadowed, unfogged) per unit of A x hue, and its highlight (the sun's hue) per unit of hue: least-squares numbers
-        pr.capturedPad2.b = grass_written > 0.5f ? FoliageSunCode(FoliageFit(fdSun * fdBase * TESR_GrassBrightness.x, fdAlbedo * fdHue)) : pr.capturedPad2.b;
-        pr.capturedPad2.g = grass_written > 0.5f ? FDFoliageGrassCode(fdKeep, FoliageHighlightEnc(FoliageFit(fdSpec * (TESR_GrassBrightness.y * TESR_GrassBrightness.x), fdHue))) : pr.capturedPad2.g;
-    }
-    #endif
 #endif
 
     return pr;
+#endif
 };

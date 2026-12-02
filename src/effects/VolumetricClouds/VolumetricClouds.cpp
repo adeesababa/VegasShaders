@@ -6,6 +6,7 @@
 #include "../../core/RenderRect.h"	// UNOFFICIAL 2026-10-27 RenderScale v2
 #include "../../core/RtSunShadows.h"	// UNOFFICIAL 2026-10-30 RT sun CloudShadows
 #include "../../core/ForwardCloudShadows.h"	// UNOFFICIAL 2026-11-04 ForwardCloudShadows (Active)
+#include "../../core/RtPathTrace.h"	// UNOFFICIAL 2026-12-02 RtPathTrace::Replacing()
 
 void VolumetricCloudsEffect::UpdateSettings() {
 	const SettingsStruct before = Settings;
@@ -600,29 +601,42 @@ static bool PrefilterOn(VolumetricCloudsEffect* clouds) {
 		clouds->Effect->GetTechnique(11) == clouds->TechniqueHandle(last, "ShadowMapPrefilter");
 }
 
-void VolumetricCloudsEffect::RenderClouds(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget,
-	IDirect3DSurface9* RenderedSurface, IDirect3DSurface9* SourceSurface) {
+void VolumetricCloudsEffect::SyncSamplerCache(IDirect3DDevice9* Device) {
+	for (UInt32 c = 0; c < TextureShaderValuesCount; c++) {
+		const UInt32 stage = TextureShaderValues[c].RegisterIndex;
+		if (stage >= 16) continue;
+		IDirect3DBaseTexture9* texture = nullptr;
+		Device->GetTexture(stage, &texture);
+		TheRenderManager->renderState->NoteDeviceTexture(stage, texture);
+		if (texture) texture->Release();
+		for (int i = 1; i < SamplerStatesMax; i++) {
+			DWORD value = 0;
+			if (SUCCEEDED(Device->GetSamplerState(stage, (D3DSAMPLERSTATETYPE)i, &value)))
+				TheRenderManager->SetSamplerState(stage, (D3DSAMPLERSTATETYPE)i, value);
+		}
+	}
+}
+
+void VolumetricCloudsEffect::OnDeviceLost() {
+	for (IDirect3DStateBlock9** sb : { &reflectState, &worldBufState, &worldSkyState }) {
+		if (*sb) { (*sb)->Release(); *sb = nullptr; }
+	}
+}
+
+void VolumetricCloudsEffect::RenderMarchAndBuffers(IDirect3DDevice9* Device) {
 	static IDirect3DTexture9* lastHist0 = nullptr;
 	if (Textures.HistoryTexture[0] != lastHist0) {
 		lastRenderTime = -1.0;
 		lastHist0 = Textures.HistoryTexture[0];
 	}
 	Textures.HistoryRead = Textures.HistoryTexture[read];
-	// The history is kept only across consecutive frames in the same place: after a cell change (a door, fast travel)
-	// or a pause in the clouds (indoors, a menu), it starts over from this frame's march.
-	// (UNOFFICIAL 2026-10-27: the march and its history are full size in every frame now -- see below -- so another RenderScale, or
-	// FSR / DLSS on or off, no longer starts it over.)
 	const D3DXMATRIX viewProj = TheRenderManager->ViewProjMatrix;
 	const double now = TheFrameRateManager->Time;
-	// UNOFFICIAL 2026-11-01 SharedNoise (core/TemporalBackbone.h): and the shared camera rule (cut, a 512-unit jump, a gap); not its
-	// render-size part: the clouds' march and history are full size in every frame (see below).
 	const bool sharedNoise = TemporalBackbone::Shared();
 	const bool continuous = lastRenderTime >= 0.0 && now - lastRenderTime < 0.25 && !TheShaderManager->GameState.isCameraCut &&
 		(!sharedNoise || TemporalBackbone::CameraContinuous());
 	EffectStatus::History(StatusSlot, Name, continuous ? "kept" : lastRenderTime < 0.0 ? "reset: first render" : now - lastRenderTime >= 0.25 ?
-		"reset: not rendered for 0.25 s (indoors, a menu)" : TheShaderManager->GameState.isCameraCut ? "reset: camera cut" : "reset: shared rule (jump / gap)");	// UNOFFICIAL 2026-11-01
-	// SharedNoise: the 2 x 2 order and the march jitter from the shared index (1024 is a multiple of 4 and 16: seamless at the wrap);
-	// `frame` itself still counts the clouds' own renders (the shadow map and the sky probe go by it). Off: `frame`, as before.
+		"reset: not rendered for 0.25 s (indoors, a menu)" : TheShaderManager->GameState.isCameraCut ? "reset: camera cut" : "reset: shared rule (jump / gap)");
 	const UInt32 noiseFrame = sharedNoise ? TemporalBackbone::EffectIndex(TemporalBackbone::OffsetClouds) : frame;
 	static const float order[4][2] = { {0, 0}, {1, 1}, {1, 0}, {0, 1} };
 	Constants.PrevViewProj = continuous ? lastViewProj : viewProj;
@@ -634,34 +648,20 @@ void VolumetricCloudsEffect::RenderClouds(IDirect3DDevice9* Device, IDirect3DSur
 		if (!told) { told = true; Logger::Log("UNOFFICIAL VolumetricClouds: Stable is on but not available (%s): the usual 1-in-4 march runs.",
 			stableReady ? "the effect has no TemporalStable technique (old Effects/VolumetricClouds.fx?)" : "Resolution 2-5 needs a restart after turning Stable on"); }
 	}
-	// Stable: every pixel is fresh each frame, so the old per-frame History (applied to one pixel in four) is
-	// spread over four frames to keep the same smoothing, then scaled by the frame time (60 fps reference).
 	const float stableKeep = 1.0f - (1.0f - Settings.History) * 0.25f;
 	const float frames60 = std::clamp((float)(now - lastRenderTime) * 60.0f, 0.25f, 4.0f);
 	Constants.Layout.z = continuous ? (stable ? powf(stableKeep, frames60) : Settings.History) : 0.0f;
 	Constants.Blocks.z = order[noiseFrame % 4][0];
 	Constants.Blocks.w = order[noiseFrame % 4][1];
-	// JitterWrap: the march jitter is frac(noise + March.z * 0.618) in 32-bit floats; with the frame count
-	// growing all session it keeps 16 distinct values after ~1M frames and 2 near 8M (banding, shimmer).
-	// 4096 keeps 1/4096 steps and is a multiple of 4, so the 2x2 order and the towers' floor(z / 4) stay in step.
 	Constants.March.z = (float)(stable ? noiseFrame % 16 : Settings.JitterWrap ? noiseFrame % 4096 : noiseFrame);
 
 	Textures.HistoryRead = Textures.HistoryTexture[read];
 	ProbeLayer(Device);
-	// UNOFFICIAL 2026-10-13: F10 timers per pass.
-	static GpuTimer marchTimer("  Clouds march (quarter, 1 in 4)"), temporalTimer("  Clouds temporal (quarter)"),
-		compositeTimer("  Clouds composite (full)");
-	// fixes-b #19: technique 6 only if it is the one NAMED MarchFixedExit (an older effect file with another technique 6 stays on March)
+	static GpuTimer marchTimer("  Clouds march (quarter, 1 in 4)"), temporalTimer("  Clouds temporal (quarter)");
 	static CachedHandle fixedExitCache;
 	const bool fixedExit = Settings.FixedMarchExit && Effect && TechniqueHandle(fixedExitCache, "MarchFixedExit") != NULL &&
 		Effect->GetTechnique(6) == TechniqueHandle(fixedExitCache, "MarchFixedExit");
 	{
-		// UNOFFICIAL 2026-10-27 (user, with FSR: "changing cloud steps seems to do nothing", towering clouds "a bit noisy with 256
-		// steps"): in a RenderScale frame the march and its history drew into the drawn part of their targets, a quarter of the LOWER
-		// resolution, and through the D3D9 shader, which stops at 64 steps (NVR DXVK's Vulkan passes are off in those frames). They
-		// work on the clouds' own targets in screen directions and never read the scene, so they now run as in a native frame (whole
-		// targets, TESR_RenderScale 1, the Vulkan march with the full Steps): the clouds are as sharp and steady as without FSR / DLSS.
-		// Only the composite, which reads the scene, runs at the lower resolution (it reads the history at the screen position).
 		RenderRect::Suspend full;
 		const D3DXVECTOR4 scale = TAAEffect::RenderScaleConstant;
 		TAAEffect::RenderScaleConstant = D3DXVECTOR4(1.0f, 1.0f, 1.0f, 1.0f);
@@ -680,38 +680,144 @@ void VolumetricCloudsEffect::RenderClouds(IDirect3DDevice9* Device, IDirect3DSur
 	}
 	read = 1 - read;
 	Textures.HistoryRead = Textures.HistoryTexture[read];
-	Constants.HistoryScale.x = 1.0f;	// the whole history is drawn (the next water reflection's history lookup)
+	Constants.HistoryScale.x = 1.0f;
 	Constants.HistoryScale.y = 1.0f;
-	Device->SetRenderTarget(0, RenderTarget);
-	{
-		// UNOFFICIAL 2026-10-21: when SunFar took the shadows to the land this frame, the composite only draws the sky (strength 0
-		// for its own apply). Its own apply darkened the whole pixel, ambient and sky light too, on top of the sun's shadows,
-		// weighted by the depth-rebuilt normals (flat per triangle, striped by the depth's precision): a P82 tester's triangles.
-		const float strength = Constants.Extra.x;
-		if (shadowsViaSunFar || RtSunShadows::CloudsApplied() || ForwardCloudShadows::Active) Constants.Extra.x = 0.0f;	// 2026-10-30: or in the RT sun's visibility; 2026-11-04: or in the surface shaders (ForwardCloudShadows)
-		// UNOFFICIAL 2026-10-31 PhysicalShadows: the composite's own apply darkens the whole pixel (ambient and sky too), so it keeps the
-		// Shadows setting as before; full strength is only for the sun-only paths (SunFar, the RT sun).
-		else if (Settings.PhysicalShadows) Constants.Extra.x = (std::min)(strength, Settings.Shadows);
-		// UNOFFICIAL 2026-10-28 (user: the cloud flicker "is from a combination of jitter and fsr low res"): with FSR / DLSS LowResEffects
-		// the composite draws into the small JITTERED frame before the upscale, but reads the clouds (drawn whole, unjittered) at the plain
-		// screen position, so the upscaler, which shifts each frame back by its jitter, moved the clouds by the jitter every frame. The
-		// clouds are now read where this frame's jittered pixel looks: the picture moved left / down by (JitterX, JitterY) render pixels
-		// (TAAUpscale.cpp), so a pixel shows the unjittered screen at + (JitterX / width, -JitterY / height). History scale zw = that offset.
-		const D3DXVECTOR2 jitterUV = TheShaderManager->Effects.TAA ? TheShaderManager->Effects.TAA->LowResJitterUV() : D3DXVECTOR2(0.0f, 0.0f);
-		Constants.HistoryScale.z = jitterUV.x;
-		Constants.HistoryScale.w = jitterUV.y;
-		GpuProfileScope gpu(compositeTimer, Device);
-		Render(Device, RenderTarget, RenderedSurface, 0, false, SourceSurface);	// composite
-		Constants.Extra.x = strength;
-		Constants.HistoryScale.z = Constants.HistoryScale.w = 0.0f;
-	}
-
 	lastViewProj = viewProj;
 	lastRenderTime = now;
-	// UNOFFICIAL 2026-10-30: the cloud sky probe, when reflections want it (before frame++, with this frame's constants).
 	ReflectionsEffect* reflections = TheShaderManager->Effects.Reflections;
 	if (reflections && reflections->CubeWanted() && reflections->Settings.CloudSky) RenderSkyProbe(Device);
 	frame++;
+	buffersFrame = TheFrameRateManager->FrameNumber;
+}
+
+void VolumetricCloudsEffect::RenderBuffersForWorld(IDirect3DDevice9* Device) {
+	if (!Device || !Enabled || !Effect || !ShouldRender() || !TheSettingManager->SettingsMain.Main.RenderEffects) return;
+	if (buffersFrame == TheFrameRateManager->FrameNumber) return;
+	if (!worldBufState && FAILED(Device->CreateStateBlock(D3DSBT_ALL, &worldBufState))) return;
+	IDirect3DSurface9* oldTarget = nullptr; IDirect3DSurface9* oldDepth = nullptr;
+	D3DVIEWPORT9 oldVP = {};
+	Device->GetRenderTarget(0, &oldTarget);
+	Device->GetDepthStencilSurface(&oldDepth);
+	Device->GetViewport(&oldVP);
+	worldBufState->Capture();
+	Device->SetDepthStencilSurface(nullptr);
+	Device->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+	Device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+	Device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	Device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+	Device->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+	Device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+	Device->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+	Device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+	Device->SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
+	Device->SetRenderState(D3DRS_COLORWRITEENABLE, 0xFu);
+	Device->SetStreamSource(0, TheShaderManager->FrameVertex, 0, 5 * sizeof(float));
+	Device->SetFVF(FrameFVF);
+	RenderMarchAndBuffers(Device);
+	Device->SetRenderTarget(0, oldTarget);
+	Device->SetDepthStencilSurface(oldDepth);
+	Device->SetViewport(&oldVP);
+	if (oldTarget) oldTarget->Release();
+	if (oldDepth) oldDepth->Release();
+	worldBufState->Apply();
+	SyncSamplerCache(Device);
+}
+
+void VolumetricCloudsEffect::CompositeIntoWorldSky(IDirect3DDevice9* Device) {
+	if (!Device || !Enabled || !Effect || !ShouldRender() || !TheSettingManager->SettingsMain.Main.RenderEffects) return;
+	const UInt32 f = TheFrameRateManager->FrameNumber;
+	if (buffersFrame != f || worldSkyFrame == f) return;
+	D3DXHANDLE tech = TechniqueHandle(worldSkyCache, "WorldSky");
+	if (!tech || !TheTextureManager || !TheTextureManager->RenderedSurface || !TheTextureManager->RenderedTexture) return;
+	IDirect3DSurface9* rt0 = nullptr; IDirect3DSurface9* ds = nullptr;
+	D3DSURFACE_DESC rtDesc = {}, renDesc = {}; D3DVIEWPORT9 vp = {};
+	if (FAILED(Device->GetRenderTarget(0, &rt0)) || !rt0 || FAILED(Device->GetDepthStencilSurface(&ds)) || !ds) {
+		if (rt0) rt0->Release(); if (ds) ds->Release(); return;
+	}
+	const bool okDesc = rt0 != TheTextureManager->RenderedSurface &&
+		SUCCEEDED(rt0->GetDesc(&rtDesc)) && SUCCEEDED(TheTextureManager->RenderedSurface->GetDesc(&renDesc)) &&
+		SUCCEEDED(Device->GetViewport(&vp)) &&
+		rtDesc.Width == TheRenderManager->width && rtDesc.Height == TheRenderManager->height &&
+		rtDesc.MultiSampleType == D3DMULTISAMPLE_NONE &&
+		renDesc.Width == rtDesc.Width && renDesc.Height == rtDesc.Height && renDesc.Format == rtDesc.Format &&
+		vp.X == 0 && vp.Y == 0 && vp.Width > 0 && vp.Height > 0 && vp.Width <= rtDesc.Width && vp.Height <= rtDesc.Height;
+	if (!okDesc || (!worldSkyState && FAILED(Device->CreateStateBlock(D3DSBT_ALL, &worldSkyState)))) {
+		rt0->Release(); ds->Release(); return;
+	}
+	const RECT copyRect = { 0, 0, (LONG)vp.Width, (LONG)vp.Height };
+	if (FAILED(Device->StretchRect(rt0, &copyRect, TheTextureManager->RenderedSurface, &copyRect, D3DTEXF_NONE))) {
+		rt0->Release(); ds->Release(); return;
+	}
+	worldSkyState->Capture();
+	Device->SetRenderTarget(0, rt0);
+	Device->SetDepthStencilSurface(ds);
+	Device->SetViewport(&vp);
+	Device->SetStreamSource(0, TheShaderManager->FrameVertex, 0, 5 * sizeof(float));
+	Device->SetFVF(FrameFVF);
+	const bool reversed = TheRenderManager->IsReversedDepth();
+	const D3DXVECTOR4 savedReflect = Constants.ReflectData;
+	const D3DXVECTOR2 jitterUV = TheShaderManager->Effects.TAA ? TheShaderManager->Effects.TAA->DepthJitterUV() : D3DXVECTOR2(0.0f, 0.0f);
+	Constants.HistoryScale.z = jitterUV.x;
+	Constants.HistoryScale.w = jitterUV.y;
+	Constants.ReflectData = D3DXVECTOR4(1.0f / (float)vp.Width, 1.0f / (float)vp.Height, 0.0f, reversed ? 0.0f : 1.0f);
+	Effect->SetTechnique(tech);
+	SetCT();
+	UINT passes = 0;
+	if (SUCCEEDED(Effect->Begin(&passes, 0))) {
+		Effect->BeginPass(0);
+		Device->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+		Device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+		Device->SetRenderState(D3DRS_ZFUNC, reversed ? D3DCMP_GREATEREQUAL : D3DCMP_LESSEQUAL);
+		Device->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+		Device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+		Device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+		Device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+		Device->SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
+		Device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+		Device->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+		Device->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE);
+		static GpuTimer worldSkyTimer("  Clouds world sky (pre-particles)");
+		GpuProfileScope gpu(worldSkyTimer, Device);
+		Device->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2);
+		Effect->EndPass();
+		Effect->End();
+		worldSkyFrame = f;
+	}
+	Constants.ReflectData = savedReflect;
+	Constants.HistoryScale.z = Constants.HistoryScale.w = 0.0f;
+	Device->SetRenderTarget(0, rt0);
+	Device->SetDepthStencilSurface(ds);
+	Device->SetViewport(&vp);
+	worldSkyState->Apply();
+	SyncSamplerCache(Device);
+	rt0->Release();
+	ds->Release();
+}
+
+void VolumetricCloudsEffect::RenderClouds(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget,
+	IDirect3DSurface9* RenderedSurface, IDirect3DSurface9* SourceSurface) {
+	if (buffersFrame != TheFrameRateManager->FrameNumber) RenderMarchAndBuffers(Device);
+	const bool skyAlreadyDrawn = (worldSkyFrame == TheFrameRateManager->FrameNumber) && !RtPathTrace::Replacing();
+	Device->SetRenderTarget(0, RenderTarget);
+	{
+		static GpuTimer compositeTimer("  Clouds composite (full)");
+		const float strength = Constants.Extra.x;
+		if (shadowsViaSunFar || RtSunShadows::CloudsApplied() || ForwardCloudShadows::Active) Constants.Extra.x = 0.0f;
+		else if (Settings.PhysicalShadows) Constants.Extra.x = (std::min)(strength, Settings.Shadows);
+		if (skyAlreadyDrawn && Constants.Extra.x <= 0.0f && !Settings.ShadowDebug) {
+			Constants.Extra.x = strength;
+			return;
+		}
+		const D3DXVECTOR2 jitterUV = TheShaderManager->Effects.TAA ? TheShaderManager->Effects.TAA->LowResJitterUV() : D3DXVECTOR2(0.0f, 0.0f);
+		Constants.HistoryScale.z = jitterUV.x;
+		Constants.HistoryScale.w = jitterUV.y;
+		Constants.Physical.z = skyAlreadyDrawn ? 1.0f : 0.0f;
+		GpuProfileScope gpu(compositeTimer, Device);
+		Render(Device, RenderTarget, RenderedSurface, 0, false, SourceSurface);	// composite
+		Constants.Physical.z = 0.0f;
+		Constants.Extra.x = strength;
+		Constants.HistoryScale.z = Constants.HistoryScale.w = 0.0f;
+	}
 }
 
 // UNOFFICIAL 2026-10-30: technique 12 into the 64 x 64 probe, one 8-row band a frame (the whole sky every 8 frames: the clouds drift
@@ -898,24 +1004,7 @@ void VolumetricCloudsEffect::DrawIntoReflection(IDirect3DDevice9* Device) {
 			if (oldTarget) oldTarget->Release();
 			if (oldDepth) oldDepth->Release();
 			reflectState->Apply();
-			// UNOFFICIAL 2026-10-13: SetCT wrote our textures and sampler states through the game's render-state cache, and
-			// the state block has just put the device back behind its back: the cache still held ours (WRAP on s2-s5/s8, CLAMP
-			// on the rest). A later draw that wanted exactly our value was skipped and kept the device's restored one: a terrain
-			// layer drawn clamped, its edge texels smeared into stripes (user report, save NVRAutoTest6). Tell the cache what
-			// the device really holds again.
-			for (UInt32 c = 0; c < TextureShaderValuesCount; c++) {
-				const UInt32 stage = TextureShaderValues[c].RegisterIndex;
-				if (stage >= 16) continue;
-				IDirect3DBaseTexture9* texture = nullptr;
-				Device->GetTexture(stage, &texture);
-				TheRenderManager->renderState->NoteDeviceTexture(stage, texture);
-				if (texture) texture->Release();
-				for (int i = 1; i < SamplerStatesMax; i++) {
-					DWORD value = 0;
-					if (SUCCEEDED(Device->GetSamplerState(stage, (D3DSAMPLERSTATETYPE)i, &value)))
-						TheRenderManager->SetSamplerState(stage, (D3DSAMPLERSTATETYPE)i, value);
-				}
-			}
+			SyncSamplerCache(Device);
 		}
 	}
 	target->Release();
@@ -940,10 +1029,10 @@ namespace {
 	};
 	// Push block: the samplers' heap indices (POINT/CLAMP, LINEAR/CLAMP, POINT/WRAP, trilinear/WRAP; filled in by DXVK), then the
 	// two compile-time switches of the D3D9 shaders.
-	struct CloudsPush { UInt32 pointIndex, linearIndex, pointWrapIndex, mipIndex, fixedExit, physicalSky, towers, prefilter, physicalMoonlight, physicalSkyLight; };	// towers: 2026-10-26 (the *Towers techniques); prefilter: 2026-10-27 (technique 11); physicalMoonlight, physicalSkyLight: UNOFFICIAL settings of the same names
+	struct CloudsPush { UInt32 pointIndex, linearIndex, pointWrapIndex, mipIndex, fixedExit, physicalSky, towers, prefilter, physicalMoonlight, physicalSkyLight, skipSky; };	// towers: 2026-10-26 (the *Towers techniques); prefilter: 2026-10-27 (technique 11); physicalMoonlight, physicalSkyLight: UNOFFICIAL settings of the same names; skipSky: 2026-12-02
 
 	const D3DXVECTOR4* CloudsRegistered(const char* name) {
-		auto found = TheShaderManager->ConstantsTable.find(name);
+		auto found = TheShaderManager->FindConstant(name);
 		return found == TheShaderManager->ConstantsTable.end() ? nullptr : found->second;
 	}
 
@@ -1062,6 +1151,7 @@ bool VolumetricCloudsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurfac
 	push.physicalSky = physicalSky ? 1 : 0;
 	push.physicalMoonlight = Settings.PhysicalMoonlight ? 1 : 0;	// UNOFFICIAL physical cloud lighting (TESR_CloudsPhysical on D3D9)
 	push.physicalSkyLight = Settings.PhysicalSkyLight ? 1 : 0;
+	push.skipSky = Constants.Physical.z > 0.5f ? 1 : 0;
 
 	if (pass == 0)
 		return ExtFullScreen(Device, RenderTarget, RenderedSurface, SourceBuffer, ext.Pipeline, resources, count + 5, &push, sizeof(push), true);

@@ -1,4 +1,5 @@
 #include <regex>
+#include <unordered_set>
 #include "DxvkCompute.h"	// UNOFFICIAL 2026-10-23 (NVR DXVK)
 #include "SessionLog.h"	// 2026-11-04: the effect's name as the CRASH lines' stage
 #include "FrameWorker.h"	// UNOFFICIAL 2026-11-03 SkyOnWorker
@@ -109,8 +110,12 @@ bool EffectRecord::LoadEffect() {
 		logMessages(messages, sourcePath.c_str());
 	}
 	else {
-		bool stale = !EffectCompiler47::CacheFresh(preprocessedPath.c_str(), source);	// UNOFFICIAL 2026-10-29 (was CheckPreprocessResult)
-		if ((stale || !FileExists(compiledPath.c_str())) && SeedFromShipped(preprocessedPath.c_str(), compiledPath.c_str(), EffectCompiler47::CacheText(source))) stale = false;	// UNOFFICIAL 2026-11-10 shipped cache
+		const std::string cacheText = EffectCompiler47::CacheText(source);
+		bool fresh = ShaderProgram::CheckCacheEntry(preprocessedPath.c_str(), compiledPath.c_str(), cacheText, false, nullptr);
+		if (!fresh && SeedFromShipped(preprocessedPath.c_str(), compiledPath.c_str(), cacheText, false)) {	// UNOFFICIAL 2026-11-10 shipped cache
+			fresh = ShaderProgram::CheckCacheEntry(preprocessedPath.c_str(), compiledPath.c_str(), cacheText, false, nullptr);
+		}
+		bool stale = !fresh;
 		const bool hasBinary = FileExists(compiledPath.c_str());
 
 		// Cached binary: load it as it is.
@@ -167,16 +172,9 @@ bool EffectRecord::LoadEffect() {
 			}
 
 			if (binary) {
-				std::ofstream binaryFile(compiledPath, std::ios::out | std::ios::binary);
-				binaryFile.write((const char*)binary->GetBufferPointer(), binary->GetBufferSize());
-				binaryFile.flush();
-				binaryFile.close();
-
-				std::ofstream preprocessFile(preprocessedPath, std::ios::out | std::ios::binary);
-				const std::string portable = EffectCompiler47::CacheText(source);	// UNOFFICIAL: see PortableSource (2026-10-29: + the compiler)
-				preprocessFile.write(portable.data(), portable.size());
-				preprocessFile.flush();
-				preprocessFile.close();
+				if (!ShaderProgram::WriteCachePair(compiledPath, binary->GetBufferPointer(), binary->GetBufferSize(), preprocessedPath, cacheText)) {
+					Logger::Log("[WARNING] Effect cache: failed to write verified cache pair for %s", compiledPath.c_str());
+				}
 
 				Logger::Log("Effect compiled: %s%s", preprocessedPath.c_str(), viaNew ? " (d3dcompiler_47)" : "");
 				EffectStatus::ShaderLoaded(EffectStatus::Compiled);	// UNOFFICIAL 2026-11-01
@@ -520,6 +518,17 @@ void EffectRecord::Render(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTar
 			return ExtRender(Device, RenderTarget, RenderedSurface, techniqueIndex, ClearRenderTarget, SourceBuffer); }()) {
 		finishOnTarget("EffectRecord::ExtRender ");
 		return;
+	}
+	{
+		const char* why = ExtFailed ? "ExtFailed" :
+			DxvkCompute::KeptOnD3D9(Name) ? "KeptOnD3D9" :
+			!extAllowed ? (RenderRect::Active() && !ExtSupportsRenderRect() ? "RenderRect_not_supported" : "PassesOff") :
+			Sm6Covers(techniqueIndex) ? "Sm6Covers" : "ExtRender_returned_false";
+		static std::unordered_set<std::string> d3Logged;
+		if (d3Logged.insert(std::string(Name) + "|" + why).second) {
+			Logger::Log("[D3-FALLBACK] Effect %s fell back to D3D9 (%s, tech=%u, rect=%d)",
+				Name, why, techniqueIndex, RenderRect::Active() ? 1 : 0);
+		}
 	}
 
 	ID3DXEffect* const fx = Effect;

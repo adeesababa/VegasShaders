@@ -19,13 +19,18 @@ float4 TESR_ParallaxData : register(c35);
 // https://bartwronski.com/wp-content/uploads/2014/03/ac4_gdc.pdf
 // https://www.artstation.com/blogs/andreariccardi/3VPo/a-new-approach-for-parallax-mapping-presenting-the-contact-refinement-parallax-mapping-technique
 // Blended pomDepth of the land at one point: each layer's pomDepth weighted by its blend, the blendOut returned in outW.
-float landHeightBlend(float2 uvAt, float2 ddxUV, float2 ddyUV, float bf, int layerCount, sampler2D layerTex[7], float inBlend[7], float hasHeight[7], out float outW[7]) {
-    outW = inBlend;
+void landHeightBaseWeights(float bf, int layerCount, float inBlend[7], out float baseW[7]) {
+    baseW = inBlend;
+    const float covPow = 1.0f + bf;
+    [unroll] for (int i = 0; i < layerCount; i++) {
+        baseW[i] = pow(abs(inBlend[i]), covPow);
+    }
+}
 
-    float expo = bf * 4;
+float landHeightBlendPre(float2 uvAt, float2 ddxUV, float2 ddyUV, float expo, float invExpo, int layerCount, sampler2D layerTex[7], float baseW[7], float hasHeight[7], out float outW[7]) {
+    outW = baseW;
     float sum = 0;
-    [unroll] for (int i = 0; i < layerCount; i++){
-        outW[i] = pow(abs(inBlend[i]), 1 + 1 * bf);
+    [unroll] for (int i = 0; i < layerCount; i++) {
         if (outW[i] > 0.0) {
             outW[i] *= 0.001 + pow(abs(hasHeight[i] ? tex2Dgrad(layerTex[i], uvAt, ddxUV, ddyUV).a : 0.5f), expo);
         }
@@ -39,7 +44,14 @@ float landHeightBlend(float2 uvAt, float2 ddxUV, float2 ddyUV, float bf, int lay
         outW[j] *= invSum;
     }
 
-    return pow(sum, rcp(expo));
+    return pow(sum, invExpo);
+}
+
+float landHeightBlend(float2 uvAt, float2 ddxUV, float2 ddyUV, float bf, int layerCount, sampler2D layerTex[7], float inBlend[7], float hasHeight[7], out float outW[7]) {
+    float baseW[7];
+    landHeightBaseWeights(bf, layerCount, inBlend, baseW);
+    const float expo = bf * 4;
+    return landHeightBlendPre(uvAt, ddxUV, ddyUV, expo, rcp(expo), layerCount, layerTex, baseW, hasHeight, outW);
 }
 #endif
 
@@ -183,6 +195,12 @@ float2 getParallaxCoords(float viewDist, float2 uv0, float2 gx, float2 gy, float
 
     if (farness < 1.0)
     {
+        #ifdef TERRAIN
+            float baseW[7];
+            landHeightBaseWeights(sharpen, layerN, blendIn, baseW);
+            const float lhbExpo = sharpen * 4.0f;
+            const float lhbInvExpo = rcp(lhbExpo);
+        #endif
         int stepsLeft = int((stepCap * (1.0 - farness)) + 0.5);
         stepsLeft = ((stepsLeft + 3) / 4) * 4;
         stepsLeft = clamp(stepsLeft, 4, stepCap);
@@ -212,10 +230,10 @@ float2 getParallaxCoords(float viewDist, float2 uv0, float2 gx, float2 gy, float
             float4 surfAt;
 
             #ifdef TERRAIN
-                surfAt.x = landHeightBlend(tapUV[0].xy, gx, gy, sharpen, layerN, maps, blendIn, hasH, blendOut);
-                surfAt.y = landHeightBlend(tapUV[0].zw, gx, gy, sharpen, layerN, maps, blendIn, hasH, blendOut);
-                surfAt.z = landHeightBlend(tapUV[1].xy, gx, gy, sharpen, layerN, maps, blendIn, hasH, blendOut);
-                surfAt.w = landHeightBlend(tapUV[1].zw, gx, gy, sharpen, layerN, maps, blendIn, hasH, blendOut);
+                surfAt.x = landHeightBlendPre(tapUV[0].xy, gx, gy, lhbExpo, lhbInvExpo, layerN, maps, baseW, hasH, blendOut);
+                surfAt.y = landHeightBlendPre(tapUV[0].zw, gx, gy, lhbExpo, lhbInvExpo, layerN, maps, baseW, hasH, blendOut);
+                surfAt.z = landHeightBlendPre(tapUV[1].xy, gx, gy, lhbExpo, lhbInvExpo, layerN, maps, baseW, hasH, blendOut);
+                surfAt.w = landHeightBlendPre(tapUV[1].zw, gx, gy, lhbExpo, lhbInvExpo, layerN, maps, baseW, hasH, blendOut);
             #else
                 surfAt.x = tex2Dgrad(hmap, tapUV[0].xy, gx, gy).r;
                 surfAt.y = tex2Dgrad(hmap, tapUV[0].zw, gx, gy).r;
@@ -290,7 +308,7 @@ float2 getParallaxCoords(float viewDist, float2 uv0, float2 gx, float2 gy, float
                 float gapSpan = gapA - gapB;
                 float xing = gapSpan == 0.0 ? ptHit.x : (ptHit.x * gapA - ptPrev.x * gapB) / gapSpan;
                 float2 xingUV = eyeTS.xy * ((1.0 - xing) * -fullDepth + halfDepth) + uv0.xy;
-                float xingSurf = landHeightBlend(xingUV, gx, gy, sharpen, layerN, maps, blendIn, hasH, blendOut);
+                float xingSurf = landHeightBlendPre(xingUV, gx, gy, lhbExpo, lhbInvExpo, layerN, maps, baseW, hasH, blendOut);
                 if (xingSurf >= xing) ptHit = float2(xing, xingSurf);
                 else ptPrev = float2(xing, xingSurf);
             }
@@ -333,7 +351,7 @@ float2 getParallaxCoords(float viewDist, float2 uv0, float2 gx, float2 gy, float
 
 #ifdef TERRAIN
 float getParallaxShadowMultipler(float viewDist, float2 uv0, float2 gx, float2 gy, float3 lightTS, int layerN, float blendIn[7], float hasH[7], sampler2D maps[7]) {
-    if (!TESR_TerrainParallaxData.y)
+    if (!TESR_TerrainParallaxData.y || lightTS.z <= 0.0f)
         return 1.0;
 
     float fadeEnd = TESR_TerrainParallaxExtraData.x;
@@ -346,13 +364,17 @@ float getParallaxShadowMultipler(float viewDist, float2 uv0, float2 gx, float2 g
 #if NVR_NO_SM3_LIMITS || !(TERRAIN_BLEND && !SUN_CROSSFADE && (TEX_COUNT >= 7 || (TEX_COUNT >= 6 && SKYLIGHTING_MODE)))   // as in getParallaxCoords
         [branch] if (TESR_TerrainParallaxIso.x > 0.5f) { float L = sqrt(min(dot(gx, gx), dot(gy, gy))); gx = float2(L, 0); gy = float2(0, L); }  // UNOFFICIAL IsoHeightTaps
 #endif
+        float baseW[7];
+        landHeightBaseWeights(nearness, layerN, blendIn, baseW);
+        const float lhbExpo = nearness * 4.0f;
+        const float lhbInvExpo = rcp(lhbExpo);
         float blendOut[7] = { 0, 0, 0, 0, 0, 0, 0 };
-        float h0 = landHeightBlend(uv0, gx, gy, nearness, layerN, maps, blendIn, hasH, blendOut);
+        float h0 = landHeightBlendPre(uv0, gx, gy, lhbExpo, lhbInvExpo, layerN, maps, baseW, hasH, blendOut);
 
         const float2 rayUV = lightTS.xy * 0.1;
         float4 stepFrac = rcp((float4(1, 2, 3, 4)));
 
-        float4 hRay = landHeightBlend(uv0 + rayUV * stepFrac.x, gx, gy, nearness, layerN, maps, blendIn, hasH, blendOut);
+        float4 hRay = landHeightBlendPre(uv0 + rayUV * stepFrac.x, gx, gy, lhbExpo, lhbInvExpo, layerN, maps, baseW, hasH, blendOut);
         // Lite (TESR_TerrainParallaxData.w = 2): two taps, at 1 and 1/2 of the ray, each counted twice, so the
         // four-tap sum keeps its scale.
         [branch] if (TESR_TerrainParallaxData.w > 1.5f) {
@@ -360,17 +382,17 @@ float getParallaxShadowMultipler(float viewDist, float2 uv0, float2 gx, float2 g
             // quarter of the viewDist eases out: the two rings on the ground (where the tap came in, and where the shadows
             // ended) moved along with you as you walked.
             if (nearness > 0.15) {
-                const float h2 = landHeightBlend(uv0 + rayUV * stepFrac.y, gx, gy, nearness, layerN, maps, blendIn, hasH, blendOut);
+                const float h2 = landHeightBlendPre(uv0 + rayUV * stepFrac.y, gx, gy, lhbExpo, lhbInvExpo, layerN, maps, baseW, hasH, blendOut);
                 hRay.yw = lerp(hRay.xx, h2.xx, saturate((nearness - 0.15) / 0.2));
             }
             return 1.0 - saturate(dot(max(0, hRay - h0), 1.0) * shadowGain) * nearness * smoothstep(0.0, 0.25, nearness);
         }
         if (nearness > 0.25)
-            hRay.y = landHeightBlend(uv0 + rayUV * stepFrac.y, gx, gy, nearness, layerN, maps, blendIn, hasH, blendOut);
+            hRay.y = landHeightBlendPre(uv0 + rayUV * stepFrac.y, gx, gy, lhbExpo, lhbInvExpo, layerN, maps, baseW, hasH, blendOut);
         if (nearness > 0.5)
-            hRay.z = landHeightBlend(uv0 + rayUV * stepFrac.z, gx, gy, nearness, layerN, maps, blendIn, hasH, blendOut);
+            hRay.z = landHeightBlendPre(uv0 + rayUV * stepFrac.z, gx, gy, lhbExpo, lhbInvExpo, layerN, maps, baseW, hasH, blendOut);
         if (nearness > 0.75)
-            hRay.w = landHeightBlend(uv0 + rayUV * stepFrac.w, gx, gy, nearness, layerN, maps, blendIn, hasH, blendOut);
+            hRay.w = landHeightBlendPre(uv0 + rayUV * stepFrac.w, gx, gy, lhbExpo, lhbInvExpo, layerN, maps, baseW, hasH, blendOut);
 
         return 1.0 - saturate(dot(max(0, hRay - h0), 1.0) * shadowGain) * nearness;
     }

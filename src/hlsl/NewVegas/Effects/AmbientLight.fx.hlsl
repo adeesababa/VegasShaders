@@ -280,8 +280,7 @@ float4 Estimate(VSOUT IN) : COLOR0 {
 	float3 origin = PositionFromViewZ(uv, center.x);
 	float fade = smoothstep(NearFade, NearFade * 2.0f, origin.z) * (1.0f - smoothstep(DrawDistance * 0.7f, DrawDistance, origin.z));
 	[branch] if (fade <= 0.0f) {
-		float3 vmBounce = (origin.z >= 9.0e5f && NVR_ALGI.x > 0.5f) ? tex2Dlod(NVR_ALRTGI, float4(uv, 0.0f, 0.0f)).rgb : 0.0f;
-		return float4(vmBounce, 1.0f);
+		return float4(0.0f, 0.0f, 0.0f, 1.0f);
 	}
 
 	float3 normal = OctDecode(Unpack2(center.y));
@@ -1023,7 +1022,9 @@ float4 Apply(VSOUT IN, uniform bool sky) : COLOR0 {
 	[unroll] for (int y = 0; y < 2; y++) {
 		[unroll] for (int x = 0; x < 2; x++) {
 			float2 tapUV = clampToRectIfOn((base + float2(x, y) + 0.5f) * NVR_ALLayout.zw, NVR_ALLayout.zw);	// (RenderScale v2: no stale texels)
-			float tapDepth = readDepthLod(tapUV - 0.5f * max(NVR_ALLayout.zw - TESR_ReciprocalResolution.xy, 0.0f));
+			float2 tapDepthUV = tapUV - 0.5f * max(NVR_ALLayout.zw - TESR_ReciprocalResolution.xy, 0.0f);
+			if (!viewModel && IsViewModel(tapDepthUV)) continue;
+			float tapDepth = readDepthLod(tapDepthUV);
 			float weight = (x ? fraction.x : 1 - fraction.x) * (y ? fraction.y : 1 - fraction.y);
 			float closeness = abs(tapDepth - depth) / tolerance;
 			weight *= lerp(1.0f / (1.0f + closeness), saturate(1.0f - closeness), edgeReject);
@@ -1042,7 +1043,7 @@ float4 Apply(VSOUT IN, uniform bool sky) : COLOR0 {
 		}
 	}
 	float4 ambient = sum / weights;
-	ambient.a = edgeReject > 0.5f && weights < 0.01f ? nearestValue : ambient.a;	// (EdgeReject: no tap at this depth, the nearest)
+	ambient.a = edgeReject > 0.5f && weights < 0.01f ? (nearestCloseness < 1.0e8f ? nearestValue : 1.0f) : ambient.a;	// (EdgeReject: no tap at this depth, the nearest)
 
 	float3 lin = linearize(color.rgb);
 	float shadedLuma = luma(lin);
@@ -1077,7 +1078,7 @@ float4 Apply(VSOUT IN, uniform bool sky) : COLOR0 {
 	// this depth, as the occlusion), x GIStrength; DebugView 13 shows it alone (before the surface colour), as AmbientLightApply-gi (in
 	// view 12's branch below: one more constant branch here would run out of the 16 boolean registers).
 	float3 giLight = 0.0f;
-	[branch] if (giApply) giLight = (edgeReject > 0.5f && weights < 0.01f ? nearestGI : giSum / weights) * BounceStrength;
+	[branch] if (giApply && !viewModel) giLight = (edgeReject > 0.5f && weights < 0.01f ? nearestGI : giSum / weights) * BounceStrength;
 	// 12 (lightgrid2, diagnostic): the walls the grid knows in the pixel's own cell (r, g, b: cover across x, y, z; the wall memory merged
 	// with the sun map's, as GridPropagate reads it), NVR_GridWave's stage bound to the blocking buffer for it.
 	[branch] if (DebugView > 11.5f) {
@@ -1121,16 +1122,20 @@ float4 Apply(VSOUT IN, uniform bool sky) : COLOR0 {
 	// bounce still gives back at most what the occlusion alone took.
 	if (viewModel) {
 		lin = lin + gridBounce * albedo;
-	} else [branch] if (NVR_ALInterior.x > 0.5f) lin = lin - ((1.0f - ao) + ao * max(NVR_ALInterior.x - 1.0f, 0.0f)) * min(lin, albedo * NVR_ALScene.rgb * (1.0f - NVR_ALRoom.x)) + gridBounce * albedo;
-	else {
+	} else [branch] if (NVR_ALInterior.x > 0.5f) {
+		float3 ambEst = albedo * NVR_ALScene.rgb * (1.0f - NVR_ALRoom.x);
+		float ambFrac = saturate(luma(ambEst) / max(luma(lin), 1.0e-5f));
+		lin = lin * (1.0f - ((1.0f - ao) + ao * max(NVR_ALInterior.x - 1.0f, 0.0f)) * ambFrac) + gridBounce * albedo;
+	} else {
 		// UNOFFICIAL 2026-11-11 (sungi) ExteriorBalance (NVR_ALInterior.w > 0 outdoors = the ambient scale): the occlusion darkens only the
 		// ambient share of the pixel (as indoors), not the direct sun: lit = lin * ao took the sun's light out of every crease.
 		// UNOFFICIAL 2026-11-12 (sungi p2b) ExteriorBalance + AmbientReplace in ONE branch-free select (the p2 [branch] if on uniforms took ps_3_0's 16 bool
 		// registers: X4550, the whole effect failed): outdoors (.w > 0) A = the game's ambient share, k = 1 - r (1 - floor) (.y = r, .z = AmbientFloor):
-		// lit = lin - A + k A ao. With r = 0, k = 1 and this is ExteriorBalance's lin - (1 - ao) A exactly; .w = 0: lin * ao as before.
-		float3 ambShare = min(lin, albedo * NVR_ALScene.rgb * NVR_ALInterior.w);
+		// lit = lin * (1 - ambFrac + k * ambFrac * ao).
+		float3 ambEst = albedo * NVR_ALScene.rgb * NVR_ALInterior.w;
+		float ambFrac = saturate(luma(ambEst) / max(luma(lin), 1.0e-5f));
 		float keepShare = 1.0f - NVR_ALInterior.y * (1.0f - NVR_ALInterior.z);
-		float3 lit = NVR_ALInterior.w > 0.0f ? lin - ambShare + keepShare * ambShare * ao : lin * ao;
+		float3 lit = NVR_ALInterior.w > 0.0f ? lin * (1.0f - ambFrac + keepShare * ambFrac * ao) : lin * ao;
 		if (sky) lit = SkyTake(lit, max(skyFactor.x, DarkestAO), skyFactor.y, TESR_AmbientOcclusionSky5.x, TESR_AmbientOcclusionSky5.w);	// (UNOFFICIAL 2026-10-20 skyamb)
 		lin = lit + gridBounce * albedo;	// (the screen bounce removed 2026-10-14: the light grid is the bounce)
 	}
@@ -1141,7 +1146,7 @@ float4 Apply(VSOUT IN, uniform bool sky) : COLOR0 {
 	// and the normal map's shading all got one colour and the bounce laid a flat milky layer over them (bench shipfix, demo room: GI High
 	// lifted the floor 28 %, its contrast down 9 %). The guess now takes the cap on a small local average (4 taps 4 px out, same surface
 	// only; the source before the sun shadow, its ratio carried over) and puts each pixel's own detail back on top (at most 2x).
-	[branch] if (giApply) {
+	[branch] if (giApply && !viewModel) {
 		float3 c0 = linearize(tex2Dlod(TESR_SourceBuffer, float4(IN.UVCoord, 0.0f, 0.0f)).rgb);
 		float3 localSum = c0;
 		float localWeight = 1.0f;

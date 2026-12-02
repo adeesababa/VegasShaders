@@ -1,11 +1,17 @@
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <mutex>
 #include <unordered_set>	// UNOFFICIAL 2026-10-30 SettingsCache
 #include "InstallCheck.h"	// 2026-11-03: the user toml's unknown keys and version mark, for the install self-check
 #include "GpuDebug.h"	// UNOFFICIAL 2026-10-26: GpuDebugLabels / RenderDoc capture key ([Main.Develop.Main])
-#include "SettingForce.h"	// UNOFFICIAL 2026-11-14 full deferred renderer: its prerequisites read as forced
 #include "StalePresetValues.h"	// UNOFFICIAL 2026-11-18: settings step 90 moves the old defaults presets and scripts saved
 #include "ShelvedEffects.h"	// UNOFFICIAL 2026-11-16: a release build reads [Shaders.ShadowsInteriors.Capsules] Enabled as off
 #include "UnsavedSettings.h"	// 2026-11-25 (unsaved marks): which settings the menu marks as not saved yet
+#include <atomic>	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x settings): FillNode's memo write counter
+#include <optional>
+#include "LeanHooks.h"	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x settings): FillNodeLean, the GetSettingI/F front cache
+#include "GpuProfiler.h"	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x settings): GpuTimer::Enabled (F10 counters and self-checks)
 
 // A settings file in <game>\Data\NVSE\Plugins (the game folder is read once, Paths::GameRoot: common-dialog calls can change the
 // current directory later). 2026-11-02 Vegas Shaders: forWrite gives the new name (VegasShaders.toml...); a read takes the new
@@ -18,7 +24,7 @@ static void ConfigPathOf(char (&dest)[MAX_PATH], Paths::File file, bool forWrite
 }
 
 // A section's storage path split into its steps: the tables are kept under a leading "_" ("_Shaders.Bloom.Main").
-static void StorageKeys(const char* section, StringList* steps) {
+void SettingManager::Configuration::StorageKeys(const char* section, StringList* steps) {
 	// (2026-11-17: a string, was char[MAX_PATH] + strcat: a preset's or a script's section name of any length arrives here)
 	const std::string path = std::string("_") + section;
 	SettingManager::SplitString(path.c_str(), ".", steps);
@@ -28,6 +34,12 @@ static void StorageKeys(const char* section, StringList* steps) {
 static void PutNodeText(char (&dest)[80], const char* text) {
 	strncpy(dest, text, sizeof(dest) - 1);
 	dest[sizeof(dest) - 1] = 0;
+}
+
+static std::string TrimLeadingSpaces(const std::string& text) {
+	size_t i = 0;
+	while (i < text.size() && (text[i] == ' ' || text[i] == '\t')) i++;
+	return text.substr(i);
 }
 
 // Every node carries its value as int, float and bool at once, whatever its type, so a read through another accessor
@@ -59,8 +71,7 @@ template <> std::string SettingManager::ToString<int>(const int number) {
 	return std::to_string(number);
 }
 
-// The user config's [_Unofficial] SettingsVersion this build brings it up to (UpdateOldDefaults, below).
-static const int UnofficialSettingsVersion = 101;  // (101, 2026-11-24 fd-complete: DeferredFirstPerson on (the gun and hands through the deferred renderer); 100, 2026-11-24: balanced gunmetal vs nickel/chrome weapon reflection defaults; 99, 2026-11-24: weapon reflections enabled and PBR metal defaults tuned for all users; 98, 2026-11-24: the dynamic-reflections upgrade's new PBR metal / env-map and Reflections cube defaults, see the step; 97, 2026-11-23: [Shaders.ShadowsExteriors.Main] NightMinDarkness 0.35 -> 0.65, UsePointShadowsNight false -> true; 96, 2026-11-22: [Shaders.ShadowsExteriors.Deferred] MatchSunDisc true -> false; 95, 2026-11-21: [Main.Main.RayTracing] ActorFlushPerSpace false -> true; 94, 2026-11-21: [Shaders.PBR.Main] VanillaBridgeDielectricMax 0.08 -> 0.04; 93, 2026-11-19: a New Vegas Reloaded settings file gets LegacyFog + LegacyAs441, FormsNear -> Forms, and no terrain sky fill or ShadowBounce; 92, 2026-11-19: HelperWait 1, RideMainExchange + FollowRenderScale + ReplaceForward + ReflectionsOwnPuddles on, SunGI/RoomGI/AmbientReplace/HiZ/FFX retired; 91, 2026-11-18: [Shaders.PBR.Rmaos] MetalFromMap on, _rmaos maps decide metal; 90, 2026-11-18: old defaults of fixes that a Cartographer / Atlas / old preset batch left in the saved file move once, when 5 or more are found; 89, 2026-11-17: DeferredTransparents on (glass; the silver-bottle fix is in); 88, 2026-11-16: DeferredSkin (+ SSS 2), DeferredHair on (DeferredTransparents held off on 11-17, on again in 89); 87, 2026-11-16: [Shaders.TAA.Cutouts] Enabled on (Smooth Cutouts with TAA); 86: SMAA and DitherBuster off; 85, 2026-11-15: DeferredRenderer 0 -> 2, the deferred renderer on by default; 84: FlashDetect, BeatDetect, HistoryWatch off; 83: RT sun shadows Mode 1 (replace) + RT grass on; 82: GameShaderPairRepair on; 81: CapturedGrass on, for path tracing; 80: the daylight look, only where it was never touched; 79: rain LightingScale; 78: RT defaults replaced since 1.0.5 now reach saved configs; 77: ptaaa-firstperson, FirstPersonBody on again) 53 was an enhanced-water step, since removed
+// UnofficialSettingsVersion lives in SettingManager.h; UpdateOldDefaults() lives in SettingMigrations.cpp.
 
 // UNOFFICIAL 2026-10-30: a setting is read only when the defaults file lists it (FillNode), so a line in the user's toml that
 // this build does not know (a key from a newer or an older build, a typo) silently did nothing. Each one is logged once per
@@ -75,6 +86,41 @@ static bool RetiredSetting(const std::string& Name) {
 		"Shaders.Reflections.Main.HiZ", "Shaders.Reflections.Main.HiZSafeCells",
 		"Shaders.Reflections.Main.HiZCheck", "Shaders.Reflections.Main.HiZInteriorsTest",
 		"Shaders.Reflections.RT.DenoiserClip",
+		"Shaders.PBR.Main.Metallicness", "Shaders.PBR.Rain.Metallicness",
+		"Shaders.PBR.Night.Metallicness", "Shaders.PBR.NightRain.Metallicness",
+		"Shaders.PBR.Interiors.Metallicness",
+		"Main.Main.Misc.LampTableThread",
+		"Main.Main.Performance.ShaderWarmUp",
+		"Main.Main.Performance.DrawStateTracking",
+		"Main.Main.Performance.DrawStateTrackingCheck",
+		"Main.Main.Quality.DeferredRendererOnePass",
+		// (2026-11-27 D2: DeferredRenderer locked to mode 2; SettingForce, ForceMSAA, MSAA G-buffer & forward test tools retired)
+		"Main.Main.Quality.DeferredRenderer",
+		"Main.Main.Misc.ForceMSAA",
+		"Main.Main.Quality.CapturedNormals",
+		"Main.Main.Quality.MaterialBuffer",
+		"Main.Main.Quality.AlbedoBuffer",
+		"Main.Main.Quality.GBufferV2",
+		"Main.Main.Quality.DeferredFoliage",
+		"Main.Main.Quality.DeferredDistant",
+		"Main.Main.Quality.DeferredDepth",
+		"Shaders.PBR.Linear.Enabled",
+		"Shaders.PBR.Linear.LinearScene",
+		"Main.Main.Misc.FoldFog",
+		"Main.Main.Misc.LampTableStandalone",
+		"Main.Main.Misc.LampTableFast",
+		"Shaders.ShadowsInteriors.Forward.Enabled",
+		"Shaders.ShadowsInteriors.Atlas.Enabled",
+		"Shaders.ShadowsInteriors.Deferred.Enabled",
+		"Shaders.ShadowsInteriors.Deferred.UnshadowedLamps",
+		"Shaders.ShadowsInteriors.Deferred.LightFreeRecords",
+		"Shaders.ShadowsExteriors.Deferred.Enabled",
+		"Shaders.Terrain.Blending.Smooth",
+		"Main.Main.Performance.LampPassTestSkip",
+		"Main.Main.Misc.PassFamilyView",
+		"Main.Main.Misc.LinearSceneCensus",
+		"Main.Main.Misc.ForwardLightKill",
+		"Shaders.TAA.FSR.Version",
 	};
 	for (const char* k : kKeys) if (Name == k) return true;
 	// (2026-11-19: BloodFlow, BloodLens, and dead Blood stub removed; keep old user configs quiet)
@@ -120,6 +166,7 @@ static std::vector<std::string> WarnUnknownKeys(const tomlValue& User, const tom
 * Reads the defaults file and the user's settings file, then the Max Quality layer (UNOFFICIAL) and the old-default migrations.
 */
 void SettingManager::Configuration::Init() {
+	LeanWriteScope leanWrite;	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): every tree is replaced below: FillNode's memo bypassed until the end, then emptied
 
 	char userFile[MAX_PATH], defaultsFile[MAX_PATH];
 	ConfigPathOf(userFile, Paths::File::UserSettings);
@@ -221,11 +268,319 @@ void SettingManager::Configuration::Init() {
 }
 
 
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, settings: fillnode-memo-nothrow + fillnode-generation-memo). FillNode on the frame
+// thread while LeanHooks is on: a memo of each (section, key) text's result in front of FillNodeNoThrow, today's read without exceptions.
+// FillNode reads nothing but the trees (TomlConfig, DefaultConfig, MaxQualityConfig), MaxQualityActive and GetSettingRange (the defaults
+// again), so while none of them is written its result for one (section, key) cannot change. Every writer holds a LeanWriteScope
+// (SetValueIn, which FillNode's default write-back, SetValue and PeekSaved go through; Init, which also sets MaxQualityActive; the
+// migrations; PeekSavedEnd), whatever LeanHooks is: NodeMemoWrites moves on entry and on exit, any thread, and the memo is emptied before
+// its next use. A read that wrote a default back, logged a line (not found in the user's file, wrong type) or stopped at a table / array
+// default is not kept, so the write-back and the log lines stay where they are today. A hit writes exactly the node fields today's read
+// writes (Section, Key, MidSection to their NUL, all 80 bytes of Value, Description, Type, Reboot, MaxQuality, LongValue, the three typed
+// values for non-String settings only; a false only MaxQuality).
+namespace {
+	struct NodeMemoEntry {
+		bool ok = false, maxQuality = false, boolValue = false;
+		UInt32 type = 0;
+		int intValue = 0;
+		float floatValue = 0.0f;
+		char value[80] = {};
+		std::string longValue;	// String settings
+		const std::string* note = nullptr;	// the defaults' first comment (Description is it after its leading blanks); stable until Init
+		size_t noteSkip = 0;
+	};
+	struct LeanFill {	// what FillNodeNoThrow tells FillNodeLean about one read
+		bool memoizable = true;	// no write-back, no log line, not the table / array false
+		const std::string* note = nullptr;
+		size_t noteSkip = 0;
+	};
+	std::unordered_map<std::string, NodeMemoEntry>* NodeMemo = nullptr;	// frame thread only; made on first use, never freed
+	std::string NodeMemoKey;	// section, NUL, key (no C string holds a NUL, so it names one pair)
+	std::atomic<UInt32> NodeMemoWrites{ 0 };	// moved by every LeanWriteScope, on entry and on exit
+	std::atomic<int> NodeMemoWriting{ 0 };	// LeanWriteScopes open now (any thread): the memo is neither used nor filled
+	UInt32 NodeMemoSeen = 0;	// NodeMemoWrites when the memo was last emptied
+	unsigned NodeMemoFlips = 0, NodeMemoTick = 0;
+	bool NodeMemoBusy = false, NodeMemoBroken = false;
+	constexpr size_t kNodeMemoMax = 4096;
+}
+
+SettingManager::Configuration::LeanWriteScope::LeanWriteScope() { NodeMemoWriting++; NodeMemoWrites++; }
+SettingManager::Configuration::LeanWriteScope::~LeanWriteScope() { NodeMemoWrites++; NodeMemoWriting--; }
+
+// FindSection without exceptions and without using up the steps: the same table, or nullptr for a missing step or a step that is a value
+// (today's catch), for every input.
+static tomlValue* FindSectionNoThrow(tomlValue* table, const StringList& steps) {
+	tomlValue* level = table;
+	for (const std::string& step : steps) {
+		if (!level->is_table()) return nullptr;
+		auto& entries = level->as_table();
+		const auto found = entries.find(step);
+		if (found == entries.end()) return nullptr;
+		level = &found->second;
+	}
+	return level;
+}
+
+// FillNodeToday statement for statement, without its exceptions and copies: the section path split once and both trees walked by
+// FindSectionNoThrow, find in place of at() (a key the defaults lack returns the false today's caught out_of_range gives), references in
+// place of the copied values (toml::format of a value is the same text without its comments), a whole number in a float setting
+// converted into a value of its own. The same node, result, log lines and write-back for every input.
+static bool FillNodeNoThrow(SettingManager::Configuration& config, SettingNode* node, const char* section, const char* key, LeanFill& fill) {
+	using NodeType = SettingManager::Configuration::NodeType;
+
+	node->MaxQuality = false;
+
+	StringList steps;
+	SettingManager::Configuration::StorageKeys(section, &steps);
+	tomlValue* userTable = FindSectionNoThrow(&config.TomlConfig, steps);
+	tomlValue* defaultTable = FindSectionNoThrow(&config.DefaultConfig, steps);
+	if (!defaultTable || !defaultTable->is_table()) return false;
+	if (userTable && !userTable->is_table()) userTable = nullptr;
+	{
+		const char* firstDot = strchr(section, '.');
+		if (strlen(section) >= sizeof(node->Section) || strlen(key) >= sizeof(node->Key) || !firstDot || !strchr(firstDot + 1, '.')) return false;
+	}
+
+	bool usedDefault = true;
+	std::string text;
+	try {
+		auto& defaults = defaultTable->as_table();
+		const auto inDefaults = defaults.find(key);
+		if (inDefaults == defaults.end()) return false;	// (today: at() threw out_of_range, caught below)
+		const tomlValue& fallback = inDefaults->second;
+		const tomlValue* setting = &fallback;
+		if (userTable) {
+			auto& users = userTable->as_table();
+			const auto inUser = users.find(key);
+			if (inUser != users.end()) {
+				setting = &inUser->second;
+				usedDefault = false;
+			}
+			else {
+				Logger::Log("Setting %s.%s not found in user config, getting from defaults", section, key);
+				fill.memoizable = false;
+			}
+		}
+
+		const auto& notes = fallback.comments();
+		node->Description = notes.empty() ? std::string() : TrimLeadingSpaces(notes.front());
+		if (!notes.empty()) {
+			fill.note = &notes.front();
+			while (fill.noteSkip < fill.note->size() && ((*fill.note)[fill.noteSkip] == ' ' || (*fill.note)[fill.noteSkip] == '\t')) fill.noteSkip++;
+		}
+
+		auto requireType = [&](bool matches, const char* typeName) {
+			if (matches) return;
+			Logger::Log("Setting %s.%s has wrong type in user config: Should be %s.", section, key, typeName);
+			fill.memoizable = false;
+			setting = &fallback;
+		};
+
+		if (fallback.is_integer()) {
+			requireType(setting->is_integer(), "an int");
+			node->Type = NodeType::Integer;
+			text = toml::format(*setting);
+			StoreInt(node, (int)setting->as_integer());
+		}
+		else if (fallback.is_floating()) {
+			std::optional<tomlValue> converted;
+			if (setting->is_integer()) {
+				converted.emplace();
+				*converted = toml::value((double)setting->as_integer());
+				setting = &*converted;
+			}
+			requireType(setting->is_floating(), "a float");
+			node->Type = NodeType::Float;
+			text = toml::format(*setting, 0, 5);
+			StoreFloat(node, (float)setting->as_floating());
+		}
+		else if (fallback.is_boolean()) {
+			requireType(setting->is_boolean(), "a bool");
+			node->Type = NodeType::Boolean;
+			StoreBool(node, setting->as_boolean());
+			text = SettingManager::ToString<bool>(node->BoolValue);
+		}
+		else if (fallback.is_string()) {
+			requireType(setting->is_string(), "a string");
+			node->Type = NodeType::String;
+			text = setting->as_string();
+			node->LongValue = text;
+		}
+		else {
+			fill.memoizable = false;
+			return false;	// a table or an array, not one setting
+		}
+	}
+	catch (const std::out_of_range&) {
+		fill.memoizable = false;
+		return false;
+	}
+
+	strcpy(node->Section, section);
+	strcpy(node->Key, key);
+	PutNodeText(node->Value, text.c_str());
+	if (node->Type != NodeType::String) node->LongValue.clear();
+	node->Reboot = false;
+
+	const char* midFrom = strchr(section, '.') + 1;
+	const size_t midLength = strchr(midFrom, '.') - midFrom;
+	memcpy(node->MidSection, midFrom, midLength);
+	node->MidSection[midLength] = 0;
+
+	if (usedDefault) {
+		fill.memoizable = false;
+		config.SetValueIn(config.TomlConfig, node);
+	}
+
+	if (config.MaxQualityActive) {
+		if (tomlValue* layer = FindSectionNoThrow(&config.MaxQualityConfig, steps); layer && layer->is_table()) {
+			auto found = layer->as_table().find(key);
+			if (found != layer->as_table().end()) {
+				const tomlValue& forced = found->second;
+				bool applied = true;
+				if (node->Type == NodeType::Integer && forced.is_integer()) {
+					StoreInt(node, (int)forced.as_integer());
+					PutNodeText(node->Value, toml::format(forced).c_str());
+				}
+				else if (node->Type == NodeType::Float && (forced.is_floating() || forced.is_integer())) {
+					StoreFloat(node, forced.is_floating() ? (float)forced.as_floating() : (float)forced.as_integer());
+					strcpy(node->Value, SettingManager::ToString<float>(node->FloatValue).c_str());
+				}
+				else if (node->Type == NodeType::Boolean && forced.is_boolean()) {
+					StoreBool(node, forced.as_boolean());
+					strcpy(node->Value, SettingManager::ToString<bool>(node->BoolValue).c_str());
+				}
+				else applied = false;
+				node->MaxQuality = applied;
+			}
+		}
+	}
+
+	float lo = 0.0f, hi = 0.0f;
+	if ((node->Type == NodeType::Float || node->Type == NodeType::Integer) && config.GetSettingRange(section, key, lo, hi)) {
+		if (node->Type == NodeType::Float) {
+			const float cur = std::isfinite(node->FloatValue) ? node->FloatValue : lo;
+			const float clamped = std::clamp(cur, lo, hi);
+			if (!std::isfinite(node->FloatValue) || clamped != node->FloatValue) {
+				StoreFloat(node, clamped);
+				PutNodeText(node->Value, toml::format(toml::value((double)clamped), 0, 5).c_str());
+			}
+		} else {
+			const int low = (int)std::lround(lo);
+			const int high = (int)std::lround(hi);
+			const int clamped = std::clamp(node->IntValue, low, high);
+			if (clamped != node->IntValue) {
+				StoreInt(node, clamped);
+				PutNodeText(node->Value, SettingManager::ToString<int>(clamped).c_str());
+			}
+		}
+	}
+
+	return true;
+}
+
+// F10 self-check (1 memo hit in 1024, while the GPU profile runs): today's read into the caller's node (the caller gets it), compared with
+// the memo on the fields today's read writes; a difference is logged once and turns the memo off for the session.
+static __declspec(noinline) bool NodeMemoCheck(SettingManager::Configuration& config, SettingNode* node, const char* section, const char* key, const NodeMemoEntry& memo) {
+	using NodeType = SettingManager::Configuration::NodeType;
+	LeanSettingsStats::NodeChecks++;
+	const bool ok = config.FillNodeToday(node, section, key);
+	bool same = ok == memo.ok && node->MaxQuality == memo.maxQuality;
+	if (same && ok) {
+		const std::string description = memo.note ? memo.note->substr(memo.noteSkip) : std::string();
+		same = node->Type == memo.type && !memcmp(node->Value, memo.value, sizeof(node->Value)) && !node->Reboot && node->Description == description &&
+			(memo.type == NodeType::String ? node->LongValue == memo.longValue :
+				node->LongValue.empty() && node->BoolValue == memo.boolValue && node->IntValue == memo.intValue && !memcmp(&node->FloatValue, &memo.floatValue, sizeof(float)));
+	}
+	if (!same) {
+		LeanSettingsStats::NodeMismatches++;
+		NodeMemoBroken = true;
+		Logger::Log("LEAN HOOKS settings: FillNode memo self-check: [%s] %s differs from today's read: the memo is off for the rest of the session", section, key);
+	}
+	return ok;
+}
+
+static __declspec(noinline) bool FillNodeLean(SettingManager::Configuration& config, SettingNode* node, const char* section, const char* key) {
+	using NodeType = SettingManager::Configuration::NodeType;
+	LeanFill fill;
+	if (NodeMemoBroken || NodeMemoBusy || NodeMemoWriting.load() != 0) {	// (Busy: a FillNode inside FillNodeNoThrow, which none makes today)
+		if (GpuTimer::Enabled) LeanSettingsStats::NodeBypassed++;
+		return FillNodeNoThrow(config, node, section, key, fill);
+	}
+	const UInt32 writes = NodeMemoWrites.load();
+	if (!NodeMemo) NodeMemo = new std::unordered_map<std::string, NodeMemoEntry>();
+	if (writes != NodeMemoSeen || NodeMemoFlips != LeanHooks::Flips) {	// a tree was written (or LeanHooks flipped) since: start again
+		NodeMemo->clear();
+		NodeMemoSeen = writes;
+		NodeMemoFlips = LeanHooks::Flips;
+	}
+	NodeMemoKey.assign(section);
+	NodeMemoKey.push_back('\0');
+	NodeMemoKey.append(key);
+	const auto kept = NodeMemo->find(NodeMemoKey);
+	if (kept != NodeMemo->end()) {
+		const NodeMemoEntry& memo = kept->second;
+		if (GpuTimer::Enabled) {
+			LeanSettingsStats::NodeHits++;
+			if ((++NodeMemoTick & 1023) == 0) return NodeMemoCheck(config, node, section, key, memo);
+		}
+		node->MaxQuality = memo.maxQuality;
+		if (!memo.ok) return false;
+		if (memo.note) node->Description.assign(*memo.note, memo.noteSkip, std::string::npos);
+		else node->Description.clear();
+		node->Type = memo.type;
+		if (memo.type == NodeType::String) node->LongValue = memo.longValue;
+		else {
+			node->BoolValue = memo.boolValue;
+			node->IntValue = memo.intValue;
+			node->FloatValue = memo.floatValue;
+			node->LongValue.clear();
+		}
+		strcpy(node->Section, section);
+		strcpy(node->Key, key);
+		memcpy(node->Value, memo.value, sizeof(node->Value));
+		node->Reboot = false;
+		const char* midFrom = strchr(section, '.') + 1;
+		const size_t midLength = strchr(midFrom, '.') - midFrom;
+		memcpy(node->MidSection, midFrom, midLength);
+		node->MidSection[midLength] = 0;
+		return true;
+	}
+	if (GpuTimer::Enabled) LeanSettingsStats::NodeMisses++;
+	NodeMemoBusy = true;
+	const bool ok = FillNodeNoThrow(config, node, section, key, fill);
+	NodeMemoBusy = false;
+	// kept only if no tree was written while it read (its own default write-back included) and no writer is open now
+	if (!fill.memoizable || NodeMemoWrites.load() != writes || NodeMemoWriting.load() != 0 || NodeMemo->size() >= kNodeMemoMax) return ok;
+	NodeMemoEntry& memo = (*NodeMemo)[NodeMemoKey];
+	memo.ok = ok;
+	memo.maxQuality = node->MaxQuality;
+	if (ok) {
+		memo.type = node->Type;
+		memcpy(memo.value, node->Value, sizeof(memo.value));
+		if (node->Type == NodeType::String) memo.longValue = node->LongValue;
+		else {
+			memo.boolValue = node->BoolValue;
+			memo.intValue = node->IntValue;
+			memo.floatValue = node->FloatValue;
+		}
+		memo.note = fill.note;
+		memo.noteSkip = fill.noteSkip;
+	}
+	return ok;
+}
+
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): FillNodeLean above on the frame thread while LeanHooks is on; otherwise today's read.
+bool SettingManager::Configuration::FillNode(ConfigNode* node, const char* section, const char* key) {
+	if (LeanHooks::On && LeanHooks::OnFrameThread()) return FillNodeLean(*this, node, section, key);
+	return FillNodeToday(node, section, key);
+}
+
 /*
 * Fills a node with one setting: the user's value when their config has it, else the default (the defaults also give the type
 * and the description). False when the defaults do not have the setting.
 */
-bool SettingManager::Configuration::FillNode(ConfigNode* node, const char* section, const char* key) {
+bool SettingManager::Configuration::FillNodeToday(ConfigNode* node, const char* section, const char* key) {
 
 	node->MaxQuality = false;	// UNOFFICIAL: before the defaults write-back below (a reused node must not route it to Max Quality)
 
@@ -259,7 +614,7 @@ bool SettingManager::Configuration::FillNode(ConfigNode* node, const char* secti
 		}
 
 		const auto& notes = fallback.comments();
-		node->Description = notes.empty() ? std::string() : notes.front();
+		node->Description = notes.empty() ? std::string() : TrimLeadingSpaces(notes.front());
 
 		// The defaults decide the type: a user value of another type gives way to the default.
 		auto requireType = [&](bool matches, const char* typeName) {
@@ -345,6 +700,206 @@ bool SettingManager::Configuration::FillNode(ConfigNode* node, const char* secti
 		}
 	}
 
+	// Authoritative internal clamp on read so out-of-range disk/preset/typed values cannot leak into shaders or UI.
+	float lo = 0.0f, hi = 0.0f;
+	if ((node->Type == NodeType::Float || node->Type == NodeType::Integer) && GetSettingRange(section, key, lo, hi)) {
+		if (node->Type == NodeType::Float) {
+			const float cur = std::isfinite(node->FloatValue) ? node->FloatValue : lo;
+			const float clamped = std::clamp(cur, lo, hi);
+			if (!std::isfinite(node->FloatValue) || clamped != node->FloatValue) {
+				StoreFloat(node, clamped);
+				PutNodeText(node->Value, toml::format(toml::value((double)clamped), 0, 5).c_str());
+			}
+		} else {
+			const int low = (int)std::lround(lo);
+			const int high = (int)std::lround(hi);
+			const int clamped = std::clamp(node->IntValue, low, high);
+			if (clamped != node->IntValue) {
+				StoreInt(node, clamped);
+				PutNodeText(node->Value, ToString<int>(clamped).c_str());
+			}
+		}
+	}
+
+	return true;
+}
+
+bool SettingManager::Configuration::ParseDocumentedRange(const std::string& description, float& outMin, float& outMax) {
+	const std::string trimmed = TrimLeadingSpaces(description);
+	if (trimmed.size() < 3) return false;
+
+	const size_t colon = trimmed.find(':');
+	const size_t headerEnd = (std::min)(trimmed.size(), colon != std::string::npos ? colon : (size_t)160);
+
+	// Leading "lo-hi:" / "lo-hi," form (e.g. "0-4: ...", "0-32: ...", "0-16, ...")
+	{
+		const char* start = trimmed.c_str();
+		char* end = nullptr;
+		const float a = strtof(start, &end);
+		if (end != start) {
+			while (*end == ' ') end++;
+			if (*end == '-') {
+				const char* p = end + 1;
+				while (*p == ' ') p++;
+				const float b = strtof(p, &end);
+				if (end != p) {
+					while (*end == ' ') end++;
+					if ((*end == ':' || *end == ',' || *end == '\0') && std::isfinite(a) && std::isfinite(b) && b > a) {
+						outMin = a;
+						outMax = b;
+						return true;
+					}
+				}
+			}
+		}
+	}
+
+	// Bracketed "[lo-hi]" within the description header (either leading or after "UNOFFICIAL (date)")
+	for (size_t pos = 0; pos < headerEnd; pos++) {
+		if (trimmed[pos] != '[') continue;
+		const char* p = trimmed.c_str() + pos + 1;
+		while (*p == ' ') p++;
+		char* end = nullptr;
+		const float a = strtof(p, &end);
+		if (end == p) continue;
+		while (*end == ' ') end++;
+		if (*end != '-') continue;
+		p = end + 1;
+		while (*p == ' ') p++;
+		const float b = strtof(p, &end);
+		if (end == p) continue;
+		while (*end == ' ') end++;
+		if (*end == ']' && std::isfinite(a) && std::isfinite(b) && b > a) {
+			outMin = a;
+			outMax = b;
+			return true;
+		}
+	}
+
+	return false;
+}
+
+bool SettingManager::Configuration::GetSettingRange(const char* section, const char* key, float& outMin, float& outMax) {
+	if (!section || !key) return false;
+
+	struct ExplicitRange { float minVal; float maxVal; };
+	static const std::unordered_map<std::string, ExplicitRange> kExplicitRanges = {
+		{ "Shaders.PBR.Metal.FadeDistance", { 0.0f, 4000.0f } },
+		{ "Shaders.ShadowsInteriors.Main.NearFade", { 0.0f, 128.0f } },
+		{ "Shaders.ShadowsInteriors.Main.PlayerLampMargin", { 0.0f, 64.0f } },
+		{ "Shaders.GunFX.Main.HeatPerShot", { 0.0f, 3.0f } },
+		{ "Shaders.GunFX.Main.CoolRate", { 0.1f, 4.0f } },
+		{ "Shaders.GunFX.Main.GlowStrength", { 0.0f, 3.0f } },
+		{ "Shaders.GunFX.Main.SmokeDensity", { 0.0f, 3.0f } },
+		{ "Shaders.GunFX.Main.HazeStrength", { 0.0f, 3.0f } },
+		{ "Shaders.GunFX.Main.FlashStrength", { 0.0f, 3.0f } },
+		{ "Shaders.Cloth.Interiors.Strength", { 0.0f, 2.0f } },
+		{ "Shaders.Cloth.Interiors.WindIntensity", { 0.0f, 12.0f } },
+		{ "Shaders.Cloth.Interiors.WindSpeed", { 0.0f, 400.0f } },
+		{ "Shaders.Cloth.Interiors.Wavelength", { 16.0f, 1000.0f } },
+		{ "Shaders.Cloth.Interiors.FlutterSpeed", { 0.0f, 6.0f } },
+		{ "Shaders.Cloth.Interiors.FlutterAmount", { 0.0f, 1.0f } },
+		{ "Shaders.Cloth.Interiors.RippleAmount", { 0.0f, 1.0f } },
+		{ "Shaders.ShadowsExteriors.SSShadows.SurfaceThickness", { 0.005f, 0.05f } },
+		{ "Shaders.ShadowsExteriors.SSShadows.BilinearThreshold", { 0.02f, 1.0f } },
+		{ "Shaders.ShadowsExteriors.SSShadows.ShadowContrast", { 0.0f, 4.0f } },
+		{ "Shaders.VolumetricFog.Main.StartDistance", { 0.0f, 100000.0f } },
+		{ "Shaders.VolumetricFog.Main.DistantFogStart", { -1.0f, 150000.0f } },
+		{ "Shaders.VolumetricFog.Main.AerialStartDistance", { -1.0f, 150000.0f } },
+		{ "Shaders.VolumetricFog.Main.GameFogStart", { -1.0f, 100000.0f } },
+		{ "Shaders.VolumetricFog.Night.StartDistance", { -1.0f, 100000.0f } },
+		{ "Shaders.VolumetricFog.Interiors.StartDistance", { 0.0f, 15000.0f } },
+		{ "Shaders.VolumetricFog.Interiors.GameFogStart", { -1.0f, 15000.0f } },
+		{ "Shaders.Skin.Main.SpecularStrength", { 0.0f, 2.0f } },
+		{ "Shaders.Skin.Main.Roughness", { 0.1f, 1.0f } },
+		{ "Shaders.Skin.Main.Scattering", { 0.0f, 4.0f } },
+		{ "Shaders.Skin.Main.Translucency", { 0.0f, 2.0f } },
+		{ "Shaders.Skin.Main.SkyReflection", { 0.0f, 2.0f } },
+		{ "Shaders.Skin.Main.RainWetness", { 0.0f, 1.0f } },
+		{ "Shaders.Skin.Main.VanillaMatchedHighlights", { 0.0f, 1.0f } },
+		{ "Shaders.Skin.Interiors.SpecularStrength", { 0.0f, 2.0f } },
+		{ "Shaders.Skin.Interiors.Roughness", { 0.1f, 1.0f } },
+		{ "Shaders.Skin.Interiors.Scattering", { 0.0f, 4.0f } },
+		{ "Shaders.Skin.Interiors.Translucency", { 0.0f, 2.0f } },
+		{ "Shaders.Skin.Interiors.Width", { 0.0f, 80.0f } },
+		{ "Shaders.Skin.Interiors.AlbedoDetail", { 0.0f, 1.0f } },
+		{ "Shaders.Skin.Scattering.Width", { 0.0f, 80.0f } },
+		{ "Shaders.Skin.Scattering.AlbedoDetail", { 0.0f, 1.0f } },
+		{ "Shaders.ShadowsExteriors.Deferred.SunNoonElevation", { 20.0f, 75.0f } },
+		{ "Shaders.ShadowsExteriors.Deferred.SunAzimuthOffset", { -180.0f, 180.0f } },
+		{ "Shaders.ShadowsExteriors.Deferred.SunSheen", { 0.0f, 2.0f } },
+		{ "Shaders.ShadowsExteriors.Deferred.SunSheenRoughness", { 0.45f, 0.95f } },
+	};
+
+	const std::string fullKey = std::string(section) + "." + key;
+	if (const auto it = kExplicitRanges.find(fullKey); it != kExplicitRanges.end()) {
+		outMin = it->second.minVal;
+		outMax = it->second.maxVal;
+		return true;
+	}
+
+	struct CachedRange { bool has; float lo; float hi; };
+	static std::unordered_map<std::string, CachedRange> s_rangeCache;
+	static UInt32 s_rangeCacheGen = 0xFFFFFFFFu;
+	static std::mutex s_rangeCacheLock;
+
+	std::lock_guard<std::mutex> lock(s_rangeCacheLock);
+	if (s_rangeCacheGen != DefaultsGeneration) {
+		s_rangeCache.clear();
+		s_rangeCacheGen = DefaultsGeneration;
+	}
+	if (const auto it = s_rangeCache.find(fullKey); it != s_rangeCache.end()) {
+		if (!it->second.has) return false;
+		outMin = it->second.lo;
+		outMax = it->second.hi;
+		return true;
+	}
+
+	CachedRange entry{ false, 0.0f, 0.0f };
+	StringList steps;
+	StorageKeys(section, &steps);
+	if (LeanHooks::On && LeanHooks::OnFrameThread()) {
+		// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the lookup below without exceptions (FindSectionNoThrow, find for at()); the
+		// same default value, or none where today's caught a throw, so the same entry.
+		if (tomlValue* defaultTable = FindSectionNoThrow(&DefaultConfig, steps); defaultTable && defaultTable->is_table()) {
+			auto& defaults = defaultTable->as_table();
+			if (const auto found = defaults.find(key); found != defaults.end()) {
+				try {
+					const tomlValue& fallback = found->second;
+					if (fallback.is_integer() || fallback.is_floating()) {
+						const float defVal = fallback.is_integer() ? (float)fallback.as_integer() : (float)fallback.as_floating();
+						for (const std::string& note : fallback.comments()) {
+							float lo = 0.0f, hi = 0.0f;
+							if (ParseDocumentedRange(note, lo, hi) && defVal >= lo - 1e-4f && defVal <= hi + 1e-4f) {
+								entry = { true, lo, hi };
+								break;
+							}
+						}
+					}
+				} catch (const std::out_of_range&) {}
+			}
+		}
+	}
+	else if (tomlValue* defaultTable = FindSection(&DefaultConfig, &steps); defaultTable && defaultTable->is_table()) {
+		try {
+			const tomlValue& fallback = defaultTable->at(key);
+			if (fallback.is_integer() || fallback.is_floating()) {
+				const float defVal = fallback.is_integer() ? (float)fallback.as_integer() : (float)fallback.as_floating();
+				for (const std::string& note : fallback.comments()) {
+					float lo = 0.0f, hi = 0.0f;
+					if (ParseDocumentedRange(note, lo, hi) && defVal >= lo - 1e-4f && defVal <= hi + 1e-4f) {
+						entry = { true, lo, hi };
+						break;
+					}
+				}
+			}
+		} catch (const std::out_of_range&) {}
+	}
+
+	s_rangeCache.emplace(fullKey, entry);
+	if (!entry.has) return false;
+	outMin = entry.lo;
+	outMax = entry.hi;
 	return true;
 }
 
@@ -417,708 +972,8 @@ tomlValue* SettingManager::Configuration::UserSection(const char* section) {
 // not in the defaults file, so the menu does not list it, and Save writes it with the rest. Configs without
 // it (anything saved before P50) count as version 0. Called at the start of every LoadSettings; after the
 // first call the version is current and it returns at once.
-// (UnofficialSettingsVersion is declared above Configuration::Init, which hands it to the install check)
-extern bool ParallaxLiteDistanceMigrationPending;  // effects/Terrain.cpp (version 65)
+// SettingManager::Configuration::UpdateOldDefaults() moved to SettingMigrations.cpp.
 extern D3DXVECTOR4 NvrGameMultisample;	// UNOFFICIAL 2026-11-05 Hooks/Settings.cpp (TESR_GameMultisample; .z / .w set below)
-
-void SettingManager::Configuration::UpdateOldDefaults() {
-	if (!TomlConfig.is_table()) return;
-	int version = 0;
-	if (TomlConfig.contains("_Unofficial")) {
-		const tomlValue& unofficial = TomlConfig.at("_Unofficial");
-		if (unofficial.is_table() && unofficial.contains("SettingsVersion") && unofficial.at("SettingsVersion").is_integer())
-			version = (int)unofficial.at("SettingsVersion").as_integer();
-	}
-	if (version >= UnofficialSettingsVersion) return;
-
-	std::string changed;
-	auto replace = [&](const char* section, const char* key, double oldDefault, double newDefault, bool integer) {
-		tomlValue* saved = UserSection(section);
-		if (!saved || !saved->contains(key)) return;
-		const tomlValue& value = saved->at(key);
-		const bool isOld = value.is_integer() ? (double)value.as_integer() == oldDefault :
-			value.is_floating() && value.as_floating() == oldDefault;
-		if (!isOld) return;
-		if (integer) (*saved)[key] = (int)newDefault;
-		else (*saved)[key] = newDefault;
-		char entry[160];
-		sprintf_s(entry, "%s%s.%s %g -> %g", changed.empty() ? "" : ", ", section, key, oldDefault, newDefault);
-		changed += entry;
-	};
-	// P49: PointShadowInterval 2 made the shadows of people moving near lamps stutter.
-	if (version < 49) replace("Main.Main.ReducedQuality", "PointShadowInterval", 2, 1, true);
-	// P50: adapt speed 50 let the exposure follow every blinking sign within a few frames (flicker on the Strip).
-	if (version < 50) {
-		for (const char* section : { "Shaders.Exposure.Main", "Shaders.Exposure.Night", "Shaders.Exposure.Interiors" }) {
-			replace(section, "DarkAdaptSpeed", 50.0, 0.2, false);
-			replace(section, "LightAdaptSpeed", 50.0, 0.2, false);
-		}
-	}
-	// P61: P60's TerrainParallaxLite became ParallaxLite (terrain and parallax objects); a saved value carries over.
-	if (version < 61) {
-		tomlValue* saved = UserSection("Main.Main.ReducedQuality");
-		if (saved && saved->is_table() && saved->contains("TerrainParallaxLite")) {
-			const tomlValue old = saved->at("TerrainParallaxLite");
-			saved->as_table().erase("TerrainParallaxLite");
-			if (!saved->contains("ParallaxLite") && old.is_boolean()) {
-				(*saved)["ParallaxLite"] = old.as_boolean();
-				Logger::Log("UNOFFICIAL settings: TerrainParallaxLite = %s carried over to ParallaxLite (it now covers "
-					"parallax objects too).", old.as_boolean() ? "true" : "false");
-			}
-		}
-	}
-	// P63: Sharpening and the flashlight's look got separate interior settings. Someone who tuned the old single set
-	// keeps it indoors too: their saved values are copied once into the new Interiors section.
-	if (version < 63) {
-		auto copyToInteriors = [&](const char* parent, const char* from, std::initializer_list<const char*> keys) {
-			std::string fromPath = std::string(parent) + "." + from;
-			tomlValue* saved = UserSection(fromPath.c_str());
-			tomlValue* parentTable = UserSection(parent);
-			if (!saved || !saved->is_table() || !parentTable || !parentTable->is_table() || parentTable->contains("Interiors")) return;
-			tomlValue::table_type interiors;
-			for (const char* key : keys)
-				if (saved->contains(key)) interiors[key] = saved->at(key);
-			if (interiors.empty()) return;
-			(*parentTable)["Interiors"] = interiors;
-			Logger::Log("UNOFFICIAL settings: %s now has separate interior settings; your saved %s values were copied to %s.Interiors.",
-				parent, fromPath.c_str(), parent);
-		};
-		copyToInteriors("Shaders.Sharpening", "Main", { "Strength", "Clamp", "Offset" });
-		// (2026-11-04: the flashlight's copy is gone with its Interiors section)
-	}
-	// 64: volumetric light got its own night look ([Shaders.VolumetricLight.Night]) in place of Main's NightStrength,
-	// which scaled the strength and the darkening by moonlight. A saved Main carries over to Night as it looked.
-	if (version < 64) {
-		tomlValue* saved = UserSection("Shaders.VolumetricLight.Main");
-		tomlValue* parentTable = UserSection("Shaders.VolumetricLight");
-		if (saved && saved->is_table() && parentTable && parentTable->is_table() && !parentTable->contains("Night")) {
-			auto number = [&](const char* key, double fallback) {
-				if (!saved->contains(key)) return fallback;
-				const tomlValue& value = saved->at(key);
-				return value.is_integer() ? (double)value.as_integer() : value.is_floating() ? value.as_floating() : fallback;
-			};
-			const double nightStrength = number("NightStrength", 0.3);
-			tomlValue::table_type night;
-			night["Strength"] = number("Strength", 0.6) * nightStrength;
-			night["Darken"] = number("Darken", 0.4) * nightStrength;
-			for (const char* key : { "Density", "MaxDistance", "Anisotropy" })
-				if (saved->contains(key)) night[key] = number(key, 0.0);
-			(*parentTable)["Night"] = night;
-			Logger::Log("UNOFFICIAL settings: volumetric light now has separate night settings; your saved values (NightStrength %g) "
-				"were copied to Shaders.VolumetricLight.Night.", nightStrength);
-		}
-		if (saved && saved->is_table() && saved->contains("NightStrength")) saved->as_table().erase("NightStrength");
-	}
-	// 65: ParallaxLite no longer forces its shorter terrain parallax reach every frame; it writes it into
-	// Shaders.Terrain.Parallax MaxDistance once, when switched on (TerrainShaders::UpdateSettings, which knows the screen
-	// height). A config that already has it on gets that once too, so its look stays as it was until the player changes
-	// MaxDistance.
-	if (version < 65) {
-		tomlValue* saved = UserSection("Main.Main.ReducedQuality");
-		if (saved && saved->is_table() && saved->contains("ParallaxLite") && saved->at("ParallaxLite").is_boolean() &&
-			saved->at("ParallaxLite").as_boolean())
-			ParallaxLiteDistanceMigrationPending = true;
-	}
-	// 66 (2026-10-19): NewSkin's screen-space blur re-synced with Conor's version: Community Shaders' 21-sample kernel over
-	// +-3 and its width, Width 28.6 (= CS Blur Radius 1.0). The old 8 was sized for the 17-sample kernel over +-2.
-	if (version < 66) {
-		replace("Shaders.Skin.Scattering", "Width", 8.0, 28.6, false);
-		replace("Shaders.Skin.Interiors", "Width", 8.0, 28.6, false);
-	}
-	// 67 (2026-10-21): cloth got its own indoor settings, [Shaders.Cloth.Interiors] (testers: still cloth indoors moved far too
-	// much with the outdoor values). [Shaders.Cloth.Main] Interiors became its Enabled: a saved 'true' carries over (cloth keeps
-	// moving indoors, now with the gentle indoor values); the old key goes.
-	if (version < 67) {
-		tomlValue* saved = UserSection("Shaders.Cloth.Main");
-		if (saved && saved->is_table() && saved->contains("Interiors")) {
-			const tomlValue old = saved->at("Interiors");
-			saved->as_table().erase("Interiors");
-			tomlValue* parentTable = UserSection("Shaders.Cloth");
-			if (old.is_boolean() && old.as_boolean() && parentTable && parentTable->is_table()) {
-				if (!parentTable->contains("Interiors") || !parentTable->at("Interiors").is_table()) (*parentTable)["Interiors"] = toml::table();
-				(*parentTable)["Interiors"]["Enabled"] = true;
-				Logger::Log("UNOFFICIAL settings: cloth now has separate indoor settings; your Shaders.Cloth.Main Interiors = true "
-					"was carried over to Shaders.Cloth.Interiors Enabled (indoor cloth now moves with the gentler indoor values).");
-			}
-		}
-	}
-	// 68 (2026-10-22): AmbientLight on by default with its fixes (NoEdgeOutline, NormalSmoothing), the shadow fixes on (OverheadSunFix:
-	// midday sun shadows; interior lamp shadows' EvenTaps + MagnifiedSoftness 2) and the reflections' material settings on
-	// (MaterialAware 1, SpecularOcclusion 1, RoughnessOverrides); Reflections itself stays off.
-	if (version < 68) {
-		auto replaceBool = [&](const char* section, const char* key, bool oldDefault, bool newDefault) {
-			tomlValue* saved = UserSection(section);
-			if (!saved || !saved->contains(key) || !saved->at(key).is_boolean() || saved->at(key).as_boolean() != oldDefault) return;
-			(*saved)[key] = newDefault;
-			char entry[160];
-			sprintf_s(entry, "%s%s.%s %s -> %s", changed.empty() ? "" : ", ", section, key, oldDefault ? "true" : "false", newDefault ? "true" : "false");
-			changed += entry;
-		};
-		replaceBool("Shaders.AmbientLight.Status", "Enabled", false, true);
-		replaceBool("Shaders.ShadowsExteriors.Main", "OverheadSunFix", false, true);
-		replaceBool("Shaders.ShadowsInteriors.Forward", "EvenTaps", false, true);
-		replace("Shaders.ShadowsInteriors.Forward", "MagnifiedSoftness", 0.0, 2.0, false);
-		replace("Shaders.Reflections.Main", "MaterialAware", 0, 1, true);
-		replace("Shaders.Reflections.Main", "SpecularOcclusion", 0.0, 1.0, false);
-		tomlValue* saved = UserSection("Shaders.Reflections.Main");
-		if (saved && saved->contains("RoughnessOverrides") && saved->at("RoughnessOverrides").is_string() &&
-			std::string(saved->at("RoughnessOverrides").as_string()).empty()) {
-			(*saved)["RoughnessOverrides"] = "nv_ultralux_centertiles:0.1, ul_marbleblack:0.12";
-			changed += changed.empty() ? "Shaders.Reflections.Main.RoughnessOverrides" : ", Shaders.Reflections.Main.RoughnessOverrides";
-		}
-	}
-	// 69 (2026-10-25): LampSums on by default (owner: the hard steps in indoor lamp light at tile and object edges; exact lamp sums,
-	// no whitening, about 0.3-0.4 ms in lamp-rich rooms). The other PBR fixes of that day are new settings (default on by themselves).
-	if (version < 69) {
-		tomlValue* saved = UserSection("Shaders.PBR.Main");
-		if (saved && saved->contains("LampSums") && saved->at("LampSums").is_boolean() && !saved->at("LampSums").as_boolean()) {
-			(*saved)["LampSums"] = true;
-			changed += changed.empty() ? "Shaders.PBR.Main.LampSums false -> true" : ", Shaders.PBR.Main.LampSums false -> true";
-		}
-	}
-	// 70 (2026-10-27): the sun shadow maps' Mode 2 (EVSM4, the old default) -> 3 (PCF, the default since 2026-10-14). A tester's config
-	// (Doc, saved by an earlier build) still held 2: every character-shadow fix since (the smooth lookup normals' offset, the receiver-plane
-	// slack, CharacterShadowReach's cap) is compiled for PCF only, and EVSM has no normal offset at all, so faces and clothing shaded their
-	// own triangles: the facets that tester still saw with MSAA off. A saved 2 is the old default, moved once like the others.
-	if (version < 70) replace("Shaders.ShadowsExteriors.ShadowMaps", "Mode", 2, 3, true);
-	// P84 (2026-10-28, user: LinearScene "seems to have completely resolved the pop in issue. that should be the default"): a saved
-	// LinearScene = false (the old default) goes on.
-	if (version < 71) {
-		tomlValue* saved = UserSection("Shaders.PBR.Linear");
-		if (saved && saved->contains("LinearScene") && saved->at("LinearScene").is_boolean() && !saved->at("LinearScene").as_boolean()) {
-			(*saved)["LinearScene"] = true;
-			changed += changed.empty() ? "Shaders.PBR.Linear.LinearScene false -> true" : ", Shaders.PBR.Linear.LinearScene false -> true";
-		}
-	}
-	// P85 (2026-10-31, user: the deferred lamps stack "as a default"): ManyLampsOnePass, LightCommonLamps, MaterialBuffer, AlbedoBuffer, the shadow
-	// atlas with NearTiles 8, DeferredLamps: a saved false / 0 (the old default) goes on. They run on DXVK only (native D3D9: as before).
-	if (version < 72) {
-		auto toTrue = [&](const char* section, const char* key) {
-			tomlValue* saved = UserSection(section);
-			if (!saved || !saved->contains(key) || !saved->at(key).is_boolean() || saved->at(key).as_boolean()) return;
-			(*saved)[key] = true;
-			changed += std::string(changed.empty() ? "" : ", ") + section + "." + key + " false -> true";
-		};
-		toTrue("Main.Main.Misc", "ManyLampsOnePass");
-		toTrue("Main.Main.Misc", "LightCommonLamps");
-		toTrue("Main.Main.Quality", "MaterialBuffer");
-		toTrue("Main.Main.Quality", "AlbedoBuffer");
-		toTrue("Shaders.ShadowsInteriors.Atlas", "Enabled");
-		toTrue("Shaders.ShadowsInteriors.Deferred", "Enabled");
-		replace("Shaders.ShadowsInteriors.Atlas", "NearTiles", 0, 8, true);
-	}
-	// P85 v2 (2026-11-01, user: "are our defaults just not getting applied"; a tester's DLSS ghosting with ObjectMotion still off): switches that
-	// went on by default after a test build had saved them off. A saved false from those builds kept them off (only a migration moves a saved
-	// value). Once: a saved false goes on, a saved FadeIn 0 goes to 0.25.
-	if (version < 73) {
-		auto toTrue = [&](const char* section, const char* key) {
-			tomlValue* saved = UserSection(section);
-			if (!saved || !saved->contains(key) || !saved->at(key).is_boolean() || saved->at(key).as_boolean()) return;
-			(*saved)[key] = true;
-			changed += std::string(changed.empty() ? "" : ", ") + section + "." + key + " false -> true";
-		};
-		toTrue("Main.Main.Quality", "ObjectMotion");
-		toTrue("Main.Main.Quality", "ObjectMotionSkipCameraFollow");
-		toTrue("Main.Main.Quality", "CapturedNormalsLeanHook");
-		toTrue("Main.Main.Quality", "SharedDrawState");
-		toTrue("Main.Main.Quality", "MaterialBufferSkin");
-		toTrue("Main.Main.Performance", "SettingsCache");
-		toTrue("Shaders.GodRays.Main", "SunsetGlareFix");
-		toTrue("Shaders.CloudShadows.Main", "JitterFix");
-		toTrue("Shaders.CloudShadows.Main", "SkipCascadeCheck");
-		replace("Shaders.ShadowsInteriors.Forward", "FadeIn", 0.0, 0.25, false);
-	}
-	// 2026-11-01 flicker handovers (docs/next/FLICKER-PROGRAM.md part 3): SteadyLampShadows on by default; a saved false (the old default)
-	// goes on once. (FadeOut and the deferred StableOrder are new keys: the defaults apply.)
-	if (version < 74) {
-		tomlValue* saved = UserSection("Shaders.ShadowsInteriors.Forward");
-		if (saved && saved->contains("SteadyLampShadows") && saved->at("SteadyLampShadows").is_boolean() && !saved->at("SteadyLampShadows").as_boolean()) {
-			(*saved)["SteadyLampShadows"] = true;
-			changed += std::string(changed.empty() ? "" : ", ") + "Shaders.ShadowsInteriors.Forward.SteadyLampShadows false -> true";
-		}
-	}
-	// 2026-11-01 flicker bench: deferred lamp shadows flickered with TAA's jitter where lamps sit on a surface; PrecisionBias 1 -> 4 (a saved 1, the old default, moves once).
-	if (version < 75) replace("Shaders.ShadowsInteriors.Deferred", "PrecisionBias", 1.0, 4.0, false);
-	// 2026-11-07 (test 5 testers): FirstPersonBody off by default (its shadow is the third-person pose: a "reverse shadow" cut-out on the floor;
-	// the path tracer drew the inside of the head over the sky). A saved true, the old default, goes off once.
-	if (version < 76) {
-		tomlValue* saved = UserSection("Main.Main.RayTracing");
-		if (saved && saved->contains("FirstPersonBody") && saved->at("FirstPersonBody").is_boolean() && saved->at("FirstPersonBody").as_boolean()) {
-			(*saved)["FirstPersonBody"] = false;
-			changed += std::string(changed.empty() ? "" : ", ") + "Main.Main.RayTracing.FirstPersonBody true -> false";
-		}
-	}
-	// 2026-11-07 (ptaaa-firstperson, RT-PATH-TRACING.md "ptaaa-firstperson"): FirstPersonBody on again: the camera rays pass over it, and every
-	// ray that starts or ends within arm's reach of the eye passes over it too (Compute/Rt/RtHidden.glsl: the reverse shadow, the gun shadowed
-	// by the head). A saved false (version 76's, or the default of the hours between) goes on once.
-	if (version < 77) {
-		tomlValue* saved = UserSection("Main.Main.RayTracing");
-		if (saved && saved->contains("FirstPersonBody") && saved->at("FirstPersonBody").is_boolean() && !saved->at("FirstPersonBody").as_boolean()) {
-			(*saved)["FirstPersonBody"] = true;
-			changed += std::string(changed.empty() ? "" : ", ") + "Main.Main.RayTracing.FirstPersonBody false -> true";
-		}
-	}
-	// 78 (2026-11-09, user: "make any obvious default RT settings default by default so this doesn't happen again"; a tester's "deep fried" picture): the
-	// menu's Save writes every setting, and RT defaults replaced since 1.0.5 had no migration, so a saved config (the tester's: version 75) still held
-	// Actors / AlphaTested / HitTextures / GlowTextures false (the RT scene without people, cut-outs, the real hit textures and the glow maps: the bounce
-	// took each mesh's average colour), GIOffscreen 0.1 (1 since 1.0.4: 0.1 made most of the bounce 10 times too dark), ActorUpdateInterval 2 /
-	// ActorRebuildInterval 0 (1 / 8 since test 4) and AmbientLight AlbedoBuffer false (the bounce took a colour guessed from the lit picture: a
-	// room's tint applied twice). A saved old default goes to the new one once; anything else the player chose stays.
-	if (version < 78) {
-		auto toTrue = [&](const char* section, const char* key) {
-			tomlValue* saved = UserSection(section);
-			if (!saved || !saved->contains(key) || !saved->at(key).is_boolean() || saved->at(key).as_boolean()) return;
-			(*saved)[key] = true;
-			changed += std::string(changed.empty() ? "" : ", ") + section + "." + key + " false -> true";
-		};
-		toTrue("Main.Main.RayTracing", "Actors");
-		toTrue("Main.Main.RayTracing", "AlphaTested");
-		toTrue("Main.Main.RayTracing", "HitTextures");
-		toTrue("Main.Main.RayTracing", "GlowTextures");
-		replace("Main.Main.RayTracing", "ActorUpdateInterval", 2, 1, true);
-		replace("Main.Main.RayTracing", "ActorRebuildInterval", 0, 8, true);
-		replace("Shaders.AmbientOcclusion.RT", "GIOffscreen", 0.1, 1.0, false);
-		toTrue("Shaders.AmbientLight.Main", "AlbedoBuffer");
-	}
-	// 79 (2026-11-12, a rain run on an RTX card: the land's mean brightness 94.5 dry, 121.7 in rain): rain lit the land and the objects BRIGHTER than
-	// dry weather. On 2026-09-19 the dry groups' LightingScale went from 1.0 to 0.725 ([Shaders.Terrain.Main], [Shaders.PBR.Main]) and their Rain
-	// siblings stayed at 1.0. The Rain groups' default is 0.725 now, the same as dry. A saved 1.0 (the old default) moves once; it stays where the
-	// player's own dry value is 1.0 or more (rain is then not brighter than dry, and 1.0 may be their choice).
-	if (version < 79) {
-		for (const char* family : { "Shaders.Terrain", "Shaders.PBR" }) {
-			const std::string dry = std::string(family) + ".Main", rain = std::string(family) + ".Rain";
-			const tomlValue* saved = UserSection(dry.c_str());
-			double dryScale = 0.725;	// (no saved value: the default)
-			if (saved && saved->contains("LightingScale")) {
-				const tomlValue& value = saved->at("LightingScale");
-				if (value.is_floating()) dryScale = value.as_floating();
-				else if (value.is_integer()) dryScale = (double)value.as_integer();
-			}
-			if (dryScale < 1.0) replace(rain.c_str(), "LightingScale", 1.0, 0.725, false);
-		}
-	}
-	// 80 (2026-11-12, the owner: "make a nice preset ... and ship that to users as the real default and they can go from there"): the daylight
-	// look tuned on the bench against photos of the real Mojave (a blue sky in place of the lavender one, sunlit ground about 1.7x as bright and
-	// warmer; night and interiors have their own groups and do not change). A look is a choice, so a saved configuration moves ONLY when every
-	// one of its values is still the old default (or was never saved): one changed value means the player tuned the look, and nothing moves.
-	if (version < 80) {
-		struct LookKey { const char* section; const char* key; double oldDefault, newDefault; };
-		static const LookKey look[] = {
-			{ "Shaders.Sky.Main", "TintDayR", 1.0, 0.55 }, { "Shaders.Sky.Main", "TintDayG", 1.0, 0.78 }, { "Shaders.Sky.Main", "TintDayB", 1.0, 1.0 },
-			{ "Shaders.Sky.Main", "SaturationDay", 1.0, 1.6 },
-			{ "Shaders.Tonemapping.Main", "Exposure", 1.5, 2.5 }, { "Shaders.Tonemapping.Main", "SkyMultiplier", 1.0, 0.6 },
-			{ "Shaders.PBR.Main", "LightingScale", 0.725, 1.15 }, { "Shaders.Terrain.Main", "LightingScale", 0.725, 1.15 },
-			{ "Shaders.PBR.Rain", "LightingScale", 0.725, 1.15 }, { "Shaders.Terrain.Rain", "LightingScale", 0.725, 1.15 }, { "Shaders.Grass.Main", "Brightness", 1.0, 1.3 },
-		};
-		const LookKey* touched = nullptr;
-		bool anySaved = false;
-		for (const LookKey& k : look) {
-			const tomlValue* saved = UserSection(k.section);
-			if (!saved || !saved->contains(k.key)) continue;	// never saved: the new default applies by itself
-			anySaved = true;
-			const tomlValue& value = saved->at(k.key);
-			const double v = value.is_integer() ? (double)value.as_integer() : value.is_floating() ? value.as_floating() : -1.0e9;
-			if (v != k.oldDefault) { touched = &k; break; }
-		}
-		if (touched) {
-			Logger::Log("UNOFFICIAL settings: this build's new daylight look was NOT applied, because your saved %s.%s is your own value. To try it: "
-				"[Shaders.Sky.Main] TintDay 0.55 0.78 1.0, SaturationDay 1.6; [Shaders.Tonemapping.Main] Exposure 2.5, SkyMultiplier 0.6; LightingScale 1.15 in "
-				"[Shaders.PBR.Main], [Shaders.Terrain.Main] and their Rain groups; [Shaders.Grass.Main] Brightness 1.3.", touched->section, touched->key);
-			// 2026-11-18 (old NVR presets on VS, bench: memory vs-old-preset-look-caffeine): a look of the player's own keeps its OLD values for
-			// the look keys it never saved. A preset or settings file made for New Vegas Reloaded has no [Shaders.Sky.Main] TintDay* /
-			// SaturationDay at all (they came later), so the new look's blue sky tint and saturation 1.6 filled them in and Caffeine's warm
-			// sky came out blue. Only reached by files from before this step (a menu Save writes every key, so a newer file has none unsaved).
-			std::string kept;
-			for (const LookKey& k : look) {
-				StringList steps;
-				StorageKeys(k.section, &steps);
-				tomlValue* table = &TomlConfig;
-				for (const std::string& step : steps) {
-					if (!table->contains(step) || !table->at(step).is_table()) (*table)[step] = toml::table();
-					table = &table->at(step);
-				}
-				if (table->contains(k.key)) continue;
-				(*table)[k.key] = k.oldDefault;
-				kept += std::string(kept.empty() ? "" : ", ") + k.section + "." + k.key;
-			}
-			if (!kept.empty())
-				Logger::Log("UNOFFICIAL settings: your look's settings that your file did not have keep the old look's values (not the new look's): %s.",
-					kept.c_str());
-		}
-		else if (anySaved) {
-			for (const LookKey& k : look) if (k.oldDefault != k.newDefault) replace(k.section, k.key, k.oldDefault, k.newDefault, false);
-			Logger::Log("UNOFFICIAL settings: the new daylight look was applied (none of its values had been changed). The old look: [Shaders.Sky.Main] TintDay "
-				"1 1 1, SaturationDay 1.0; [Shaders.Tonemapping.Main] Exposure 1.5, SkyMultiplier 1.0; LightingScale 0.725 in [Shaders.PBR.Main], "
-				"[Shaders.Terrain.Main] and their Rain groups; [Shaders.Grass.Main] Brightness 1.0.");
-		}
-	}
-	// 80, second part (2026-11-12, the owner: "have the default ... use taa fsr 3.1 native render scale with sharpening. use less repeating
-	// ground too"). Anti-aliasing is a choice too: the saved file moves only when all five of its keys are still the old defaults (TAA
-	// off, FSR off, FSR version 0, FSR sharpness 0, RenderScale 1): someone who switched TAA on, or FSR on with TAA, keeps exactly what they chose.
-	// RenderScale goes to 0.67 with it (FSR 3.1 Quality). Less-repeating ground is a plain switch: a saved false moves to true.
-	if (version < 80) {
-		auto savedIs = [&](const char* section, const char* key, bool wantBool, bool boolValue, double number) {
-			const tomlValue* saved = UserSection(section);
-			if (!saved || !saved->contains(key)) return true;	// never saved: the new default applies by itself
-			const tomlValue& value = saved->at(key);
-			if (wantBool) return value.is_boolean() && value.as_boolean() == boolValue;
-			return (value.is_integer() && (double)value.as_integer() == number) || (value.is_floating() && value.as_floating() == number);
-		};
-		auto setBool = [&](const char* section, const char* key) {
-			tomlValue* saved = UserSection(section);
-			if (!saved || !saved->contains(key) || !saved->at(key).is_boolean() || saved->at(key).as_boolean()) return;
-			(*saved)[key] = true;
-			changed += std::string(changed.empty() ? "" : ", ") + section + "." + key + " false -> true";
-		};
-		if (savedIs("Shaders.TAA.Status", "Enabled", true, false, 0) && savedIs("Shaders.TAA.FSR", "Enabled", true, false, 0) &&
-			savedIs("Shaders.TAA.FSR", "Version", false, false, 0.0) && savedIs("Shaders.TAA.FSR", "Sharpness", false, false, 0.0) &&
-			savedIs("Shaders.TAA.FSR", "RenderScale", false, false, 1.0)) {
-			setBool("Shaders.TAA.Status", "Enabled");
-			setBool("Shaders.TAA.FSR", "Enabled");
-			replace("Shaders.TAA.FSR", "Version", 0, 1, true);
-			replace("Shaders.TAA.FSR", "Sharpness", 0.0, 0.4, false);
-			replace("Shaders.TAA.FSR", "RenderScale", 1.0, 0.67, false);	// FSR's Quality mode (native cost 5.6 ms on a GTX 1070 at 1080p)
-		}
-		setBool("Shaders.Terrain.Variation", "Enabled");
-	}
-	// 81 (2026-11-13): [Main.Main.Quality] CapturedGrass false -> true. The key was added on 2026-11-12 and switched off the same day (bright
-	// speckles on an RTX card, since fixed: the grass's own normal, shade and vertex colour are recorded now), so every file saved by 1.0.8
-	// holds false. Without its records, grass under path tracing took the land's colour or the game's own pixel by view angle (a tester:
-	// "grass disappears / reappears depending on viewing angle"). It only does anything while path tracing or ray traced bounce light runs.
-	if (version < 81) {
-		tomlValue* saved = UserSection("Main.Main.Quality");
-		if (saved && saved->contains("CapturedGrass") && saved->at("CapturedGrass").is_boolean() && !saved->at("CapturedGrass").as_boolean()) {
-			(*saved)["CapturedGrass"] = true;
-			changed += std::string(changed.empty() ? "" : ", ") + "Main.Main.Quality.CapturedGrass false -> true";
-		}
-	}
-	// UNOFFICIAL 2026-11-13 b (82): [Main.Main.Misc] GameShaderPairRepair false -> true. The key is one day old and was never released with
-	// false, so only files saved by the development builds of 2026-11-13 hold it.
-	if (version < 82) {
-		tomlValue* saved = UserSection("Main.Main.Misc");
-		if (saved && saved->contains("GameShaderPairRepair") && saved->at("GameShaderPairRepair").is_boolean() && !saved->at("GameShaderPairRepair").as_boolean()) {
-			(*saved)["GameShaderPairRepair"] = true;
-			changed += std::string(changed.empty() ? "" : ", ") + "Main.Main.Misc.GameShaderPairRepair false -> true";
-		}
-	}
-	// UNOFFICIAL 2026-11-13 c (83): [Shaders.ShadowsExteriors.RT] Mode 0 -> 1 and [Main.Main.RayTracing] Grass false -> true. The owner's
-	// rule: an enabled ray traced effect replaces its raster twin where the trace has an answer. Mode 1 was wrong before this build (the
-	// deferred apply could not stand in for the shaders' own lookup: people in shade came out sunlit); ForwardLookup fixes it. Without
-	// grass in the traced scene the grass casts no sun shadow inside the RT range, so the two move together. The menu's Save writes every
-	// key, so every saved file holds the old values. Neither does anything unless a ray traced effect is on.
-	if (version < 83) {
-		tomlValue* saved = UserSection("Shaders.ShadowsExteriors.RT");
-		if (saved && saved->contains("Mode") && saved->at("Mode").is_integer() && saved->at("Mode").as_integer() == 0) {
-			(*saved)["Mode"] = 1;
-			changed += std::string(changed.empty() ? "" : ", ") + "Shaders.ShadowsExteriors.RT.Mode 0 -> 1";
-		}
-		saved = UserSection("Main.Main.RayTracing");
-		if (saved && saved->contains("Grass") && saved->at("Grass").is_boolean() && !saved->at("Grass").as_boolean()) {
-			(*saved)["Grass"] = true;
-			changed += std::string(changed.empty() ? "" : ", ") + "Main.Main.RayTracing.Grass false -> true";
-		}
-	}
-	// 84 (2026-11-14): the flash detector, beat detector and history watch are off by default (their per-frame read-backs measured
-	// 4-7 ms a frame on native D3D9 (a CPU wait in the HUD step) and 0.3-0.6 ms on DXVK at 1440p, GTX 1070, every other setting the same). Menu saves hold the old true.
-	if (version < 84) {
-		tomlValue* saved = UserSection("Main.Main.Misc");
-		for (const char* key : { "FlashDetect", "BeatDetect", "HistoryWatch" }) {
-			if (saved && saved->contains(key) && saved->at(key).is_boolean() && saved->at(key).as_boolean()) {
-				(*saved)[key] = false;
-				changed += std::string(changed.empty() ? "" : ", ") + "Main.Main.Misc." + key + " true -> false";
-			}
-		}
-	}
-	// 85 (2026-11-15, owner decision, docs/next/FULL-DEFERRED-RENDERER-PLAN.md section 7): the deferred renderer ships on by default,
-	// [Main.Main.Quality] DeferredRenderer 0 -> 2. The key never shipped in a public release (added 2026-11-14, default 0), so only files saved
-	// by the development and playtest builds hold the old 0. A saved 1 or 2 is a choice and stays.
-	if (version < 85) replace("Main.Main.Quality", "DeferredRenderer", 0, 2, true);
-	// 86 (2026-11-16, owner decision): SMAA and DitherBuster are off by default ([Shaders.SMAA.Status] / [Shaders.DitherBuster.Status]
-	// Enabled true -> false). A menu save holds the old true, which moves to false once; a saved false stays.
-	if (version < 86) {
-		for (const char* section : { "Shaders.SMAA.Status", "Shaders.DitherBuster.Status" }) {
-			tomlValue* saved = UserSection(section);
-			if (saved && saved->contains("Enabled") && saved->at("Enabled").is_boolean() && saved->at("Enabled").as_boolean()) {
-				(*saved)["Enabled"] = false;
-				changed += std::string(changed.empty() ? "" : ", ") + section + ".Enabled true -> false";
-			}
-		}
-	}
-	// 87 (2026-11-16, owner decision: "smooth cutouts should be part of the default if we're going to ship it with taa on"): [Shaders.TAA.Cutouts]
-	// Enabled false -> true (Mode 2, like the game's MSAA). A menu save holds the old false, which moves to true once. It is a restart key, read
-	// when the shaders are first compiled, which is after this step: it applies from this start. It does nothing without TAA / FSR / DLSS.
-	if (version < 87) {
-		tomlValue* saved = UserSection("Shaders.TAA.Cutouts");
-		if (saved && saved->contains("Enabled") && saved->at("Enabled").is_boolean() && !saved->at("Enabled").as_boolean()) {
-			(*saved)["Enabled"] = true;
-			changed += std::string(changed.empty() ? "" : ", ") + "Shaders.TAA.Cutouts.Enabled false -> true (Smooth Cutouts; a restart key: compiled in from this start)";
-		}
-	}
-	// 88 (2026-11-16, owner decision after the fd-fwdgroups pictures, docs/next/FD-FORWARD-GROUPS.md section 6): skin and hair join the
-	// deferred renderer by default (glass too at first, held back on 2026-11-17, on again in 89: below): [Main.Main.Quality] DeferredSkin false -> true,
-	// DeferredSkinSSS 0 -> 2 (with [Shaders.Skin.SSS] Kernel 1, the separable kernel) and DeferredHair false -> true. The keys never shipped in
-	// a public release (added 2026-11-15, test builds only); a menu save holds the old values, which move once. A saved non-default value stays.
-	// 2026-11-17 (owner: "glass off for now", claude/test-1117): [Main.Main.Quality] DeferredTransparents 1 turned pale glass bottles silver
-	// (docs/next/BOTTLE-GLOW.md), so its default went back to 0 and 88 no longer moves a saved 0 to 1. Editing 88 itself was safe then: no
-	// settings file outside the bench had been saved at 88. Glass is turned on again by migration 89 (below), not here: test-1117's first zip
-	// (rev1) ran this 88, so a file it saved is at 88 with DeferredTransparents 0, and only a newer step reaches it.
-	if (version < 88) {
-		replace("Main.Main.Quality", "DeferredSkinSSS", 0, 2, true);
-		replace("Shaders.Skin.SSS", "Kernel", 0, 1, true);	// the old default 0 (Burley) leaves a dark patch under a moustache
-		tomlValue* saved = UserSection("Main.Main.Quality");
-		for (const char* key : { "DeferredSkin", "DeferredHair" }) {
-			if (saved && saved->contains(key) && saved->at(key).is_boolean() && !saved->at(key).as_boolean()) {
-				(*saved)[key] = true;
-				changed += std::string(changed.empty() ? "" : ", ") + "Main.Main.Quality." + key + " false -> true";
-			}
-		}
-	}
-	// 89 (2026-11-17, owner: "Turn glass on", claude/test-1117 rev2): [Main.Main.Quality] DeferredTransparents 0 -> 1, glass under the deferred
-	// renderer on by default again. The silver bottles that held it back came from the forward+ lamp walk (Includes/ForwardPlus.hlsl FPLampSum):
-	// D3DX compiled its `if (k >= count) break` as a break that never fires in 20 records, so the walk ran past the froxel's lamp list and added
-	// lamps several times over; the list length is now the loop's own bound (claude/fd-glassglow 0e065a3a + 3479ea34, here 9046dea41 + debca731f;
-	// docs/next/FD-GLASSGLOW.md). A menu save holds the old 0 (the default from 2026-11-15 and again from 11-17 until this step), which moves to 1
-	// once, whether the file was saved at 85 (before 88) or at 88 (test-1117 rev1). A saved 1 stays. It is a restart key read when the shaders
-	// are first compiled, which is after this step: the glass records are compiled in from this start.
-	if (version < 89) {
-		tomlValue* saved = UserSection("Main.Main.Quality");
-		if (saved && saved->contains("DeferredTransparents")) {
-			const tomlValue& value = saved->at("DeferredTransparents");
-			if ((value.is_integer() && value.as_integer() == 0) || (value.is_floating() && value.as_floating() == 0.0)) {
-				(*saved)["DeferredTransparents"] = 1;
-				changed += std::string(changed.empty() ? "" : ", ") +
-					"Main.Main.Quality.DeferredTransparents 0 -> 1 (glass under the new renderer, settings step 89: the silver-bottle fix is in; a restart key: compiled in from this start)";
-			}
-		}
-	}
-	// 90 (2026-11-18, owner: players switching from NVR keep their Cartographer / Atlas presets): those mods replay every value they
-	// captured through NVRSetSetting, which went into this table, and the menu's Save wrote it to the file after the steps above had run,
-	// so the old defaults of the fixes stayed. Since this build a preset or script can no longer set them (StalePresetValues.h); this
-	// step cleans a file saved before. A captured batch leaves many of them at once; one or two may be the player's own pick (a fix turned
-	// off on purpose), so they move only when 5 or more are found, all together, to this build's default. Anti-aliasing never moves here.
-	if (version < 90) {
-		struct Hit { tomlValue* saved; const StalePresetValues::OldDefault* old; const tomlValue* fresh; };
-		std::vector<Hit> hits;
-		for (const StalePresetValues::OldDefault& old : StalePresetValues::kOldDefaults) {
-			if (old.playerChoice) continue;
-			tomlValue* saved = UserSection(old.section);
-			if (!saved || !saved->contains(old.key)) continue;
-			const tomlValue& value = saved->at(old.key);
-			const double number = value.is_boolean() ? (value.as_boolean() ? 1.0 : 0.0) : value.is_integer() ? (double)value.as_integer() :
-				value.is_floating() ? value.as_floating() : -1.0e9;
-			if (!StalePresetValues::SameNumber((float)number, old.oldValue)) continue;
-			StringList steps;
-			StorageKeys(old.section, &steps);
-			const tomlValue* defaults = FindSection(&DefaultConfig, &steps);
-			if (!defaults || !defaults->is_table() || !defaults->contains(old.key)) continue;
-			hits.push_back({ saved, &old, &defaults->at(old.key) });
-		}
-		if (hits.size() >= 5) {
-			for (const Hit& hit : hits) {
-				const tomlValue& fresh = *hit.fresh;
-				if (fresh.is_boolean()) (*hit.saved)[hit.old->key] = fresh.as_boolean();
-				else if (fresh.is_integer()) (*hit.saved)[hit.old->key] = fresh.as_integer();
-				else if (fresh.is_floating()) (*hit.saved)[hit.old->key] = fresh.as_floating();
-				else continue;
-				changed += std::string(changed.empty() ? "" : ", ") + hit.old->section + "." + hit.old->key + " (old default left by a preset or script)";
-			}
-		}
-		else if (!hits.empty())
-			Logger::Log("UNOFFICIAL settings: %u setting(s) in your file still hold the default of an older build (first: [%s] %s); fewer than 5, so "
-				"taken as your own choice and left as they are.", (unsigned)hits.size(), hits[0].old->section, hits[0].old->key);
-	}
-	// 91 (2026-11-18, owner: "maps decide"): [Shaders.PBR.Rmaos] MetalFromMap false -> true. A hand-made _rmaos map's metal (its green) was
-	// ignored since 2026-10-28 and a colour guess used instead, which turned first-person guns with a map into one uniform metal sheen
-	// (effects/PBR/defaults.toml). A menu save holds the old false, which moves once; a false saved after this step stays.
-	if (version < 91) {
-		tomlValue* saved = UserSection("Shaders.PBR.Rmaos");
-		if (saved && saved->contains("MetalFromMap") && saved->at("MetalFromMap").is_boolean() && !saved->at("MetalFromMap").as_boolean()) {
-			(*saved)["MetalFromMap"] = true;
-			changed += std::string(changed.empty() ? "" : ", ") + "Shaders.PBR.Rmaos.MetalFromMap false -> true (_rmaos maps decide metal)";
-		}
-	}
-	// 92 (2026-11-19): RT helper handover wait (HelperWait 0 -> 1, eliminates 5-8 ms GPU queue handover stall), Reflections RT
-	// RideMainExchange + FollowRenderScale on (single exchange + RenderScale sub-rect copies), ReplaceForward + ReflectionsOwnPuddles on.
-	if (version < 92) {
-		replace("Main.Main.RayTracing", "HelperWait", 0, 1, true);
-		auto toTrue = [&](const char* section, const char* key) {
-			tomlValue* saved = UserSection(section);
-			if (!saved || !saved->contains(key) || !saved->at(key).is_boolean() || saved->at(key).as_boolean()) return;
-			(*saved)[key] = true;
-			changed += std::string(changed.empty() ? "" : ", ") + section + "." + key + " false -> true";
-		};
-		toTrue("Shaders.Reflections.RT", "RideMainExchange");
-		toTrue("Shaders.Reflections.RT", "FollowRenderScale");
-		toTrue("Shaders.Reflections.Main", "ReplaceForward");
-		toTrue("Shaders.WetWorld.Main", "ReflectionsOwnPuddles");
-	}
-	// 93 (2026-11-18/19, merged from claude/preset-old-values, renumbered 92 -> 93 after RT overhaul took 92): a settings file from New Vegas
-	// Reloaded itself (no [_Unofficial] SettingsVersion: never saved by this project's builds), as preset packs ship it (Caffeine, Riven).
-	// (a) Its fog keys (SimpleFog*, HeightFog*, MinimumBaseFog...) are this build's LEGACY fog keys, read only with LegacyFog: without it
-	//     the current fog drew its own look and the preset's fog was lost. LegacyAs441 with it: 4.4.1's weaker height fog (VolumetricFog.cpp).
-	// (b) [Shaders.ShadowsExteriors.FormsNear/Middle/Far/Lod] became the one [Shaders.ShadowsExteriors.Forms]: FormsNear (the cascade near
-	//     the camera, the one people see) carries over when Forms itself was never saved.
-	// A file with LegacyFog or ClassicLook saved chose its fog already; one saved by this project's builds (version > 0) is left as it is.
-	if (version == 0) {
-		tomlValue* fog = UserSection("Shaders.VolumetricFog.Main");
-		if (fog && fog->is_table() && !fog->contains("LegacyFog") && !fog->contains("ClassicLook")) {
-			bool legacyKeys = false;
-			for (const char* key : { "SimpleFogBlend", "SimpleFogHeight", "HeightFogDensity", "HeightFogDist", "HeightFogBlend", "MinimumBaseFog" })
-				legacyKeys = legacyKeys || fog->contains(key);
-			if (legacyKeys) {
-				(*fog)["LegacyFog"] = true;
-				(*fog)["LegacyAs441"] = true;
-				changed += std::string(changed.empty() ? "" : ", ") + "Shaders.VolumetricFog.Main.LegacyFog and LegacyAs441 on (a New Vegas Reloaded settings file: "
-					"its fog as 4.4.1 drew it; LegacyFog false = this build's fog)";
-			}
-		}
-		const tomlValue* nearForms = UserSection("Shaders.ShadowsExteriors.FormsNear");
-		const tomlValue* forms = UserSection("Shaders.ShadowsExteriors.Forms");
-		tomlValue* exteriors = UserSection("Shaders.ShadowsExteriors");
-		StringList steps;
-		StorageKeys("Shaders.ShadowsExteriors.Forms", &steps);
-		const tomlValue* formsDefaults = FindSection(&DefaultConfig, &steps);
-		if (nearForms && exteriors && formsDefaults && formsDefaults->is_table() && (!forms || forms->as_table().empty())) {
-			tomlValue::table_type carried;
-			for (const auto& [key, value] : nearForms->as_table())
-				if (formsDefaults->contains(key) && !value.is_table()) carried[key] = value;
-			if (!carried.empty()) {
-				(*exteriors)["Forms"] = carried;
-				changed += std::string(changed.empty() ? "" : ", ") + "Shaders.ShadowsExteriors.FormsNear copied to Shaders.ShadowsExteriors.Forms (one list for every cascade now)";
-			}
-		}
-		// (c) 2026-11-18: the ground lit as 4.4.1 lit it, without this build's sky fill on the land (Terrain SkylightingScale) and the light
-		//     given back into the ground's cracks (Parallax ShadowBounce). Only keys the file never had.
-		if (UserSection("Shaders.Terrain")) {
-			auto zeroIfUnsaved = [&](const char* section, const char* key) {
-				StringList steps;
-				StorageKeys(section, &steps);
-				tomlValue* table = &TomlConfig;
-				for (const std::string& step : steps) {
-					if (!table->contains(step) || !table->at(step).is_table()) (*table)[step] = toml::table();
-					table = &table->at(step);
-				}
-				if (table->contains(key)) return;
-				(*table)[key] = 0.0;
-				changed += std::string(changed.empty() ? "" : ", ") + section + "." + key + " 0 (as New Vegas Reloaded 4.4.1 lit the ground)";
-			};
-			for (const char* group : { "Shaders.Terrain.Main", "Shaders.Terrain.Rain", "Shaders.Terrain.Night", "Shaders.Terrain.NightRain" })
-				zeroIfUnsaved(group, "SkylightingScale");
-			zeroIfUnsaved("Shaders.Terrain.Parallax", "ShadowBounce");
-		}
-	}
-	// 94 (2026-11-21): [Shaders.PBR.Main] VanillaBridgeDielectricMax 0.08 -> 0.04 (caps unmapped non-metal surfaces at physical
-	// dielectric F0 so clothes, hair and rocks without _rmaos maps do not look glossy/plastic; hidden under Internal, so existing
-	// saved configs move once).
-	if (version < 94) {
-		replace("Shaders.PBR.Main", "VanillaBridgeDielectricMax", 0.08, 0.04, false);
-	}
-	// 95 (2026-11-21): [Main.Main.RayTracing] ActorFlushPerSpace false -> true (avoids flushing and rebuilding all actors on every
-	// exterior cell crossing; flushes only on worldspace/interior change or >8192 unit camera jumps).
-	if (version < 95) {
-		tomlValue* saved = UserSection("Main.Main.RayTracing");
-		if (saved && saved->contains("ActorFlushPerSpace") && saved->at("ActorFlushPerSpace").is_boolean() && !saved->at("ActorFlushPerSpace").as_boolean()) {
-			(*saved)["ActorFlushPerSpace"] = true;
-			changed += std::string(changed.empty() ? "" : ", ") + "Main.Main.RayTracing.ActorFlushPerSpace false -> true";
-		}
-	}
-	// 96 (2026-11-22): [Shaders.ShadowsExteriors.Deferred] MatchSunDisc true -> false (matching vanilla FNV sun direction avoids
-	// flattening terrain normal/parallax relief when the sky sun sits high around midday/afternoon).
-	if (version < 96) {
-		tomlValue* saved = UserSection("Shaders.ShadowsExteriors.Deferred");
-		if (saved && saved->contains("MatchSunDisc") && saved->at("MatchSunDisc").is_boolean() && saved->at("MatchSunDisc").as_boolean()) {
-			(*saved)["MatchSunDisc"] = false;
-			changed += std::string(changed.empty() ? "" : ", ") + "Shaders.ShadowsExteriors.Deferred.MatchSunDisc true -> false";
-		}
-	}
-	// 97 (2026-11-23): [Shaders.ShadowsExteriors.Main] NightMinDarkness 0.35 -> 0.65 and UsePointShadowsNight false -> true
-	// (strengthens moonlight shadows and enables deferred outdoor night lamp shadows on existing configs).
-	if (version < 97) {
-		replace("Shaders.ShadowsExteriors.Main", "NightMinDarkness", 0.35, 0.65, false);
-		tomlValue* saved = UserSection("Shaders.ShadowsExteriors.Main");
-		if (saved && saved->contains("UsePointShadowsNight") && saved->at("UsePointShadowsNight").is_boolean() && !saved->at("UsePointShadowsNight").as_boolean()) {
-			(*saved)["UsePointShadowsNight"] = true;
-			changed += std::string(changed.empty() ? "" : ", ") + "Shaders.ShadowsExteriors.Main.UsePointShadowsNight false -> true";
-		}
-	}
-	// 98 (2026-11-24, the dynamic-reflections upgrade & AmbientLight defaults; review: the menu's Save writes every key, so without this step a
-	// saved file kept the old values while a fresh install got the new ones). [Shaders.PBR.Metal] PolishedRoughness 0.65 -> 0.18 is a FIX
-	// (the painted shininess mask made metal rougher than bare metal: inverted), also in StalePresetValues.h; the others are the look:
-	// [Shaders.PBR.Metal] Roughness 0.3 -> 0.35, [Shaders.PBR.EnvMaps] Lighting 0.5 -> 0.45, Strength 1.5 -> 1.8, WithMetal 0.6 -> 0.85,
-	// [Shaders.Reflections.Main] CubeCapture 0.02 -> 0.25, CubeFade 0.005 -> 0.001, CloudSky false -> true,
-	// [Shaders.AmbientLight.Main] ExteriorBalance true -> false.
-	if (version < 98) {
-		replace("Shaders.PBR.Metal", "PolishedRoughness", 0.65, 0.18, false);
-		replace("Shaders.PBR.Metal", "Roughness", 0.3, 0.35, false);
-		replace("Shaders.PBR.EnvMaps", "Lighting", 0.5, 0.45, false);
-		replace("Shaders.PBR.EnvMaps", "Strength", 1.5, 1.8, false);
-		replace("Shaders.PBR.EnvMaps", "WithMetal", 0.6, 0.85, false);
-		replace("Shaders.Reflections.Main", "CubeCapture", 0.02, 0.25, false);
-		replace("Shaders.Reflections.Main", "CubeFade", 0.005, 0.001, false);
-		tomlValue* saved = UserSection("Shaders.Reflections.Main");
-		if (saved && saved->contains("CloudSky") && saved->at("CloudSky").is_boolean() && !saved->at("CloudSky").as_boolean()) {
-			(*saved)["CloudSky"] = true;
-			changed += std::string(changed.empty() ? "" : ", ") + "Shaders.Reflections.Main.CloudSky false -> true";
-		}
-		tomlValue* al = UserSection("Shaders.AmbientLight.Main");
-		if (al && al->contains("ExteriorBalance") && al->at("ExteriorBalance").is_boolean() && al->at("ExteriorBalance").as_boolean()) {
-			(*al)["ExteriorBalance"] = false;
-			changed += std::string(changed.empty() ? "" : ", ") + "Shaders.AmbientLight.Main.ExteriorBalance true -> false";
-		}
-	}
-	// 99 (2026-11-24, weapon reflections for all users): tuned PBR metal weapon defaults and enabled non-RT + RT weapon reflections.
-	if (version < 99) {
-		replace("Shaders.PBR.Metal", "GreyMetal", 0.5, 0.75, false);
-		replace("Shaders.PBR.Metal", "Roughness", 0.35, 0.28, false);
-		replace("Shaders.PBR.Metal", "Reflections", 0.6, 1.0, false);
-		tomlValue* metal = UserSection("Shaders.PBR.Metal");
-		if (metal && metal->contains("PolishedRoughness")) {
-			const tomlValue& pr = metal->at("PolishedRoughness");
-			if (pr.is_floating() && pr.as_floating() == 0.18) {
-				(*metal)["PolishedRoughness"] = 0.14;
-				changed += std::string(changed.empty() ? "" : ", ") + "Shaders.PBR.Metal.PolishedRoughness 0.18 -> 0.14";
-			}
-		}
-		replace("Shaders.Reflections.RT", "Weapon", 0.0, 0.85, false);
-		replace("Shaders.Reflections.RT", "WeaponRoughness", 0.3, 0.22, false);
-	}
-	// 100 (2026-11-24, weapon reflection refinement): move step 99's over-reflective defaults onto balanced gunmetal vs nickel values.
-	if (version < 100) {
-		auto moveFloat = [&](const char* section, const char* key, double oldVal, double newVal) {
-			tomlValue* saved = UserSection(section);
-			if (!saved || !saved->contains(key)) return;
-			const tomlValue& cur = saved->at(key);
-			const double v = cur.is_floating() ? cur.as_floating() : cur.is_integer() ? (double)cur.as_integer() : -1.0e9;
-			if (fabs(v - oldVal) < 1e-4) {
-				(*saved)[key] = newVal;
-				changed += std::string(changed.empty() ? "" : ", ") + section + "." + key;
-			}
-		};
-		moveFloat("Shaders.PBR.Metal", "GreyMetal", 0.75, 0.45);
-		moveFloat("Shaders.PBR.Metal", "Roughness", 0.28, 0.36);
-		moveFloat("Shaders.PBR.Metal", "PolishedRoughness", 0.14, 0.16);
-		moveFloat("Shaders.PBR.Metal", "Reflections", 1.0, 0.75);
-		moveFloat("Shaders.Reflections.RT", "Weapon", 0.85, 0.65);
-		moveFloat("Shaders.Reflections.RT", "WeaponRoughness", 0.22, 0.28);
-	}
-	// 101 (2026-11-24, claude/fd-complete batch 2, docs/next/FD-COMPLETE.md; the owner's and Conor's definition of a complete deferred renderer):
-	// [Main.Main.Quality] DeferredFirstPerson false -> true: the gun and hands are lit by the deferred passes (sun, every lamp, the flashlight's
-	// beam) instead of the game's forward lights. A saved false (the default until now; a test key, so only a menu save holds it) moves once;
-	// a restart key, read when the shaders are first compiled, which is after this step. (If the trunk has its own 101 by the merge, renumber.)
-	if (version < 101) {
-		tomlValue* saved = UserSection("Main.Main.Quality");
-		if (saved && saved->contains("DeferredFirstPerson") && saved->at("DeferredFirstPerson").is_boolean() && !saved->at("DeferredFirstPerson").as_boolean()) {
-			(*saved)["DeferredFirstPerson"] = true;
-			changed += std::string(changed.empty() ? "" : ", ") + "Main.Main.Quality.DeferredFirstPerson false -> true (the gun and hands through the deferred renderer, settings step 101)";
-		}
-	}
-	if (!changed.empty())
-		Logger::Log("UNOFFICIAL settings: old defaults saved by an earlier build moved to the new defaults: %s. "
-			"Change them in the menu and press Save if you want the old values back.", changed.c_str());
-
-	if (!TomlConfig.contains("_Unofficial") || !TomlConfig.at("_Unofficial").is_table()) TomlConfig["_Unofficial"] = toml::table();
-	TomlConfig["_Unofficial"]["SettingsVersion"] = UnofficialSettingsVersion;
-}
 
 void SettingManager::Configuration::SetValue(ConfigNode* node) {
 	// UNOFFICIAL 2026-10-15: a value Max Quality sets goes into its own layer (read at once, saved to the user's Max Quality
@@ -1152,6 +1007,7 @@ void SettingManager::Configuration::MergeTables(tomlValue& Into, const tomlValue
 }
 
 void SettingManager::Configuration::SetValueIn(tomlValue& Target, ConfigNode* node) {
+	LeanWriteScope leanWrite;	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): a tree may be written below: FillNode's memo is emptied (any thread)
 
 	StringList steps;
 	StorageKeys(node->Section, &steps);
@@ -1249,7 +1105,6 @@ void SettingManager::LoadSettings() {
 		SettingsMain.Main.ScreenshotKey = GetSettingI(sec, "ScreenshotKey");
 		SettingsMain.Main.HDRScreenshot = GetSettingI(sec, "HDRScreenshot");
 		SettingsMain.Main.ReplaceIntro = GetSettingI(sec, "ReplaceIntro");
-		SettingsMain.Main.ForceMSAA = GetSettingI(sec, "ForceMSAA");
 		SettingsMain.Main.SkipFog = GetSettingI(sec, "SkipFog");
 		SettingsMain.Main.RenderEffects = GetSettingI(sec, "RenderEffects");
 		SettingsMain.Main.RenderPreTonemapping = GetSettingI(sec, "RenderPreTonemapping");
@@ -1272,12 +1127,12 @@ void SettingManager::LoadSettings() {
 	// an error, leaving depth and normals stale.
 	SettingsMain.Main.DisableMergedNormals = !boolSetting(performance, "MergedDepthNormals", false);
 	SettingsMain.Main.SkipIdentityExposure = boolSetting(performance, "SkipIdentityExposure", true);
-	// UNOFFICIAL 2026-10-23 (NVR DXVK, core\DxvkCompute.h): off by default; does nothing without the NVR DXVK extension.
-	SettingsMain.Main.AvgLumaCompute = boolSetting(performance, "AvgLumaCompute", false);
-	SettingsMain.Main.NvrDxvkPasses = boolSetting(performance, "NvrDxvkPasses", false);
+	// UNOFFICIAL 2026-10-23 (NVR DXVK, core\DxvkCompute.h; default true since 2026-11-27): does nothing without the NVR DXVK extension.
+	SettingsMain.Main.AvgLumaCompute = boolSetting(performance, "AvgLumaCompute", true);
+	SettingsMain.Main.NvrDxvkPasses = boolSetting(performance, "NvrDxvkPasses", true);
 	SettingsMain.Main.NvrDxvkVariants = boolSetting(performance, "NvrDxvkVariants", true);	// UNOFFICIAL 2026-10-26 (DxvkCompute::VariantsOn)
-	SettingsMain.Main.NvrDxvkAmbientLight = boolSetting(performance, "NvrDxvkAmbientLight", false);	// UNOFFICIAL 2026-11-01 (AmbientLightEffect::ExtOn)
-	SettingsMain.Main.NvrDxvkClouds = boolSetting(performance, "NvrDxvkClouds", false);	// UNOFFICIAL 2026-11-01 (VolumetricCloudsEffect::ExtRender)
+	SettingsMain.Main.NvrDxvkAmbientLight = boolSetting(performance, "NvrDxvkAmbientLight", true);	// UNOFFICIAL 2026-11-01 (AmbientLightEffect::ExtOn; default true since 2026-11-27)
+	SettingsMain.Main.NvrDxvkClouds = boolSetting(performance, "NvrDxvkClouds", true);	// UNOFFICIAL 2026-11-01 (VolumetricCloudsEffect::ExtRender; default true since 2026-11-27)
 	SettingsMain.Main.NvrDxvkStencil = boolSetting(performance, "NvrDxvkStencil", true);	// UNOFFICIAL 2026-10-26 (DxvkCompute::StencilOn)
 	{	// UNOFFICIAL 2026-10-26 (DxvkCompute::KeptOnD3D9; a String setting keeps its whole text in LongValue)
 		Configuration::ConfigNode node;
@@ -1318,25 +1173,20 @@ void SettingManager::LoadSettings() {
 		const int mode = Config.FillNode(&node, performance, "InteriorShadowFoldRound") ? node.IntValue : 0;
 		SettingsMain.Main.InteriorShadowFoldRound = max(0, min(mode, 3));
 	}
-	SettingsMain.Main.CubeFaceCopySkip = boolSetting(performance, "CubeFaceCopySkip", false);
+	SettingsMain.Main.CubeFaceCopySkip = boolSetting(performance, "CubeFaceCopySkip", true);
 	SettingsMain.Main.CubeFaceViewCull = boolSetting(performance, "CubeFaceViewCull", true);
 	SettingsMain.Main.SlimDepthBuffer = boolSetting(performance, "SlimDepthBuffer", true);
 	SettingsMain.Main.SkipRedundantConstants = boolSetting(performance, "SkipRedundantConstants", true);
 	SettingsMain.Main.BatchBoneUploads = boolSetting(performance, "BatchBoneUploads", true);
 	SettingsMain.Main.FastConstantMapSort = boolSetting(performance, "FastConstantMapSort", true);
+	SettingsMain.Main.LeanHooks = boolSetting(performance, "LeanHooks", true);	// UNOFFICIAL 2026-11-30 engine-cpu-2x (LeanHooks.h)
 	SettingsMain.Main.SkinnedShadowFaceTest = boolSetting(performance, "SkinnedShadowFaceTest", true);
-	SettingsMain.Main.ShaderWarmUp = boolSetting(performance, "ShaderWarmUp", false);
 	SettingsMain.Main.HiddenObjectCulling = boolSetting(performance, "HiddenObjectCulling", false);
 	SettingsMain.Main.PreDecodeCache = boolSetting(performance, "PreDecodeCache", false);	// UNOFFICIAL 2026-10-21 cpulimits
 	SettingsMain.Main.FastCasterHash = boolSetting(performance, "FastCasterHash", false);
 	SettingsMain.Main.SkyOnWorker = boolSetting(performance, "SkyOnWorker", false);	// UNOFFICIAL 2026-11-03 cpu-workers
 	SettingsMain.Main.CasterListCache = boolSetting(performance, "CasterListCache", false);	// UNOFFICIAL 2026-10-30 ROOTPLAN round 7 step 18
 	SettingsMain.Main.TrimLampPasses = boolSetting(performance, "TrimLampPasses", true);
-	{
-		Configuration::ConfigNode node;
-		const int mode = Config.FillNode(&node, performance, "LampPassTestSkip") ? node.IntValue : 0;
-		SettingsMain.Main.LampPassTestSkip = max(0, min(mode, 7));	// 4 (2026-10-16): also the passes after the highlights (fog)
-	}
 	{
 		Configuration::ConfigNode node;
 		SettingsMain.Main.NeonSpillSelfTest = Config.FillNode(&node, "Shaders.BounceLight.Main", "NeonSpillSelfTest") ? node.BoolValue : false;
@@ -1368,14 +1218,14 @@ void SettingManager::LoadSettings() {
 		Configuration::ConfigNode node;
 		const int interval = Config.FillNode(&node, reducedQuality, "PointShadowInterval") ? node.IntValue : 1;
 		SettingsMain.Main.PointShadowInterval = max(1, min(interval, 4));
-		const float tolerance = Config.FillNode(&node, reducedQuality, "LampShadowMoveTolerance") ? node.FloatValue : 0.0f;
+		const float tolerance = Config.FillNode(&node, reducedQuality, "LampShadowMoveTolerance") ? node.FloatValue : 6.0f;
 		SettingsMain.Main.LampShadowMoveTolerance = tolerance > 64.0f ? 64.0f : tolerance > 0.0f ? tolerance : 0.0f;
 	}
 	SettingsMain.Main.CheapReflections = boolSetting(reducedQuality, "CheapReflections", false);
 	SettingsMain.Main.CheapUnderwaterTerrain = boolSetting(reducedQuality, "CheapUnderwaterTerrain", false);
-	SettingsMain.Main.ParallaxLite = boolSetting(reducedQuality, "ParallaxLite", false);
+	SettingsMain.Main.ParallaxLite = boolSetting(reducedQuality, "ParallaxLite", true);
 	SettingsMain.Main.StaggeredSunShadows = boolSetting(reducedQuality, "StaggeredSunShadows", false);
-	SettingsMain.Main.CachedDistantShadows = boolSetting(reducedQuality, "CachedDistantShadows", false);
+	SettingsMain.Main.CachedDistantShadows = boolSetting(reducedQuality, "CachedDistantShadows", true);
 	{
 		Configuration::ConfigNode node;
 		const int interval = Config.FillNode(&node, reducedQuality, "NearCascadeInterval") ? node.IntValue : 1;
@@ -1858,42 +1708,124 @@ static const CachedSetting* CachedNode(SettingManager* manager, const char* sect
 	return &slot->second;
 }
 
-// UNOFFICIAL 2026-11-14 full deferred renderer (core/SettingForce.h): the prerequisites [Main.Main.Quality] DeferredRenderer turns on read as
-// forced while it is on at startup (decided at the session's first read; nothing is written into the settings). Off: State 0, nothing more.
-static bool ForcedValue(SettingManager* manager, const char* section, const char* key, int& value) {
-	if (SettingForce::State < 0) {
-		CachedSetting scratch;
-		const CachedSetting* mode = CachedNode(manager, "Main.Main.Quality", "DeferredRenderer", scratch);
-		if (!mode->ok) {	// a key every defaults file has: missing too = the settings are not loaded yet (decide at a later read)
-			CachedSetting other;
-			if (!CachedNode(manager, "Main.Main.Quality", "CapturedNormals", other)->ok) return false;
-		}
-		const int m = mode->ok ? mode->i : 0;
-		SettingForce::RendererMode = m < 0 ? 0 : m > 2 ? 2 : m;
-		SettingForce::State = SettingForce::RendererMode > 0 ? 1 : 0;
-		// (logged by DeferredRenderer::BeginFrame, not here: under the cache lock)
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, settings: getsetting-front-memo + getsetting-literal-front-cache). GetSettingI / GetSettingF's
+// locked read (CachedNode's i and f) with a front cache, on the frame thread only, for reads whose section and key both point into this DLL's
+// read-only .rdata (string literals: the same pointer is always the same text, so no strcmp); any other read takes the locked read. An entry
+// is a copy of the SettingCache entry of one revision, taken under the lock with that revision and the SettingsCache switch it was read with
+// (kept only while the cache was on), and used only while SettingsRevision still equals that revision: within a revision SettingCache never
+// changes an entry, so a hit returns exactly what the locked read returns. ForcedOff and the PBR.Linear lines run after it as today. Open
+// addressing, never more than half full, no eviction (a stale revision is refreshed in place); wiped when LeanHooks flips.
+namespace {
+	struct FrontSlot { const char* section; const char* key; UInt32 revision; int i; float f; };
+	constexpr unsigned kFrontSlots = 4096, kFrontMax = kFrontSlots / 2;
+	FrontSlot Front[kFrontSlots];
+	unsigned FrontUsed = 0, FrontFlips = 0, FrontTick = 0;
+	bool FrontBroken = false;
+	inline unsigned FrontHome(const char* section, const char* key) {
+		return (((UInt32)(uintptr_t)section * 0x9E3779B1u + (UInt32)(uintptr_t)key) * 0x85EBCA77u) >> 20;	// 12 bits: kFrontSlots
 	}
-	return SettingForce::State == 1 && SettingForce::Find(section, key, value);
+}
+
+static __declspec(noinline) void LeanCachedRead(SettingManager* manager, const char* section, const char* key, int& i, float& f) {
+	const bool admitted = !FrontBroken && LeanHooks::OnFrameThread() && LeanHooks::InRdata(section) && LeanHooks::InRdata(key);
+	bool checking = false;
+	int keptI = 0;
+	float keptF = 0.0f;
+	if (admitted) {
+		if (FrontFlips != LeanHooks::Flips) { memset(Front, 0, sizeof(Front)); FrontUsed = 0; FrontFlips = LeanHooks::Flips; }
+		for (unsigned at = FrontHome(section, key);; at = (at + 1) & (kFrontSlots - 1)) {
+			const FrontSlot& slot = Front[at];
+			if (!slot.section) break;
+			if (slot.section != section || slot.key != key) continue;
+			if (slot.revision != manager->SettingsRevision) break;	// kept from another revision: read again and refreshed below
+			if (!GpuTimer::Enabled) { i = slot.i; f = slot.f; return; }
+			LeanSettingsStats::FrontHits++;
+			if ((++FrontTick & 1023) != 0) { i = slot.i; f = slot.f; return; }
+			checking = true;	// F10 self-check, 1 hit in 1024: the locked read below (what the caller gets), compared with the entry
+			keptI = slot.i;
+			keptF = slot.f;
+			break;
+		}
+		if (!checking && GpuTimer::Enabled) LeanSettingsStats::FrontMisses++;
+	}
+	else if (GpuTimer::Enabled) LeanSettingsStats::FrontBypassed++;
+	UInt32 revision;
+	bool cacheOn;
+	{
+		std::lock_guard<std::mutex> lock(SettingCacheLock);
+		CachedSetting scratch;
+		const CachedSetting* node = CachedNode(manager, section, key, scratch);
+		i = node->i;
+		f = node->f;
+		revision = SettingCacheRevision;
+		cacheOn = SettingCacheOn;
+	}
+	if (checking) {
+		LeanSettingsStats::FrontChecks++;
+		if (i != keptI || memcmp(&f, &keptF, sizeof(float)) != 0) {
+			LeanSettingsStats::FrontMismatches++;
+			FrontBroken = true;
+			Logger::Log("LEAN HOOKS settings: GetSetting front cache self-check: [%s] %s differs from the locked read: the front cache is off for the rest of the session", section, key);
+		}
+		return;
+	}
+	if (!admitted || !cacheOn) return;
+	for (unsigned at = FrontHome(section, key);; at = (at + 1) & (kFrontSlots - 1)) {	// probed again: a read inside CachedNode may have taken a slot
+		FrontSlot& slot = Front[at];
+		if (slot.section == section && slot.key == key) { slot.revision = revision; slot.i = i; slot.f = f; return; }
+		if (!slot.section) {
+			if (FrontUsed < kFrontMax) { slot = { section, key, revision, i, f }; FrontUsed++; }
+			return;
+		}
+	}
 }
 
 int SettingManager::GetSettingI(const char* section, const char* key) {
+	if (LeanHooks::On) {	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the locked read below through the front cache (LeanCachedRead), the same i
+		int i;
+		float f;
+		LeanCachedRead(this, section, key, i, f);
+		if constexpr (ShelvedEffects::Active) { if (ShelvedEffects::ForcedOff(section, key, i)) return 0; }
+		return i;
+	}
 	std::lock_guard<std::mutex> lock(SettingCacheLock);
 	CachedSetting scratch;
-	if (SettingForce::DxvkRequiredOff(section, key)) return 0;	// UNOFFICIAL 2026-11-20: FSR / DLSS / HDR off when DXVK fork is absent
-	if (SettingForce::State) { int forced; if (ForcedValue(this, section, key, forced)) return forced; }
 	const CachedSetting* node = CachedNode(this, section, key, scratch);
 	if constexpr (ShelvedEffects::Active) { if (ShelvedEffects::ForcedOff(section, key, node->i)) return 0; }	// UNOFFICIAL 2026-11-16 (release builds only)
 	return node->i;	// the typed value directly, no string re-parse (0 when the setting does not exist)
 }
 
 float SettingManager::GetSettingF(const char* section, const char* key) {
-	std::lock_guard<std::mutex> lock(SettingCacheLock);
-	CachedSetting scratch;
-	if (SettingForce::DxvkRequiredOff(section, key)) return 0.0f;	// UNOFFICIAL 2026-11-20: FSR / DLSS / HDR off when DXVK fork is absent
-	if (SettingForce::State) { int forced; if (ForcedValue(this, section, key, forced)) return (float)forced; }	// UNOFFICIAL 2026-11-14 (above)
-	float value = CachedNode(this, section, key, scratch)->f;
-	if constexpr (ShelvedEffects::Active) { if (ShelvedEffects::ForcedOff(section, key, value != 0.0f)) return 0.0f; }	// UNOFFICIAL 2026-11-16 (release builds only)
-	if (SettingForce::State == 1) SettingForce::FloorF(section, key, value);	// UNOFFICIAL 2026-11-15 linear gamma floor (SettingForce.h)
+	float value;
+	if (LeanHooks::On) {	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the locked read below through the front cache (LeanCachedRead), the same f
+		int i;
+		LeanCachedRead(this, section, key, i, value);
+		if constexpr (ShelvedEffects::Active) { if (ShelvedEffects::ForcedOff(section, key, value != 0.0f)) return 0.0f; }
+	}
+	else {
+		std::lock_guard<std::mutex> lock(SettingCacheLock);
+		CachedSetting scratch;
+		value = CachedNode(this, section, key, scratch)->f;
+		if constexpr (ShelvedEffects::Active) { if (ShelvedEffects::ForcedOff(section, key, value != 0.0f)) return 0.0f; }	// UNOFFICIAL 2026-11-16 (release builds only)
+	}
+	if (!strcmp(section, "Shaders.PBR.Linear")) {
+		static float gammaWas = -1.0f, nightWas = -1.0f;
+		if (!strcmp(key, "Gamma")) {
+			const float was = value <= 1.0f ? value : -1.0f;
+			if (was != gammaWas) {
+				gammaWas = was;
+				if (was >= 0.0f) Logger::Log("UNOFFICIAL DeferredRenderer: [Shaders.PBR.Linear] Gamma %.2f reads as 2.2 while the deferred renderer is on (a gamma of 1.0 is the same as linear lighting off, which the renderer needs)", was);
+			}
+			if (value <= 1.0f) value = 2.2f;
+		} else if (!strcmp(key, "NightGamma")) {
+			const float was = (value > 0.0f && value <= 1.0f) ? value : -1.0f;
+			if (was != nightWas) {
+				nightWas = was;
+				if (was >= 0.0f) Logger::Log("UNOFFICIAL DeferredRenderer: [Shaders.PBR.Linear] NightGamma %.2f reads as 0 (follow Gamma) while the deferred renderer is on (a gamma of 1.0 is the same as linear lighting off, which the renderer needs)", was);
+			}
+			if (value > 0.0f && value <= 1.0f) value = 0.0f;
+		}
+	}
 	return value;
 }
 
@@ -1903,6 +1835,22 @@ char* SettingManager::GetSettingS(const char* section, const char* key, char* ou
 	const CachedSetting* found = CachedNode(this, section, key, scratch);
 	strcpy(out, found->ok ? found->s.c_str() : "\"");	// a setting that does not exist reads as a lone quote
 	return out;
+}
+
+bool SettingManager::GetSettingRange(const char* section, const char* key, float& outMin, float& outMax) {
+	return Config.GetSettingRange(section, key, outMin, outMax);
+}
+
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x settings): the F10 line of the lean settings reads and of FindConstant (LeanSettingsStats).
+void LeanSettingsLog(double perFrame) {
+	using namespace LeanSettingsStats;
+	Logger::Log("LEAN HOOKS settings: FillNode memo %.1f hits, %.1f misses, %.1f bypassed per frame, %u kept%s (self-check: %u of %u sampled differed) | GetSettingI/F front cache %.1f hits, %.1f misses, %.1f not literal or another thread per frame, %u kept%s (self-check: %u of %u differed) | FindConstant %.1f hits, %.1f misses, %.1f not literal or another thread per frame, %u kept (self-check: %u of %u differed)",
+		NodeHits * perFrame, NodeMisses * perFrame, NodeBypassed * perFrame, NodeMemo ? (unsigned)NodeMemo->size() : 0u, NodeMemoBroken ? ", OFF" : "", NodeMismatches, NodeChecks,
+		FrontHits * perFrame, FrontMisses * perFrame, FrontBypassed * perFrame, FrontUsed, FrontBroken ? ", OFF" : "", FrontMismatches, FrontChecks,
+		ConstHits * perFrame, ConstMisses * perFrame, ConstBypassed * perFrame, ConstKept, ConstMismatches, ConstChecks);
+	NodeHits = NodeMisses = NodeBypassed = NodeChecks = NodeMismatches = 0;
+	FrontHits = FrontMisses = FrontBypassed = FrontChecks = FrontMismatches = 0;
+	ConstHits = ConstMisses = ConstBypassed = ConstChecks = ConstMismatches = 0;
 }
 
 
@@ -2047,6 +1995,27 @@ static std::string WholeValue(const SettingNode& node) {
 void SettingManager::SetSetting(Configuration::ConfigNode* node) {
 	SettingsRevision++;
 
+	float lo = 0.0f, hi = 0.0f;
+	if ((node->Type == Configuration::NodeType::Float || node->Type == Configuration::NodeType::Integer) &&
+		Config.GetSettingRange(node->Section, node->Key, lo, hi)) {
+		if (node->Type == Configuration::NodeType::Float) {
+			const float cur = std::isfinite(node->FloatValue) ? node->FloatValue : lo;
+			const float clamped = std::clamp(cur, lo, hi);
+			if (!std::isfinite(node->FloatValue) || clamped != node->FloatValue) {
+				StoreFloat(node, clamped);
+				PutNodeText(node->Value, ToString<float>(clamped).c_str());
+			}
+		} else {
+			const int low = (int)std::lround(lo);
+			const int high = (int)std::lround(hi);
+			const int clamped = std::clamp(node->IntValue, low, high);
+			if (clamped != node->IntValue) {
+				StoreInt(node, clamped);
+				PutNodeText(node->Value, ToString<int>(clamped).c_str());
+			}
+		}
+	}
+
 	// UNOFFICIAL 2026-11-01: every change goes to the log as old -> new (SessionLog: coalesced while a slider is dragged, rate-limited)
 	SettingNode before;
 	const bool known = Config.FillNode(&before, node->Section, node->Key);
@@ -2094,6 +2063,7 @@ std::vector<SettingManager::Configuration::ConfigNode> SettingManager::PeekSaved
 
 void SettingManager::PeekSavedEnd(const std::vector<Configuration::ConfigNode>& live) {
 	if (live.empty()) return;
+	Configuration::LeanWriteScope leanWrite;	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): Max Quality's tables are put back below
 	for (const SettingNode& now : live) {
 		SettingNode node = now;
 		Config.SetValue(&node);
@@ -2410,9 +2380,9 @@ bool SettingManager::GetMenuShaderEnabled(const char* name) {
 
 	// a shader with no section in the user's config nor in the defaults has nothing to switch: it is always on
 	StringList steps;
-	StorageKeys(section, &steps);
+	Configuration::StorageKeys(section, &steps);
 	const bool inUser = Config.FindSection(&Config.TomlConfig, &steps) != nullptr;
-	StorageKeys(section, &steps);
+	Configuration::StorageKeys(section, &steps);
 	const bool inDefaults = Config.FindSection(&Config.DefaultConfig, &steps) != nullptr;
 	if (!inUser && !inDefaults) {
 		Logger::Log("No Shader setting for %s, defaults to true", section);

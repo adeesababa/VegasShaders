@@ -11,14 +11,24 @@
 // neighbouring texels with glossiness 0.85 and 0.95 differ by roughly 80x in peak brightness. That is texel
 // noise the material never meant to show. In ObjectTemplate.hlsl the same noise drives the HAIR (ONLY_SPECULAR)
 // pass's alpha-blend weight, which appears as a blotchy alpha pattern rather than a shimmer in the highlight.
-float SpecularAA(float3 n, float r) {
+float SpecularAAKernel(float3 n) {
+#ifdef HAIR
     const float invTwoPi = 0.15915494;
     const float widenCap = 0.18;
+#else
+    const float invTwoPi = 0.08;
+    const float widenCap = 0.045;
+#endif
     float3 gradU = ddx(n);
     float3 gradV = ddy(n);
     float spread = invTwoPi * (dot(gradU, gradU) + dot(gradV, gradV));
-    float kernelRough = min(widenCap, spread);
+    return min(widenCap, spread);
+}
+float SpecularAAFromKernel(float kernelRough, float r) {
     return sqrt(saturate(r * r + kernelRough));
+}
+float SpecularAA(float3 n, float r) {
+    return SpecularAAFromKernel(SpecularAAKernel(n), r);
 }
 
 // UNOFFICIAL 2026-10-16 EnergySplit ([Shaders.PBR.Main], PBR.cpp; live). c223: clear of every other pixel shader constant
@@ -34,12 +44,27 @@ float4 TESR_PBRMath : register(c223); // x: EnergySplit (1 = on), y: Reflectivit
     #define PBR_DIELECTRIC_F0 0.04f
 #endif
 float3 ReflectivityF0(float3 f0) { return saturate(f0 + f0 * TESR_PBRMath.y); }
+#if defined(PBR_ROUGH_F90) && PBR_ROUGH_F90 && !defined(NVR_PBR_LEAN_F0)
+float3 ReflectivityF0Rough(float3 f0, float r) {
+    const float s = 1.0f - saturate(r);
+    const float yEff = TESR_PBRMath.y > 0.0f ? TESR_PBRMath.y * (s * s) : TESR_PBRMath.y;
+    return saturate(f0 + f0 * yEff);
+}
+#else
+    #define ReflectivityF0Rough(f0, r) ReflectivityF0((f0))
+#endif
 #define REFLECTIVITY_F90 saturate(1.0f + TESR_PBRMath.y).xxx
 // UNOFFICIAL 2026-11-19 (Finding 4.2): opt-in roughness-damped grazing F90 (Lagarde 2014, matching RtPathTrace.comp PTRoughFresnel = 1)
 // for deferred light passes; forward templates leave PBR_ROUGH_F90 undefined so their bytecode and ps_3_0 register counts stay identical.
 #if defined(PBR_ROUGH_F90) && PBR_ROUGH_F90
 float3 RoughReflectivityF90(float3 f0, float r, float metal) {
-    return max(REFLECTIVITY_F90 * (1.0f - saturate(r) * saturate(1.0f - metal)), f0);
+    const float s = 1.0f - saturate(r);
+    #ifndef NVR_PBR_LEAN_F0
+    const float yEff = TESR_PBRMath.y > 0.0f ? TESR_PBRMath.y * (s * s) : TESR_PBRMath.y;
+    return max(saturate(1.0f + yEff).xxx * s, f0);
+    #else
+    return max(REFLECTIVITY_F90 * s, f0);
+    #endif
 }
     #define PBR_F90_FOR(f0, r, metal) RoughReflectivityF90((f0), (r), (metal))
 #else
@@ -50,7 +75,7 @@ float3 RoughReflectivityF90(float3 f0, float r, float metal) {
 // authored Blinn-Phong highlight's strength); the diffuse keeps the dielectric's, so a surface's diffuse light is unchanged.
 // Without it the highlight takes the same Fresnel as before (the macro is that value itself: the shaders are unchanged).
 #ifdef PBR_SPEC_F0
-    #define PBR_SPEC_FRESNEL(fres, baseColor, r, metal, cosT) Fresnel(ReflectivityF0(PBR_SPEC_F0(baseColor, metal)), PBR_F90_FOR(ReflectivityF0(PBR_SPEC_F0(baseColor, metal)), (r), (metal)), cosT)
+    #define PBR_SPEC_FRESNEL(fres, baseColor, r, metal, cosT) Fresnel(ReflectivityF0Rough(PBR_SPEC_F0(baseColor, metal), (r)), PBR_F90_FOR(ReflectivityF0Rough(PBR_SPEC_F0(baseColor, metal), (r)), (r), (metal)), cosT)
 #else
     #define PBR_SPEC_FRESNEL(fres, baseColor, r, metal, cosT) (fres)
 #endif
@@ -317,7 +342,7 @@ float3 PearlF90Tint(float3 metalCol, float pearl, float metal) {
 #endif
 
 float3 PBRSpecular(float metal, float r, float3 baseColor, float3 N, float3 V, float3 L, float3 radiance) {
-    const float3 f0Base = ReflectivityF0(lerp(PBR_DIELECTRIC_F0, baseColor, metal));
+    const float3 f0Base = ReflectivityF0Rough(lerp(PBR_DIELECTRIC_F0, baseColor, metal), r);
 
     float3 nrm = normalize(N);
     float3 viewV = normalize(V);
@@ -344,7 +369,7 @@ float3 PBRSpecular(float metal, float r, float3 baseColor, float3 N, float3 V, f
 
 // Full PBR: Lambert diffuse plus GGX specular for one light.
 float3 PBR(float metal, float r, float3 baseColor, float3 N, float3 V, float3 L, float3 radiance) {
-    const float3 f0Base = ReflectivityF0(lerp(PBR_DIELECTRIC_F0, baseColor, metal));
+    const float3 f0Base = ReflectivityF0Rough(lerp(PBR_DIELECTRIC_F0, baseColor, metal), r);
 
     float3 nrm = normalize(N);
     float3 viewV = normalize(V);
@@ -377,9 +402,15 @@ float3 PBR(float metal, float r, float3 baseColor, float3 N, float3 V, float3 L,
 
 #define SUN_RADIUS 0.00918043
 
+float SunDiscAreaNorm(float r) {
+    const float alpha = max(r * r, 0.002f);
+    const float ratio = alpha / saturate(alpha + 0.5f * SUN_RADIUS);
+    return ratio * ratio;
+}
+
 // Specular for the sun, which is a disc: the light direction is moved to the closest point on the disc.
 float3 PBRSunSpecular(float metal, float r, float3 baseColor, float3 N, float3 V, float3 L, float3 radiance) {
-    const float3 f0Base = ReflectivityF0(lerp(PBR_DIELECTRIC_F0, baseColor, metal));
+    const float3 f0Base = ReflectivityF0Rough(lerp(PBR_DIELECTRIC_F0, baseColor, metal), r);
 
     float3 nrm = normalize(N);
     float3 viewV = normalize(V);
@@ -408,6 +439,9 @@ float3 PBRSunSpecular(float metal, float r, float3 baseColor, float3 N, float3 V
     const float3 fres = Fresnel(f0Base, PBR_F90_FOR(f0Base, r, metal), LdotH);
 
     float3 specOut = BRDFPi(r, PBR_SPEC_FRESNEL(fres, baseColor, r, metal, LdotH), NdotV, NdotS, NdotH);
+#if PBR_SMITH_CORRELATED
+    specOut *= SunDiscAreaNorm(r);
+#endif
 #if PBR_MULTI_SCATTER
     specOut *= MultiScatterMetalBoost(f0Base, r, NdotV, metal);
 #endif
@@ -451,18 +485,18 @@ float3 PBRSun(float metal, float r, float3 baseColor, float3 N, float3 V, float3
         metalCol = ApplyPearlescence(baseColor, NdotV, PBR_PEARL_AMT, metal);
         pearlF90Tint = PearlF90Tint(metalCol, PBR_PEARL_AMT, metal);
     }
-    const float3 f0Base = ReflectivityF0(lerp(PBR_DIELECTRIC_F0, metalCol, metal));
+    const float3 f0Base = ReflectivityF0Rough(lerp(PBR_DIELECTRIC_F0, metalCol, metal), r);
     const float3 fres = Fresnel(f0Base, max(PBR_F90_FOR(f0Base, r, metal) * pearlF90Tint, f0Base), LdotH);
 #else
     const float3 metalCol = baseColor;
-    const float3 f0Base = ReflectivityF0(lerp(PBR_DIELECTRIC_F0, metalCol, metal));
+    const float3 f0Base = ReflectivityF0Rough(lerp(PBR_DIELECTRIC_F0, metalCol, metal), r);
     const float3 fres = Fresnel(f0Base, PBR_F90_FOR(f0Base, r, metal), LdotH);
 #endif
 
     float3 diff = (1.0f - metal) * (1.0f - fres) * baseColor * PBRDiffuseKeep;
 
 #ifdef PBR_SPEC_F0
-    const float3 f0Spec = ReflectivityF0(PBR_SPEC_F0(metalCol, metal));
+    const float3 f0Spec = ReflectivityF0Rough(PBR_SPEC_F0(metalCol, metal), r);
     #if PBR_MULTI_SCATTER && defined(PBR_PEARL_AMT)
     const float3 fresSpec = Fresnel(f0Spec, max(PBR_F90_FOR(f0Spec, r, metal) * pearlF90Tint, f0Spec), LdotH);
     #else
@@ -472,6 +506,9 @@ float3 PBRSun(float metal, float r, float3 baseColor, float3 N, float3 V, float3
     const float3 fresSpec = fres;
 #endif
     float3 specOut = BRDFPi(r, fresSpec, NdotV, NdotS, NdotH);
+#if PBR_SMITH_CORRELATED
+    specOut *= SunDiscAreaNorm(r);
+#endif
 #if PBR_MULTI_SCATTER
     specOut *= MultiScatterMetalBoost(f0Base, r, NdotV, metal);
 #endif
@@ -495,7 +532,11 @@ float3 PBRSun(float metal, float r, float3 baseColor, float3 N, float3 V, float3
         const float omc = 1.0f - LdotH;
         const float omc2 = omc * omc;
         const float Fc = 0.04f + 0.96f * (omc2 * omc2 * omc);
-        const float coatSpec = BRDFPi(0.06f, Fc.xxx, NdotV, NdotS, NdotH).x * rawNdotS;
+        const float coatSpec = BRDFPi(0.06f, Fc.xxx, NdotV, NdotS, NdotH).x * rawNdotS
+#if PBR_SMITH_CORRELATED
+            * SunDiscAreaNorm(0.06f)
+#endif
+            ;
         total = total * (1.0f - 0.25f * coatW * Fc) + radiance * (coatSpec * coatW);
     }
 #endif

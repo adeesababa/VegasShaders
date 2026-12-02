@@ -17,15 +17,14 @@
 // The fourth phase-6 item (RT sun shadows as DeferredSun's visibility term) is a shader define of the sun pass: DeferredRtSunFirst
 // (core/DeferredSun.h, DeferredSun.hlsl DS_RT_SUN_FIRST).
 #include "CapturedNormals.h"
-#include "SettingForce.h"
 #include "FdIndirectShaders.h"
 #include "RtAmbient.h"
 
 namespace FdIndirect {
 	inline const char* kSection = "Main.Main.Quality";
 
-	// The renderer on at startup, G-buffer v2 compiled in, the captured targets alive.
-	inline bool Base() { return SettingForce::Mode() > 0 && CapturedNormals::V2CompiledIn() && !CapturedNormals::Failed; }
+	// G-buffer v2 compiled in, the captured targets alive.
+	inline bool Base() { return CapturedNormals::V2CompiledIn() && !CapturedNormals::Failed; }
 	inline bool Key(const char* key) { return TheSettingManager->GetSettingI(kSection, key) != 0; }
 	inline bool MaterialNow() { return CapturedNormals::MaterialTexture && CapturedNormals::MaterialData.x > 0.5f; }
 	inline bool ReflectionsOn() { return Base() && MaterialNow() && Key("DeferredReflections"); }
@@ -62,7 +61,7 @@ namespace FdIndirect {
 		return t && t->GetType() == D3DRTYPE_TEXTURE && SUCCEEDED(static_cast<IDirect3DTexture9*>(t)->GetLevelDesc(0, &desc));
 	}
 	inline const D3DXVECTOR4* Constant(const char* name) {
-		auto found = TheShaderManager->ConstantsTable.find(name);
+		auto found = TheShaderManager->FindConstant(name);
 		return found == TheShaderManager->ConstantsTable.end() ? nullptr : found->second;
 	}
 
@@ -133,7 +132,7 @@ namespace FdIndirect {
 	inline IDirect3DBaseTexture9* ALAlbedo(IDirect3DDevice9* d, IDirect3DBaseTexture9* depth = nullptr) {
 		IDirect3DBaseTexture9* plain = CapturedNormals::AlbedoTexture;
 		const bool metalSplit = ALAlbedoOn();
-		const bool depthValidate = depth && CapturedNormals::Texture && CapturedNormals::Data.x > 0.0f;
+		const bool depthValidate = false;
 		if (!d || !plain || ALPSFailed || (!metalSplit && !depthValidate)) return plain;
 		const UInt32 frame = TheFrameRateManager->FrameNumber;
 		if (frame == ALFrame) return ALMade ? (IDirect3DBaseTexture9*)ALAlbedoTarget.Texture : plain;

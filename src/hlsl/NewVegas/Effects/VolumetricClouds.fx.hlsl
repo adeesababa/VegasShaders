@@ -714,6 +714,7 @@ float4 CompositePS(VSOUT IN) : COLOR0 {
 	[branch] if (MsaaEdgeFixOn()) {
 		float share = MsaaSkyCoverage(uv);
 		[branch] if (share > MsaaNoSky && share < MsaaAllSky) {
+			[branch] if (TESR_CloudsPhysical.z > 0.5) return color;
 			float4 clouds = CloudsHere(huv);
 			float3 behind = MsaaSkyBehind(uv, color.rgb);
 			return float4(MsaaCloudsOverShare(color.rgb, share, behind, clouds), color.a);
@@ -726,6 +727,7 @@ float4 CompositePS(VSOUT IN) : COLOR0 {
 		float3 skyBefore;
 		float share = SkyShare(uv, color.rgb, skyBefore);
 		[branch] if (share > 0.0) {
+			[branch] if (TESR_CloudsPhysical.z > 0.5) return color;
 			float4 clouds = CloudsHere(huv);
 			return float4(MsaaCloudsOverShare(color.rgb, share, skyBefore, clouds), color.a);
 		}
@@ -772,6 +774,7 @@ float4 CompositePS(VSOUT IN) : COLOR0 {
 		}
 		return color;
 	}
+	[branch] if (TESR_CloudsPhysical.z > 0.5) return color;	// UNOFFICIAL 2026-12-02: sky already composited in-world before particles
 	float4 clouds = CloudsHere(huv);
 	float3 lin = linearize(max(color.rgb, 0.0)) * clouds.a + clouds.rgb * TESR_CloudsLayout.w;
 	return float4(delinearize(max(lin, 0.0)), color.a);
@@ -946,5 +949,31 @@ technique TemporalStable {
 	pass {
 		VertexShader = compile vs_3_0 FrameVS();
 		PixelShader = compile ps_3_0 TemporalStablePS();
+	}
+}
+
+// UNOFFICIAL 2026-12-02: sky composite inside RenderWorldSceneGraph right before RenderBlended(0) (above-water particles).
+// Drawn at the far plane with hardware depth testing (ZENABLE = TRUE, ZWRITE = FALSE) so only sky pixels are shaded,
+// using the exact linear-light blend of CompositePS before smoke/dust/fire particles blend over them.
+VSOUT WorldSkyVS(VSIN IN) {
+	VSOUT OUT = (VSOUT)0.0f;
+	OUT.vertPos = float4(IN.vertPos.xy, TESR_CloudsReflectData.w, 1.0);
+	OUT.UVCoord = IN.UVCoord;
+	return OUT;
+}
+
+float4 WorldSkyPS(VSOUT IN, float2 vpos : VPOS) : COLOR0 {
+	float2 ruv = (vpos + 0.5) * TESR_ReciprocalResolution.xy;
+	float2 huv = (vpos + 0.5) * TESR_CloudsReflectData.xy + TESR_CloudsHistoryScale.zw;
+	float4 color = tex2Dlod(TESR_RenderedBuffer, float4(ruv, 0, 0));
+	float4 clouds = CloudsHere(huv);
+	float3 lin = linearize(max(color.rgb, 0.0)) * clouds.a + clouds.rgb * TESR_CloudsLayout.w;
+	return float4(delinearize(max(lin, 0.0)), color.a);
+}
+
+technique WorldSky {
+	pass {
+		VertexShader = compile vs_3_0 WorldSkyVS();
+		PixelShader = compile ps_3_0 WorldSkyPS();
 	}
 }

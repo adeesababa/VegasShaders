@@ -10,11 +10,6 @@ namespace SharedDrawState {
 	inline TrackedState T = {};
 	inline bool Valid = false;
 	inline bool WatchingDepth = false, DepthWrittenSinceCopy = false;
-	// UNOFFICIAL 2026-11-04 DrawStateTracking (CapturedNormals.h): ConstantFilter's detours of the device's SetPixelShader body and of the
-	// state-block Apply / EndStateBlock / Reset bodies tell the tracker here (null until it is in). Observers: set once, never cleared.
-	inline void (*PixelShaderSet)(IDirect3DPixelShader9*) = nullptr;
-	inline void (*StateLost)() = nullptr;
-	inline bool ObserversLive = false;	// ConstantFilter's detours are in (the tracker relies on them for the pixel shader and state blocks)
 	// UNOFFICIAL 2026-11-11 (the "black stain" on reflecting surfaces under FSR RenderScale < 1): ConstantFilter's pixel hook calls
 	// PixelWriteAfter (ManyLamps / LandLamps: "the game wrote over our lamp registers, put them back") after EVERY pixel-constant upload,
 	// and those two only know which shader the GAME bound last (their Bound flag, set at the game's SetShaders, never cleared). When the
@@ -25,4 +20,16 @@ namespace SharedDrawState {
 	// effect's D3D9 draw, core/EffectRecord.cpp Render) the hook leaves the uploads alone: they are the effect's, not the game's.
 	inline int OwnPassDepth = 0;
 	struct OwnPass { OwnPass() { OwnPassDepth++; } ~OwnPass() { OwnPassDepth--; } };
+
+	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe, tracked-render-states): the calls that make T's render states differ from the
+	// device's without a SetRenderState the hook sees (a state block's Apply, a Reset), or that the hook sees while the device does not
+	// change (Set calls recorded between BeginStateBlock and EndStateBlock: PassSums' fold-in records ZWRITEENABLE FALSE, and its "skipped"
+	// branch never applies or re-reads). ConstantFilter's detours of those four move StateEpoch (any thread, before and after the call) and
+	// keep StateRecording, while LeanHooks is on; CapturedNormals::Resync notes StateEpoch, and its lean StateNow answers ZWRITEENABLE from
+	// T only while the epoch is the noted one (else the device is asked, as today). Only while LeanHooks is on: Latch runs at the frame's
+	// start, before any span, and every span starts with a Resync, so a lean read never relies on a call made while it was off.
+	inline volatile LONG StateEpoch = 0;
+	inline volatile bool StateRecording = false;
+	inline bool StateEpochHooked = false;	// ConstantFilter's detours are in (without them nothing moves StateEpoch: T.zWrite is never used)
+	inline void StateEpochBump() { InterlockedIncrement(&StateEpoch); }
 }

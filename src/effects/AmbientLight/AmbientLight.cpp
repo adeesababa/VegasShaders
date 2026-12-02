@@ -185,8 +185,9 @@ void AmbientLightEffect::EnsureBuffers() {
 		lowScale = wanted && upscaler && scale > 0.0f && scale <= 0.5f && !effectsAfter;
 	}
 	fullResBuffers = lowScale;
-	const int width = lowScale ? (int)TheRenderManager->width : MaxQuality::Reduced(TheRenderManager->width, 2);
-	const int height = lowScale ? (int)TheRenderManager->height : MaxQuality::Reduced(TheRenderManager->height, 2);
+	const int aoDiv = TheSettingManager->SettingsMain.Main.AOLowRes ? 4 : 2;
+	const int width = lowScale ? (int)TheRenderManager->width : MaxQuality::Reduced(TheRenderManager->width, aoDiv);
+	const int height = lowScale ? (int)TheRenderManager->height : MaxQuality::Reduced(TheRenderManager->height, aoDiv);
 	if (lowScale) Logger::Log("UNOFFICIAL AmbientLight: LowScaleFullRes: buffers made at %d x %d (RenderScale 0.5 or less with LowResEffects: one texel a rendered pixel); "
 		"restart after changing RenderScale", width, height);
 	// UNOFFICIAL 2026-11-09 (rt-review; docs/next/RT-PT-REVIEW-2026-11-09.md section 6) SlimPrep ([Shaders.AmbientLight.Main], read here: restart):
@@ -786,6 +787,11 @@ bool AmbientLightEffect::RenderPrepare(IDirect3DDevice9* Device) {
 	D3DVIEWPORT9 reduced = original;
 	reduced.Width = half.Width;
 	reduced.Height = half.Height;
+	D3DVIEWPORT9 reducedRect = reduced;
+	if (RenderRect::Active()) {
+		reducedRect.Width = RenderRect::Width(half.Width);
+		reducedRect.Height = RenderRect::Height(half.Height);
+	}
 	D3DXVECTOR4 layout((float)half.Width / original.Width, (float)half.Height / original.Height, 1.0f / half.Width, 1.0f / half.Height);
 	D3DXVECTOR4 edges((float)normalSmoothing, horizonBias * (3.14159265f / 180.0f), normalSmoothingWorld, 0.0f);	// z: 2026-10-24 (charfacets)
 	IDirect3DSurface9* depthSurface = nullptr;
@@ -806,7 +812,7 @@ bool AmbientLightEffect::RenderPrepare(IDirect3DDevice9* Device) {
 	HRESULT result = S_OK;
 	// UNOFFICIAL 2026-10-25 (NVR DXVK) NvrDxvkPasses: Prepare and the smoothing as Vulkan passes (AmbientLightPrepare.frag, AmbientLightSmoothPass.frag).
 	IDirect3DBaseTexture9* prepareTextures[] = { ExtFileTexture("TESR_DepthBuffer"), ExtFileTexture("TESR_NormalsBuffer"), TheTextureManager->DepthTextureViewModel };
-	if (!(ExtOn() && ExtDraw(ExtPrepare, &prepSurface, 1, prepareTextures, 0, reduced))) {
+	if (!(ExtOn() && ExtDraw(ExtPrepare, &prepSurface, 1, prepareTextures, 0, reducedRect))) {
 		result = Device->SetRenderTarget(0, prepSurface);
 		if (SUCCEEDED(result)) result = Device->SetViewport(&reduced);
 		if (SUCCEEDED(result)) result = Effect->Begin(&passes, 0);
@@ -827,7 +833,7 @@ bool AmbientLightEffect::RenderPrepare(IDirect3DDevice9* Device) {
 			for (UINT p = 0; p < 2 && SUCCEEDED(result); ++p) {
 				IDirect3DSurface9* extTarget = p == 0 ? bufferSurface[1] : prepSurface;
 				IDirect3DBaseTexture9* extSource = p == 0 ? prepTexture : bufferTexture[1];
-				if (ExtOn() && ExtDraw(ExtSmooth, &extTarget, 1, &extSource, p, reduced)) continue;	// (NVR DXVK)
+				if (ExtOn() && ExtDraw(ExtSmooth, &extTarget, 1, &extSource, p, reducedRect)) continue;	// (NVR DXVK)
 				// X: prep (stage 5) -> buffer 1 (normal, depth); Y: buffer 1 (stage 6) -> prep (packed again)
 				Device->SetTexture(5, p == 0 ? prepTexture : nullptr);
 				Device->SetTexture(6, p == 1 ? bufferTexture[1] : nullptr);
@@ -950,8 +956,8 @@ namespace {
 		{ "AmbientLightAccumulate", 4,  1u << 3 },	// buffer, prep, last occlusion history, (UNOFFICIAL 2026-10-29) ObjectMotion's buffer
 		{ "AmbientLightStats",      7,  1u << 6 },	// source, depth, view model, occlusion history, normals, grid, grid colour
 		{ "AmbientLightReduce",     2,  0 },		// stats, last balance
-		// source, SunFar, depth, normals, point shadows, sky, view model, occlusion history, grid wave stage, grid, grid colour, balance, buffer, albedo
-		{ "AmbientLightApply",      14, (1u << 1) | (1u << 5) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 13) },
+		// source, SunFar, depth, normals, point shadows, sky, view model, occlusion history, grid wave stage, grid, grid colour, balance, buffer, albedo, shading normals
+		{ "AmbientLightApply",      15, (1u << 1) | (1u << 5) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 13) | (1u << 14) },
 		{ "AmbientLightScreen",     6,  1u << 2 },	// screen memory, its colour, its walls, depth, normals, source
 		{ "AmbientLightInject",     5,  0x1F },		// sun depth, sun colour, screen memory, its colour, wall memory
 		{ "AmbientLightPropagate",  5,  (1u << 3) | (1u << 4) },	// geometry, wave, accum, wave colour, accum colour
@@ -1001,19 +1007,13 @@ bool AmbientLightEffect::ExtOn() const {
 	// AmbientLight keeps its D3D9 passes unless [Main.Main.Performance] NvrDxvkAmbientLight is on — or ComputeGI (SSGI) is explicitly
 	// enabled, since ComputeGI only exists as Vulkan passes (2026-11-19: previously ComputeGI silently did nothing while NvrDxvkAmbientLight
 	// stayed at its hidden DevOnly default of false).
-	return !ExtFailed && DxvkCompute::PassesOn() && (TheSettingManager->SettingsMain.Main.NvrDxvkAmbientLight || computeGI) && !DxvkCompute::KeptOnD3D9(Name);
-}
-
-// UNOFFICIAL 2026-11-03 RT AO at RenderScale < 1 (docs/next/RT-RENDERSCALE.md, phase 1): ExtOn's rule in a rect frame, where PassesOn is
-// false by design; only the RT estimate (ExtDraw's ExtEstimateRT) uses it: a pass that reads and writes each texel where it is.
-bool AmbientLightEffect::ExtOnRect() const {
-	return !ExtFailed && RenderRect::Active() && RtAmbient::PassesWanted() && TheSettingManager->SettingsMain.Main.NvrDxvkAmbientLight && !DxvkCompute::KeptOnD3D9(Name);
+	return !ExtFailed && DxvkCompute::PassesOnRect() && (TheSettingManager->SettingsMain.Main.NvrDxvkAmbientLight || computeGI) && !DxvkCompute::KeptOnD3D9(Name);
 }
 
 // One pass as a Vulkan pass into Targets (1-4 of one size, as the D3D9 pass's render targets 0..n-1) over Viewport (at 0, 0: the D3D9
 // pass's), Textures in the shader's binding order (what the D3D9 pass has on those stages). False: not drawn (the D3D9 pass runs).
 bool AmbientLightEffect::ExtDraw(ExtShader Shader, IDirect3DSurface9* const* Targets, UINT TargetCount, IDirect3DBaseTexture9* const* Textures, UINT Variant, const D3DVIEWPORT9& Viewport) {
-	if (!(ExtOn() || ((Shader == ExtEstimateRT || Shader == ExtApply || Shader == ExtGIApply) && ExtOnRect())) || Shader >= ExtShaderCount || !TargetCount || TargetCount > NVR_EXT_MAX_TARGETS || Viewport.X || Viewport.Y || !Viewport.Width || !Viewport.Height) return false;
+	if (!ExtOn() || Shader >= ExtShaderCount || !TargetCount || TargetCount > NVR_EXT_MAX_TARGETS || Viewport.X || Viewport.Y || !Viewport.Width || !Viewport.Height) return false;
 	const ALExtShader& info = ALExtShaders[Shader];
 	if (DxvkCompute::KeptOnD3D9(info.Spv)) return false;	// UNOFFICIAL 2026-10-26 test: NvrDxvkKeepD3D9 can name one pass (e.g. AmbientLightAccumulate)
 	ExtPass& pass = extPasses[Shader][TargetCount - 1];
@@ -1047,8 +1047,9 @@ bool AmbientLightEffect::ExtDraw(ExtShader Shader, IDirect3DSurface9* const* Tar
 		if (D3DXHANDLE handle = ParameterHandle(extHandles[h], ALExtArrays[a])) Effect->GetVectorArray(handle, constants.arrays[a], GridLampsMax);
 	for (UINT tv = 0; tv < _countof(ALExtTailVectors); tv++, h++)
 		if (D3DXHANDLE handle = ParameterHandle(extHandles[h], ALExtTailVectors[tv])) Effect->GetVector(handle, &constants.tailVectors[tv]);
-	if (constants.tailVectors[0].x <= 0.0f || constants.tailVectors[0].y <= 0.0f)
-		constants.tailVectors[0] = D3DXVECTOR4(RenderRect::On ? RenderRect::ScaleX : 1.0f, RenderRect::On ? RenderRect::ScaleY : 1.0f, 1.0f, 1.0f);
+	constants.tailVectors[0] = RenderRect::Active()
+		? D3DXVECTOR4(RenderRect::ScaleX, RenderRect::ScaleY, 1.0f / RenderRect::ScaleX, 1.0f / RenderRect::ScaleY)
+		: D3DXVECTOR4(1.0f, 1.0f, 1.0f, 1.0f);
 	ID3D9NvrExtBuffer* uniforms = ExtUniforms(extUniforms, &constants, sizeof(constants));
 	if (!uniforms) return false;
 	UINT count = info.Textures;
@@ -1078,9 +1079,6 @@ bool AmbientLightEffect::GIActive() {
 	if (!computeGI) state = 0;
 	else if (giFailed) state = 1;
 	else if (!DxvkCompute::Available()) state = 2;
-	// (2026-10-31, tester at RenderScale 0.67: "needs NvrDxvkPasses on" while it was on) In a rect frame the Vulkan passes are off by
-	// design (DxvkCompute::PassesOn): say that, not the setting.
-	else if (!ExtOn() && !ExtFailed && RtAmbient::PassesWanted() && RenderRect::Active()) state = 6;
 	else if (!ExtOn()) state = 3;
 	else {
 		if (giFiles < 0) {
@@ -1092,8 +1090,9 @@ bool AmbientLightEffect::GIActive() {
 		}
 		if (giFiles && !giLightTried) {
 			giLightTried = true;
-			const int width = fullResBuffers ? (int)TheRenderManager->width : MaxQuality::Reduced(TheRenderManager->width, 2);	// the prep's size (EnsureBuffers; 2026-11-01 LowScaleFullRes)
-			const int height = fullResBuffers ? (int)TheRenderManager->height : MaxQuality::Reduced(TheRenderManager->height, 2);
+			const int aoDiv = TheSettingManager->SettingsMain.Main.AOLowRes ? 4 : 2;
+			const int width = fullResBuffers ? (int)TheRenderManager->width : MaxQuality::Reduced(TheRenderManager->width, aoDiv);	// the prep's size (EnsureBuffers; 2026-11-01 LowScaleFullRes)
+			const int height = fullResBuffers ? (int)TheRenderManager->height : MaxQuality::Reduced(TheRenderManager->height, aoDiv);
 			TheTextureManager->InitTexture("NVR_AmbientLightGILight", &giLightTexture, &giLightSurface, width, height, D3DFMT_A8R8G8B8);
 			if (!giLightTexture || !giLightSurface) {
 				Logger::Log("UNOFFICIAL AmbientLight: ComputeGI's light texture could not be made; off for this session.");
@@ -1106,8 +1105,7 @@ bool AmbientLightEffect::GIActive() {
 		giReported = state;
 		static const char* const says[] = { nullptr, "off for this session (it failed: see above); the usual passes run",
 			"needs the Vegas Shaders DXVK fork (the fork's d3d9.dll): nothing changes", "needs [Main.Main.Performance] NvrDxvkPasses on (AmbientLight's passes as Vulkan passes): nothing changes",
-			"shader files missing (see above): nothing changes", "on (Estimate with a visibility bitmask: one bounce of screen light)",
-			"off at RenderScale below 1 (FSR / DLSS with LowResEffects: the Vegas Shaders DXVK fork's passes do not run in frames drawn small): nothing changes" };
+			"shader files missing (see above): nothing changes", "on (Estimate with a visibility bitmask: one bounce of screen light)" };
 		if (says[state]) Logger::Log("UNOFFICIAL AmbientLight: ComputeGI %s.", says[state]);
 	}
 	return state == 5;
@@ -1215,6 +1213,11 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 	D3DVIEWPORT9 reduced = original;
 	reduced.Width = half.Width;
 	reduced.Height = half.Height;
+	D3DVIEWPORT9 reducedRect = reduced;
+	if (RenderRect::Active()) {
+		reducedRect.Width = RenderRect::Width(half.Width);
+		reducedRect.Height = RenderRect::Height(half.Height);
+	}
 	D3DXVECTOR4 layout((float)half.Width / original.Width, (float)half.Height / original.Height, 1.0f / half.Width, 1.0f / half.Height);
 	IDirect3DSurface9* depthSurface = nullptr;
 	Device->GetDepthStencilSurface(&depthSurface);
@@ -1384,18 +1387,20 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 		// lit = lin - A + (1 - q) A ao = lin - ((1 - ao) + ao q) A, A = InteriorBalance's ambient share min(lin, albedo x the cell's light).
 		const bool replaceRoom = interiorMode && ambientReplaceInterior > 0.0f && rtGI != nullptr;
 		const float roomTake = replaceRoom ? ambientReplaceInterior * (1.0f - ambientFloorInterior) : 0.0f;
-		if (replaceRoom || roomShareSet) {
-			float roomShare = 1.0f;
+		{
 			const PBRShaders* pbrRoom = TheShaderManager->Shaders.PBR;
 			const bool realAlbedoRoom = albedoBuffer && CapturedNormals::AlbedoData.x > 0.5f && CapturedNormals::AlbedoTexture != nullptr;
-			if (replaceRoom && realAlbedoRoom && pbrRoom && pbrRoom->Constants.LinearScales.y > 0.0f) roomShare = (std::min)(pbrRoom->Constants.LinearScales.y, 4.0f);
+			const float roomShare = (interiorMode && realAlbedoRoom && pbrRoom && pbrRoom->Constants.LinearScales.y > 0.0f)
+				? (std::min)(pbrRoom->Constants.LinearScales.y, 4.0f) : 1.0f;
 			roomShareScaleOffset = 1.0f - roomShare;
 			if (D3DXHANDLE roomHandle = ParameterHandle(paramRoom, "NVR_ALRoom")) { D3DXVECTOR4 room(roomShareScaleOffset, 0.0f, 0.0f, 0.0f); Effect->SetVector(roomHandle, &room); }
-			static int roomLines = 0;	// (a start or a stop; at most 40 lines a session)
-			if (replaceRoom != roomShareSet && roomLines < 40 && ++roomLines) Logger::Log(replaceRoom ? "UNOFFICIAL AmbientLight: AmbientReplaceInterior running: %.2f of the room's ambient share is taken out (floor %.2f), "
-				"the occlusion darkens what stays, the RT bounce puts light back (ambient scale %.3f, %s)." : "UNOFFICIAL AmbientLight: AmbientReplaceInterior stopped "
-				"(outdoors, the key 0, InteriorBalance off or no RT bounce this frame).", ambientReplaceInterior, ambientFloorInterior, roomShare, realAlbedoRoom ? "albedo buffer" : "guessed surface colour");
-			roomShareSet = replaceRoom;
+			if (replaceRoom || roomShareSet) {
+				static int roomLines = 0;	// (a start or a stop; at most 40 lines a session)
+				if (replaceRoom != roomShareSet && roomLines < 40 && ++roomLines) Logger::Log(replaceRoom ? "UNOFFICIAL AmbientLight: AmbientReplaceInterior running: %.2f of the room's ambient share is taken out (floor %.2f), "
+					"the occlusion darkens what stays, the RT bounce puts light back (ambient scale %.3f, %s)." : "UNOFFICIAL AmbientLight: AmbientReplaceInterior stopped "
+					"(outdoors, the key 0, InteriorBalance off or no RT bounce this frame).", ambientReplaceInterior, ambientFloorInterior, roomShare, realAlbedoRoom ? "albedo buffer" : "guessed surface colour");
+				roomShareSet = replaceRoom;
+			}
 		}
 		// UNOFFICIAL 2026-11-11 (sungi p2): outdoors .y = AmbientReplace and .z = AmbientFloor (the interior balance's meanings are not read outdoors); 0 = off
 		D3DXVECTOR4 data(interiorMode ? 1.0f + roomTake : 0.0f, interiorMode ? (balanceValid ? 1.0f : 0.0f) : (replace ? AmbientReplaceNow() : 0.0f),
@@ -1421,12 +1426,20 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 	D3DXHANDLE flagsHandle = ParameterHandle(paramFlags, "NVR_ALFlags");
 	const bool shadow = foldShadow && flagsHandle;
 	// UNOFFICIAL 2026-10-31 AlbedoBuffer: the templates' own base colour for the bounce (NVR_ALAlbedo on s12 in the Apply and balance passes) when
-	// it holds this frame's; those two passes then run as D3D9 passes (their Vulkan twins have no albedo input yet; logged once).
-	const bool albedoOn = albedoBuffer && CapturedNormals::AlbedoData.x > 0.5f && CapturedNormals::AlbedoTexture != nullptr;
+	// it holds this frame's. Only request FdIndirect::ALAlbedo when a reader actually consumes albedo this frame (bounce, balance, GI, AmbientReplace, or DebugView).
+	const bool albedoNeeded = gridOn || giOn || rtGI != nullptr || interiorMode
+		|| (TheShaderManager->GameState.isExterior && exteriorBalance)
+		|| AmbientReplaceActive() || Constants.Data2.w > 0.5f;
+	const bool albedoOn = albedoBuffer && albedoNeeded && CapturedNormals::AlbedoData.x > 0.5f && CapturedNormals::AlbedoTexture != nullptr;
 	// UNOFFICIAL 2026-11-15 DeferredALAlbedo (core/FdIndirect.h): made here, before any pass begins; depth-validated against TESR_DepthBuffer.
 	IDirect3DBaseTexture9* const albedoTexture = albedoOn ? FdIndirect::ALAlbedo(Device, ExtFileTexture("TESR_DepthBuffer")) : nullptr;
+	IDirect3DBaseTexture9* const rawNormals = ExtFileTexture("TESR_NormalsBuffer");
+	IDirect3DBaseTexture9* const shadingNormals = ((gridOn || giOn || rtGI != nullptr) && ExtOn() && FdIndirect::BumpedNormalsOn())
+		? FdIndirect::ShadingNormals(Device, rawNormals, ExtFileTexture("TESR_DepthBuffer"))
+		: nullptr;
+	const bool bumpedGrid = shadingNormals && shadingNormals != rawNormals;
 	if (D3DXHANDLE h = ParameterHandle(paramBump, "NVR_ALBump")) {
-		D3DXVECTOR4 bump(0.0f, roomShareScaleOffset, 0.0f, 0.0f);
+		D3DXVECTOR4 bump(bumpedGrid ? 1.0f : 0.0f, roomShareScaleOffset, 0.0f, 0.0f);
 		Effect->SetVector(h, &bump);
 	}
 	// UNOFFICIAL 2026-11-15 GIGrassBlur's mask (the blur passes read only its alpha): alpha 0 where there is no albedo record (the fork's test) OR the
@@ -1475,7 +1488,8 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 		"reset: a gap over 0.5 s" : "reset: shared rule (jump / size)");	// UNOFFICIAL 2026-11-01
 	D3DXHANDLE temporalHandle = ParameterHandle(paramTemporal, "NVR_ALTemporal");
 	D3DXHANDLE reprojectHandle = ParameterHandle(paramReproject, "NVR_ALReproject");
-	const int readIndex = historyIndex, writeIndex = historyIndex ^ 1;
+	const int readIndex = historyIndex;
+	const int writeIndex = historyIndex ^ 1;
 	if (temporalHandle && reprojectHandle) {
 		static const float HistoryShare = 0.9f;		// last frame's share for a spot that has not moved
 		static const float MotionPixels = 4.0f;		// half as much for one that moved this many half-resolution pixels
@@ -1522,7 +1536,7 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 			IDirect3DTexture9* rtGIClean = rtGI ? ao->RtDenoisedGI(Device) : nullptr;	// (2026-10-29) RGB, half
 			IDirect3DTexture9* rtGIUsed = rtGIClean ? rtGIClean : rtGI;
 			IDirect3DBaseTexture9* rtTextures[] = { prepTexture, rtVis ? rtVis : rtRaw, rtGIUsed ? (IDirect3DBaseTexture9*)rtGIUsed : (IDirect3DBaseTexture9*)rtRaw };
-			drawn = ExtDraw(ExtEstimateRT, targets, 1, rtTextures, (UINT)RtAmbient::Current.DebugView | (rtGI ? 0x100u : 0u), reduced);
+			drawn = ExtDraw(ExtEstimateRT, targets, 1, rtTextures, (UINT)RtAmbient::Current.DebugView | (rtGI ? 0x100u : 0u), reducedRect);
 			if (drawn && rtGI) giDrawn = true;	// ComputeGI's accumulate and apply take the bounce light from here
 			giDenoised = drawn && rtGIClean && giSingleHistory;	// UNOFFICIAL 2026-11-11 (sungi) GISingleHistory
 			giNoBlur = drawn && rtGIClean;	// UNOFFICIAL 2026-11-13 (rtgi-review R1)
@@ -1559,7 +1573,7 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 				GpuProfileScope gpu(lightTimer, Device);
 				IDirect3DSurface9* lightTarget = giLightSurface;
 				IDirect3DBaseTexture9* lightTextures[] = { scene };
-				giLightReady = ExtDraw(ExtGILight, &lightTarget, 1, lightTextures, 0, reduced);
+				giLightReady = ExtDraw(ExtGILight, &lightTarget, 1, lightTextures, 0, reducedRect);
 				if (giLightReady && ++giFrames == 1) Logger::Log("UNOFFICIAL AmbientLight: ComputeGI running (%ux%u, quality %d: %d slices x %d taps, thickness %.0f, strength %.2f%s).",
 					half.Width, half.Height, giQuality, giQuality == 0 ? 2 : giQuality == 1 ? 3 : 4, giQuality == 0 ? 8 : giQuality == 1 ? 12 : 16, giThickness, giStrength,
 					giThinOcclusion ? ", thin occlusion" : "");
@@ -1580,22 +1594,7 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 				p == 5 ? statsSurface : p == 6 ? balanceSurface[balanceWrite] : bufferSurface[p == 2 ? 1 : 0];
 			// UNOFFICIAL 2026-10-25 (NVR DXVK) NvrDxvkPasses: pass p as a Vulkan pass, into the same target(s), with what the D3D9 pass has on
 			// the stages its shader reads (bound below); not drawn: the D3D9 pass.
-			// UNOFFICIAL 2026-11-03 RT AO at RenderScale < 1 (docs/next/RT-RENDERSCALE.md, phase 1): in a rect frame the Vulkan passes are
-			// off (the D3D9 passes below keep to the rect); the RT estimate alone runs as one (ExtOnRect: the same NvrDxvkAmbientLight rule),
-			// in Estimate's place: a whole-target draw writes each texel in the rect layout (the trace covered the rect, the half-size prep
-			// and NVR_RTAORaw share it). Not drawn: the D3D9 Estimate.
-			if (p == 1 && !ExtOn() && ExtOnRect()) {
-				IDirect3DSurface9* targets[2] = { destination, occlusionHistorySurface[writeIndex] };
-				bool drawn;
-				{
-					GpuProfileScope gpu(passTimers[p], Device);
-					drawn = estimateRT(targets);
-				}
-				static bool logged = false;
-				if (drawn && !logged) { logged = true; Logger::Log("UNOFFICIAL RT AO: AmbientLight's RT estimate runs inside its D3D9 passes (RenderScale rect frame)."); }
-				if (drawn) continue;
-			}
-			if (ExtOn() || (apply && ExtOnRect())) {
+			if (ExtOn()) {
 				IDirect3DBaseTexture9* depth = ExtFileTexture("TESR_DepthBuffer");
 				IDirect3DBaseTexture9* normals = ExtFileTexture("TESR_NormalsBuffer");
 				IDirect3DBaseTexture9* viewModel = TheTextureManager->DepthTextureViewModel;
@@ -1606,17 +1605,17 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 				GpuProfileScope gpu(passTimers[p], Device);
 				if (p == 0) {
 					IDirect3DBaseTexture9* textures[] = { depth, normals, viewModel };
-					drawn = ExtDraw(ExtPrepare, targets, 1, textures, 0, reduced);
+					drawn = ExtDraw(ExtPrepare, targets, 1, textures, 0, reducedRect);
 				}
 				else if (p == 1) {
 					IDirect3DBaseTexture9* textures[] = { prepTexture, ExtFileTexture("TESR_BlueNoiseSampler"), giLightTexture };	// (the 3rd: ComputeGI's / optional RT GI's)
 					drawn = estimateRT(targets);
-					if (!drawn && giLightReady) drawn = giDrawn = ExtDraw((ExtShader)(ExtGIEstimate0 + giQuality), targets, 1, textures, 0, reduced);	// (ComputeGI)
+					if (!drawn && giLightReady) drawn = giDrawn = ExtDraw((ExtShader)(ExtGIEstimate0 + giQuality), targets, 1, textures, 0, reducedRect);	// (ComputeGI)
 					if (!drawn) {
 						IDirect3DTexture9* rtGIClean = rtGI && rtAO ? rtAO->RtDenoisedGI(Device) : nullptr;
 						IDirect3DTexture9* rtGIUsed = rtGIClean ? rtGIClean : rtGI;
 						textures[2] = rtGIUsed;
-						drawn = ExtDraw(ExtEstimate, targets, 1, textures, rtGIUsed ? 0x100u : 0u, reduced);	// the first 2 (+ optional RT GI)
+						drawn = ExtDraw(ExtEstimate, targets, 1, textures, rtGIUsed ? 0x100u : 0u, reducedRect);	// the first 2 (+ optional RT GI)
 						if (drawn && rtGIUsed) {
 							giDrawn = true;
 							giDenoised = rtGIClean && giSingleHistory;
@@ -1626,18 +1625,18 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 				}
 				else if (p == 2 || p == 3) {
 					IDirect3DBaseTexture9* textures[] = { depth, bufferTexture[p == 2 ? 0 : 1] };
-					drawn = ExtDraw(ExtBlur, targets, 1, textures, (p == 3 ? 1u : 0u) | (giNoBlur ? 2u : 0u) | (giNoBlur && giGrassBlur ? 4u : 0u), reduced);	// (2026-11-13 rtgi-review R1: bit 1)
+					drawn = ExtDraw(ExtBlur, targets, 1, textures, (p == 3 ? 1u : 0u) | (giNoBlur ? 2u : 0u) | (giNoBlur && giGrassBlur ? 4u : 0u), reducedRect);	// (2026-11-13 rtgi-review R1: bit 1)
 				}
 				else if (p == 4) {
 					if (giDrawn && giTest != 1) {	// (ComputeGI) the bounce light kept from frame to frame too, in the bounce history
 						IDirect3DBaseTexture9* giTextures[] = { bufferTexture[blurred], prepTexture, occlusionHistory[readIndex], historyTexture[readIndex] };
-						drawn = ExtDraw(ExtGIAccumulate, targets, 2, giTextures, giDenoised ? 1u : 0u, reduced);	// UNOFFICIAL 2026-11-11 (sungi) variant bit 0: GISingleHistory
+						drawn = ExtDraw(ExtGIAccumulate, targets, 2, giTextures, giDenoised ? 1u : 0u, reducedRect);	// UNOFFICIAL 2026-11-11 (sungi) variant bit 0: GISingleHistory
 					}
 					if (!drawn) giDrawn = false;	// (ComputeGI) no accumulated light: the plain apply
 					// UNOFFICIAL 2026-10-29 ObjectMotion: its buffer when this frame's is made (variant bit 2), else a stand-in nothing reads
 					const bool objectMotion = ObjectMotion::Ready();
 					IDirect3DBaseTexture9* textures[] = { bufferTexture[blurred], prepTexture, occlusionHistory[readIndex], objectMotion ? (IDirect3DBaseTexture9*)ObjectMotion::Texture : nullptr };
-					if (!drawn) drawn = ExtDraw(ExtAccumulate, targets, 2, textures, objectMotion ? 4u : 0u, reduced);
+					if (!drawn) drawn = ExtDraw(ExtAccumulate, targets, 2, textures, objectMotion ? 4u : 0u, reducedRect);
 				}
 				else if (p == 5) {
 					IDirect3DBaseTexture9* textures[] = { scene, depth, viewModel, occlusionHistory[writeIndex], normals, grid, gridColour };
@@ -1648,21 +1647,23 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 					drawn = ExtDraw(ExtReduce, targets, 1, textures, 0, balanceViewport);
 				}
 				else {
-					if (!ExtOn() && ExtOnRect()) Device->SetRenderTarget(1, nullptr);
 					// Stage 8 (DebugView 8, 12) as below; stage 7 is only read indoors (NVR_ALBalance).
 					IDirect3DBaseTexture9* waveStage = Constants.Data2.w > 11.5f && gridValid ? gridGeometry : gridScreenValid ? gridScreen[gridScreenIndex] : nullptr;
 					IDirect3DBaseTexture9* balance = interiorMode ? balanceTexture[balanceRuns ? balanceWrite : balanceRead] : nullptr;
-					IDirect3DBaseTexture9* textures[] = { scene, sunFar, depth, normals, ExtFileTexture("TESR_PointShadowBuffer"), skyTexture, viewModel,
+					IDirect3DBaseTexture9* texturesGI[] = { scene, sunFar, depth, normals, ExtFileTexture("TESR_PointShadowBuffer"), skyTexture, viewModel,
 						occlusionHistory[writeIndex], waveStage, grid, gridColour, balance, bufferTexture[blurred], albedoTexture,
-						giDebugTexture ? giDebugTexture : historyTexture[writeIndex], nullptr };
+						giDebugTexture ? giDebugTexture : historyTexture[writeIndex], shadingNormals };
+					IDirect3DBaseTexture9* texturesPlain[] = { scene, sunFar, depth, normals, ExtFileTexture("TESR_PointShadowBuffer"), skyTexture, viewModel,
+						occlusionHistory[writeIndex], waveStage, grid, gridColour, balance, bufferTexture[blurred], albedoTexture,
+						shadingNormals };
 					const UINT variant = (skyTexture ? 1u : 0u) | (waveStage ? 2u : 0u);
 					D3DVIEWPORT9 applyViewport = original;
 					if (RenderRect::Active()) {
 						applyViewport.Width = RenderRect::Width(original.Width);
 						applyViewport.Height = RenderRect::Height(original.Height);
 					}
-					if ((giDrawn || giD3D9Texture) && giTest == 0) drawn = ExtDraw(ExtGIApply, targets, 1, textures, variant, applyViewport);
-					if (!drawn) drawn = ExtDraw(ExtApply, targets, 1, textures, variant, applyViewport);
+					if ((giDrawn || giD3D9Texture) && giTest == 0) drawn = ExtDraw(ExtGIApply, targets, 1, texturesGI, variant, applyViewport);
+					if (!drawn) drawn = ExtDraw(ExtApply, targets, 1, texturesPlain, variant, applyViewport);
 					if (giDrawn && giTest == 0 && drawn && giFrames == 1) Logger::Log("UNOFFICIAL AmbientLight: ComputeGI's bounce light applied (GI pass, accumulate, apply as Vulkan passes).");
 				}
 				if (drawn) continue;

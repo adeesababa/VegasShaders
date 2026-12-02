@@ -7,6 +7,7 @@
 #include "Bodycam.h"
 #include "BodycamAudio.h"
 #include "../../core/DxvkCompute.h"	// UNOFFICIAL 2026-10-25 (NVR DXVK)
+#include "imgui.h"
 
 // UNOFFICIAL 2026-10-13: the microphone's settings ([Shaders.Bodycam.Main] Mic...), handed to the audio filter every frame while
 // Bodycam is on (BodycamAudio.h). Kept here, not in Bodycam.h (included everywhere).
@@ -25,6 +26,9 @@ void BodycamEffect::RegisterConstants() {
 	TheShaderManager->RegisterConstant("TESR_BodycamBody", &Constants.Body);
 	TheShaderManager->RegisterConstant("TESR_BodycamFlash", &Constants.Flash);
 	TheShaderManager->RegisterConstant("TESR_BodycamGlitch", &Constants.Glitch);
+	TheShaderManager->RegisterConstant("TESR_BodycamOptics", &Constants.Optics);
+	TheShaderManager->RegisterConstant("TESR_BodycamCodec", &Constants.Codec);
+	TheShaderManager->RegisterConstant("TESR_BodycamSensor", &Constants.Sensor);
 }
 
 void BodycamEffect::RegisterTextures() {
@@ -57,6 +61,9 @@ namespace {
 		{ "RollingShutter", 0.0f, 3.0f },
 		{ "Bounce", 0.0f, 2.0f }, { "GunJolt", 0.0f, 3.0f }, { "Overload", 0.0f, 2.0f }, { "LowLight", 0.0f, 1.0f },
 		{ "LightSmear", 0.0f, 2.0f }, { "Hiccups", 0.0f, 1.0f }, { "Autofocus", 0.0f, 2.0f },
+		{ "NearBlur", 0.0f, 2.0f }, { "NearDistance", 30.0f, 300.0f }, { "VeilingGlare", 0.0f, 2.0f }, { "BorderShape", 0.0f, 1.0f },
+		{ "ChromaSubsample", 0.0f, 1.0f }, { "MosquitoNoise", 0.0f, 1.0f }, { "ColumnNoise", 0.0f, 2.0f }, { "PFrameTrails", 0.0f, 1.0f },
+		{ "Breathing", 0.0f, 2.0f }, { "CameraInertia", 0.0f, 2.0f }, { "ColourSplit", 0.0f, 5.0f },
 	};
 }
 
@@ -70,6 +77,10 @@ void BodycamEffect::UpdateSettings() {
 	readLook("Shaders.Bodycam.Night", Night);
 	readLook("Shaders.Bodycam.Interiors", Interiors);
 	Constants.Text.y = std::clamp(TheSettingManager->GetSettingF(section, "TextSize"), 1.0f, 12.0f);	// one size for all
+	OsdStyle = std::clamp(TheSettingManager->GetSettingI(section, "OsdStyle"), 0, 3);
+	MinimalHud = TheSettingManager->GetSettingI(section, "MinimalHud") != 0;
+	MinimalHudOpacity = std::clamp(TheSettingManager->GetSettingF(section, "MinimalHudOpacity"), 0.05f, 1.0f);
+	MinimalHudAutoFade = TheSettingManager->GetSettingI(section, "MinimalHudAutoFade") != 0;
 	MicSettings.Mix = std::clamp(TheSettingManager->GetSettingF(section, "Mic"), 0.0f, 1.0f);
 	MicSettings.Bits = std::clamp(TheSettingManager->GetSettingF(section, "MicBits"), 0.0f, 16.0f);
 	MicSettings.SampleRate = std::clamp(TheSettingManager->GetSettingF(section, "MicSampleRate"), 0.0f, 48000.0f);
@@ -126,35 +137,40 @@ void BodycamEffect::UpdateConstants() {
 
 	// Motion blur: how far the picture moved since last frame, from the player's turn (as MotionBlur does), about 90 degrees
 	// across the screen; half of it smeared (a 180 degree shutter), eased so a single jumpy frame does not flash.
+	auto expAlpha = [](float dt, float tau) { return tau <= 1e-4f ? 1.0f : 1.0f - expf(-dt / tau); };
 	float yaw = D3DXToDegree(Player->rot.z), pitch = D3DXToDegree(Player->rot.x);
 	float dYaw = 0.0f, dPitch = 0.0f;
 	if (HaveLast) {
 		dYaw = fmodf(yaw - LastYaw + 540.0f, 360.0f) - 180.0f;	// the short way round
 		dPitch = pitch - LastPitch;
+		if (fabsf(dYaw) > 45.0f || fabsf(dPitch) > 45.0f) { dYaw = 0.0f; dPitch = 0.0f; }
 	}
 	LastYaw = yaw; LastPitch = pitch; HaveLast = true;
+	const float dt = (float)std::clamp(elapsed, 0.002, 0.1);
 	const float aspect = (float)TheRenderManager->width / max((float)TheRenderManager->height, 1.0f);
 	D3DXVECTOR2 moved(std::clamp(dYaw / 90.0f, -0.08f, 0.08f), std::clamp(dPitch / 90.0f * aspect, -0.08f, 0.08f));
 	moved *= 0.5f * Constants.Motion.z;
-	Constants.Motion.x += (moved.x - Constants.Motion.x) * 0.5f;
-	Constants.Motion.y += (moved.y - Constants.Motion.y) * 0.5f;
+	const float motionAlpha = expAlpha(dt, 0.04f);
+	Constants.Motion.x += (moved.x - Constants.Motion.x) * motionAlpha;
+	Constants.Motion.y += (moved.y - Constants.Motion.y) * motionAlpha;
 
 	// UNOFFICIAL 2026-10-13: how fast the view moves (turning: screens a second; running: units a second), for the compression
 	// breaking down and the rolling shutter. Rises at once, falls over about a third of a second (the encoder catches up).
-	const float dt = (float)std::clamp(elapsed, 1e-4, 0.1);
 	const D3DXVECTOR3 pos(Player->pos.x, Player->pos.y, Player->pos.z);
 	D3DXVECTOR3 step = pos - LastPos;
 	LastPos = pos;
 	const float run = D3DXVec3Length(&step) / dt;
-	const D3DXVECTOR2 turnPerSecond(dYaw / 90.0f / dt, dPitch / 90.0f * aspect / dt);	// picture widths a second
-	const float level = std::clamp(D3DXVec2Length(&turnPerSecond) * 0.5f + (run < 2000.0f ? run / 600.0f : 0.0f), 0.0f, 1.5f);
-	MotionLevel = level > MotionLevel ? level : MotionLevel + (level - MotionLevel) * std::clamp(dt / 0.3f, 0.0f, 1.0f);
+	const D3DXVECTOR2 turnPerSecond(std::clamp(dYaw / 90.0f / dt, -8.0f, 8.0f), std::clamp(dPitch / 90.0f * aspect / dt, -8.0f, 8.0f));	// picture widths a second
+	SmoothTurn1 += (turnPerSecond - SmoothTurn1) * expAlpha(dt, 0.045f);
+	SmoothTurn2 += (SmoothTurn1 - SmoothTurn2) * expAlpha(dt, 0.055f);
+	const float level = std::clamp(D3DXVec2Length(&SmoothTurn2) * 0.5f + (run < 2000.0f ? run / 600.0f : 0.0f), 0.0f, 1.5f);
+	MotionLevel = level > MotionLevel ? level : MotionLevel + (level - MotionLevel) * expAlpha(dt, 0.30f);
 	Constants.Video.x = look.v[Breakup] * MotionLevel;
 	// Rolling shutter: the sensor reads its rows top to bottom over most of a video frame (about 30 ms), so while the view turns
 	// each row shows the scene a little later: upright lines lean, and a fast tilt squashes or stretches the picture.
 	const float readout = 0.03f * look.v[RollingShutter];
-	Constants.Video.y = std::clamp(turnPerSecond.x * readout, -0.15f, 0.15f);
-	Constants.Video.z = std::clamp(turnPerSecond.y * readout, -0.15f, 0.15f);
+	Constants.Video.y = std::clamp(SmoothTurn2.x * readout, -0.15f, 0.15f);
+	Constants.Video.z = std::clamp(SmoothTurn2.y * readout, -0.15f, 0.15f);
 	// Auto exposure: how strongly it lags, and how fast it follows (the measure pass, Render).
 	Constants.Adapt.x = look.v[AutoExposure];
 	Constants.Adapt.y = dt;
@@ -162,15 +178,50 @@ void BodycamEffect::UpdateConstants() {
 	Constants.Adapt.w = MeasureValid ? 1.0f : 0.0f;
 	VideoFrameRate = look.v[VideoFps];
 
+	Constants.Optics = D3DXVECTOR4(look.v[NearBlur], look.v[NearDistance], look.v[VeilingGlare], look.v[BorderShape]);
+	Constants.Codec = D3DXVECTOR4(look.v[ChromaSubsample], look.v[MosquitoNoise], look.v[ColourSplit], 0.0f);
+	Constants.Sensor.x = look.v[ColumnNoise];
+	Constants.Sensor.y = look.v[PFrameTrails];
+	Constants.Sensor.w = MotionLevel;
+
 	// UNOFFICIAL 2026-10-13: the chest mount (picture only: the aim is untouched). Steps from the speed over the ground: the
 	// picture sways side to side once a stride and dips at each step, rolling a little with it; it also leans into turns.
 	const float ground = run < 2000.0f ? sqrtf(step.x * step.x + step.y * step.y) / dt : 0.0f;
 	const float moving = std::clamp(ground / 300.0f, 0.0f, 1.0f);
-	StepAmount += ((ground > 15.0f ? moving : 0.0f) - StepAmount) * std::clamp(dt / 0.25f, 0.0f, 1.0f);
+	StepAmount += ((ground > 15.0f ? moving : 0.0f) - StepAmount) * expAlpha(dt, 0.25f);
 	StepPhase = fmodf(StepPhase + dt * (ground > 15.0f ? 0.45f + ground / 450.0f : 0.0f), 1.0f);	// strides a second
 	const float bob = look.v[Bounce] * StepAmount, stride = StepPhase * 6.2831853f;
 	const D3DXVECTOR3 steps(sinf(stride) * 0.004f * bob, (0.5f - 0.5f * cosf(stride * 2.0f)) * 0.006f * bob, sinf(stride) * 0.012f * bob);
-	TurnRoll += (std::clamp(-turnPerSecond.x * 0.02f, -0.03f, 0.03f) * look.v[Bounce] - TurnRoll) * std::clamp(dt / 0.15f, 0.0f, 1.0f);
+	TurnRoll += (std::clamp(-SmoothTurn2.x * 0.02f, -0.03f, 0.03f) * look.v[Bounce] - TurnRoll) * expAlpha(dt, 0.16f);
+
+	// Idle chest breathing drift + silky 2nd-order damped turn inertia.
+	const float idleWeight = 1.0f - std::clamp(StepAmount * 0.7f, 0.0f, 1.0f);
+	const float breathAmp = look.v[Breathing] * idleWeight;
+	const float breathX = (sinf((float)Clock * 0.57f + 1.1f) * 0.6f + cosf((float)Clock * 1.13f) * 0.4f) * 0.0014f * breathAmp;
+	const float breathY = (sinf((float)Clock * 1.63f) * 0.7f + sinf((float)Clock * 0.71f) * 0.3f) * 0.0022f * breathAmp;
+	const float breathRoll = sinf((float)Clock * 0.83f + 0.4f) * 0.0032f * breathAmp;
+
+	const float ci = look.v[CameraInertia];
+	if (ci > 0.0f) {
+		const D3DXVECTOR3 target(
+			std::clamp(-SmoothTurn2.x * 0.0075f, -0.014f, 0.014f) * ci,
+			std::clamp(-SmoothTurn2.y * 0.0075f, -0.014f, 0.014f) * ci,
+			std::clamp(-SmoothTurn2.x * 0.020f, -0.025f, 0.025f) * ci);
+		const float wi = 6.2831853f * 3.8f;	// 3.8 Hz weighted human glide
+		const float zeta = 0.72f;
+		for (float left = dt; left > 0.0f; left -= 1.0f / 120.0f) {
+			const float h = (std::min)(left, 1.0f / 120.0f);
+			InertiaVel += ((target - Inertia) * (wi * wi) - InertiaVel * (2.0f * zeta * wi)) * h;
+			Inertia += InertiaVel * h;
+		}
+		Inertia.x = std::clamp(Inertia.x, -0.016f, 0.016f);
+		Inertia.y = std::clamp(Inertia.y, -0.016f, 0.016f);
+		Inertia.z = std::clamp(Inertia.z, -0.03f, 0.03f);
+	}
+	else {
+		Inertia = D3DXVECTOR3(0.0f, 0.0f, 0.0f);
+		InertiaVel = D3DXVECTOR3(0.0f, 0.0f, 0.0f);
+	}
 
 	// Gunfire: shots seen as the ammo count dropping (the same ammo; at most a few at once: not a drop of the whole stack).
 	int shots = 0;
@@ -197,10 +248,10 @@ void BodycamEffect::UpdateConstants() {
 	}
 	FlashNow *= expf(-dt / 0.06f);
 	DipNow *= expf(-dt / 0.4f);
-	Constants.Body.x = steps.x + Jolt.x;
-	Constants.Body.y = steps.y + Jolt.y;
-	Constants.Body.z = steps.z + TurnRoll + Jolt.z;
-	Constants.Body.w = 1.0f + look.v[Bounce] * 0.035f + look.v[GunJolt] * 0.02f;	// zoomed in enough that no edge shows
+	Constants.Body.x = steps.x + Jolt.x + breathX + Inertia.x;
+	Constants.Body.y = steps.y + Jolt.y + breathY + Inertia.y;
+	Constants.Body.z = steps.z + TurnRoll + Jolt.z + breathRoll + Inertia.z;
+	Constants.Body.w = 1.0f + look.v[Bounce] * 0.035f + look.v[GunJolt] * 0.02f + look.v[Breathing] * 0.006f + look.v[CameraInertia] * 0.022f;	// zoomed in enough that no edge shows
 	Constants.Flash.x = FlashNow * look.v[Overload];
 	Constants.Flash.y = (std::max)(DipNow - FlashNow, 0.0f) * look.v[Overload];
 	Constants.Flash.z = look.v[LowLight];
@@ -238,9 +289,25 @@ void BodycamEffect::UpdateConstants() {
 		minute = std::clamp((int)((h - hour) * 60.0f), 0, 59);
 	}
 	const int second = (int)fmod(Clock, 60.0);
+	const char recDot = (((int)Clock) & 1) == 0 ? '*' : ' ';
 	char line1[65], line2[65];
-	std::snprintf(line1, sizeof(line1), "%04d-%02d-%02d T%02d:%02d:%02dZ", year, std::clamp(month, 1, 12), std::clamp(day, 1, 31), hour, minute, second);
-	std::snprintf(line2, sizeof(line2), "NCR BODY CAM X117");
+	const int y = year, m = std::clamp(month, 1, 12), d = std::clamp(day, 1, 31);
+	if (OsdStyle == 0) {
+		std::snprintf(line1, sizeof(line1), "%04d-%02d-%02d T%02d:%02d:%02dZ", y, m, d, hour, minute, second);
+		std::snprintf(line2, sizeof(line2), "NCR BODY CAM X117");
+	}
+	else if (OsdStyle == 2) {
+		std::snprintf(line1, sizeof(line1), "%c REC  %04d-%02d-%02d T%02d:%02d:%02dZ", recDot, y, m, d, hour, minute, second);
+		std::snprintf(line2, sizeof(line2), "AXON BODY 3  X81047291");
+	}
+	else if (OsdStyle == 3) {
+		std::snprintf(line1, sizeof(line1), "%c REC  %04d-%02d-%02d %02d:%02d:%02d", recDot, y, m, d, hour, minute, second);
+		std::snprintf(line2, sizeof(line2), "VAULT-TEC PIP-CAM MK4  BAT 92%%");
+	}
+	else {
+		std::snprintf(line1, sizeof(line1), "%c REC  %04d-%02d-%02d %02d:%02d:%02dZ", recDot, y, m, d, hour, minute, second);
+		std::snprintf(line2, sizeof(line2), MicSettings.Mix > 0.05f ? "NCR-CAM X117  MIC  BAT 84%%" : "NCR-CAM X117  BAT 84%%");
+	}
 	if (strcmp(line1, Shown[0]) || strcmp(line2, Shown[1])) WriteText(line1, line2);
 }
 
@@ -259,15 +326,33 @@ static const char* Glyph(char c) {
 	case '9': return "###" "#.#" "###" "..#" "###";
 	case '-': return "..." "..." "###" "..." "...";
 	case ':': return "..." ".#." "..." ".#." "...";
+	case '.': return "..." "..." "..." "..." ".#.";
+	case '/': return "..#" "..#" ".#." "#.." "#..";
+	case '%': return "#.#" "..#" ".#." "#.." "#.#";
+	case '*': return "..." ".#." "###" ".#." "...";
 	case 'A': return ".#." "#.#" "###" "#.#" "#.#";
 	case 'B': return "##." "#.#" "##." "#.#" "##.";
 	case 'C': return ".##" "#.." "#.." "#.." ".##";
 	case 'D': return "##." "#.#" "#.#" "#.#" "##.";
+	case 'E': return "###" "#.." "##." "#.." "###";
+	case 'F': return "###" "#.." "##." "#.." "#..";
+	case 'G': return ".##" "#.." "#.#" "#.#" ".##";
+	case 'H': return "#.#" "#.#" "###" "#.#" "#.#";
+	case 'I': return "###" ".#." ".#." ".#." "###";
+	case 'J': return "..#" "..#" "..#" "#.#" "###";
+	case 'K': return "#.#" "#.#" "##." "#.#" "#.#";
+	case 'L': return "#.." "#.." "#.." "#.." "###";
 	case 'M': return "#.#" "###" "###" "#.#" "#.#";
 	case 'N': return "##." "#.#" "#.#" "#.#" "#.#";
 	case 'O': return ".#." "#.#" "#.#" "#.#" ".#.";
+	case 'P': return "##." "#.#" "##." "#.." "#..";
+	case 'Q': return ".#." "#.#" "#.#" ".##" "..#";
 	case 'R': return "##." "#.#" "##." "#.#" "#.#";
+	case 'S': return ".##" "#.." ".#." "..#" "##.";
 	case 'T': return "###" ".#." ".#." ".#." ".#.";
+	case 'U': return "#.#" "#.#" "#.#" "#.#" "###";
+	case 'V': return "#.#" "#.#" "#.#" ".#." ".#.";
+	case 'W': return "#.#" "#.#" "###" "###" "#.#";
 	case 'X': return "#.#" "#.#" ".#." "#.#" "#.#";
 	case 'Y': return "#.#" "#.#" ".#." ".#." ".#.";
 	case 'Z': return "###" "..#" ".#." "#.." "###";
@@ -275,7 +360,7 @@ static const char* Glyph(char c) {
 	}
 }
 
-// Draws the two lines into the text texture (white, alpha = lit), right-aligned: each character a 4 x 6 cell (3 x 5 glyph and a
+// Draws the two lines into the text texture (warm off-white or red REC dot, alpha = lit), right-aligned: each character a 4 x 6 cell (3 x 5 glyph and a
 // gap), line 2 under line 1. Text.z / Text.w: the size of the block the shader shows (texels).
 void BodycamEffect::WriteText(const char* line1, const char* line2) {
 	strncpy_s(Shown[0], line1, 64);
@@ -294,10 +379,11 @@ void BodycamEffect::WriteText(const char* line1, const char* line2) {
 		for (int i = 0; i < length; i++) {
 			const char* g = Glyph(text[i]);
 			if (!g) continue;
+			const DWORD color = (text[i] == '*') ? 0xFFFF2424u : 0xFFEBEBE6u;
 			for (int gy = 0; gy < 5; gy++) for (int gx = 0; gx < 3; gx++) {
 				if (g[gy * 3 + gx] != '#') continue;
 				const int x = start + i * 4 + gx, y = line * 6 + gy;
-				if (x < TextWidth && y < TextHeight) ((DWORD*)((char*)locked.pBits + y * locked.Pitch))[x] = 0xFFFFFFFF;
+				if (x < TextWidth && y < TextHeight) ((DWORD*)((char*)locked.pBits + y * locked.Pitch))[x] = color;
 			}
 		}
 	}
@@ -332,6 +418,7 @@ void BodycamEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTa
 	// (A hiccup's frozen picture: the last kept frame shown again; a frame is kept every frame while hiccups are on.)
 	const bool hold = HoldValid && ((VideoFrameRate >= 1.0f && tick == HoldTick) || FreezeLeft > 0.0f);
 	Constants.Video.w = hold ? 1.0f : 0.0f;
+	Constants.Sensor.z = HoldValid ? 1.0f : 0.0f;
 	// UNOFFICIAL 2026-10-13, diagnostic (user: VideoFps does not seem to work): every 5 s while it is on (8 times), how many
 	// frames were drawn and held, the game's frame rate, and where the kept frame came from.
 	static int drawnCount = 0, heldCount = 0, reports = 0;
@@ -349,7 +436,7 @@ void BodycamEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTa
 	}
 	EffectRecord::Render(Device, RenderTarget, RenderedSurface, 0, ClearRenderTarget, SourceBuffer);
 	if (hold) return;
-	if (VideoFrameRate < 1.0f && Constants.Glitch.w <= 0.0f) { HoldValid = false; return; }
+	if (VideoFrameRate < 1.0f && Constants.Glitch.w <= 0.0f && Constants.Sensor.y <= 0.0f) { HoldValid = false; return; }
 
 	// Keep the new video frame: where the picture went (the chain's current image, the game target if Bodycam drew straight
 	// into it, or the target on the old path).
@@ -390,50 +477,72 @@ bool BodycamEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* Rende
 		return ExtTwoSamplers(Device, RenderTarget, RenderedSurface, SourceBuffer, extMeasure, "BodycamMeasure", textures, _countof(textures), &push, sizeof(push), 16);
 	}
 	if (techniqueIndex != 0) return false;
+	struct BodycamUniforms {
+		D3DXVECTOR4 reciprocal, cameraData, lens, image, noise, text, frame, motion, grade, video, adapt, body, flash, glitch, optics, codec, sensor;
+	};
+	static_assert(sizeof(BodycamUniforms) == 272, "Bodycam.frag UBO size");
+	BodycamUniforms uniforms = {};
+	uniforms.reciprocal = TheShaderManager->ShaderConst.ReciprocalResolution;
+	auto camIt = TheShaderManager->FindConstant("TESR_CameraData");
+	uniforms.cameraData = (camIt != TheShaderManager->ConstantsTable.end() && camIt->second)
+		? *camIt->second
+		: D3DXVECTOR4(1.0f, 283840.0f, 0.0f, 0.0f);
+	uniforms.lens = Constants.Lens;
+	uniforms.image = Constants.Image;
+	uniforms.noise = Constants.Noise;
+	uniforms.text = Constants.Text;
+	uniforms.frame = Constants.Frame;
+	uniforms.motion = Constants.Motion;
+	uniforms.grade = Constants.Grade;
+	uniforms.video = Constants.Video;
+	uniforms.adapt = Constants.Adapt;
+	uniforms.body = Constants.Body;
+	uniforms.flash = Constants.Flash;
+	uniforms.glitch = Constants.Glitch;
+	uniforms.optics = Constants.Optics;
+	uniforms.codec = Constants.Codec;
+	uniforms.sensor = Constants.Sensor;
+	ID3D9NvrExtBuffer* ubo = ExtUniforms(extUniforms, &uniforms, sizeof(uniforms));
+	if (!ubo) return false;
 	struct Push {
-		D3DXVECTOR4 reciprocal, lens, image, noise, text, frame, motion, grade, video, adapt, body, flash, glitch;
 		UInt32 linearIndex, pointIndex;	// the sampler heap indices: the extension fills them in
 	} push = {};
-	push.reciprocal = TheShaderManager->ShaderConst.ReciprocalResolution;
-	push.lens = Constants.Lens;
-	push.image = Constants.Image;
-	push.noise = Constants.Noise;
-	push.text = Constants.Text;
-	push.frame = Constants.Frame;
-	push.motion = Constants.Motion;
-	push.grade = Constants.Grade;
-	push.video = Constants.Video;
-	push.adapt = Constants.Adapt;
-	push.body = Constants.Body;
-	push.flash = Constants.Flash;
-	push.glitch = Constants.Glitch;
 	IDirect3DBaseTexture9* textures[] = { TheTextureManager->RenderedTexture, TextTexture, HoldTexture, MeasureRead, depth };
-	return ExtTwoSamplers(Device, RenderTarget, RenderedSurface, SourceBuffer, extPass, "Bodycam", textures, _countof(textures), &push, sizeof(push), 208);
+	return ExtTwoSamplers(Device, RenderTarget, RenderedSurface, SourceBuffer, extPass, "Bodycam", textures, _countof(textures), &push, sizeof(push), 0, ubo);
 }
 
 bool BodycamEffect::ExtTwoSamplers(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* RenderedSurface, IDirect3DSurface9* SourceBuffer,
-	ExtPass& pass, const char* spvName, IDirect3DBaseTexture9* const* textures, UINT count, const void* push, UINT pushSize, UINT samplerPushOffset) {
+	ExtPass& pass, const char* spvName, IDirect3DBaseTexture9* const* textures, UINT count, const void* push, UINT pushSize, UINT samplerPushOffset,
+	ID3D9NvrExtBuffer* uniforms) {
 	if (!pass.Tried) {
 		pass.Tried = true;
-		NVR_EXT_BINDING_DESC bindings[7] = {};
-		for (UINT i = 0; i < count; i++) {
-			bindings[i].Set = 1; bindings[i].Binding = i; bindings[i].Type = NVR_EXT_BIND_SAMPLED_IMAGE; bindings[i].Slot = i; bindings[i].ViewType = NVR_EXT_VIEW_2D;
+		NVR_EXT_BINDING_DESC bindings[8] = {};
+		UINT bCount = 0;
+		for (UINT i = 0; i < count; i++, bCount++) {
+			bindings[bCount].Set = 1; bindings[bCount].Binding = i; bindings[bCount].Type = NVR_EXT_BIND_SAMPLED_IMAGE; bindings[bCount].Slot = i; bindings[bCount].ViewType = NVR_EXT_VIEW_2D;
 		}
-		bindings[count].Type = NVR_EXT_BIND_SAMPLER; bindings[count].Slot = 0; bindings[count].PushOffset = samplerPushOffset;
-		bindings[count + 1].Type = NVR_EXT_BIND_SAMPLER; bindings[count + 1].Slot = 1; bindings[count + 1].PushOffset = samplerPushOffset + 4;
-		pass.Pipeline = DxvkCompute::CreateGraphicsPipeline(spvName, bindings, count + 2, pushSize, true);
+		if (uniforms) {
+			bindings[bCount].Set = 2; bindings[bCount].Binding = 0; bindings[bCount].Type = NVR_EXT_BIND_UNIFORM_BUFFER; bindings[bCount].Slot = 0; bCount++;
+		}
+		bindings[bCount].Type = NVR_EXT_BIND_SAMPLER; bindings[bCount].Slot = 0; bindings[bCount].PushOffset = samplerPushOffset; bCount++;
+		bindings[bCount].Type = NVR_EXT_BIND_SAMPLER; bindings[bCount].Slot = 1; bindings[bCount].PushOffset = samplerPushOffset + 4; bCount++;
+		pass.Pipeline = DxvkCompute::CreateGraphicsPipeline(spvName, bindings, bCount, pushSize, true);
 	}
 	ID3D9NvrExtSampler* linear = DxvkCompute::LinearClamp();
 	ID3D9NvrExtSampler* point = DxvkCompute::PointClamp();
 	if (!pass.Pipeline || !linear || !point) return false;
-	NVR_EXT_RESOURCE_BINDING resources[7] = {};
-	for (UINT i = 0; i < count; i++) {
+	NVR_EXT_RESOURCE_BINDING resources[8] = {};
+	UINT rCount = 0;
+	for (UINT i = 0; i < count; i++, rCount++) {
 		if (!textures[i]) return false;
-		resources[i].Slot = i; resources[i].Type = NVR_EXT_BIND_SAMPLED_IMAGE; resources[i].pResource = textures[i];
+		resources[rCount].Slot = i; resources[rCount].Type = NVR_EXT_BIND_SAMPLED_IMAGE; resources[rCount].pResource = textures[i];
 	}
-	resources[count].Slot = 0; resources[count].Type = NVR_EXT_BIND_SAMPLER; resources[count].pResource = linear;
-	resources[count + 1].Slot = 1; resources[count + 1].Type = NVR_EXT_BIND_SAMPLER; resources[count + 1].pResource = point;
-	return ExtFullScreen(Device, RenderTarget, RenderedSurface, SourceBuffer, pass.Pipeline, resources, count + 2, push, pushSize);
+	if (uniforms) {
+		resources[rCount].Slot = 0; resources[rCount].Type = NVR_EXT_BIND_UNIFORM_BUFFER; resources[rCount].pResource = uniforms; rCount++;
+	}
+	resources[rCount].Slot = 0; resources[rCount].Type = NVR_EXT_BIND_SAMPLER; resources[rCount].pResource = linear; rCount++;
+	resources[rCount].Slot = 1; resources[rCount].Type = NVR_EXT_BIND_SAMPLER; resources[rCount].pResource = point; rCount++;
+	return ExtFullScreen(Device, RenderTarget, RenderedSurface, SourceBuffer, pass.Pipeline, resources, rCount, push, pushSize);
 }
 
 // UNOFFICIAL 2026-10-13 (user: the wide view as an option): [Shaders.Bodycam.Main] WideView, the world's field of view while
@@ -469,5 +578,168 @@ void BodycamEffect::ApplyWideView() {
 	else if (widened && free) {
 		widened = false;
 		set(before);
+	}
+}
+
+bool BodycamEffect::ShouldHideDefaultHud(bool abPipboyVisible) {
+	BodycamEffect* cam = TheShaderManager ? TheShaderManager->Effects.Bodycam : nullptr;
+	if (!cam || !cam->Enabled || !cam->MinimalHud) return false;
+	if (!Player || !Player->parentCell || !InterfaceManager) return false;
+	if (abPipboyVisible || InterfaceManager->pipBoyMode != 0) return false;
+	if (InterfaceManager->currentMode != 1 || InterfaceManager->menuStack[0] != Menu::kMenuType_None) return false;
+	const auto& gs = TheShaderManager->GameState;
+	if (gs.VATSIsOn || gs.PipBoyIsOn || gs.isDialog || gs.isPersuasion || gs.FaceMenuIsOn) return false;
+	return true;
+}
+
+void BodycamEffect::DrawMinimalHud() {
+	if (!ShouldHideDefaultHud(false) || !ImGui::GetCurrentContext()) return;
+	BodycamEffect* cam = TheShaderManager->Effects.Bodycam;
+	const ImGuiIO& io = ImGui::GetIO();
+	const ImVec2 disp = io.DisplaySize;
+	if (disp.x < 100.0f || disp.y < 100.0f) return;
+	const float dt = std::clamp(io.DeltaTime > 0.0f ? io.DeltaTime : 0.016f, 0.001f, 0.1f);
+	const float sc = std::clamp(disp.y / 1080.0f, 0.5f, 3.0f);
+	const float baseOpacity = cam->MinimalHudOpacity;
+	const bool autoFade = cam->MinimalHudAutoFade;
+
+	// Player stats (cast signed so negative temporary debuffs never underflow unsigned).
+	float hpFrac = 1.0f;
+	float apFrac = 1.0f;
+	if (Player->IsAlive()) {
+		const SInt32 baseHp = (SInt32)Player->GetBaseActorValue(Actor::ActorVal::kActorVal_Health);
+		if (baseHp > 0) {
+			const SInt32 curHp = (std::max)((SInt32)0, (SInt32)Player->GetActorValue(Actor::ActorVal::kActorVal_Health));
+			hpFrac = std::clamp((float)curHp / (float)baseHp, 0.0f, 1.0f);
+		}
+		const SInt32 baseAp = (SInt32)Player->GetBaseActorValue(Actor::ActorVal::kActorVal_ActionPoints);
+		if (baseAp > 0) {
+			const SInt32 curAp = (std::max)((SInt32)0, (SInt32)Player->GetActorValue(Actor::ActorVal::kActorVal_ActionPoints));
+			apFrac = std::clamp((float)curAp / (float)baseAp, 0.0f, 1.0f);
+		}
+	}
+
+	const bool weaponOut = Player->process && Player->process->IsWeaponOut();
+	const bool aiming = Player->IsAiming();
+	InventoryChanges::EntryData* ammo = Player->process ? ((MiddleHighProcess*)Player->process)->ammoInfo : nullptr;
+	const bool hasAmmo = weaponOut && ammo && ammo->type && ammo->countDelta >= 0;
+	const int ammoCount = hasAmmo ? ammo->countDelta : -1;
+
+	float heading = fmodf(D3DXToDegree(Player->rot.z), 360.0f);
+	if (heading < 0.0f) heading += 360.0f;
+
+	// Contextual auto-fade state.
+	static float hpFade = 0.5f, apFade = 0.0f, ammoFade = 0.0f, compassFade = 0.55f;
+	static float lastHeading = 0.0f, ammoPulse = 0.0f, lowHpPhase = 0.0f;
+	static int lastAmmo = -1;
+	static bool havePrevHeading = false;
+
+	float dHeading = 0.0f;
+	if (havePrevHeading) {
+		dHeading = fmodf(heading - lastHeading + 540.0f, 360.0f) - 180.0f;
+	}
+	lastHeading = heading;
+	havePrevHeading = true;
+
+	if (hasAmmo && ammoCount != lastAmmo) {
+		ammoPulse = 1.5f;
+		lastAmmo = ammoCount;
+	}
+	else if (!hasAmmo) {
+		lastAmmo = -1;
+		ammoPulse = 0.0f;
+	}
+	else {
+		ammoPulse = (std::max)(0.0f, ammoPulse - dt);
+	}
+	lowHpPhase = fmodf(lowHpPhase + dt * 3.8f, 6.2831853f);
+
+	float hpTarget = 1.0f, apTarget = 0.85f, ammoTarget = hasAmmo ? 1.0f : 0.0f, compassTarget = 0.85f;
+	if (autoFade) {
+		hpTarget = hpFrac >= 0.98f ? 0.35f : 1.0f;
+		if (hpFrac < 0.30f) hpTarget = 0.72f + 0.28f * (0.5f + 0.5f * sinf(lowHpPhase));
+		apTarget = apFrac >= 0.99f ? 0.0f : 0.85f;
+		ammoTarget = !hasAmmo ? 0.0f : (ammoPulse > 0.0f ? 1.0f : 0.55f);
+		compassTarget = fabsf(dHeading) > 0.3f ? 0.95f : 0.55f;
+	}
+
+	auto ease = [dt](float& v, float target, float tau) {
+		v += (target - v) * (1.0f - expf(-dt / tau));
+	};
+	ease(hpFade, hpTarget, 0.28f);
+	ease(apFade, apTarget, 0.20f);
+	ease(ammoFade, ammoTarget, 0.22f);
+	ease(compassFade, compassTarget, 0.30f);
+
+	ImDrawList* draw = ImGui::GetBackgroundDrawList();
+	ImFont* font = ImGui::GetFont();
+	const float fontSize = 13.0f * sc;
+
+	auto colWithAlpha = [](int r, int g, int b, float a) -> ImU32 {
+		return IM_COL32(r, g, b, (int)std::clamp(a * 255.0f, 0.0f, 255.0f));
+	};
+
+	// 1. Bottom-left: ultra-thin HP & AP hairlines.
+	const float hpAlpha = baseOpacity * hpFade;
+	if (hpAlpha > 0.01f) {
+		const float barX = 34.0f * sc;
+		const float barY = disp.y - 34.0f * sc;
+		const float hpW = 112.0f * sc;
+		const float hpH = (std::max)(1.5f, 2.0f * sc);
+		draw->AddRectFilled(ImVec2(barX, barY), ImVec2(barX + hpW, barY + hpH), colWithAlpha(235, 235, 228, hpAlpha * 0.18f));
+		int r = 235, g = 235, b = 228;
+		if (hpFrac < 0.30f) { r = 215; g = 78; b = 72; }
+		else if (hpFrac < 0.55f) { r = 232; g = 185; b = 115; }
+		if (hpFrac > 0.005f) {
+			draw->AddRectFilled(ImVec2(barX, barY), ImVec2(barX + hpW * hpFrac, barY + hpH), colWithAlpha(r, g, b, hpAlpha));
+		}
+
+		const float apAlpha = baseOpacity * apFade;
+		if (apAlpha > 0.01f) {
+			const float apY = barY + hpH + 5.0f * sc;
+			const float apW = 82.0f * sc;
+			const float apH = (std::max)(1.0f, 1.5f * sc);
+			draw->AddRectFilled(ImVec2(barX, apY), ImVec2(barX + apW, apY + apH), colWithAlpha(190, 212, 224, apAlpha * 0.18f));
+			if (apFrac > 0.005f) {
+				draw->AddRectFilled(ImVec2(barX, apY), ImVec2(barX + apW * apFrac, apY + apH), colWithAlpha(190, 212, 224, apAlpha));
+			}
+		}
+	}
+
+	// 2. Bottom-right: crisp bare ammo integer.
+	const float ammoAlpha = baseOpacity * ammoFade;
+	if (hasAmmo && ammoAlpha > 0.01f) {
+		char buf[24];
+		std::snprintf(buf, sizeof(buf), "%d", ammoCount);
+		const ImVec2 sz = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, buf);
+		const ImVec2 pos(disp.x - 36.0f * sc - sz.x, disp.y - 34.0f * sc - sz.y);
+		draw->AddText(font, fontSize, ImVec2(pos.x + 1.0f * sc, pos.y + 1.0f * sc), colWithAlpha(0, 0, 0, ammoAlpha * 0.45f), buf);
+		draw->AddText(font, fontSize, pos, colWithAlpha(235, 235, 228, ammoAlpha), buf);
+	}
+
+	// 3. Top-center: whisper-faint cardinal + 3-digit bearing + hairline tick.
+	const float compAlpha = baseOpacity * compassFade;
+	if (compAlpha > 0.01f) {
+		static const char* kCardinals[8] = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" };
+		const int idx = ((int)floorf((heading + 22.5f) / 45.0f)) & 7;
+		const int degInt = ((int)floorf(heading + 0.5f)) % 360;
+		char buf[24];
+		std::snprintf(buf, sizeof(buf), "%s  %03d", kCardinals[idx], degInt);
+		const float smallFont = 11.5f * sc;
+		const ImVec2 sz = font->CalcTextSizeA(smallFont, FLT_MAX, 0.0f, buf);
+		const float cx = disp.x * 0.5f;
+		const ImVec2 pos(cx - sz.x * 0.5f, 18.0f * sc);
+		draw->AddText(font, smallFont, ImVec2(pos.x + 1.0f * sc, pos.y + 1.0f * sc), colWithAlpha(0, 0, 0, compAlpha * 0.40f), buf);
+		draw->AddText(font, smallFont, pos, colWithAlpha(235, 235, 228, compAlpha), buf);
+		const float tickY = pos.y + sz.y + 3.0f * sc;
+		draw->AddRectFilled(ImVec2(cx - 12.0f * sc, tickY), ImVec2(cx + 12.0f * sc, tickY + (std::max)(1.0f, sc)), colWithAlpha(235, 235, 228, compAlpha * 0.45f));
+	}
+
+	// 4. Center: whisper-faint interact pinprick dot when not aiming down sights.
+	if (!aiming && baseOpacity > 0.01f) {
+		const ImVec2 center(disp.x * 0.5f, disp.y * 0.5f);
+		const float dotAlpha = baseOpacity * 0.55f;
+		draw->AddCircleFilled(center, 2.2f * sc, colWithAlpha(0, 0, 0, dotAlpha * 0.28f), 12);
+		draw->AddCircleFilled(center, 1.3f * sc, colWithAlpha(235, 235, 228, dotAlpha), 12);
 	}
 }

@@ -434,7 +434,11 @@ float4 main(PS_IN IN, out float depth : DEPTH DS_SKIN_SPEC_OUT) : COLOR0 {
 #endif
         // UNOFFICIAL 2026-11-26 Screen-Space Shadows (Bottled Shaders' Lighting.hlsl, DEFERRED: outdoors, dirLightAngle >= 0)
         #if !(SUN_CROSSFADE && SUN_CROSSFADE_PASS)
-        [branch] if (DS_BendSSS.x > 0.5f && dot(N, L) >= 0.0f) shadow *= tex2Dlod(TESR_ScreenSpaceShadows, DDUv(IN.vpos, DD[5])).r;
+        [branch] if (DS_BendSSS.x > 0.5f && dot(N, L) >= 0.0f) {
+            const float sss = tex2Dlod(TESR_ScreenSpaceShadows, DDUv(IN.vpos, DD[5])).r;
+            const float sssFade = max(saturate(TESR_ShadowFade.x), 1.0f - smoothstep(0.06f, 0.18f, TESR_SmoothedSunDir.z));
+            shadow *= lerp(sss, 1.0f, sssFade);
+        }
         #endif
     }
 #if FD_SKIN

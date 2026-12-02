@@ -39,6 +39,15 @@ layout(set = 0, binding = 4, std430) writeonly buffer Blades { GGBlade blades[];
 // shadow map (VolumetricClouds ShadowMap: r the sunlight through the layer, 1 clear), read while f.cloud.w > 0 (ForwardShadows on: the
 // surfaces take the clouds themselves and SunFar leaves them out, so the strands, lit here and in GpuGrass.vert alone, must too)
 layout(set = 0, binding = 7) uniform texture2D t_cloud;
+layout(set = 0, binding = 8, std430) readonly buffer Hiz { vec2 hiz[]; };	// UNOFFICIAL 2026-12-02 Occlusion: prev-frame Hi-Z (far, near)
+layout(push_constant) uniform HizPush {
+    vec4 hizOrigin;     // xyz = curCam - prevCam (rel_prev = rel_cur + xyz), w > 0.5 active
+    vec4 hizSide;       // xyz = prevView.side * fu, w = Ou
+    vec4 hizUp;         // xyz = prevView.up * (-fv), w = Ow
+    vec4 hizFwd;        // xyz = prevView.fwd, w = prevView.n
+    vec4 hizDim;        // x = w0, y = h0
+    uvec4 hizLvl[6];    // x = offset, y = w, z = h
+} pc;
 layout(set = 0, binding = 5, std430) buffer Args {
     uint nearArgs[4];   // VkDrawIndirectCommand: vertexCount 15, instanceCount (counted here), 0, 0
     uint farArgs[4];    // vertexCount 3
@@ -115,6 +124,45 @@ void main() {
         if (dot(f.planes[i].xyz, centre) + f.planes[i].w < -radius) {
             if (GG_COUNT == 0) atomicAdd(stats[1], 1u);
             return;
+        }
+    }
+
+    // UNOFFICIAL 2026-12-02 Occlusion: conservative GPU Hi-Z cull using previous frame's grid
+    if (pc.hizOrigin.w > 0.5) {
+        const vec3 pRel = centre + pc.hizOrigin.xyz;
+        bool zOk = true;
+        float umin = 1e9, umax = -1e9, wmin = 1e9, wmax = -1e9, zmin = 1e30;
+        const float zNear = max(pc.hizFwd.w, 1.0) + 1.0;
+        for (int k = 0; k < 8; k++) {
+            const vec3 off = vec3((k & 1) != 0 ? radius : -radius, (k & 2) != 0 ? radius : -radius, (k & 4) != 0 ? radius : -radius);
+            const vec3 q = pRel + off;
+            const float z = dot(q, pc.hizFwd.xyz);
+            if (z < zNear) { zOk = false; break; }
+            const float iz = 1.0 / z;
+            const float u = dot(q, pc.hizSide.xyz) * iz + pc.hizSide.w;
+            const float w = dot(q, pc.hizUp.xyz) * iz + pc.hizUp.w;
+            umin = min(umin, u); umax = max(umax, u);
+            wmin = min(wmin, w); wmax = max(wmax, w);
+            zmin = min(zmin, z);
+        }
+        if (zOk && umin >= 0.0 && umax <= pc.hizDim.x && wmin >= 0.0 && wmax <= pc.hizDim.y) {
+            const int w0 = int(pc.hizDim.x), h0 = int(pc.hizDim.y);
+            int i0 = max(int(floor(umin - 1.0)), 0), i1 = min(int(floor(umax + 1.0)), w0 - 1);
+            int j0 = max(int(floor(wmin - 1.0)), 0), j1 = min(int(floor(wmax + 1.0)), h0 - 1);
+            int L = 0;
+            while (L < 5 && ((i1 >> L) - (i0 >> L) > 2 || (j1 >> L) - (j0 >> L) > 2)) L++;
+            const uint base = pc.hizLvl[L].x, lw = pc.hizLvl[L].y;
+            const float limit = zmin - (20.0 + zmin * 0.01);
+            bool cov = true;
+            for (int y = j0 >> L; y <= (j1 >> L) && cov; y++) {
+                for (int x = i0 >> L; x <= (i1 >> L); x++) {
+                    if (!(hiz[base + uint(y) * lw + uint(x)].x < limit)) { cov = false; break; }
+                }
+            }
+            if (cov) {
+                if (GG_COUNT == 0) atomicAdd(stats[1], 1u);
+                return;
+            }
         }
     }
 

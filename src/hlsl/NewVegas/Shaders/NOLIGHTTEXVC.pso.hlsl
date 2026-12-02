@@ -5,6 +5,7 @@
 // use this pixel shader with the game's own vertex shaders; SetShadersHook gives those draws the game's pixel shader
 // back (D3D9 cannot pair this ps_3_0 shader with a vs_2_0 one), so they are untouched.
 
+#define RT_SUN_FORWARD_OFF   // s15 is used by SoftParticle.hlsl (TESR_ParticleDepth); particles use ParticleVolumetricShadow, not RtSunForward
 #include "includes/Shadow.hlsl"
 #define PARTICLE_SUN_PHASE   // UNOFFICIAL 2026-11-09: the sun phase (smoke, dust; not the blood decals on characters)
 #include "includes/ParticleLight.hlsl"
@@ -43,6 +44,11 @@ PS_OUTPUT main(PS_INPUT IN) {
     // ones (muzzle and impact flashes, sparks) are additive, which the game marks with the fade-to-black fog mode.
     const bool normallyBlended = Toggles.x < 0.5f && Toggles.y < 0.5f;
     [branch] if (SHADOW_VS_PRESENT(IN.shadowWorldPos.w) && (IN.vertexLight.w < 1.5f || normallyBlended)) {
+        if (normallyBlended) {
+            // Deepen fluorescent cherry-red blood spray mist particles into dark horror crimson (leaves additive flashes/smoke untouched)
+            const float redDom = saturate((base.r - max(base.g, base.b) * 1.8f - 0.12f) * 3.5f);
+            base.rgb = lerp(base.rgb, pow(max(base.rgb, 0.0f), 1.65f) * float3(0.45f, 0.16f, 0.14f), redDom * TESR_ParticleData.x);
+        }
         const bool isBillboard = IN.vertexLight.w < 1.5f;
         float3 shadowPos = IN.shadowWorldPos.xyz;
         if (isBillboard) {

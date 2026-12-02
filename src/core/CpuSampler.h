@@ -70,9 +70,12 @@ namespace CpuSampler {
 	inline Kind KindOf(const char* name) {
 		char n[64]; strcpy_s(n, name); _strlwr_s(n);
 		if (!strcmp(n, "falloutnv.exe")) return kExe;
-		if (!strcmp(n, "newvegasreloaded.dll")) return kNVR;
+		// 2026-11-30 engine-cpu-2x: the DLL was renamed VegasShaders.dll (11-02); with only the old name, VS's own code was booked as
+		// "plugin" and its device calls as "driver<-plugin". Vulkan loader + ICDs (the DXVK fork) count as driver.
+		if (!strcmp(n, "newvegasreloaded.dll") || !strcmp(n, "vegasshaders.dll")) return kNVR;
 		if (strstr(n, "d3d9") || strstr(n, "nvd3dum") || strstr(n, "nvwgf") || strstr(n, "nvgpucomp") || strstr(n, "atiumd") || strstr(n, "aticfx") ||
-			strstr(n, "igdumd") || strstr(n, "igd9") || strstr(n, "dxgi") || strstr(n, "dxvk") || strstr(n, "d3dx9")) return kDriver;
+			strstr(n, "igdumd") || strstr(n, "igd9") || strstr(n, "dxgi") || strstr(n, "dxvk") || strstr(n, "d3dx9") ||
+			strstr(n, "vulkan-1") || strstr(n, "nvoglv") || strstr(n, "amdvlk") || strstr(n, "igvk")) return kDriver;
 		if (!strcmp(n, "ntdll.dll") || !strcmp(n, "kernel32.dll") || !strcmp(n, "kernelbase.dll") || !strcmp(n, "ucrtbase.dll") || !strcmp(n, "msvcrt.dll") ||
 			strstr(n, "msvcp") || strstr(n, "vcruntime") || !strcmp(n, "user32.dll") || !strcmp(n, "win32u.dll") || !strcmp(n, "gdi32.dll") ||
 			!strcmp(n, "gdi32full.dll") || !strcmp(n, "wow64.dll") || !strcmp(n, "wow64cpu.dll") || !strcmp(n, "combase.dll")) return kSystem;

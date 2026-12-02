@@ -25,7 +25,7 @@ void main() {
     o_blurred = centre;
     o_radius = vec4(0.0);
     vec4 g = Fetch(t_in2, px);
-    if (g.x == 0.0 || IsMirror(g.y)) return;
+    if (g.x == 0.0 || IsMirror(g.y) || centre.a < 0.0) return;
     vec4 m = Fetch(t_in0, px);
     float z = abs(g.x), r = g.y, hit = max(m.x, 0.0), n = max(m.y, 1.0);
     bool centerWeapon;
@@ -44,25 +44,35 @@ void main() {
     float weights = 1.0;
     float planeTolerance = 0.01 * z + 2.0;
     if (centerWeapon) planeTolerance = max(planeTolerance, max(z * 0.04, 0.5));
+    const float kT[12] = float[12](
+        0.20412415, 0.35355339, 0.45643546, 0.54006172, 0.61237244, 0.67700320,
+        0.73598007, 0.79056942, 0.84162541, 0.88975652, 0.93541435, 0.97894501
+    );
+    const float kG[12] = float[12](
+        0.92004441, 0.77880078, 0.65924063, 0.55803515, 0.47236655, 0.39984965,
+        0.33846543, 0.28650480, 0.24252107, 0.20528966, 0.17377394, 0.14709647
+    );
     for (int k = 0; k < 12; k++) {
-        float t = sqrt((float(k) + 0.5) / 12.0);
         float ang = rotation + float(k) * 2.39996323;
-        vec2 o = vec2(cos(ang), sin(ang)) * t * radius;
+        vec2 o = vec2(cos(ang), sin(ang)) * kT[k] * radius;
         ivec2 q = px + ivec2(round(o));
         if (q == px || any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, ACTIVE_GRID))) continue;
         vec4 gq = Fetch(t_in2, q);
         if (gq.x == 0.0) continue;
+        float nd = dot(OctDecodeN(gq.zw), normal);
+        if (nd <= 0.80) continue;
         bool tapWeapon;
         StripRoughness(Fetch(t_ray, q).y, tapWeapon);
         if (tapWeapon != centerWeapon) continue;
         vec3 pq = PointAtSurface((vec2(q) + 0.5) * pc.size.zw, abs(gq.x), tapWeapon);
         float plane = abs(dot(pq - point, normal)) / planeTolerance;
-        float w = exp(-2.0 * t * t) * max(0.0, 1.0 - plane)
-                * pow(max(dot(OctDecodeN(gq.zw), normal), 0.0), 64.0)
+        if (plane >= 1.0) continue;
+        nd *= nd; nd *= nd; nd *= nd; nd *= nd; nd *= nd; nd *= nd;   // nd^64
+        float w = kG[k] * (1.0 - plane) * nd
                 * exp(-abs(gq.y - r) / (0.05 + 0.2 * r))
                 * exp(-abs(Fetch(t_in0, q).x - hit) / (0.3 * hit + 0.1 * z + 5.0));
         vec4 v = Fetch(t_in1, q);
-        if (!Finite(v) || w <= 0.0) continue;
+        if (!Finite(v) || v.a < 0.0 || w <= 0.0) continue;
         sum += v * w; weights += w;
     }
     o_blurred = sum / weights;

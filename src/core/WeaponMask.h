@@ -22,6 +22,7 @@
 
 namespace WeaponMask {
 	inline bool Wanted = false;				// [Shaders.Reflections.RT] Enabled, Weapon above 0 and WeaponHands off (ReflectionsEffect::UpdateSettings)
+	inline bool ExtraWanted = false;		// UNOFFICIAL 2026-11-28: GunFX first-person G-buffer passes (barrel glow / heat haze)
 	inline bool Failed = false;				// no stencil in the depth surface, or the mask could not be made: off for the session
 	inline bool HooksOn = false;			// Render.cpp InstallMaterialDrawHooks hooked both object draw paths (the tags come from them)
 	inline bool ToldNoDraws = false;
@@ -121,8 +122,8 @@ namespace WeaponMask {
 				d->SetRenderTarget(0, target);
 				for (DWORD i = 1; i < 4; i++) if (extra[i - 1]) { d->SetRenderTarget(i, extra[i - 1]); extra[i - 1]->Release(); }
 				d->SetDepthStencilSurface(depth);
-				d->SetViewport(&viewport);	// (SetRenderTarget resets it)
 				State->Apply();
+				d->SetViewport(&viewport);	// (State->Apply / SetRenderTarget can reset it)
 				if (PassSums::AfterStateBlock) PassSums::AfterStateBlock(d);	// (the lean hooks re-read the device's state: SkyCoverage.h)
 			}
 			if (target) target->Release();
@@ -153,7 +154,7 @@ namespace WeaponMask {
 	// Just before the game's first-person render: the stencil bit cleared over the screen, and this pass's draws tagged from now on.
 	inline void Begin(IDirect3DDevice9* d) {
 		Tagging = false;
-		if (!Wanted || Failed || !HooksOn || !d) return;
+		if ((!Wanted && !ExtraWanted) || Failed || !HooksOn || !d) return;
 		SkinInfo* skin = Player ? Player->firstPersonSkinInfo : nullptr;
 		WeaponNode = skin ? skin->WeaponNode : nullptr;
 		{

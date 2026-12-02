@@ -28,6 +28,11 @@ uniform float4 TESR_ReciprocalResolution : register(c28);
 uniform row_major float4x4 TESR_InvProjectionTransform : register(c29);
 uniform row_major float4x4 TESR_InvViewTransform : register(c33);
 uniform float4 TESR_RenderScale : register(c37);     // UNOFFICIAL 2026-10-27 RenderScale v2: xy = the world's drawn part of the screen (1 off), zw = 1 / xy
+uniform float4 TESR_SkyColorLin : register(c38);
+uniform float4 TESR_SkyLowColorLin : register(c39);
+uniform float4 TESR_HorizonColorLin : register(c40);
+uniform float4 TESR_SunColorLin : register(c41);
+uniform float4 TESR_SunsetColorLin : register(c42);
 #define SKY_VIEW_DIRECTION
 
 static const float UseNormals = TESR_CloudData.x;
@@ -127,7 +132,7 @@ float4 ShadeClouds(float4 layer_c, float4 vertex_color, float3 sky_color, SunVal
 
     // sky colour to blend into the clouds
     float3 loc_scatter = pows(S.f_influence, 20) * smoothstep(0.5, 1, 1.0 - opacity) * S.f_col;
-    float3 sky_base = linearize(TESR_SkyColor).rgb;
+    float3 sky_base = TESR_SkyColorLin.rgb;
 
     if (!UseNormals){
         // simply tint the clouds
@@ -147,7 +152,7 @@ float4 ShadeClouds(float4 layer_c, float4 vertex_color, float3 sky_color, SunVal
         float3 amb_v = sky_color * grey_amt * lerp(0.5, 0.7, S.f_towards); // fade ambient with sun direction
         float3 dif_v = compress(dot(loc_nrm, TESR_SunPosition.xyz)) * S.f_col * (1.0 - luma(amb_v)) * lerp(0.8, 1, S.f_towards); // scale diffuse if ambient is high
         float3 rim_f = pows(1.0 - shade(-eye_dir, loc_nrm), 4.0) * pows(saturate(expand(S.f_towards)), 2.0) * shade(loc_nrm, up) * (S.f_col + sky_color) * 0.2;
-        float3 loc_bnc = shade(loc_nrm, -up) * pows(TESR_HorizonColor.rgb, 2.2) * 0.1 * S.f_height; // linearise, light from the ground bouncing up to the underside of clouds
+        float3 loc_bnc = shade(loc_nrm, -up) * TESR_HorizonColorLin.rgb * 0.1 * S.f_height; // light from the ground bouncing up to the underside of clouds
 
         layer_c = float4(amb_v + dif_v + rim_f + loc_scatter + loc_bnc, opacity);
         // layer.rgb = selectColor(TESR_DebugVar.x, layer, amb, dif, rim, bnc, scatter, sunColor, skyColor, nrm, float3(IN.f_tex_uv, 1));
@@ -164,37 +169,50 @@ float4 ShadeClouds(float4 layer_c, float4 vertex_color, float3 sky_color, SunVal
 VtxVaryings main(VtxAttrs pa) {
     VtxVaryings pr;
 
-    float4 loc_vcol = pa.f_color_0;
-    loc_vcol = linearize(loc_vcol);
+    // Moon star-occlusion mask (SKYMM.vso sets f_color_1 = (0, 0, 1, 1)): discard before texture reads or sky math.
+    if (pa.f_color_1.b > 0.5) {
+        clip(-1);
+        pr.f_color_0 = float4(0.0, 0.0, 0.0, 0.0);
+        return pr;
+    }
+    // UNOFFICIAL: when volumetric clouds replace these cloud layers, exit before sampling textures or shading the sky.
+    if (!pa.f_color_1.r && TESR_CloudsHide.x > 0.5) {
+        pr.f_color_0 = float4(0.0, 0.0, 0.0, 0.0);
+        return pr;
+    }
 
-    float3 eye_dir = normalize(pa.f_location);
-    float loc_verticality = pows(compress(dot(eye_dir, up)), 3);
-
-    SunValues sun;
-    sun.f_height = shade(TESR_SunPosition.xyz, up);
-    sun.f_towards = compress(dot(eye_dir, TESR_SunPosition.xyz)); // stores wether the camera is looking in the direction of the sun in range 0/1
-    sun.f_atmo = pows(1 - loc_verticality, 8) * TESR_SkyData.x;
-    sun.f_influence = pows(sun.f_towards, SUNINFLUENCE).x;	// (.x: what the implicit truncation took)
-    sun.f_day = smoothstep(0, 0.5, TESR_SunAmount.x);
-    sun.f_col = GetSunColor(sun.f_height, TESR_SkyData.x, TESR_SunAmount.x, TESR_SunColor.rgb, TESR_SunsetColor.rgb);
+    float4 loc_vcol = linearize(pa.f_color_0);
 
     float clouds_power = Params.x;
-    float4 layer_a = linearize(tex2D(TexMap, pa.f_tex_uv.xy));
+    float4 tex_a = tex2D(TexMap, pa.f_tex_uv.xy);
+    float4 layer_a = linearize(tex_a);
     float4 layer_b = linearize(tex2D(TexMapBlend, pa.f_tex_blend_uv.xy));
     float4 layer_mix = lerp(layer_a, layer_b, clouds_power); // weather transition
 
     float4 loc_picked = (weight(layer_a.xyz) == 0.0 ? layer_b : (weight(layer_b.xyz) == 0.0 ? layer_a : layer_mix)); // select either weather or blend
     loc_picked.a = layer_mix.a;
 
-    if (pa.f_color_1.r){ // early out if this texture is sun/moon*
+    SunValues sun;
+    sun.f_height = shade(TESR_SunPosition.xyz, up);
+    sun.f_col = GetSunColorLin(sun.f_height, TESR_SkyData.x, TESR_SunAmount.x, TESR_SunColorLin.rgb, TESR_SunsetColorLin.rgb);
+    if (pa.f_color_1.r) { // early out if this texture is sun/moon
+        sun.f_atmo = 0.0f;
+        sun.f_influence = 0.0f;
+        sun.f_towards = 0.0f;
+        sun.f_day = 0.0f;
         pr.f_color_0 = ShadeSun(sun, loc_picked, loc_vcol);
         return pr;
-    } else {
-        // UNOFFICIAL: the volumetric clouds draw the clouds; the layer adds nothing (blended by its alpha)
-        if (TESR_CloudsHide.x > 0.5) { pr.f_color_0 = float4(0.0, 0.0, 0.0, 0.0); return pr; }
-        float3 sky_col = GetSkyColor(loc_verticality, sun.f_atmo, sun.f_height, sun.f_influence, TESR_SkyData.z, TESR_SkyColor.rgb, TESR_SkyLowColor.rgb, TESR_HorizonColor.rgb, sun.f_col);
-        sky_col = SkyLook(sky_col, SkyViewDirection(pa.f_position).z, TESR_SkyTint.rgb, TESR_SkyTintHorizon.rgb, TESR_SkyLook);   // UNOFFICIAL 2026-10-26 as SKY.pso
-        pr.f_color_0 = ShadeClouds(loc_picked, loc_vcol, sky_col, sun, eye_dir);
-        return pr;
     }
+
+    float3 eye_dir = normalize(pa.f_location);
+    float loc_verticality = pows(compress(dot(eye_dir, up)), 3);
+    sun.f_towards = compress(dot(eye_dir, TESR_SunPosition.xyz)); // stores wether the camera is looking in the direction of the sun in range 0/1
+    sun.f_atmo = pows(1 - loc_verticality, 8) * TESR_SkyData.x;
+    sun.f_influence = pows(sun.f_towards, SUNINFLUENCE).x;	// (.x: what the implicit truncation took)
+    sun.f_day = smoothstep(0, 0.5, TESR_SunAmount.x);
+
+    float3 sky_col = GetSkyColorLin(loc_verticality, sun.f_atmo, sun.f_height, sun.f_influence, TESR_SkyData.z, TESR_SkyColorLin.rgb, TESR_SkyLowColorLin.rgb, TESR_HorizonColorLin.rgb, sun.f_col);
+    sky_col = SkyLook(sky_col, SkyViewDirection(pa.f_position).z, TESR_SkyTint.rgb, TESR_SkyTintHorizon.rgb, TESR_SkyLook);   // UNOFFICIAL 2026-10-26 as SKY.pso
+    pr.f_color_0 = ShadeClouds(loc_picked, loc_vcol, sky_col, sun, eye_dir);
+    return pr;
 };

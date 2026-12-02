@@ -59,6 +59,11 @@ public:
 		// UNOFFICIAL 2026-11-03 LampHaze ([Shaders.VolumetricFog.Interiors]; SetLampHaze, VolumetricFog.fx.hlsl LampHazeLight):
 		// x: LampHaze (0 = off: outdoors, LampHaze 0 or no lamp), y: lamps listed, z: anisotropy g, w: core share of the reach
 		D3DXVECTOR4		Lamps;
+		// UNOFFICIAL 2026-11-28 NearFog ([Shaders.VolumetricFog.NearFog], outdoors):
+		// Near: x effective max opacity, y startDistance, z 1/range, w heightFalloff
+		// Near2: x sunScatter, y noiseStrength, z saturation, w unused
+		D3DXVECTOR4		Near;
+		D3DXVECTOR4		Near2;
 		Animator		WeatherFilterAnimator;
 	};
 	VolumetricFogStruct	Constants;
@@ -87,6 +92,10 @@ public:
 	float	aerialRangeStart = 0.3f, aerialStartDistance = -1.0f;
 	float	gameFogStart = -1.0f;
 	void	ApplyStartDistances();
+	bool	nearFogEnabled = false;
+	float	nearFogOpacity = 0.18f, nearFogStart = 250.0f, nearFogRange = 4500.0f, nearFogHeightFalloff = 0.45f;
+	float	nearFogSunScatter = 0.45f, nearFogNoise = 0.35f, nearFogNightScale = 0.65f, nearFogSaturation = 0.85f;
+	float	nearFogClearScale = 0.15f, nearFogFoggyScale = 1.6f;
 	// UNOFFICIAL 2026-11-03 LampHaze ([Shaders.VolumetricFog.Interiors] LampHaze, LampHazeAnisotropy, LampHazeCore, LampHazeMaxLamps; read
 	// indoors only, 0 outdoors). SetLampHaze fills Constants.Lamps and lampTexture from this frame's lamps (Render, before any draw);
 	// LampHazeOn: the lamps' light is in this frame's fog, so the Vulkan and SM6 passes (which do not have it) are not used.

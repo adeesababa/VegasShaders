@@ -48,6 +48,7 @@ layout(push_constant) uniform Push {
     uint prefilter;                // 28: 1 = technique ShadowMapPrefilter (ShadowPrefilter, 2026-10-27; the shadow map pass only)
     uint physicalMoonlight;        // 32: UNOFFICIAL [Shaders.VolumetricClouds.Main] PhysicalMoonlight (TESR_CloudsPhysical.x on D3D9)
     uint physicalSkyLight;         // 36: UNOFFICIAL PhysicalSkyLight (TESR_CloudsPhysical.y; used only with physicalSky)
+    uint skipSky;                  // 40: UNOFFICIAL 2026-12-02: 1 = sky already composited in-world before particles
 } pc;
 
 layout(location = 0) in vec2 uv;

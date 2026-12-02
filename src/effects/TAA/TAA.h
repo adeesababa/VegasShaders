@@ -46,7 +46,7 @@ public:
 		// screen's width and height and FSR 2 upscales it to the screen before NVR's effects, instead of resolving at native
 		// resolution after tonemapping. 1 (default) = off: native, exactly as before.
 		float	RenderScale;	// [0.5-1]
-		int		Upscaler;		// 0 FSR 2, 1 DLSS, 2 FSR 3.1 ([Shaders.TAA.FSR] Version 1) (Upscaler::Choose, core/Upscaler.h)
+		int		Upscaler;		// 0 FSR 3.1, 1 DLSS (Upscaler::Choose, core/Upscaler.h)
 		int		DebugView;		// RenderScale: 0 off, 1 the low-resolution world as drawn (its corner), 2 it stretched without FSR, 3 FSR's motion input
 		bool	LowResEffects;	// UNOFFICIAL 2026-10-27 RenderScale v2: the weapon and NVR's pre-tonemap effects run small too, upscaled after them
 		bool	SmoothEffects = true;	// UNOFFICIAL 2026-11-01: frames upscaled before the effects (LowResEffects off) get TAA's own resolve after them
@@ -84,6 +84,7 @@ public:
 	// (what LowResJitterUV gives once the frame waits for its upscale; a pixel of the small frame lies on the unjittered ray through
 	// uv + this). RenderRect is not on yet at that point (it begins with the effects). False: the outputs are untouched.
 	static bool			WorldDrawnSmall(UINT& renderWidth, UINT& renderHeight, D3DXVECTOR2& jitterUV);
+	static bool			SceneRenderRect(bool firstPerson, UINT targetW, UINT targetH, UINT& renderWidth, UINT& renderHeight);
 	static void			NoteWorldDraw(bool firstPerson = false);	// RenderPassStandard/SkinnedHook, world (and v2: first-person) passes: counts which viewport they drew with (a check)
 	static void			NoteDoFDepthDraw();
 	static D3DXVECTOR4	RenderScaleConstant;		// TESR_RenderScale: xy = render size / screen size while the low-resolution world draws, else 1
@@ -184,6 +185,7 @@ public:
 	bool				RayReconstruct(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget);
 	// UNOFFICIAL 2026-11-21: native-resolution DLAA / FSR 3.1 / FSR 2 in 16-bit pre-tonemap HDR (when RR did not run).
 	bool				PreTonemapNativeAA(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget);
+	bool				ResolvedPreTonemap() const { return preTonemapRanThisFrame || Up.Upscaled || rrRanThisFrame; }
 	// UNOFFICIAL 2026-11-23: true when RenderScale < 1 is only skipped temporarily (Pip-Boy / menu / scope) so native FSR/DLSS does not reallocate 130+ MB targets.
 	bool				RenderScaleTempSkipped() const;
 
@@ -240,6 +242,24 @@ private:
 	LARGE_INTEGER	fsrLastTime = {};
 	UInt32		fsrFrames = 0;
 	bool		FSRPipelines();			// UNOFFICIAL 2026-10-30: FSRPrep + FSRComposite, made once (FSRDraw's; the RR point shares FSRPrep)
+
+	// Fast native-resolution (RenderScale >= 0.999) Vulkan compute HDR TAA + RCAS (Wave 3)
+	ID3D9NvrExtPipeline*	nativeTaaResolve = nullptr;
+	ID3D9NvrExtPipeline*	nativeTaaRcas = nullptr;
+	ExtUniformBuffer		nativeTaaUniforms;
+	FSRTexture				nativeTaaHistory[2];
+	IDirect3DTexture9*		nativeTaaDummyTex = nullptr;
+	IDirect3DSurface9*		nativeTaaDummySurf = nullptr;
+	int						nativeTaaW = 0, nativeTaaH = 0, nativeTaaHistIdx = 0;
+	bool					nativeTaaTried = false;
+	bool					nativeTaaFailed = false;
+	bool					NativeTaaPipelines();
+	bool					NativeTaaEnsureResources(IDirect3DDevice9* Device, int w, int h);
+	void					NativeTaaReleaseResources();
+	bool					NativeTaaDrawHDR(IDirect3DDevice9* Device, IDirect3DTexture9* colorTex, IDirect3DSurface9* preSurface,
+								IDirect3DTexture9* outTex, IDirect3DBaseTexture9* depth, IDirect3DBaseTexture9* viewModel,
+								const D3DXVECTOR4* projection, const D3DXVECTOR4* view, const D3DXVECTOR4* cameraData,
+								const D3DXVECTOR4& camDelta, float deltaTime, bool reset);
 
 	// --- UNOFFICIAL 2026-10-30 DLSS Ray Reconstruction (effects/TAAFSR.cpp RayReconstruct) ---
 	bool		rrPlanned = false;		// RayReconstructionPlanned said yes this frame (the RR point takes it back)

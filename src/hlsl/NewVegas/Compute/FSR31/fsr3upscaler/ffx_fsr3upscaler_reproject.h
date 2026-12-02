@@ -60,14 +60,39 @@ void ComputeReprojectedUVs(FFX_PARAMETER_INOUT AccumulationPassCommonParams para
     params.bIsExistingSample = IsUvInside(params.fReprojectedHrUv);
 }
 
+FfxFloat32x4 SampleHistoryCatmullRom5(FfxFloat32x2 p, FfxInt32x2 texSize)
+{
+    const FfxFloat32x2 texelSize = FfxFloat32x2(1.0f, 1.0f) / FfxFloat32x2(texSize);
+    const FfxFloat32x2 samplePos = p * FfxFloat32x2(texSize);
+    const FfxFloat32x2 texPos1   = floor(samplePos - 0.5f) + 0.5f;
+    const FfxFloat32x2 f         = samplePos - texPos1;
+
+    const FfxFloat32x2 w0 = f * (-0.5f + f * (1.0f - 0.5f * f));
+    const FfxFloat32x2 w1 = 1.0f + f * f * (-2.5f + 1.5f * f);
+    const FfxFloat32x2 w2 = f * (0.5f + f * (2.0f - 1.5f * f));
+    const FfxFloat32x2 w3 = f * f * (-0.5f + 0.5f * f);
+
+    const FfxFloat32x2 w12      = w1 + w2;
+    const FfxFloat32x2 offset12 = w2 / max(w12, FfxFloat32x2(1e-5f, 1e-5f));
+
+    const FfxFloat32x2 texPos0  = (texPos1 - 1.0f) * texelSize;
+    const FfxFloat32x2 texPos3  = (texPos1 + 2.0f) * texelSize;
+    const FfxFloat32x2 texPos12 = (texPos1 + offset12) * texelSize;
+
+    FfxFloat32x4 result = FfxFloat32x4(0.0f, 0.0f, 0.0f, 0.0f);
+    result += SampleHistory(FfxFloat32x2(texPos12.x, texPos0.y))  * (w12.x * w0.y);
+    result += SampleHistory(FfxFloat32x2(texPos0.x,  texPos12.y)) * (w0.x  * w12.y);
+    result += SampleHistory(FfxFloat32x2(texPos12.x, texPos12.y)) * (w12.x * w12.y);
+    result += SampleHistory(FfxFloat32x2(texPos3.x,  texPos12.y)) * (w3.x  * w12.y);
+    result += SampleHistory(FfxFloat32x2(texPos12.x, texPos3.y))  * (w12.x * w3.y);
+    const FfxFloat32 weights = w12.x * (w0.y + w12.y + w3.y) + w12.y * (w0.x + w3.x);
+    return max(result / max(weights, 1e-5f), FfxFloat32x4(0.0f, 0.0f, 0.0f, 0.0f));
+}
+
 void ReprojectHistoryColor(const AccumulationPassCommonParams params, FFX_PARAMETER_INOUT AccumulationPassData data)
 
 {
-#if FFX_HALF && FFX_FSR3UPSCALER_OPTION_REPROJECT_SAMPLERS_USE_DATA_HALF
-    const FfxFloat32x4 fReprojectedHistory = FfxFloat32x4(HistorySample16(params.fReprojectedHrUv, UpscaleSize()));
-#else
-    const FfxFloat32x4 fReprojectedHistory = HistorySample(params.fReprojectedHrUv, PreviousFrameUpscaleSize());
-#endif
+    const FfxFloat32x4 fReprojectedHistory = SampleHistoryCatmullRom5(params.fReprojectedHrUv, PreviousFrameUpscaleSize());
 
     data.fHistoryColor = fReprojectedHistory.rgb;
     data.fHistoryColor *= DeltaPreExposure();

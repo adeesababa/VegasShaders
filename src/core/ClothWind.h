@@ -46,6 +46,7 @@
 #include "ClothWalk.h"		// 2026-10-20 round 9: the walking simulation of worn coats (hem ring)
 #include "ClothStatic.h"	// 2026-10-20: per-vertex weights of still cloth (mask 6: tents, flags, banners)
 #include "TestTools.h"		// NVR_TEST_TOOLS (2026-10-21 diagnostic DiagStillDraw)
+#include "LeanHooks.h"		// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): TexVerdict's tag (ForGeometry)
 
 namespace ClothWind {
 
@@ -108,7 +109,16 @@ namespace ClothWind {
 	struct Extent { uint16_t count = 0; float lo = 0.0f, hi = 0.0f; bool fromVertices = false; };
 	inline std::unordered_map<const void*, Extent> Extents;		// bind-pose height range per skinned mesh (geometry data)
 	inline UInt32 SkinnedDrawsNow = 0;
-	inline std::unordered_map<const void*, std::pair<std::string, bool>> ByTexture;
+	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the texture verdict caches' value (this ByTexture, PlantWind's, Render.cpp's lean
+	// TreeFoliagePass): today's pair (first = the path, second = the verdict; every reader and writer reads and writes it as before) plus
+	// Tag, LeanHooks::TexSame's (0 = not compared in this RenderHook call; a new value or an assignment of {path, verdict} sets it to 0).
+	struct TexVerdict : std::pair<std::string, bool> {
+		unsigned Tag = 0;
+		TexVerdict() = default;
+		TexVerdict(std::string path, bool verdict) : std::pair<std::string, bool>(std::move(path), verdict) {}
+		TexVerdict(std::pair<std::string, bool>&& from) : std::pair<std::string, bool>(std::move(from)) {}
+	};
+	inline std::unordered_map<const void*, TexVerdict> ByTexture;
 	inline float WorldDir[3] = { 1.0f, 0.0f, 0.0f };
 	inline float Phase[4] = {};			// main wave, gust, flutter 1, flutter 2 (cycles, wrapped)
 	inline double Cycles[4] = {};		// the same, integrated, plus the rate each runs at now (cycles per second)
@@ -1514,7 +1524,8 @@ namespace ClothWind {
 		if (skinned && geometry->ExtraDataNamed("SMP Bones")) { ZeroFor(device, shadowPass); return; }
 		bool cloth;
 		auto known = ByTexture.find(diffuse);
-		if (known != ByTexture.end() && known->second.first == diffuse->ddsPath1) cloth = known->second.second;
+		// (UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): on, the path compared once per texture per RenderHook call, LeanHooks.h TexSame)
+		if (known != ByTexture.end() && (LeanHooks::On ? LeanHooks::TexSame(known->second.Tag, known->second.first, diffuse->ddsPath1) : known->second.first == diffuse->ddsPath1)) cloth = known->second.second;
 		else {
 			if (ByTexture.size() >= 4096) ByTexture.clear();	// 2026-10-17: entries are per texture object and were never dropped; the answer is worked out again on demand (same result)
 			cloth = IsClothTexture(diffuse->ddsPath1); ByTexture[diffuse] = { std::string(diffuse->ddsPath1), cloth };

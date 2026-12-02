@@ -164,7 +164,7 @@ namespace {
 	}
 
 	const D3DXVECTOR4* Constant(const char* name) {
-		auto found = TheShaderManager->ConstantsTable.find(name);
+		auto found = TheShaderManager->FindConstant(name);
 		return found == TheShaderManager->ConstantsTable.end() ? nullptr : found->second;
 	}
 	IDirect3DBaseTexture9* Texture(const char* name) {

@@ -9,7 +9,7 @@
 struct SettingsMainStruct
 {
 	struct MainStruct {	// [Main.Main.*]
-		bool	RemoveUnderwater, ForceMSAA, ForceReflections;	// [Main.Main.Water] / [Main.Main.Misc]
+		bool	RemoveUnderwater, ForceReflections;	// [Main.Main.Water] / [Main.Main.Misc]
 		bool	GameShadersInReflections; // [Main.Main.Water] diagnostic: the reflection pass uses the game's own shaders
 		bool	ReflectionClipFix; // [Main.Main.Water] UNOFFICIAL: the water reflection's clip plane rebuilt by NVR at every draw of the reflection pass
 		bool	RemovePrecipitations;	// [Main.Main.Precipitations]
@@ -47,7 +47,7 @@ struct SettingsMainStruct
         bool    SkipRedundantConstants; // [Main.Main.Performance] SkipRedundantConstants (ConstantFilter.h), live
         bool    BatchBoneUploads; // [Main.Main.Performance] BatchBoneUploads (BoneMatrixBatch.h), live
         bool    FastConstantMapSort; // [Main.Main.Performance] FastConstantMapSort (ConstantMapSort.h), live
-        bool    ShaderWarmUp; // [Main.Main.Performance] ShaderWarmUp (ShaderWarmUp.h: the driver compiles NVR shaders at the main menu)
+        bool    LeanHooks; // [Main.Main.Performance] LeanHooks (LeanHooks.h: exact cheaper paths in VS's own per-draw / per-frame CPU work; false = the code before 2026-11-30), live
         bool    SkinnedShadowFaceTest; // [Main.Main.Performance] SkinnedShadowFaceTest (ShadowManager.cpp: skeleton bounds for animated casters in lamp cube maps), live
         bool    HiddenObjectCulling; // [Main.Main.Performance] HiddenObjectCulling (HiddenObjectCulling.h: skip the extra passes of objects hidden a few frames ago), live
         bool    PreDecodeCache; // [Main.Main.Performance] PreDecodeCache (LinearPreDecode.h: powf results kept, decoded copies sent per call; same bits), live
@@ -66,7 +66,6 @@ struct SettingsMainStruct
         bool    LampScissor; // [Main.Main.Performance] LampScissor (LampScissor.h: lamp-only passes drawn only inside their lamps' screen rectangle), live
         bool    LampScissorExact; // [Main.Main.Performance] LampScissorExact (LampScissor.h, 2026-10-21: the exact rectangle, also for lamps near the camera), live
         bool    NeonSpillSelfTest;    // [Shaders.BounceLight.Main] NeonSpillSelfTest (EffectSelfTest.h, DIAGNOSTIC: ticking it runs one in-game A/B test of the neon spill), live
-        int     LampPassTestSkip; // [Main.Main.Performance] LampPassTestSkip (LampPassTest.h, DIAGNOSTIC: skip the passes a merged light pass would replace; 0 off), live
         bool    TrimLampPasses; // [Main.Main.Performance] TrimLampPasses (ObjectTemplate.hlsl: lamp passes drop pixels outside every lamp's reach), live
         bool    GodRaysLowRes; // [Main.Main.ReducedQuality] GodRaysLowRes (quarter instead of half resolution)
         bool    AOLowRes; // [Main.Main.ReducedQuality] AOLowRes (quarter instead of half resolution)
@@ -259,6 +258,16 @@ using SettingsWeatherMap	= std::map<std::string, SettingsWeatherStruct>;		// by 
 using StringList			= std::vector<std::string>;
 using tomlValue				= toml::basic_value<toml::preserve_comments, std::map, std::vector>;	// a toml tree that keeps comments, tables sorted
 
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x settings): F10 counters of the lean settings reads (FillNode's memo and GetSettingI/F's
+// front cache, SettingManager.cpp) and of ShaderManager::FindConstant's memo (ShaderManager.cpp), counted only while the GPU profile runs;
+// LeanSettingsLog prints them in ConstantFilter's F10 block while LeanHooks is on, and zeroes them.
+namespace LeanSettingsStats {
+	inline unsigned NodeHits = 0, NodeMisses = 0, NodeBypassed = 0, NodeChecks = 0, NodeMismatches = 0;
+	inline unsigned FrontHits = 0, FrontMisses = 0, FrontBypassed = 0, FrontChecks = 0, FrontMismatches = 0;
+	inline unsigned ConstHits = 0, ConstMisses = 0, ConstBypassed = 0, ConstChecks = 0, ConstMismatches = 0, ConstKept = 0;
+}
+void LeanSettingsLog(double perFrame);
+
 class SettingManager : public SettingManagerBase
 {
 public:
@@ -301,6 +310,12 @@ public:
 
 		void			Init();	// (re)reads the files
 		bool			FillNode(ConfigNode* node, const char* section, const char* key);	// false: not a setting
+		bool			FillNodeToday(ConfigNode* node, const char* section, const char* key);	// UNOFFICIAL 2026-11-30 LeanHooks: FillNode's body before 2026-11-30, unchanged
+		// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x settings): held round every write of the setting trees (SetValueIn, Init,
+		// UpdateOldDefaults, PeekSavedEnd), whatever LeanHooks is: FillNode's memo is then bypassed, and emptied after it (SettingManager.cpp).
+		struct LeanWriteScope { LeanWriteScope(); ~LeanWriteScope(); };
+		bool			GetSettingRange(const char* section, const char* key, float& outMin, float& outMax);	// authoritative [min, max] from explicit sliders or defaults comment
+		static bool		ParseDocumentedRange(const std::string& description, float& outMin, float& outMax);
 		void			FillSections(StringList* names, const char* parent);	// parent NULL: the top level
 		void			FillSettings(SettingList* nodes, const char* section);
 		void			SetValue(ConfigNode* node);	// into the user's table (or Max Quality's layer)
@@ -310,7 +325,9 @@ public:
 		bool			IsMaxQualityKey(const char* Section, const char* Key);	// UNOFFICIAL: Max Quality sets this one (while it is on)
 		static void		MergeTables(tomlValue& Into, const tomlValue& From);	// UNOFFICIAL: From's values over Into's, tables merged
 		tomlValue*		UserSection(const char* section);	// the user's own table for a section, or NULL
+		static void		StorageKeys(const char* section, StringList* steps);
 		void			UpdateOldDefaults();	// one-time moves of saved old defaults ([_Unofficial] SettingsVersion)
+		static constexpr int UnofficialSettingsVersion = 106;	// user config [_Unofficial] SettingsVersion this build brings it up to
 
 		tomlValue		TomlConfig;		// the user's settings
 		tomlValue		DefaultConfig;	// the defaults (with their comments)
@@ -332,6 +349,7 @@ public:
 	int						GetSettingI(const char* section, const char* key);
 	float					GetSettingF(const char* section, const char* key);
 	char*					GetSettingS(const char* section, const char* key, char* out);	// out: at least 80 bytes
+	bool					GetSettingRange(const char* section, const char* key, float& outMin, float& outMax);
 	float					GetSettingTransition(const char* section, const char* key, bool isExterior, float dayFactor);	// .Interiors, or .Night -> .Main
 	void					SetSetting(const char* section, const char* key, float value);
 	void					SetSetting(const char* section, const char* key, int value);

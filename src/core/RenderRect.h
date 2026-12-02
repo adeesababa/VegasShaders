@@ -60,6 +60,13 @@ namespace RenderRect {
 	// this on what GetViewport gave: in a rect frame, the drawn part an earlier ApplyViewport left on render target 0 becomes the
 	// whole target again (ApplyViewport sets the drawn part per draw). Off, or any other viewport: unchanged.
 	void WholeViewport(IDirect3DDevice9* Device, _D3DVIEWPORT9& Viewport);
+	// Active RenderScale v2 render rect during world/first-person scene passes (before RenderRect::Begin runs in ProcessImageSpaceShaders).
+	// Returns true and writes the active render size into outW/outH when targetW x targetH matches the RenderScale screen target.
+	bool SceneRenderSize(bool firstPerson, bool nativeLayer, unsigned targetW, unsigned targetH, unsigned& outW, unsigned& outH);
+	// Reads the device viewport and, when RenderScale v2 is active for this scene pass on the full-screen target (not a smaller reflection/shadow target
+	// and not FirstPersonNativeScale), enforces { 0, 0, Up.RenderWidth, Up.RenderHeight } so a late pass or RT switch cannot leak a full-screen viewport
+	// into deferred surface/lighting passes.
+	void ResolveSceneViewport(IDirect3DDevice9* Device, bool firstPerson, bool nativeLayer, _D3DVIEWPORT9& Viewport);
 	// RescaleAfterUpscale (user: a ghosted copy of the picture over the whole screen with NVR's tonemapping on): a buffer drawn in a
 	// rect frame that something reads AFTER the upscale, at full size (Bloom's top level: the game's tonemap shader, the rain), is
 	// registered here while On; RescaleRegistered (TAAEffect, right after End: uses LastScale) stretches its drawn part over the

@@ -23,6 +23,11 @@ uniform float4 TESR_ReciprocalResolution: register(c22);
 uniform row_major float4x4 TESR_InvProjectionTransform: register(c23);
 uniform row_major float4x4 TESR_InvViewTransform: register(c27);
 uniform float4 TESR_RenderScale: register(c31);      // UNOFFICIAL 2026-10-27 RenderScale v2: xy = the world's drawn part of the screen (1 off), zw = 1 / xy
+uniform float4 TESR_SkyColorLin : register(c38);
+uniform float4 TESR_SkyLowColorLin : register(c39);
+uniform float4 TESR_HorizonColorLin : register(c40);
+uniform float4 TESR_SunDiskColorLin : register(c41);
+uniform float4 TESR_SunsetColorLin : register(c42);
 #define SKY_VIEW_DIRECTION
 // UNOFFICIAL 2026-10-14 physical sky ([Shaders.Sky.Physical], Includes/Atmosphere.hlsl, Sky.cpp). Compiled in only when on at
 // startup (PHYSICAL_SKY_ON, ShaderRecord::LoadShader); otherwise this shader is exactly what it was.
@@ -63,15 +68,18 @@ VtxVaryings main(VtxAttrs pa) {
 
     float3 up_vec = float3(0, 0, 1);
     float3 eye_dir = normalize(pa.f_eye.xyz);
-    float loc_verticality = pows(compress(dot(eye_dir, up_vec)), 3);
+    float loc_vert0 = compress(dot(eye_dir, up_vec));
+    float loc_verticality = loc_vert0 * loc_vert0 * loc_vert0;
     float sun_height = shade(TESR_SunPosition.xyz, up_vec);
 
-    float loc_athmosphere = pows(1 - loc_verticality, 8) * TESR_SkyData.x;
+    float omv = 1.0f - loc_verticality;
+    float omv2 = omv * omv;
+    float loc_athmosphere = (omv2 * omv2 * (omv2 * omv2)) * TESR_SkyData.x;
     float sun_vec = compress(dot(eye_dir, TESR_SunPosition.xyz));
     float sun_influence = pows(sun_vec, sun_infl_inv);
 
-    float3 sun_color = GetSunColor(sun_height, TESR_SkyData.x, TESR_SunAmount.x, TESR_SunDiskColor.rgb, TESR_SunsetColor.rgb);
-    float3 sky_color = GetSkyColor(loc_verticality, loc_athmosphere, sun_height, sun_influence, TESR_SkyData.z, TESR_SkyColor.rgb, TESR_SkyLowColor.rgb, TESR_HorizonColor.rgb, sun_color);
+    float3 sun_color = GetSunColorLin(sun_height, TESR_SkyData.x, TESR_SunAmount.x, TESR_SunDiskColorLin.rgb, TESR_SunsetColorLin.rgb);
+    float3 sky_color = GetSkyColorLin(loc_verticality, loc_athmosphere, sun_height, sun_influence, TESR_SkyData.z, TESR_SkyColorLin.rgb, TESR_SkyLowColorLin.rgb, TESR_HorizonColorLin.rgb, sun_color);
 
 #if PHYSICAL_SKY_ON
     // UNOFFICIAL physical sky: the air's own light, at the weather's overall brightness, its colour pulled toward the
@@ -86,7 +94,7 @@ VtxVaryings main(VtxAttrs pa) {
         sky_color = lerp(sky_color, lerp(loc_phys, luma(loc_phys) * weather_hue, TESR_PhysSky.z), TESR_PhysSky.x);
     }
 #endif
-    sky_color = SkyLook(sky_color, SkyViewDirection(pa.f_screen).z, TESR_SkyTint.rgb, TESR_SkyTintHorizon.rgb, TESR_SkyLook);   // UNOFFICIAL 2026-10-25/26 tint, horizon tint, saturation (Sky.cpp does the same to the sky light on objects)
+    sky_color = SkyLook(sky_color, eye_dir.z, TESR_SkyTint.rgb, TESR_SkyTintHorizon.rgb, TESR_SkyLook);   // UNOFFICIAL 2026-10-25/26 tint, horizon tint, saturation (Sky.cpp does the same to the sky light on objects)
 
     pr.f_color_0 = delinearize(float4(sky_color * TESR_SunsetColor.w, 1)) ; // multiply sky strength for HDR
 

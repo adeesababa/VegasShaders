@@ -279,7 +279,8 @@ void EncabDriftRow() {
 	if (!gEncab.drift) return;
 	Beside();
 	ImGui::SetNextItemWidth(120.0f);
-	ImGui::SliderFloat("##rate", &gEncab.driftHz, 0.002f, 0.25f, "%.3f Hz");
+	if (ImGui::SliderFloat("##rate", &gEncab.driftHz, 0.002f, 0.25f, "%.3f Hz", ImGuiSliderFlags_AlwaysClamp))
+		gEncab.driftHz = ImClamp(gEncab.driftHz, 0.002f, 0.25f);
 	HoverNote("Drift speed. Axes are 120 deg out of phase with each other.");
 	Beside();
 	if (ImGui::SmallButton("Shuffle"))
@@ -909,9 +910,9 @@ void DevTime(TimeGlobals* time) {
 		return;
 	}
 	float hour = fmodf(time->GameHour->data, 24.0f);
-	if (ImGui::SliderFloat("Time of Day", &hour, 0.0f, 23.99f, "%.2f h")) time->GameHour->data = hour;
+	if (ImGui::SliderFloat("Time of Day", &hour, 0.0f, 23.99f, "%.2f h", ImGuiSliderFlags_AlwaysClamp)) time->GameHour->data = ImClamp(hour, 0.0f, 23.99f);
 	float scale = time->TimeScale->data;
-	if (ImGui::SliderFloat("TimeScale", &scale, 1.0f, 200.0f, "%.1f")) time->TimeScale->data = scale;
+	if (ImGui::SliderFloat("TimeScale", &scale, 1.0f, 200.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp)) time->TimeScale->data = ImClamp(scale, 1.0f, 200.0f);
 	ImGui::Spacing();
 
 	const bool known = gDev.sessionTimeScale >= 0.0f;
@@ -932,7 +933,8 @@ void DevTime(TimeGlobals* time) {
 	const float speed = *(float*)0x11AC3A0;
 	float wanted = speed;
 	ImGui::SetNextItemWidth(200.0f);
-	if (ImGui::SliderFloat("Game Speed", &wanted, 0.05f, 4.0f, "%.3fx")) {
+	if (ImGui::SliderFloat("Game Speed", &wanted, 0.05f, 4.0f, "%.3fx", ImGuiSliderFlags_AlwaysClamp)) {
+		wanted = ImClamp(wanted, 0.05f, 4.0f);
 		char line[64];
 		snprintf(line, sizeof(line), "sgtm %.4f", wanted);
 		Console(line);

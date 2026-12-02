@@ -175,6 +175,8 @@
 #include "RtPathTrace.h"	// UNOFFICIAL 2026-11-02 the reference path tracer
 #include "Upscaler.h"	// UNOFFICIAL 2026-10-30 DLSS Ray Reconstruction
 #include "DistantLandProto.h"
+#include "BloodFluid.h"
+#include "GunFX.h"
 #include "EffectChain.h"
 
 // Defined in effects\ShadowsExterior.cpp (declared in ShaderManager.cpp as well).
@@ -233,6 +235,14 @@ void ShaderManager::PreStep_SceneInProbes(ChainContext& ctx) {
 }
 
 void ShaderManager::PreStep_DepthAndNormals(ChainContext& ctx) {
+	// A frame already upscaled to full screen before effects (RenderScale v1 or early flush) left the world
+	// G-buffer targets at internal resolution, so clear all three validity flags before depth/normals or
+	// Reflections material capture read them at full-screen UVs.
+	if (TAAEffect::UpscaledBeforeEffects()) {
+		CapturedNormals::Data.x = 0.0f;
+		CapturedNormals::MaterialData.x = 0.0f;
+		CapturedNormals::AlbedoData.x = 0.0f;
+	}
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
 	// render post process normals for use by shaders
 	RenderDepthAndNormals(RenderTarget);
@@ -307,7 +317,7 @@ void ShaderManager::PreStep_ShadowPlan(ChainContext& ctx) {
 	// soft and darker, flipping as an NPC or the weapon came into view). Off: as before.
 	const bool forwardInterior = !GameState.isExterior && Effects.ShadowsInteriors->Enabled && PointShadowForward::Active &&
 		(PointShadowForward::BoundThisFrame || DeferredLamps::LampShadowsDrawn()) && Shaders.PBR && Shaders.PBR->Enabled;
-	const bool keepDarkening = !forwardInterior || Effects.ShadowsExteriors->Settings.Interiors.Forward.KeepDarkening;
+	const bool keepDarkening = !forwardInterior || (Effects.ShadowsExteriors->Settings.Interiors.Forward.KeepDarkening && !DeferredLamps::ConsumeKeepDarkeningFold());
 	ctx.forwardInterior = forwardInterior;
 	DeferredLamps::NoteScreenShadows(!GameState.isExterior, PointShadowForward::BoundThisFrame, !forwardInterior);	// UNOFFICIAL 2026-11-16 fd-batchA item 2 diagnostic (F10 profile only)
 	ctx.keepDarkening = keepDarkening;
@@ -348,8 +358,14 @@ void ShaderManager::PreStep_ShadowPasses(ChainContext& ctx) {
 	// render a shadow pass for point lights
 	const bool extShadowPasses = GameState.isExterior && Effects.ShadowsExteriors->Enabled &&
 		(Effects.ShadowsExteriors->Settings.Exteriors.Enabled || Effects.ShadowsExteriors->Constants.ShadowFade.z > 0.0f);
-	if (forwardInterior && !keepDarkening) {
+	static EffectRecord::CachedHandle fusedExteriorsCache;
+	D3DXHANDLE fusedExtTech = (extShadowPasses && Effects.SunShadows->Effect) ? Effects.SunShadows->TechniqueHandle(fusedExteriorsCache, "ForwardContactShadows") : NULL;
+	const bool extContactNoop = extShadowPasses && Effects.ShadowsExteriors->Constants.ShadowFade.z == 0.0f &&
+		ScreenSpaceShadows::UsedThisFrame() && Effects.ShadowsExteriors->Settings.Exteriors.ForwardShadows &&
+		fusedExtTech != NULL && Effects.SunShadows->Effect->GetTechnique(1) == fusedExtTech && !RtSunShadows::Replacing();
+	if ((forwardInterior && !keepDarkening) || extContactNoop) {
 		if (!shadowBufferClear) { Effects.ShadowsExteriors->clearShadowsBuffer(); shadowBufferClear = true; }
+		if (extContactNoop) RtPathTrace::MaskShadowBuffer(Device, Effects.ShadowsExteriors->Textures.ShadowPassSurface);
 	}
 	else if (extShadowPasses || (!GameState.isExterior && Effects.ShadowsInteriors->Enabled)) {
 		shadowBufferClear = false;	// the passes below write it
@@ -749,10 +765,12 @@ void ShaderManager::PreStep_SnowAccumulation(ChainContext& ctx) {
 	IDirect3DSurface9* SourceSurface = ctx.SourceSurface;
 	{
 		GpuProfileScope gpu(snowAccumulationTimer, Device);
-		// UNOFFICIAL 2026-10-28 CapturedNormals: a frame already upscaled to the screen before the effects (RenderScale with LowResEffects
-		// off) no longer matches the normals drawn at the internal resolution: the readers keep the depth-rebuilt normal then. (With
-		// LowResEffects on the effects run in the drawn rect before the upscale, as the normals were drawn: they match.)
-		if (TAAEffect::UpscaledBeforeEffects()) CapturedNormals::Data.x = 0.0f;
+		// UNOFFICIAL 2026-10-28 CapturedNormals: cleared in PreStep_DepthAndNormals alongside MaterialData and AlbedoData.
+		if (TAAEffect::UpscaledBeforeEffects()) {
+			CapturedNormals::Data.x = 0.0f;
+			CapturedNormals::MaterialData.x = 0.0f;
+			CapturedNormals::AlbedoData.x = 0.0f;
+		}
 		// UNOFFICIAL 2026-10-28: the frame's jitter in an FSR / DLSS LowResEffects frame (0 otherwise): snow builds its world positions along
 		// the jittered pixel's own ray (SnowAccumulation.fx.hlsl SnowRay), as the clouds' composite reads at it.
 		{
@@ -1068,10 +1086,7 @@ void ShaderManager::PreStep_VolumetricLight(ChainContext& ctx) {
 		else if (wouldRender(Effects.VolumetricLight)) {
 			Effects.VolumetricLight->RenderBuffers(Device);
 			Device->SetRenderTarget(0, RenderTarget);
-			// UNOFFICIAL 2026-11-01 the report burst's VL stages (core/Diagnostics.cpp): the frame right before and after the composite
-			if (Diagnostics::VLCapturing) Effects.VolumetricLight->ReportComposite(Device, false);
 			{ Effects.VolumetricLight->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, Effects.VolumetricLight->CompositeTechnique(), false, SourceSurface); PixelInspector::AfterFrame(Effects.VolumetricLight); }
-			if (Diagnostics::VLCapturing) Effects.VolumetricLight->ReportComposite(Device, true);
 		}
 		Fog->gridTexture = nullptr;
 	}
@@ -1114,6 +1129,15 @@ void ShaderManager::PreStep_Sandstorm(ChainContext& ctx) {
 	}
 }
 
+void ShaderManager::PreStep_GunFX(ChainContext& ctx) {
+	IDirect3DDevice9* Device = ctx.Device;
+	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
+	IDirect3DSurface9* image = Chain.IsActive() ? TheTextureManager->RenderedSurface : RenderTarget;
+	IDirect3DBaseTexture9* depthTex = Effects.CombineDepth ? Effects.CombineDepth->Textures.CombinedDepthTexture : nullptr;
+	GunFX::ApplyPreTonemapVolume(Device, image, depthTex);
+	Device->SetRenderTarget(0, RenderTarget);
+}
+
 void ShaderManager::PreStep_GodRays(ChainContext& ctx) {
 	static GpuTimer godRaysTimer("God rays");
 	IDirect3DDevice9* Device = ctx.Device;
@@ -1154,6 +1178,17 @@ void ShaderManager::PreStep_RayReconstruction(ChainContext& ctx) {
 	}
 }
 
+void ShaderManager::PreStep_BloodJets(ChainContext& ctx) {
+	IDirect3DDevice9* Device = ctx.Device;
+	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
+	IDirect3DSurface9* image = (Chain.IsActive() && !Chain.FinalIsWritten() && TheTextureManager->RenderedSurface)
+		? TheTextureManager->RenderedSurface
+		: RenderTarget;
+	IDirect3DBaseTexture9* depthTex = Effects.CombineDepth ? Effects.CombineDepth->Textures.CombinedDepthTexture : nullptr;
+	BloodFluid::ApplyJets(Device, image, depthTex, false);
+	Device->SetRenderTarget(0, RenderTarget);
+}
+
 void ShaderManager::PreStep_LumaExposureBloom(ChainContext& ctx) {
 	static GpuTimer hdrTimer("Luma + exposure + bloom");
 	static GpuTimer avgLumaTimer("  Average luma");
@@ -1166,23 +1201,27 @@ void ShaderManager::PreStep_LumaExposureBloom(ChainContext& ctx) {
 		GpuProfileScope gpu(hdrTimer, Device);
 		// calculate average luma for use by shaders
 		if (avglumaRequired) {
-			GpuProfileScope gpuLuma(avgLumaTimer, Device);
-			// UNOFFICIAL 2026-10-23 (NVR DXVK): the compute version when AvgLumaCompute is on and the NVR DXVK extension is
-			// present (effects\AvgLuma.cpp); otherwise, and when it fails, the D3D9 pass as before.
-			// UNOFFICIAL GT7 adaptation ([Shaders.Exposure.Main] Mode 1): technique 1 of AvgLuma.fx keeps a different state in the 1x1 texel
-			// (log2 adaptation levels and a colour temperature); it is cleared when the mode changes so neither technique reads the other's.
 			static int lumaMode = -1;
+			static unsigned lumaTick = 0;
 			const int exposureMode = Effects.Exposure ? Effects.Exposure->Settings.Mode : 0;
-			if (exposureMode != lumaMode) {
-				if (Effects.AvgLuma->Textures.AvgLumaSurface) Device->ColorFill(Effects.AvgLuma->Textures.AvgLumaSurface, NULL, D3DCOLOR_ARGB(0, 0, 0, 0));
-				lumaMode = exposureMode;
+			const bool runLuma = (++lumaTick <= 2) || (exposureMode != lumaMode) || ((lumaTick & 3u) == 0u);
+			if (runLuma) {
+				GpuProfileScope gpuLuma(avgLumaTimer, Device);
+				// UNOFFICIAL 2026-10-23 (NVR DXVK): the compute version when AvgLumaCompute is on and the NVR DXVK extension is
+				// present (effects\AvgLuma.cpp); otherwise, and when it fails, the D3D9 pass as before.
+				// UNOFFICIAL GT7 adaptation ([Shaders.Exposure.Main] Mode 1): technique 1 of AvgLuma.fx keeps a different state in the 1x1 texel
+				// (log2 adaptation levels and a colour temperature); it is cleared when the mode changes so neither technique reads the other's.
+				if (exposureMode != lumaMode) {
+					if (Effects.AvgLuma->Textures.AvgLumaSurface) Device->ColorFill(Effects.AvgLuma->Textures.AvgLumaSurface, NULL, D3DCOLOR_ARGB(0, 0, 0, 0));
+					lumaMode = exposureMode;
+				}
+				const bool computed = Effects.AvgLuma->RenderCompute(Device);
+				if (!computed) {
+					RenderEffectToRT(Effects.AvgLuma->Textures.AvgLumaSurface, Effects.AvgLuma, NULL, Effects.Exposure ? Effects.Exposure->Technique() : 0);
+					Device->SetRenderTarget(0, RenderTarget); 	// restore device used for effects
+				}
+				Effects.AvgLuma->CheckCompute(Device, !computed && TheSettingManager->SettingsMain.Main.AvgLumaComputeCheck > 0 && exposureMode == 0);	// test tool, off by default
 			}
-			const bool computed = Effects.AvgLuma->RenderCompute(Device);
-			if (!computed) {
-				RenderEffectToRT(Effects.AvgLuma->Textures.AvgLumaSurface, Effects.AvgLuma, NULL, Effects.Exposure ? Effects.Exposure->Technique() : 0);
-				Device->SetRenderTarget(0, RenderTarget); 	// restore device used for effects
-			}
-			Effects.AvgLuma->CheckCompute(Device, !computed && TheSettingManager->SettingsMain.Main.AvgLumaComputeCheck > 0 && exposureMode == 0);	// test tool, off by default
 		}
 		{
 			GpuProfileScope gpuExposure(exposureTimer, Device);
@@ -1201,8 +1240,12 @@ void ShaderManager::PreStep_LumaExposureBloom(ChainContext& ctx) {
 			Effects.LocalExposure->RenderFrame(Device, RenderTarget);
 		}
 		{
-			GpuProfileScope gpuBloom(bloomTimer, Device);
-			Effects.Bloom->RenderBloomBuffer(RenderTarget);
+			static unsigned bloomTick = 0;
+			const bool runBloom = (++bloomTick <= 2) || RenderRect::ScaleChanged() || ((bloomTick & 1u) == 0u);
+			if (runBloom) {
+				GpuProfileScope gpuBloom(bloomTimer, Device);
+				Effects.Bloom->RenderBloomBuffer(RenderTarget);
+			}
 		}
 	}
 }
@@ -1278,7 +1321,7 @@ void ShaderManager::PostStep_FinalEffect(ChainContext& ctx) {
 	// tests are the ones EffectRecord::Render applies. A wrong guess is repaired in FrameChain::Owns.
 	{
 		EffectRecord* const order[] = {
-			Effects.Rain, Effects.Snow, Effects.BloomLegacy, Effects.HeatHaze, Effects.VolumetricSmoke, Effects.BarrelHaze, Effects.Coloring, Effects.LUT, Effects.DepthOfField,
+			Effects.Rain, Effects.Snow, Effects.BloomLegacy, Effects.HeatHaze, Effects.Coloring, Effects.LUT, Effects.DepthOfField,
 			Effects.MotionBlur, Effects.WaterLens, Effects.LowHF, Effects.DitherBuster,
 			Effects.SMAA, Effects.FXAA, Effects.Sharpening, Effects.Cinema, Effects.ImageAdjust, Effects.Bodycam, Effects.Dream, Effects.SkyDither, Effects.Debug,
 			TheCoverMap };	// UNOFFICIAL 2026-10-27: the cover map's debug view (PersistentDebugView), last
@@ -1338,19 +1381,6 @@ void ShaderManager::PostStep_HeatHaze(ChainContext& ctx) {
 	}
 }
 
-void ShaderManager::PostStep_VolumetricSmoke(ChainContext& ctx) {
-	IDirect3DDevice9* Device = ctx.Device;
-	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
-	// GunFX: volumetric smoke first, then the heat haze distorts the result.
-	{ Effects.VolumetricSmoke->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, nullptr); PixelInspector::AfterFrame(Effects.VolumetricSmoke); }
-}
-
-void ShaderManager::PostStep_BarrelHaze(ChainContext& ctx) {
-	IDirect3DDevice9* Device = ctx.Device;
-	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
-	{ Effects.BarrelHaze->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, nullptr); PixelInspector::AfterFrame(Effects.BarrelHaze); }
-}
-
 void ShaderManager::PostStep_ColoringLUT(ChainContext& ctx) {
 	static GpuTimer colorTimer("Coloring + LUT");
 	IDirect3DDevice9* Device = ctx.Device;
@@ -1390,6 +1420,17 @@ void ShaderManager::PostStep_MotionBlur(ChainContext& ctx) {
 		GpuProfileScope gpu(motionBlurTimer, Device);
 		{ Effects.MotionBlur->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(Effects.MotionBlur); }
 	}
+}
+
+void ShaderManager::PostStep_BloodJets(ChainContext& ctx) {
+	IDirect3DDevice9* Device = ctx.Device;
+	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
+	IDirect3DSurface9* image = (Chain.IsActive() && !Chain.FinalIsWritten() && TheTextureManager->RenderedSurface)
+		? TheTextureManager->RenderedSurface
+		: RenderTarget;
+	IDirect3DBaseTexture9* depthTex = Effects.CombineDepth ? Effects.CombineDepth->Textures.CombinedDepthTexture : nullptr;
+	BloodFluid::ApplyJets(Device, image, depthTex, true);
+	Device->SetRenderTarget(0, RenderTarget);
 }
 
 void ShaderManager::PostStep_LensOverlays(ChainContext& ctx) {
@@ -1602,6 +1643,8 @@ static const EffectChain::Step PreTonemapSteps[] = {
 	{ "DustMotes", EffectChain::PreTonemap, &ShaderManager::PreStep_DustMotes },
 #endif
 	{ "Sandstorm", EffectChain::PreTonemap, &ShaderManager::PreStep_Sandstorm },
+	{ "GunFX", EffectChain::PreTonemap, &ShaderManager::PreStep_GunFX },
+	{ "BloodJets", EffectChain::PreTonemap, &ShaderManager::PreStep_BloodJets },
 	{ "GodRays", EffectChain::PreTonemap, &ShaderManager::PreStep_GodRays },
 	{ "SunGlare", EffectChain::PreTonemap, &ShaderManager::PreStep_SunGlare },
 	{ "RayReconstruction", EffectChain::PreTonemap, &ShaderManager::PreStep_RayReconstruction },
@@ -1618,11 +1661,10 @@ static const EffectChain::Step PostTonemapSteps[] = {
 	{ "TAA", EffectChain::PostTonemap, &ShaderManager::PostStep_TAA },
 	{ "WeatherAndLegacyBloom", EffectChain::PostTonemap, &ShaderManager::PostStep_WeatherAndLegacyBloom },
 	{ "HeatHaze", EffectChain::PostTonemap, &ShaderManager::PostStep_HeatHaze },
-	{ "VolumetricSmoke", EffectChain::PostTonemap, &ShaderManager::PostStep_VolumetricSmoke },
-	{ "BarrelHaze", EffectChain::PostTonemap, &ShaderManager::PostStep_BarrelHaze },
 	{ "ColoringLUT", EffectChain::PostTonemap, &ShaderManager::PostStep_ColoringLUT },
 	{ "DepthOfField", EffectChain::PostTonemap, &ShaderManager::PostStep_DepthOfField },
 	{ "MotionBlur", EffectChain::PostTonemap, &ShaderManager::PostStep_MotionBlur },
+	{ "BloodJets", EffectChain::PostTonemap, &ShaderManager::PostStep_BloodJets },
 	{ "LensOverlays", EffectChain::PostTonemap, &ShaderManager::PostStep_LensOverlays },
 	{ "DitherBuster", EffectChain::PostTonemap, &ShaderManager::PostStep_DitherBuster },
 	{ "SMAA", EffectChain::PostTonemap, &ShaderManager::PostStep_SMAA },

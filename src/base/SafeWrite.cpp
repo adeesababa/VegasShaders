@@ -1,4 +1,5 @@
 #include "SafeWrite.h"
+#include "../core/HookConflict.h"
 #include <memoryapi.h>	// VirtualProtect
 #include <mutex>
 #include <unordered_set>
@@ -12,13 +13,27 @@ void NoteHookSite(SIZE_T address, SIZE_T count, const char* label) {
 		std::lock_guard<std::mutex> guard(lock);
 		if (!seen.insert(address).second) return;
 	}
+	HookConflict::OnPrePatchSite(address, count, label);
 	const UInt8* b = (const UInt8*)address;
 	char hex[3 * 8 + 1] = {};
 	const SIZE_T shown = count < 8 ? (count ? count : 1) : 8;
 	for (SIZE_T i = 0; i < shown; ++i) sprintf_s(hex + 3 * i, 4, "%02X ", b[i]);
 	char found[MAX_PATH + 48] = "";
 	if (address >= 0x00FDF000) {	// .rdata: a vtable slot (or a constant)
-		if (count == 4) sprintf_s(found, " = %08X", *(const UInt32*)address);
+		if (count == 4) {
+			const SIZE_T slotTarget = *(const UInt32*)address;
+			if (slotTarget >= 0x00401000 && slotTarget < 0x01183000) {
+				sprintf_s(found, " = %08X", (UInt32)slotTarget);
+			}
+			else {
+				HMODULE module = nullptr;
+				char path[MAX_PATH] = "?";
+				if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)slotTarget, &module) && module)
+					GetModuleFileNameA(module, path, MAX_PATH);
+				const char* name = strrchr(path, '\\');
+				sprintf_s(found, " = %08X (%s)", (UInt32)slotTarget, name ? name + 1 : path);
+			}
+		}
 	}
 	else if (b[0] == 0xE8 || b[0] == 0xE9) {	// a call/jmp: where does it go?
 		const SIZE_T target = address + 5 + *(const SInt32*)(address + 1);
