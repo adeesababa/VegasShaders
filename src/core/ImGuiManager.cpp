@@ -1095,13 +1095,26 @@ static void RenderGpuWorldDebug() {
 	if (!dl) return;
 	const auto& st = GpuDrivenWorld::GetStats();
 	char label[256];
-	sprintf_s(label, "GpuDrivenWorld [%s | %s] claimed:%u p1:%u+%u p2:%u+%u frustum:%u hiz:%u meshes:%u tex:%u fb:%u",
+	sprintf_s(label, "GpuDrivenWorld [%s | %s] claimed:%u (skin:%u) p1:%u+%u p2:%u+%u frustum:%u hiz:%u meshes:%u tex:%u sh:%u(%u) cb:%u fb:%u",
 		st.available ? "vk" : "unavail", st.active ? "ON" : "idle",
-		st.claimed, st.pass1Back, st.pass1TwoSided, st.pass2Back, st.pass2TwoSided,
-		st.frustumCulled, st.hizOccluded, st.cachedMeshes, st.textureSlots, st.fallbackPasses);
+		st.claimed, st.skinnedClaimed, st.pass1Back, st.pass1TwoSided, st.pass2Back, st.pass2TwoSided,
+		st.frustumCulled, st.hizOccluded, st.cachedMeshes, st.textureSlots, st.shadowClaimed, st.shadowFallback, st.cubeClaimed, st.fallbackPasses);
 	const float y = Occlusion::DebugOverlay ? 72.0f : 44.0f;
 	dl->AddRectFilled(ImVec2(14.0f, y), ImVec2(14.0f + ImGui::CalcTextSize(label).x + 14.0f, y + 22.0f), IM_COL32(12, 14, 18, 190), 3.0f);
 	dl->AddText(ImVec2(21.0f, y + 4.0f), st.active ? IM_COL32(100, 230, 255, 255) : IM_COL32(255, 190, 90, 255), label);
+
+	if (st.active || st.fallbackPasses > 0u) {
+		char fbLine[384];
+		int pos = sprintf_s(fbLine, "begin:%.2fms texReg:%u(hit:%u) | fb:", st.beginMs, st.texRegCalls, st.texCacheHits);
+		for (unsigned i = 0; i < GpuDrivenWorld::FbReasonCount && pos > 0 && pos < (int)sizeof(fbLine) - 24; i++) {
+			if (st.fallbackReasons[i]) {
+				pos += sprintf_s(fbLine + pos, sizeof(fbLine) - (size_t)pos, " %s=%u", GpuDrivenWorld::FallbackReasonNames[i], st.fallbackReasons[i]);
+			}
+		}
+		const float y2 = y + 24.0f;
+		dl->AddRectFilled(ImVec2(14.0f, y2), ImVec2(14.0f + ImGui::CalcTextSize(fbLine).x + 14.0f, y2 + 22.0f), IM_COL32(12, 14, 18, 190), 3.0f);
+		dl->AddText(ImVec2(21.0f, y2 + 4.0f), IM_COL32(230, 215, 160, 255), fbLine);
+	}
 }
 
 static void DrawMenuFrame() {

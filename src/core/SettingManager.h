@@ -327,7 +327,7 @@ public:
 		tomlValue*		UserSection(const char* section);	// the user's own table for a section, or NULL
 		static void		StorageKeys(const char* section, StringList* steps);
 		void			UpdateOldDefaults();	// one-time moves of saved old defaults ([_Unofficial] SettingsVersion)
-		static constexpr int UnofficialSettingsVersion = 106;	// user config [_Unofficial] SettingsVersion this build brings it up to
+		static constexpr int UnofficialSettingsVersion = 107;	// user config [_Unofficial] SettingsVersion this build brings it up to
 
 		tomlValue		TomlConfig;		// the user's settings
 		tomlValue		DefaultConfig;	// the defaults (with their comments)

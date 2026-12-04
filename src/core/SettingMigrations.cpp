@@ -791,6 +791,21 @@ void SettingManager::Configuration::UpdateOldDefaults() {
 			}
 		}
 	}
+	// 107 (2026-12-04): default on GpuDrivenWorld, Occlusion 1, IOWorker2 1, and ShadowsExteriors.Main.TwoSidedCasters.
+	if (version < 107) {
+		auto moveBoolTrue107 = [&](const char* section, const char* key) {
+			if (tomlValue* saved = UserSection(section)) {
+				if (saved->contains(key) && saved->at(key).is_boolean() && !saved->at(key).as_boolean()) {
+					(*saved)[key] = true;
+					changed += std::string(changed.empty() ? "" : ", ") + section + "." + key + " false -> true";
+				}
+			}
+		};
+		moveBoolTrue107("Main.Main.Performance", "GpuDrivenWorld");
+		replace("Main.Main.Performance", "Occlusion", 0, 1, true);
+		replace("Main.Main.Performance", "IOWorker2", 0, 1, true);
+		moveBoolTrue107("Shaders.ShadowsExteriors.Main", "TwoSidedCasters");
+	}
 	if (!changed.empty())
 		Logger::Log("UNOFFICIAL settings: old defaults saved by an earlier build moved to the new defaults: %s. "
 			"Change them in the menu and press Save if you want the old values back.", changed.c_str());

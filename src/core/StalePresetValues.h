@@ -99,6 +99,10 @@ namespace StalePresetValues {
 		{ "Main.Main.Performance", "NvrDxvkAmbientLight", 0.0f, 103 },
 		{ "Main.Main.Performance", "AvgLumaCompute", 0.0f, 103 },
 		{ "Main.Main.Performance", "NvrDxvkClouds", 0.0f, 103 },
+		{ "Main.Main.Performance", "GpuDrivenWorld", 0.0f, 107 },
+		{ "Main.Main.Performance", "Occlusion", 0.0f, 107 },
+		{ "Main.Main.Performance", "IOWorker2", 0.0f, 107 },
+		{ "Shaders.ShadowsExteriors.Main", "TwoSidedCasters", 0.0f, 107 },
 	};
 
 	// Keys that moved (UpdateOldDefaults 61 and 67): the value goes to the new key. [Shaders.VolumetricLight.Main] NightStrength (64) has

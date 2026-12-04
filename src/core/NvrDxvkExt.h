@@ -46,7 +46,7 @@
 #include <unknwn.h>
 
 #define NVR_EXT_VERSION_MAJOR 1
-#define NVR_EXT_VERSION_MINOR 6
+#define NVR_EXT_VERSION_MINOR 7
 
 // 1.5-sm6 (NVR SM6 builds of its own passes, 2026-10-26): 64 resource slots per type and 96 bindings per pipeline (were 32 / 32),
 // so a pass compiled without ps_3_0 limits is not held to 16-ish textures by the extension. NVR reads MaxSlots from GetInfo.
@@ -97,6 +97,7 @@ enum NVR_EXT_BLEND {
   NVR_EXT_BLEND_ALPHA    = 1,  // src.a * src + (1 - src.a) * dst
   NVR_EXT_BLEND_ADD      = 2,  // src + dst
   NVR_EXT_BLEND_MULTIPLY = 3,  // src * dst
+  NVR_EXT_BLEND_MIN      = 4,  // min(src, dst)
 };
 
 #define NVR_EXT_MAX_TARGETS 4

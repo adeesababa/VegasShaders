@@ -7,6 +7,7 @@
 layout(set = 1, binding = 0, std430) readonly buffer FrameBuf     { GpuWorldFrame f; };
 layout(set = 1, binding = 1, std430) readonly buffer InstancesBuf { GpuWorldInstance instances[]; };
 layout(set = 1, binding = 2, std430) readonly buffer VertexBuf    { GpuWorldVertex vertices[]; };
+layout(set = 1, binding = 3, std430) readonly buffer BonesBuf     { vec4 boneRows[]; };
 
 layout(location = 0) out vec3 v_worldPos;
 layout(location = 1) out vec3 v_smoothNormal;
@@ -21,14 +22,48 @@ vec3 TransformVec(vec3 v, vec4 r0, vec4 r1, vec4 r2) {
 
 void main() {
     const uint instIdx = uint(gl_InstanceIndex);
+    const uint vtxIdx  = uint(gl_VertexIndex);
+    if (instIdx >= uint(f.misc.x + 0.5) || vtxIdx >= 2097152u) {
+        gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
+        v_worldPos = vec3(0.0); v_smoothNormal = vec3(0.0, 0.0, 1.0);
+        v_tangent = vec4(0.0); v_uv = vec2(0.0); v_color = vec4(0.0); v_instIdx = 0u;
+        return;
+    }
     const GpuWorldInstance inst = instances[instIdx];
-    const GpuWorldVertex vert = vertices[uint(gl_VertexIndex)];
+    const GpuWorldVertex vert = vertices[vtxIdx];
+
+    vec4 r0 = inst.row0;
+    vec4 r1 = inst.row1;
+    vec4 r2 = inst.row2;
+    if ((inst.geom.w & GW_FLAG_SKINNED) != 0u) {
+        const uint boneBase = (inst.geom.w >> 17u) & 0x7FFFu;
+        const uint bIdx = vert.extra.y;
+        const uint bWt  = vert.extra.z;
+        const uint i0 = bIdx & 0xFFu;
+        const uint i1 = (bIdx >> 8u)  & 0xFFu;
+        const uint i2 = (bIdx >> 16u) & 0xFFu;
+        const uint i3 = (bIdx >> 24u) & 0xFFu;
+        vec4 w = vec4(
+            float(bWt & 0xFFu),
+            float((bWt >> 8u)  & 0xFFu),
+            float((bWt >> 16u) & 0xFFu),
+            float((bWt >> 24u) & 0xFFu));
+        const float wSum = w.x + w.y + w.z + w.w;
+        w = (wSum > 0.0) ? (w / wSum) : vec4(1.0, 0.0, 0.0, 0.0);
+        const uint o0 = min(boneBase + i0, 16383u) * 3u;
+        const uint o1 = min(boneBase + i1, 16383u) * 3u;
+        const uint o2 = min(boneBase + i2, 16383u) * 3u;
+        const uint o3 = min(boneBase + i3, 16383u) * 3u;
+        r0 = boneRows[o0]      * w.x + boneRows[o1]      * w.y + boneRows[o2]      * w.z + boneRows[o3]      * w.w;
+        r1 = boneRows[o0 + 1u] * w.x + boneRows[o1 + 1u] * w.y + boneRows[o2 + 1u] * w.z + boneRows[o3 + 1u] * w.w;
+        r2 = boneRows[o0 + 2u] * w.x + boneRows[o1 + 2u] * w.y + boneRows[o2 + 2u] * w.z + boneRows[o3 + 2u] * w.w;
+    }
 
     const vec3 lp = vert.pos_u.xyz;
     const vec3 wp = vec3(
-        dot(inst.row0.xyz, lp) + inst.row0.w,
-        dot(inst.row1.xyz, lp) + inst.row1.w,
-        dot(inst.row2.xyz, lp) + inst.row2.w);
+        dot(r0.xyz, lp) + r0.w,
+        dot(r1.xyz, lp) + r1.w,
+        dot(r2.xyz, lp) + r2.w);
 
     const vec4 clip = vec4(
         dot(f.vpRows[0].xyz, wp) + f.vpRows[0].w,
@@ -39,8 +74,8 @@ void main() {
     gl_Position = vec4(clip.x, -clip.y, clip.z, clip.w);
 
     v_worldPos     = wp;
-    v_smoothNormal = TransformVec(vert.norm_v.xyz, inst.row0, inst.row1, inst.row2);
-    v_tangent      = vec4(TransformVec(vert.tan_sign.xyz, inst.row0, inst.row1, inst.row2), vert.tan_sign.w);
+    v_smoothNormal = TransformVec(vert.norm_v.xyz, r0, r1, r2);
+    v_tangent      = vec4(TransformVec(vert.tan_sign.xyz, r0, r1, r2), vert.tan_sign.w);
     v_uv           = vec2(vert.pos_u.w, vert.norm_v.w);
 
     // Unpack D3DCOLOR (A<<24 | R<<16 | G<<8 | B)

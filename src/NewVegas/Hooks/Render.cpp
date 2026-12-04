@@ -821,6 +821,7 @@ using RenderMethod = void(__thiscall*)(Main*, BSRenderedTexture*, int, int);
 RenderMethod Render = reinterpret_cast<RenderMethod>(Hooks::Render);
 static bool MaterialWFor(const void* Pass, float& w, bool inSpan, int ruleHint = -1);	// UNOFFICIAL 2026-11-15 (below, MaterialForPass): c211.w for MergeCopies' key (2026-11-30 LeanHooks: ruleHint, MergeCopies' -1)
 static bool GpuWorldSkipMaterial(NiGeometry* geometry, const NiSourceTexture* diffuse);
+static void GpuWorldQueryMaterial(NiGeometry* geometry, const NiSourceTexture* diffuse, bool hangsOnSkeleton, GpuDrivenWorld::MaterialInfo& out);
 
 // UNOFFICIAL 2026-11-28 (deepprobe-live): the test build's own stack samplers run until the game exits; the Performance probe must not
 // start a second sampler beside them (DeepProbe.h, StartCapture).
@@ -983,6 +984,9 @@ void __fastcall RenderHook(Main* This, UInt32 edx, BSRenderedTexture* RenderedTe
 		if (!GpuDrivenWorld::SpecFadeOf) GpuDrivenWorld::SpecFadeOf = [](const void* geometry) -> float {
 			return PbrPop::SpecFade::Compiled && PbrPop::SpecFade::On ? PbrPop::GameSpecularFade(PbrPop::LitProperty((const NiGeometry*)geometry)) : 1.0f; };
 		if (!GpuDrivenWorld::SkipMaterialOf) GpuDrivenWorld::SkipMaterialOf = &GpuWorldSkipMaterial;
+		if (!GpuDrivenWorld::QueryMaterialOf) GpuDrivenWorld::QueryMaterialOf = &GpuWorldQueryMaterial;
+		if (!GpuDrivenWorld::NoteRigidMotionOf) GpuDrivenWorld::NoteRigidMotionOf = [](NiGeometry* g) { ObjectMotion::NoteRigid(g); };
+		if (!GpuDrivenWorld::NoteSkinnedMotionOf) GpuDrivenWorld::NoteSkinnedMotionOf = [](NiGeometry* g, const float* m, UInt32 n) { ObjectMotion::NoteSkinnedMatrices(g, m, n); };
 	}
 	ObjectMotion::BeginFrame();	// UNOFFICIAL 2026-10-29 ObjectMotion
 	ViewModelMotion::BeginFrame();	// UNOFFICIAL 2026-11-21 ViewModelMotion
@@ -2333,16 +2337,19 @@ namespace RmaosDraw {
 		if (Compiled && LastTexture && !Stage2IsParallaxHeightMap()) BindStage2(LastTexture);
 	}
 
+	static void EnsureChecked() {
+		if (Checked) return;
+		Checked = true;
+		Compiled = TheSettingManager->GetSettingI("Shaders.PBR.Rmaos", "Enabled") != 0;	// as ShaderRecord compiled it
+		EnvData::Compiled = Compiled && TheSettingManager->GetSettingI("Shaders.PBR.EnvMaps", "FromGameData") != 0;	// (ShaderRecord BuildDefines)
+		EnvData::Live = EnvData::Compiled;
+		if (EnvData::Compiled) Logger::Log("UNOFFICIAL FromGameData: metal from the game's env-map data (flag, strength, _m mask) compiled into the object shaders");
+	}
+
 	// One object about to be drawn (RenderPassStandard/Skinned hooks).
 	static void ForObject(const PointShadowForward::RenderPassView* pass) {
 		ThisDraw = false;
-		if (!Checked) {
-			Checked = true;
-			Compiled = TheSettingManager->GetSettingI("Shaders.PBR.Rmaos", "Enabled") != 0;	// as ShaderRecord compiled it
-			EnvData::Compiled = Compiled && TheSettingManager->GetSettingI("Shaders.PBR.EnvMaps", "FromGameData") != 0;	// (ShaderRecord BuildDefines)
-			EnvData::Live = EnvData::Compiled;
-			if (EnvData::Compiled) Logger::Log("UNOFFICIAL FromGameData: metal from the game's env-map data (flag, strength, _m mask) compiled into the object shaders");
-		}
+		EnsureChecked();
 		if (!Compiled) return;
 		PBRShaders* pbr = TheShaderManager->Shaders.PBR;
 		// UNOFFICIAL 2026-11-18 MetalFromMap on by default (owner: "maps decide"; settings step 91). A modder's report: a gun with a hand-made
@@ -2743,6 +2750,17 @@ namespace GrassFirst {
 		NiDX9RenderState* state = TheRenderManager->renderState;
 		RtCore::NoteGrass(geometry, state->GetTexture(0), (const float*)shader->pInstanceData, (std::min)((UINT)shader->ucInstanceCount, (UINT)NewGrass::kTufts),
 			NewGrass::GetModel(geometry).VertsPerModel, scale, state->GetRenderState(D3DRS_ALPHAREF));
+	}
+
+	static void NoteGpuGrass(void* pass, UInt32 passId) {
+		if (!GpuDrivenWorld::AllowGrassCache || ShaderSplit::CurrentContext != ShaderSplit::World || !GrassShaders::LastBindNVR) return;
+		NiGeometry* g = pass ? *(NiGeometry**)pass : nullptr;
+		if (!g || !GpuDrivenWorld::WantCacheGrass(g)) return;
+		NiShadeProperty* shade = (NiShadeProperty*)g->GetProperty(NiProperty::kType_Shade);
+		if (!shade || shade->m_eShaderType != NiShadeProperty::kProp_TallGrass) return;
+		const NiSourceTexture* diffuse = *(const NiSourceTexture* const*)((const UInt8*)shade + 0x84);
+		IDirect3DTexture9* normalMap = GrassShaders::FindNormalMap(diffuse);
+		GpuDrivenWorld::NotifyGrassSetup(TheRenderManager->device, g, diffuse, normalMap, GrassShaders::IsStaticGeometry(g));
 	}
 
 	// Each renderer's pass-ID list, or false if anything is not as expected (then nothing is touched).
@@ -3176,8 +3194,80 @@ namespace GrassFirst {
 		for (unsigned i = 0; i < count; i++) Rewrite(lists[i], false);	// ascending again, whatever happened
 	}
 
+	struct MainListProf {
+		static inline bool   Active = false;
+		static inline bool   InBatches = false;
+		static inline double QpcInvMs = 0.0;
+		static inline double TotalSum = 0.0;
+		static inline double PreSum = 0.0;
+		static inline double GpuRndSum = 0.0;
+		static inline double BatchesSum = 0.0;
+		static inline double DistantSum = 0.0;
+		static inline double CapEndSum = 0.0;
+		static inline double DefDepthSum = 0.0;
+		static inline double DefLightSum = 0.0;
+		static inline double DefOtherSum = 0.0;
+		static inline double LinReactSum = 0.0;
+		static inline UInt64 SkippedSum = 0;
+		static inline UInt64 DrawnSum = 0;
+		static inline UInt32 Frames = 0;
+		static inline LARGE_INTEGER tHookStart = {};
+		static inline LARGE_INTEGER tAfterDeferred = {};
+
+		static LARGE_INTEGER Now() {
+			LARGE_INTEGER t;
+			QueryPerformanceCounter(&t);
+			return t;
+		}
+		static double DiffMs(const LARGE_INTEGER& a, const LARGE_INTEGER& b) {
+			if (QpcInvMs == 0.0) {
+				LARGE_INTEGER f;
+				QueryPerformanceFrequency(&f);
+				QpcInvMs = f.QuadPart > 0 ? (1000.0 / (double)f.QuadPart) : 0.0;
+			}
+			return (double)(b.QuadPart - a.QuadPart) * QpcInvMs;
+		}
+
+		struct InBatchesScope {
+			bool prev;
+			InBatchesScope() : prev(InBatches) { InBatches = Active; }
+			~InBatchesScope() { InBatches = prev; }
+		};
+		struct LinReactEndScope {
+			bool on;
+			LinReactEndScope(bool en) : on(en) {}
+			~LinReactEndScope() { if (on) LinReactSum += DiffMs(tAfterDeferred, Now()); }
+		};
+		struct OuterScope {
+			bool on;
+			OuterScope(bool mainWorld) : on(mainWorld && GpuTimer::Enabled) {
+				Active = on;
+				InBatches = false;
+				if (on) tHookStart = Now();
+			}
+			~OuterScope() {
+				Active = false;
+				InBatches = false;
+				if (!on) return;
+				TotalSum += DiffMs(tHookStart, Now());
+				if (++Frames >= 240u) {
+					const double inv = 1.0 / (double)Frames;
+					Logger::Log("MAIN LIST BREAKDOWN: total=%.2fms [pre=%.2f gpuRnd=%.2f batches=%.2f(skip=%u draw=%u) distant=%.2f capEnd=%.2f defDepth=%.2f defLight=%.2f defOther=%.2f linReact=%.2f]",
+						TotalSum * inv, PreSum * inv, GpuRndSum * inv, BatchesSum * inv,
+						(unsigned)((SkippedSum + Frames / 2u) / Frames),
+						(unsigned)((DrawnSum + Frames / 2u) / Frames),
+						DistantSum * inv, CapEndSum * inv, DefDepthSum * inv, DefLightSum * inv, DefOtherSum * inv, LinReactSum * inv);
+					TotalSum = PreSum = GpuRndSum = BatchesSum = DistantSum = CapEndSum = DefDepthSum = DefLightSum = DefOtherSum = LinReactSum = 0.0;
+					SkippedSum = DrawnSum = 0;
+					Frames = 0;
+				}
+			}
+		};
+	};
+
 	// The game's RenderBatches(1, 0x25B) call: the near grass first, then the main list as the game does it.
 	static void __fastcall MainListHook(void* accumulator, void* edx, UInt32 first, UInt32 last, UInt32 arg3, SInt32 group) {
+		MainListProf::OuterScope profOuter(first == 1 && last == 0x25B && group < 0 && ShaderSplit::CurrentContext == ShaderSplit::World);
 		// UNOFFICIAL 2026-11-14 PassSort ([Main.Main.Performance] PassSort, test only; core/PassSort.h): declared first, so it sorts before
 		// anything below reads the lists and its F10 timer spans the whole hook.
 		PassSort::ListScope passSort(accumulator, first, last, group, ShaderSplit::CurrentContext == ShaderSplit::World);
@@ -3187,6 +3277,7 @@ namespace GrassFirst {
 		GpuDrivenWorld::ListScope gpuWorld(TheRenderManager->device, accumulator, first, last, group, ShaderSplit::CurrentContext == ShaderSplit::World);
 		MergeCopies::ListScope mergeCopies(accumulator, first, last, group, ShaderSplit::CurrentContext == ShaderSplit::World,
 			OnePassDepth::Mode != 0 || HiddenObjectCulling::Enabled);
+		MainListProf::LinReactEndScope profLinReact(MainListProf::Active);
 		// UNOFFICIAL 2026-10-30 ReactiveMask (core/ReactiveMask.h): the colour as the main opaque list leaves it. Declared first so it runs
 		// last, after LinearScene has encoded the target back (its span ends at this function's end too).
 		struct ReactiveSpan { bool on; ReactiveSpan(bool main) : on(main && ShaderSplit::CurrentContext == ShaderSplit::World) {}
@@ -3209,18 +3300,31 @@ namespace GrassFirst {
 			~DeferredSpan() {
 				if (!on) return;
 				IDirect3DDevice9* dev = TheRenderManager->device;
+				const bool prof = MainListProf::Active;
+				LARGE_INTEGER t0 = prof ? MainListProf::Now() : LARGE_INTEGER{};
 				ShaderSplit::MarkStage("DISTANT LAND"); DistantLandTerrain::Render(dev);
 				ShaderSplit::MarkStage("DFR DEPTH"); DeferredDepth::AtSpanEnd(dev); Occlusion::AtDepth(dev); ShaderSplit::MarkStage("DFR SSS"); ScreenSpaceShadows::Produce(dev); DeferredRenderer::AtSpanEnd(dev);
+				LARGE_INTEGER t1 = prof ? MainListProf::Now() : LARGE_INTEGER{};
+				if (prof) MainListProf::DefDepthSum += MainListProf::DiffMs(t0, t1);
 				ShaderSplit::MarkStage("DFR SKIN PRE"); DeferredSkin::BeforePasses(dev);
 				ShaderSplit::MarkStage("TERRAIN BLEND"); DeferredTerrainBlend::Apply(dev);
 				ShaderSplit::MarkStage("WORLD SURF"); WorldSurface::Apply(dev);
 				ShaderSplit::MarkStage("BLOOD FLUID"); BloodFluid::Apply(dev);
+				LARGE_INTEGER t2 = prof ? MainListProf::Now() : LARGE_INTEGER{};
+				if (prof) MainListProf::DefOtherSum += MainListProf::DiffMs(t1, t2);
 				ShaderSplit::MarkStage("DFR SUN"); DeferredSun::Apply(dev);
 				ShaderSplit::MarkStage("DFR LAMPS"); DeferredLamps::Apply(dev);
 				ShaderSplit::MarkStage("DFR FLASH"); FlashlightDeferred::Apply(dev);
+				LARGE_INTEGER t3 = prof ? MainListProf::Now() : LARGE_INTEGER{};
+				if (prof) MainListProf::DefLightSum += MainListProf::DiffMs(t2, t3);
 				ShaderSplit::MarkStage("DFR SKIN SSS"); DeferredSkin::AfterPasses(dev);
 				ShaderSplit::MarkStage("GUN FX"); GunFX::ApplyWorldSurface(dev);
 				if (DeferredDepth::SharedWithWorld && DeferredDepth::Ready() && CapturedNormals::Hooked) { SharedDrawState::DepthWrittenSinceCopy = false; SharedDrawState::WatchingDepth = true; }
+				if (prof) {
+					LARGE_INTEGER t4 = MainListProf::Now();
+					MainListProf::DefOtherSum += MainListProf::DiffMs(t3, t4);
+					MainListProf::tAfterDeferred = t4;
+				}
 			}
 		} deferredSpan;	// UNOFFICIAL 2026-11-04 + the deferred flashlight
 		ActiveAccumulator = nullptr;
@@ -3229,9 +3333,47 @@ namespace GrassFirst {
 		// (UNOFFICIAL 2026-11-12 HairAndEyes: the flashlight's beam for the hair and eye shaders starts with this span, and its marks
 		// end with it; the beam stays for the rest of the world's pass: core/FlashlightDeferred.h BeamBegin)
 		struct CaptureSpan { bool on; CaptureSpan() : on(ShaderSplit::CurrentContext == ShaderSplit::World) { if (on) { CapturedNormals::BeginSpan(TheRenderManager->device); FlashlightDeferred::BeamBegin(); } }
-			~CaptureSpan() { if (on) { ShaderSplit::MarkStage("GBUF END"); FlashlightDeferred::BeamSpanEnd(); CapturedNormals::EndSpan(TheRenderManager->device); } } };
+			~CaptureSpan() { if (on) {
+				LARGE_INTEGER t0 = MainListProf::Active ? MainListProf::Now() : LARGE_INTEGER{};
+				ShaderSplit::MarkStage("GBUF END"); FlashlightDeferred::BeamSpanEnd(); CapturedNormals::EndSpan(TheRenderManager->device);
+				if (MainListProf::Active) MainListProf::CapEndSum += MainListProf::DiffMs(t0, MainListProf::Now());
+			} } };
+		auto runMainWorldPass = [&]() {
+			const bool prof = MainListProf::Active;
+			if (prof) MainListProf::PreSum += MainListProf::DiffMs(MainListProf::tHookStart, MainListProf::Now());
+			if (GpuDrivenWorld::Active) {
+				LARGE_INTEGER t0 = prof ? MainListProf::Now() : LARGE_INTEGER{};
+				ShaderSplit::MarkStage("GPU WORLD");
+				GpuDrivenWorld::RenderWorld(TheRenderManager->device);
+				if (prof) MainListProf::GpuRndSum += MainListProf::DiffMs(t0, MainListProf::Now());
+			}
+			{
+				MainListProf::InBatchesScope inB;
+				LARGE_INTEGER t0 = prof ? MainListProf::Now() : LARGE_INTEGER{};
+				ThisCall(kRenderBatches, accumulator, first, last, arg3, group);
+				if (prof) MainListProf::BatchesSum += MainListProf::DiffMs(t0, MainListProf::Now());
+			}
+			if (first == 1 && last == 0x25B && group < 0 && ShaderSplit::CurrentContext == ShaderSplit::World) {
+				LARGE_INTEGER t0 = prof ? MainListProf::Now() : LARGE_INTEGER{};
+				DeferredDistant::DrawEarly(accumulator, TheRenderManager->device);	// UNOFFICIAL 2026-11-14 (as below)
+				if (prof) MainListProf::DistantSum += MainListProf::DiffMs(t0, MainListProf::Now());
+			}
+			if (first == 1 && last == 0x25B && group < 0 && ShaderSplit::CurrentContext == ShaderSplit::World && GpuDrivenWorld::HasGrass()) {
+				ShaderSplit::MarkStage("GPU GRASS");
+				GpuDrivenWorld::RenderGrassCards(TheRenderManager->device);
+			}
+		};
 		if (first == 1 && last == 0x25B && group < 0) { GBufferCensus::SpanScope census(GBufferCensus::SpanDepthFirst); DepthFirst(accumulator, arg3, group); }	// UNOFFICIAL 2026-10-26 LampsDepthFirst
-		if (first == 1 && last == 0x25B && group < 0 && Allowed(accumulator)) {
+		if (first == 1 && last == 0x25B && group < 0 && ShaderSplit::CurrentContext == ShaderSplit::World && GpuDrivenWorld::HasGrass()) {
+			GpuDrivenWorld::RenderGrassShadows(TheRenderManager->device);
+		}
+		struct GrassCacheScope {
+			bool prev;
+			GrassCacheScope(bool on) : prev(GpuDrivenWorld::AllowGrassCache) { GpuDrivenWorld::AllowGrassCache = on; }
+			~GrassCacheScope() { GpuDrivenWorld::AllowGrassCache = prev; }
+		};
+		if (first == 1 && last == 0x25B && group < 0 && !GpuDrivenWorld::AllGrassClaimed() && Allowed(accumulator)) {
+			GrassCacheScope grassCache(ShaderSplit::CurrentContext == ShaderSplit::World);
 			if (GpuGrass::DiagEveryFrame()) DiagBefore = CountGrassGroups(accumulator);	// UNOFFICIAL 2026-11-17 grass-cull diagnostic
 			PassIdNode* lists[2] = {};
 			unsigned count = 0;
@@ -3240,9 +3382,7 @@ namespace GrassFirst {
 			// work at all (the state save / restore reads back ~500 constants and ~250 states) -- the game's own calls run as is.
 			if (ok && !AnyGrass(lists, count)) {
 				GBufferCensus::SpanScope census(GBufferCensus::SpanMain); CaptureSpan capture;
-				if (GpuDrivenWorld::Active) { ShaderSplit::MarkStage("GPU WORLD"); GpuDrivenWorld::RenderWorld(TheRenderManager->device); }
-				ThisCall(kRenderBatches, accumulator, first, last, arg3, group);
-				if (ShaderSplit::CurrentContext == ShaderSplit::World) DeferredDistant::DrawEarly(accumulator, TheRenderManager->device);	// UNOFFICIAL 2026-11-14 (as below)
+				runMainWorldPass();
 				return;
 			}
 			for (unsigned i = 0; ok && i < count; i++) ok = Rewrite(lists[i], true);
@@ -3301,20 +3441,26 @@ namespace GrassFirst {
 			}
 			for (unsigned i = 0; i < count; i++) Rewrite(lists[i], false);	// ascending again, whatever happened
 		}
-		else if (first == 1 && last == 0x25B && group < 0 && ShadowOnlyAllowed(accumulator)) ShadowOnlyEarly(accumulator, arg3, group);	// UNOFFICIAL 2026-10-28
+		else if (first == 1 && last == 0x25B && group < 0 && !GpuDrivenWorld::AllGrassClaimed() && ShadowOnlyAllowed(accumulator)) {
+			ShadowOnlyEarly(accumulator, arg3, group);	// UNOFFICIAL 2026-10-28
+		}
 		GBufferCensus::SpanScope census(GBufferCensus::SpanMain);	// UNOFFICIAL 2026-11-14 (ends before DeferredSpan's passes: declared after it)
 		CaptureSpan capture;
-		if (GpuDrivenWorld::Active) { ShaderSplit::MarkStage("GPU WORLD"); GpuDrivenWorld::RenderWorld(TheRenderManager->device); }
-		ThisCall(kRenderBatches, accumulator, first, last, arg3, group);
-		// UNOFFICIAL 2026-11-14 DeferredDistant ([Main.Main.Quality] DeferredDistant, test only; core/DeferredDistant.h): the game's geometry group 0
-		// (the far land, far objects and distant trees, which the game draws right after this call) drawn here, still inside the G-buffer and
-		// LinearScene spans, before the depth copy and the deferred passes; the game's own group-0 call is then skipped. Off: nothing.
-		if (first == 1 && last == 0x25B && group < 0 && ShaderSplit::CurrentContext == ShaderSplit::World) DeferredDistant::DrawEarly(accumulator, TheRenderManager->device);
+		runMainWorldPass();
 	}
 
 	// The game's RenderBatches(0x25C, 0x287) call: the fading tufts of the grass drawn early, and whole the grass passes that were
 	// not drawn early, in their recorded order; then the game's call (which normally finds nothing left).
 	static void __fastcall GrassListHook(void* accumulator, void* edx, UInt32 first, UInt32 last, UInt32 arg3, SInt32 group) {
+		if (ShaderSplit::CurrentContext == ShaderSplit::World && first == kGrassFirstId && last == kGrassLastId && !ActiveAccumulator && GpuDrivenWorld::AllGrassClaimed()) {
+			ThisCall(kRenderBatches, accumulator, first, last, arg3, group);
+			return;
+		}
+		struct GrassCacheScope {
+			bool prev;
+			GrassCacheScope(bool on) : prev(GpuDrivenWorld::AllowGrassCache) { GpuDrivenWorld::AllowGrassCache = on; }
+			~GrassCacheScope() { GpuDrivenWorld::AllowGrassCache = prev; }
+		} grassCache(ShaderSplit::CurrentContext == ShaderSplit::World);
 		GBufferCensus::SpanScope census(GBufferCensus::SpanGrassLate);	// UNOFFICIAL 2026-11-14 GBufferCensus
 		if (ActiveAccumulator && ActiveAccumulator == accumulator && first == kGrassFirstId && last == kGrassLastId &&
 			RecordedFrame != TheFrameRateManager->FrameNumber) {
@@ -3351,6 +3497,7 @@ namespace GrassFirst {
 				ReflMaterial::NeutralScope neutral(r.pass, r.pass ? ((const PointShadowForward::RenderPassView*)r.pass)->geometry : nullptr, ShaderSplit::CurrentContext == ShaderSplit::World, ShaderSplit::CurrentContext == ShaderSplit::FirstPerson, TheRenderManager->device);	// (perf-mirrorfix: the grass replay's own alpha)
 				{ OwnPixelScope ownPixel(r.passId); RenderPassImmediately(r.pass, r.passId, r.a3, r.a4, r.a5); }	// (2026-11-12 PTGrassOwnPixel)
 				NoteRtGrass(r.pass, r.passId);	// UNOFFICIAL 2026-10-30 RT grass (a pass drawn early is noted once: RtCore skips the repeat)
+				NoteGpuGrass(r.pass, r.passId);
 				if (gpuGrass) {
 					const bool took = arm && GpuGrass::Took();
 					if (took && !GpuGrass::KeepsCards()) GpuCaught.push_back({ r.pass, r.passId, r.a3, r.a4, r.a5, r.cull, r.alphaTest, kind == kAllNear ? 0 : 1 });	// UNOFFICIAL 2026-11-16 grass-cull
@@ -3417,7 +3564,11 @@ namespace GrassFirst {
 	// BSBatchRenderer::RenderPassImmediately: while the early grass call runs, each grass pass is recorded, and drawn now (near
 	// tufts) only if its vertex shader is NVR's.
 	static void __cdecl RenderPassImmediatelyHook(void* pass, UInt32 passId, UInt32 a3, UInt32 a4, UInt32 a5) {
-		if (GpuDrivenWorld::ShouldSkipPass(pass)) return;
+		if (ShaderSplit::CurrentContext == ShaderSplit::World && GpuDrivenWorld::ShouldSkipPass(pass)) {
+			if (MainListProf::InBatches) MainListProf::SkippedSum++;
+			return;
+		}
+		if (MainListProf::InBatches) MainListProf::DrawnSum++;
 		// UNOFFICIAL 2026-10-28 (native D3D9): the runtime puts its own device-table entries back; the main list's draw hooks are put in
 		// again at every pass (in the order they were first put in: LinearScene, then CapturedNormals).
 		// (UNOFFICIAL 2026-11-14 GBufferCensus: in a census frame at every pass, in the list or not, so that no draw of the frame is lost)
@@ -3429,7 +3580,7 @@ namespace GrassFirst {
 		ReflMaterial::NeutralScope neutral(pass, pass ? ((const PointShadowForward::RenderPassView*)pass)->geometry : nullptr, ShaderSplit::CurrentContext == ShaderSplit::World, ShaderSplit::CurrentContext == ShaderSplit::FirstPerson, TheRenderManager->device);
 		if (!Recording || !IsGrass(passId)) {
 			{ OwnPixelScope ownPixel(passId); RenderPassImmediately(pass, passId, a3, a4, a5); }	// (2026-11-12 PTGrassOwnPixel: the game's own grass call, GrassFirst off)
-			if (IsGrass(passId)) NoteRtGrass(pass, passId);	// UNOFFICIAL 2026-10-30 RT grass (GrassFirst off: the game's own grass call)
+			if (IsGrass(passId)) { NoteRtGrass(pass, passId); NoteGpuGrass(pass, passId); }	// UNOFFICIAL 2026-10-30 RT grass (GrassFirst off: the game's own grass call)
 			return;
 		}
 		NiDX9RenderState* state = TheRenderManager->renderState;
@@ -3455,6 +3606,7 @@ namespace GrassFirst {
 			GpuGrass::Arm(pass, kind == kAllNear ? 0 : 1, NearestDistance(pass));	// UNOFFICIAL 2026-10-27 GPU grass (does nothing unless it took this call)
 			RenderPassImmediately(pass, passId, a3, a4, a5);
 			NoteRtGrass(pass, passId);	// UNOFFICIAL 2026-10-30 RT grass
+			NoteGpuGrass(pass, passId);
 			if (GpuGrass::Took() && !GpuGrass::KeepsCards()) GpuCaught.push_back({ pass, passId, a3, a4, a5, r.cull, r.alphaTest, kind == kAllNear ? 0 : 1 });	// UNOFFICIAL 2026-11-16 grass-cull
 			NewGrass::Disarm();
 			GpuGrass::Disarm();
@@ -4742,6 +4894,41 @@ static bool GpuWorldSkipMaterial(NiGeometry* geometry, const NiSourceTexture* di
 	}
 	if (PlantPass(geometry)) return true;
 	return MaterialRulesDraw::SssModelFor(geometry, -1) > 0;
+}
+static void GpuWorldQueryMaterial(NiGeometry* geometry, const NiSourceTexture* diffuse, bool hangsOnSkeleton, GpuDrivenWorld::MaterialInfo& out) {
+	out = {};
+	out.matClass = (hangsOnSkeleton || (geometry && geometry->skinInstance)) ? 2u : 1u;
+	if (diffuse) {
+		auto cloth = ClothWind::ByTexture.find(diffuse);
+		if (cloth != ClothWind::ByTexture.end() && cloth->second.second) { out.skip = true; return; }
+		if (TreeFoliagePass(diffuse)) { out.skip = true; return; }
+	}
+	if (PlantPass(geometry)) { out.skip = true; return; }
+	if (geometry && geometry->skinInstance && PipboyFit::S.On && PipboyFit::S.ThirdPerson && !PipboyFit::InPowerArmor && PipboyFit::OnPlayer(geometry)) { out.skip = true; return; }
+
+	PBRShaders* pbr = TheShaderManager ? TheShaderManager->Shaders.PBR : nullptr;
+	if (pbr && pbr->MaterialRulesSettings.DebugView) { out.skip = true; return; }
+
+	RmaosDraw::EnsureChecked();
+	out.envLive = RmaosDraw::EnvData::Compiled && RmaosDraw::EnvData::Live;
+	out.envAmount = RmaosDraw::EnvData::Amount;
+	out.envNoMask = RmaosDraw::EnvData::NoMask;
+
+	if (!MaterialRulesDraw::Loaded) MaterialRulesDraw::Load();
+	const int ruleIdx = MaterialRulesDraw::RuleFor(geometry, false);
+	if (ruleIdx > 0) {
+		const MaterialRules::Rule& rule = MaterialRulesDraw::Table.Get(ruleIdx);
+		const int sssModel = MaterialRules::SssModelId(rule.Sss);
+		if (sssModel > 0 && sssModel <= 15) out.matClass = (UInt8)sssModel;
+		if (pbr && pbr->MaterialRulesSettings.Enabled) {
+			if (pbr->MaterialRulesSettings.MetalOn && rule.Metal != MaterialRules::MetalOff)
+				out.metal = rule.Strength;
+			if (rule.RoughMin >= 0.0f) {
+				out.roughMin = rule.RoughMin;
+				out.roughMax = rule.RoughMax;
+			}
+		}
+	}
 }
 static bool MaterialWForToday(const void* Pass, float& w, bool inSpan) {
 	if (!inSpan || !CapturedNormals::MaterialCompiled || !CapturedNormals::MaterialTexture) return false;

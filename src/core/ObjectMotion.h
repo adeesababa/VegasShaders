@@ -223,6 +223,30 @@ namespace ObjectMotion {
 		if (e.hasPrev && BonesMoved(e)) Moving.push_back(geo);
 	}
 
+	// Same as NoteSkinned, using bone matrices built directly by GpuDrivenWorld instead of skin->BoneMatrixes.
+	inline void NoteSkinnedMatrices(NiGeometry* geo, const float* boneMats, UInt32 boneCount) {
+		if (!Live || !geo || !boneMats || !boneCount || boneCount > 512) return;
+		NiSkinInstance* skin = geo->skinInstance;
+		if (!skin || !skin->SkinPartition) return;
+		const UInt32 frame = NoteFrame;
+		if (LeanHooks::On && NotedHit(geo, frame)) return;
+		Entry& e = Map[geo];
+		if (e.seen == frame) return;
+		if (LeanHooks::On) NotedSlotOf(geo) = { geo, frame };
+		const bool reused = Reidentify(e, geo);
+		e.hasPrev = e.seen == frame - 1 && e.skinned && e.bones.size() == boneCount * 12u && !reused;
+		e.skinned = true;
+		e.prevBones.swap(e.bones);
+		e.camPrev = e.camCur;
+		e.bones.assign(boneMats, boneMats + boneCount * 12u);
+		e.camCur = CameraNow();
+		e.prev = e.cur;
+		e.cur = geo->m_worldTransform;
+		e.seen = frame;
+		Noted++;
+		if (e.hasPrev && BonesMoved(e)) Moving.push_back(geo);
+	}
+
 	inline void Release() {
 		if (Surface) { Surface->Release(); Surface = nullptr; }
 		if (Texture) { Texture->Release(); Texture = nullptr; }

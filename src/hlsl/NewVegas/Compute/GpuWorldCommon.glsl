@@ -5,7 +5,7 @@ struct GpuWorldVertex {
     vec4  pos_u;     // xyz = object-space pos, w = u
     vec4  norm_v;    // xyz = object-space smooth normal, w = v
     vec4  tan_sign;  // xyz = object-space tangent, w = hasTangent (1.0 or 0.0)
-    uvec4 extra;     // x = packed ABGR vertex color (D3DCOLOR -> R at bits 16..23, G 8..15, B 0..7, A 24..31), y/z/w = 0
+    uvec4 extra;     // x = packed ABGR vertex color, y = packed 4xuint8 local bone indices, z = packed 4xunorm8 bone weights, w = 0
 }; // 64 bytes
 
 struct GpuWorldInstance {
@@ -15,9 +15,9 @@ struct GpuWorldInstance {
     vec4  bmin;       // xyz = object-space AABB min, w = alphaRef (0..1)
     vec4  bmax;       // xyz = object-space AABB max, w = specFade
     uvec4 geom;       // x = firstIndex, y = indexCount, z = vertexOffset, w = flags
-    uvec4 tex;        // x = diffuseSlot, y = normalSlot, z = extraSlot, w = unused
-    vec4  matParams;  // x = roughnessFloor (deferredSheen), y = metalness, z = emitR, w = emitG
-    vec4  matParams2; // x = emitB, y = f0Scale, z = specPower, w = unused
+    uvec4 tex;        // x = diffuseSlot, y = normalSlot, z = glowSlot, w = envMaskSlot
+    vec4  matParams;  // x = rule roughMin (<0: none), y = envStrength (or rule metal), z = emitR, w = emitG
+    vec4  matParams2; // x = emitB, y = envNoMask, z = specPower, w = rule roughMax
 }; // 144 bytes
 
 struct DrawIndexedIndirectCmd {
@@ -46,6 +46,9 @@ struct GpuWorldFrame {
     vec4  misc;            // x = instanceCount, y = debugMode, z = linearSceneOut, w = deferredSheen
     vec4  misc2;           // x = linScaleAmbient, y = pbrRoughnessScale, z = twoPassEnabled, w = maxDrawCap
     vec4  viewport;        // x = rectW, y = rectH, z = depthTexW, w = depthTexH
+    vec4  pbrEnv;          // x = glowScale (TESR_LinearScales.w), y = metalLookBare, z = metalLookPolished, w = pbrMetalStrength
+    vec4  alphaHash;       // AlphaHash::Constant (x=mode, y=noiseOffset, z=edgeWidth+16*style, w=farCoverage)
+    vec4  texParams;       // x = mipBias (TAAEffect::WorldMipBias(), <= 0), y = alphaHashLive (0/1), z = 0, w = 0
 };
 
 // geom.w flags:
@@ -59,7 +62,11 @@ struct GpuWorldFrame {
 // bit 7: noHighlight
 // bits 8..11: materialClass (1..15)
 // bit 12: hasVColor
-// bit 13: vertexColorEmissive
+// bit 13: isExterior
+// bit 14: envMapped (FromGameData)
+// bit 15: hasGlow (tex[2])
+// bit 16: skinned (BonesBuf palette)
+// bits 17..31: boneBase (15-bit starting bone index in BonesBuf, 0..32767)
 #define GW_FLAG_TWO_SIDED      0x0001u
 #define GW_FLAG_ALPHA_TEST     0x0002u
 #define GW_FLAG_SPECULAR       0x0004u
@@ -70,3 +77,6 @@ struct GpuWorldFrame {
 #define GW_FLAG_NO_HIGHLIGHT   0x0080u
 #define GW_FLAG_HAS_VCOLOR     0x1000u
 #define GW_FLAG_IS_EXTERIOR    0x2000u
+#define GW_FLAG_ENV_MAPPED     0x4000u
+#define GW_FLAG_HAS_GLOW       0x8000u
+#define GW_FLAG_SKINNED        0x00010000u

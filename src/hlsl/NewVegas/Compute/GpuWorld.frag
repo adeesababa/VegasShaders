@@ -27,6 +27,13 @@ layout(location = 1) out vec4 o_albedo;
 layout(location = 2) out vec4 o_material;
 layout(location = 3) out vec4 o_normal;
 
+vec4 sampleBindless(uint texSlot, uint smpIdx, vec2 uv, float bias) {
+    if (smpIdx == 0u) return texture(sampler2D(u_textures[nonuniformEXT(texSlot)], u_samplers[0]), uv, bias);
+    if (smpIdx == 1u) return texture(sampler2D(u_textures[nonuniformEXT(texSlot)], u_samplers[1]), uv, bias);
+    if (smpIdx == 2u) return texture(sampler2D(u_textures[nonuniformEXT(texSlot)], u_samplers[2]), uv, bias);
+    return texture(sampler2D(u_textures[nonuniformEXT(texSlot)], u_samplers[3]), uv, bias);
+}
+
 vec2 encodeNormal(vec3 n) {
     n /= max(abs(n.x) + abs(n.y) + abs(n.z), 1.0e-6);
     vec2 e = n.xy;
@@ -57,6 +64,12 @@ vec3 skyAmbientRadiance(vec3 N) {
 }
 
 void main() {
+    const vec3 dp1 = dFdx(v_worldPos);
+    const vec3 dp2 = dFdy(v_worldPos);
+    const vec2 duv1 = dFdx(v_uv);
+    const vec2 duv2 = dFdy(v_uv);
+    const float mipBias = f.texParams.x;
+
     const GpuWorldInstance inst = instances[v_instIdx];
     const uint flags = inst.geom.w;
 
@@ -69,18 +82,51 @@ void main() {
     const bool noHighlight = (flags & GW_FLAG_NO_HIGHLIGHT) != 0u;
     const bool hasVColor   = (flags & GW_FLAG_HAS_VCOLOR) != 0u;
     const bool isExterior  = (flags & GW_FLAG_IS_EXTERIOR) != 0u;
+    const bool isEnvMapped = (flags & GW_FLAG_ENV_MAPPED) != 0u;
+    const bool hasGlow     = (flags & GW_FLAG_HAS_GLOW) != 0u;
     const uint smpIdx      = (clampU ? 1u : 0u) | (clampV ? 2u : 0u);
 
     vec4 diffSample = vec4(1.0);
     if (inst.tex.x != 0u)
-        diffSample = texture(sampler2D(u_textures[nonuniformEXT(inst.tex.x)], u_samplers[smpIdx]), v_uv);
+        diffSample = sampleBindless(inst.tex.x, smpIdx, v_uv, mipBias);
 
-    if (alphaTest && diffSample.a < inst.bmin.w)
-        discard;
+    const float alphaFw = fwidth(diffSample.a);
+
+    if (alphaTest) {
+        float cutAlpha = diffSample.a;
+        if (f.texParams.y > 0.5) {
+            // FarCoverage (mirrors AlphaHash.hlsl AlphaCutCoverage)
+            if (f.alphaHash.w > 0.0 && f.alphaHash.x < 1.5 && inst.tex.x != 0u) {
+                const float q = floor(f.alphaHash.w * 0.5);
+                const float scale = f.alphaHash.w - 2.0 * q;
+                const vec2 texSz = vec2(textureSize(sampler2D(u_textures[nonuniformEXT(inst.tex.x)], u_samplers[0]), 0));
+                const vec2 dx = duv1 * texSz;
+                const vec2 dy = duv2 * texSz;
+                const float footprint = max(dot(dx, dx), dot(dy, dy));
+                const float mip = 0.5 * log2(max(footprint, 1.0e-12)) + mipBias;
+                cutAlpha = clamp(cutAlpha * (1.0 + max(mip, 0.0) * scale), 0.0, 1.0);
+            }
+            // SmoothCutouts hashed alpha test (mirrors AlphaHash.hlsl AlphaHash)
+            if (f.alphaHash.x > 0.5) {
+                const float style = floor(f.alphaHash.z * (1.0 / 16.0));
+                const float width = max(alphaFw * (f.alphaHash.z - 16.0 * style), 1.0 / 255.0);
+                const float band = style > 5.5 ? 3.0 : style > 4.5 ? 1.5 : style > 2.5 ? 2.0 : 1.0;
+                const float ref = inst.bmin.w;
+                const float soft = clamp((cutAlpha - ref) * band + ref, 0.0, 1.0);
+                const float coverage = (f.alphaHash.x > 1.5) ? soft : clamp((cutAlpha - ref) / width + 0.5, 0.0, 1.0);
+                const vec2 vpos = gl_FragCoord.xy - vec2(0.5);
+                const vec2 p = vpos + (style < 0.5 ? f.alphaHash.y : 0.0);
+                const float noise = fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))) + (style < 0.5 ? 0.0 : f.alphaHash.y));
+                cutAlpha = (coverage > noise) ? 1.0 : -1.0;
+            }
+        }
+        if (cutAlpha < inst.bmin.w)
+            discard;
+    }
 
     vec4 normSample = vec4(0.5, 0.5, 1.0, 0.0);
     if (inst.tex.y != 0u)
-        normSample = texture(sampler2D(u_textures[nonuniformEXT(inst.tex.y)], u_samplers[smpIdx]), v_uv);
+        normSample = sampleBindless(inst.tex.y, smpIdx, v_uv, mipBias);
 
     const vec3 albedoStored = hasVColor ? (diffSample.rgb * v_color.rgb) : diffSample.rgb;
     const float gamma = f.ambientColor.w;
@@ -88,8 +134,6 @@ void main() {
     const vec3 baseColor = (gamma > 1.0) ? pow(max(albedoStored, vec3(0.0)), vec3(gamma)) : albedoStored;
 
     // Smooth normal (CapturedNormalOutTri: triangle-side flip)
-    const vec3 dp1 = dFdx(v_worldPos);
-    const vec3 dp2 = dFdy(v_worldPos);
     const vec3 faceN = cross(dp1, dp2);
 
     float lenN2 = dot(v_smoothNormal, v_smoothNormal);
@@ -100,8 +144,6 @@ void main() {
 
     // Normal-mapped shading normal (CapturedDerivFrame using screen derivatives, matching HLSL Schuler frame)
     vec3 tsN = normSample.xyz * 2.0 - 1.0;
-    const vec2 duv1 = dFdx(v_uv);
-    const vec2 duv2 = dFdy(v_uv);
     const vec3 dp2perp = cross(dp2, smoothN);
     const vec3 dp1perp = cross(smoothN, dp1);
     const vec3 t = dp2perp * duv1.x + dp1perp * duv2.x;
@@ -117,9 +159,17 @@ void main() {
         lighting += sky * f.sunDir.w * baseColor;
     }
 
-    // Emissive contribution
+    // Emissive / glow-map contribution
     const vec3 emitCol = vec3(inst.matParams.z, inst.matParams.w, inst.matParams2.x);
-    if (any(greaterThan(emitCol, vec3(0.0)))) {
+    float glowDecouple = 0.0;
+    if (hasGlow && inst.tex.z != 0u) {
+        const vec3 glowTex = sampleBindless(inst.tex.z, smpIdx, v_uv, mipBias).rgb;
+        const vec3 glowRaw = glowTex * emitCol;
+        const float glowScale = f.pbrEnv.x;
+        glowDecouple = (glowScale > 0.0) ? clamp(max(glowRaw.r, max(glowRaw.g, glowRaw.b)), 0.0, 1.0) : 0.0;
+        const vec3 glowLin = (gamma > 1.0) ? pow(max(glowRaw, vec3(0.0)), vec3(gamma)) : glowRaw;
+        lighting = lighting * (1.0 - glowDecouple) + baseColor * glowLin * (glowScale > 0.0 ? glowScale : 1.0);
+    } else if (any(greaterThan(emitCol, vec3(0.0)))) {
         vec3 emitLin = (gamma > 1.0) ? pow(max(emitCol, vec3(0.0)), vec3(gamma)) : emitCol;
         lighting += baseColor * emitLin;
     }
@@ -144,25 +194,55 @@ void main() {
 
     vec3 outColor = (f.misc.z > 0.5 && gamma > 1.0) ? pow(max(shaded, vec3(0.0)), vec3(gamma)) : shaded;
 
-    // Roughness & GBufferV2 packing
-    float gloss = normSample.a;
+    // Roughness, env/rule metalness & GBufferV2 packing
+    const float gloss = normSample.a;
     float rough = clamp(max(0.043, 1.0 - gloss) * f.misc2.y, 0.02, 1.0);
+    if (inst.matParams.x >= 0.0) {
+        rough = clamp(mix(inst.matParams.x, inst.matParams2.w, clamp(1.0 - gloss, 0.0, 1.0)), 0.02, 1.0);
+    }
+
     const float deferredSheen = f.misc.w;
     bool outSpecBit = hasSpec;
     if (!hasSpec && deferredSheen > 0.0) {
         outSpecBit = true;
         rough = deferredSheen;
     }
+
+    float metal = 0.0;
+    if (isEnvMapped) {
+        const float envMaskVal = (inst.tex.w != 0u)
+            ? sampleBindless(inst.tex.w, smpIdx, v_uv, mipBias).g
+            : mix(gloss, 1.0, inst.matParams2.y);
+        metal = clamp(inst.matParams.y * envMaskVal, 0.0, 1.0) * f.pbrEnv.w;
+        if (metal > 0.001) {
+            const float metalRough = (inst.matParams.x >= 0.0)
+                ? mix(inst.matParams2.w, inst.matParams.x, envMaskVal)
+                : mix(f.pbrEnv.y, f.pbrEnv.z, envMaskVal);
+            rough = mix(rough, clamp(metalRough, 0.02, 1.0), metal);
+        }
+    } else if (inst.matParams.y > 0.0) {
+        metal = clamp(inst.matParams.y, 0.0, 1.0) * f.pbrEnv.w;
+        if (metal > 0.001) {
+            const float metalRough = (inst.matParams.x >= 0.0)
+                ? mix(inst.matParams2.w, inst.matParams.x, gloss)
+                : mix(f.pbrEnv.y, f.pbrEnv.z, gloss);
+            rough = mix(rough, clamp(metalRough, 0.02, 1.0), metal);
+        }
+    }
+
+    const vec3 outAlbedo = baseColor * (1.0 - glowDecouple);
+    rough = mix(rough, 1.0, glowDecouple);
+    metal *= (1.0 - glowDecouple);
+
     const float gbv2Rough = noHighlight ? (-2.0 - rough) : rough;
 
     const float matClass = float((flags >> 8u) & 0xFu);
     const float specBit  = outSpecBit ? 16.0 : 0.0;
-    const float metal    = clamp(inst.matParams.y, 0.0, 1.0);
     const vec2 shadeOct  = encodeNormal(shadeN);
     const vec2 smoothOct = encodeNormal(smoothN);
 
     o_color    = vec4(outColor, 1.0);
-    o_albedo   = vec4(baseColor, (hasSun ? 1.0 : 3.0) + fogKeep);
+    o_albedo   = vec4(outAlbedo, (hasSun ? 1.0 : 3.0) + fogKeep);
     o_material = vec4(matClass + specBit + 0.49 * metal, shadeOct.x, gbv2Rough, shadeOct.y);
     o_normal   = vec4(smoothOct.x, smoothOct.y, min(length(v_worldPos), 65000.0), 1.0);
 }

@@ -1,26 +1,26 @@
-From b4b36fbe39ccb639f7312c2dc027944347b5fe8b Mon Sep 17 00:00:00 2001
+From 384fa90af131b4e58010d81941316b6be4823cc2 Mon Sep 17 00:00:00 2001
 From: VegasShaders <vegasshaders@local>
 Date: Thu, 3 Dec 2026 19:44:38 -0500
 Subject: [PATCH] NVR extension 1.9-gpuworld: bindless textures and
  vkCmdDrawIndexedIndirectCount
 
 ---
- src/d3d9/d3d9_nvr_bindless.cpp | 1071 ++++++++++++++++++++++++++++++++
- src/d3d9/d3d9_nvr_bindless.h   |  153 +++++
- src/d3d9/d3d9_nvr_ext.cpp      |   28 +
+ src/d3d9/d3d9_nvr_bindless.cpp | 1170 ++++++++++++++++++++++++++++++++
+ src/d3d9/d3d9_nvr_bindless.h   |  171 +++++
+ src/d3d9/d3d9_nvr_ext.cpp      |   32 +
  src/d3d9/d3d9_nvr_ext.h        |   10 +-
  src/d3d9/d3d9_nvr_ext_api.h    |   88 ++-
  src/d3d9/meson.build           |    1 +
- 6 files changed, 1349 insertions(+), 2 deletions(-)
+ 6 files changed, 1470 insertions(+), 2 deletions(-)
  create mode 100755 src/d3d9/d3d9_nvr_bindless.cpp
  create mode 100755 src/d3d9/d3d9_nvr_bindless.h
 
 diff --git a/src/d3d9/d3d9_nvr_bindless.cpp b/src/d3d9/d3d9_nvr_bindless.cpp
 new file mode 100755
-index 0000000..45cb0e9
+index 0000000..9038ed5
 --- /dev/null
 +++ b/src/d3d9/d3d9_nvr_bindless.cpp
-@@ -0,0 +1,1071 @@
+@@ -0,0 +1,1170 @@
 +#include "d3d9_nvr_bindless.h"
 +#include "d3d9_nvr_ext.h"
 +#include "d3d9_device.h"
@@ -471,18 +471,28 @@ index 0000000..45cb0e9
 +    if (!D3D9NvrExt::ResolveTexture(pTexture, 0u, 0u, ref))
 +      return D3DERR_INVALIDCALL;
 +
-+    m_ext->UploadAndGenMipsExt(ref.texture);
++    const auto& desc = *ref.texture->Desc();
++    if (desc.Usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL | D3DUSAGE_DYNAMIC))
++      return D3DERR_INVALIDCALL;
++
++    const bool didUpload = m_ext->UploadAndGenMipsExt(ref.texture);
 +
 +    Rc<DxvkImage> image = ref.texture->GetImage();
 +    const Rc<DxvkImageView>& sampleView = ref.texture->GetSampleView(Srgb != FALSE);
-+    if (image == nullptr || sampleView == nullptr)
++    if (image == nullptr || sampleView == nullptr || image->info().type != VK_IMAGE_TYPE_2D || image->info().numLayers != 1u)
 +      return D3DERR_INVALIDCALL;
 +
 +    const TextureKey key { image.ptr(), Srgb != FALSE };
 +    std::lock_guard<std::mutex> texLock(m_texMutex);
 +    auto it = m_texToSlot.find(key);
 +    if (it != m_texToSlot.end()) {
-+      *pSlot = it->second;
++      const uint32_t slot = it->second;
++      if (didUpload && slot < m_slots.size() && m_slots[slot].image.ptr() == image.ptr() && m_slots[slot].view != nullptr) {
++        m_pendingTransitions.push_back(RegisteredSlot {
++          m_slots[slot].image, m_slots[slot].view, m_slots[slot].expectedLayout, 0u
++        });
++      }
++      *pSlot = slot;
 +      return D3D_OK;
 +    }
 +
@@ -490,10 +500,9 @@ index 0000000..45cb0e9
 +      return D3DERR_OUTOFVIDEOMEMORY;
 +
 +    DxvkImageViewKey vk = sampleView->info();
-+    const auto& desc = *ref.texture->Desc();
 +    vk.viewType = VK_IMAGE_VIEW_TYPE_2D;
 +    vk.mipIndex = 0u;
-+    vk.mipCount = desc.MipLevels;
++    vk.mipCount = std::min<uint32_t>(sampleView->info().mipCount, image->info().mipLevels);
 +    vk.layerIndex = ref.layer;
 +    vk.layerCount = 1u;
 +    vk.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -508,22 +517,9 @@ index 0000000..45cb0e9
 +    if (slot >= m_slots.size())
 +      m_slots.resize(slot + 1u);
 +
-+    m_slots[slot] = RegisteredSlot { image, view, vk.layout };
++    m_slots[slot] = RegisteredSlot { image, view, vk.layout, slot };
 +    m_pendingTransitions.push_back(m_slots[slot]);
 +    m_texToSlot.emplace(key, slot);
-+
-+    VkDescriptorImageInfo imgInfo = { };
-+    imgInfo.imageView   = view->handle();
-+    imgInfo.imageLayout = vk.layout;
-+
-+    VkWriteDescriptorSet write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-+    write.dstSet          = m_set0;
-+    write.dstBinding      = 1u;
-+    write.dstArrayElement = slot;
-+    write.descriptorCount = 1u;
-+    write.descriptorType  = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-+    write.pImageInfo      = &imgInfo;
-+    m_vkd->vkUpdateDescriptorSets(m_vkd->device(), 1u, &write, 0u, nullptr);
 +
 +    *pSlot = slot;
 +    return D3D_OK;
@@ -534,24 +530,20 @@ index 0000000..45cb0e9
 +    if (!m_initialized)
 +      return D3D_OK;
 +
-+    std::vector<RegisteredSlot> oldSlots;
-+    {
-+      std::lock_guard<std::mutex> texLock(m_texMutex);
-+      oldSlots.swap(m_slots);
-+      m_pendingTransitions.clear();
-+      m_texToSlot.clear();
-+      m_slots.resize(1u);
-+      m_nextSlot = 1u;
-+    }
++    m_device->Flush();
++    m_device->SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
++    m_device->GetDXVKDevice()->waitForIdle();
 +
-+    if (!oldSlots.empty()) {
-+      m_ext->EmitCsExt([cOld = std::move(oldSlots)] (DxvkContext* ctx) {
-+        for (const auto& s : cOld) {
-+          if (s.image != nullptr) ctx->nvrTrack(s.image);
-+          if (s.view != nullptr)  ctx->nvrTrack(s.view);
-+        }
-+      });
-+    }
++    m_lastSet1Valid = false;
++    m_lastSet1 = VK_NULL_HANDLE;
++    m_csSlots.clear();
++
++    std::lock_guard<std::mutex> texLock(m_texMutex);
++    m_pendingTransitions.clear();
++    m_texToSlot.clear();
++    m_slots.clear();
++    m_slots.resize(1u);
++    m_nextSlot = 1u;
 +    return D3D_OK;
 +  }
 +
@@ -802,6 +794,14 @@ index 0000000..45cb0e9
 +      cPushData    = pushData,
 +      cPendingTex  = std::move(pendingTex)
 +    ] (DxvkContext* ctx) {
++      DxvkImageUsageInfo pinUsage = { };
++      pinUsage.stableGpuAddress = VK_TRUE;
++      for (const auto& pt : cPendingTex) {
++        if (pt.image != nullptr)
++          ctx->ensureImageCompatibility(pt.image, pinUsage);
++      }
++
++      DxvkContextState savedState = ctx->nvrGetState();
 +      VkCommandBuffer cmd = ctx->nvrBeginRawCommands();
 +
 +      std::array<Rc<DxvkImageView>, NVR_EXT_MAX_TARGETS> colorViews = { };
@@ -815,26 +815,93 @@ index 0000000..45cb0e9
 +      preBarriers.reserve(NVR_EXT_MAX_TARGETS + 1u + cPendingTex.size());
 +      postBarriers.reserve(NVR_EXT_MAX_TARGETS + 1u);
 +
++      struct DeferredTrack {
++        DxvkImage*              image;
++        VkImageSubresourceRange rng;
++        VkImageLayout           layout;
++      };
++      std::vector<DeferredTrack> layoutTracks;
++      layoutTracks.reserve(cPendingTex.size() + NVR_EXT_MAX_TARGETS + 1u);
++
++      struct PendingWrite {
++        uint32_t              slot;
++        VkDescriptorImageInfo info;
++      };
++      std::vector<PendingWrite> pendingWrites;
++      std::vector<VkWriteDescriptorSet> texWrites;
++      pendingWrites.reserve(cPendingTex.size());
++
++      auto ensureImageLayout = [&](const Rc<DxvkImage>& img, const VkImageSubresourceRange& rng, VkImageLayout expectedLayout) {
++        for (uint32_t m = 0u; m < rng.levelCount; m++) {
++          VkImageSubresourceRange sub = {
++            rng.aspectMask, rng.baseMipLevel + m, 1u, rng.baseArrayLayer, rng.layerCount
++          };
++          VkImageLayout cur = img->queryLayout(sub);
++          if (cur != expectedLayout) {
++            VkImageMemoryBarrier2 b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
++            b.srcStageMask     = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++            b.srcAccessMask    = (cur == VK_IMAGE_LAYOUT_UNDEFINED) ? VkAccessFlags2(0u) : VK_ACCESS_2_MEMORY_WRITE_BIT;
++            b.dstStageMask     = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
++            b.dstAccessMask    = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
++            b.oldLayout        = cur;
++            b.newLayout        = expectedLayout;
++            b.image            = img->handle();
++            b.subresourceRange = sub;
++            preBarriers.push_back(b);
++            layoutTracks.push_back(DeferredTrack { img.ptr(), sub, expectedLayout });
++          }
++        }
++      };
++
 +      for (const auto& pt : cPendingTex) {
 +        if (pt.image == nullptr || pt.view == nullptr)
 +          continue;
-+        VkImageSubresourceRange rng = pt.view->imageSubresources();
-+        VkImageLayout cur = pt.image->queryLayout(rng);
-+        if (cur != pt.expectedLayout && cur != VK_IMAGE_LAYOUT_UNDEFINED) {
-+          VkImageMemoryBarrier2 b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-+          b.srcStageMask     = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-+          b.srcAccessMask    = VK_ACCESS_2_MEMORY_WRITE_BIT;
-+          b.dstStageMask     = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-+          b.dstAccessMask    = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-+          b.oldLayout        = cur;
-+          b.newLayout        = pt.expectedLayout;
-+          b.image            = pt.image->handle();
-+          b.subresourceRange = rng;
-+          preBarriers.push_back(b);
-+          pt.image->trackLayout(rng, pt.expectedLayout);
++        VkImageView h = pt.view->handle();
++        if (pt.slot > 0u && h != VK_NULL_HANDLE) {
++          VkDescriptorImageInfo ii = { };
++          ii.imageView   = h;
++          ii.imageLayout = pt.expectedLayout;
++          pendingWrites.push_back(PendingWrite { pt.slot, ii });
++
++          if (pt.slot >= m_csSlots.size())
++            m_csSlots.resize(pt.slot + 1u);
++          m_csSlots[pt.slot] = CsBoundSlot { pt.image, pt.view, h, pt.expectedLayout, pt.slot };
 +        }
++        ensureImageLayout(pt.image, pt.view->imageSubresources(), pt.expectedLayout);
 +        ctx->nvrTrackResource(pt.image, DxvkAccess::Read);
 +        ctx->nvrTrack(pt.view);
++      }
++
++      for (auto& cs : m_csSlots) {
++        if (cs.slot == 0u || cs.image == nullptr || cs.view == nullptr)
++          continue;
++        ctx->nvrTrackResource(cs.image, DxvkAccess::Read);
++        VkImageView curH = cs.view->handle();
++        if (curH != VK_NULL_HANDLE && curH != cs.writtenView) {
++          Logger::warn(str::format("NVR bindless: slot ", cs.slot, " image view changed after pin; updating descriptor"));
++          VkDescriptorImageInfo ii = { };
++          ii.imageView   = curH;
++          ii.imageLayout = cs.expectedLayout;
++          pendingWrites.push_back(PendingWrite { cs.slot, ii });
++          cs.writtenView = curH;
++          ensureImageLayout(cs.image, cs.view->imageSubresources(), cs.expectedLayout);
++          ctx->nvrTrack(cs.view);
++        }
++      }
++
++      if (!pendingWrites.empty()) {
++        texWrites.resize(pendingWrites.size());
++        for (size_t i = 0u; i < pendingWrites.size(); i++) {
++          VkWriteDescriptorSet& w = texWrites[i];
++          w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
++          w.dstSet          = m_set0;
++          w.dstBinding      = 1u;
++          w.dstArrayElement = pendingWrites[i].slot;
++          w.descriptorCount = 1u;
++          w.descriptorType  = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++          w.pImageInfo      = &pendingWrites[i].info;
++        }
++        m_vkd->vkUpdateDescriptorSets(m_vkd->device(), uint32_t(texWrites.size()), texWrites.data(), 0u, nullptr);
 +      }
 +
 +      for (uint32_t i = 0u; i < cTargetCount; i++) {
@@ -872,7 +939,7 @@ index 0000000..45cb0e9
 +          b.subresourceRange = rng;
 +          postBarriers.push_back(b);
 +        }
-+        cTargets[i].image->trackLayout(rng, colorRestore[i]);
++        layoutTracks.push_back(DeferredTrack { cTargets[i].image.ptr(), rng, colorRestore[i] });
 +      }
 +
 +      VkFormat dsFormat = VK_FORMAT_UNDEFINED;
@@ -913,7 +980,7 @@ index 0000000..45cb0e9
 +          b.subresourceRange = rng;
 +          postBarriers.push_back(b);
 +        }
-+        cDsImage->trackLayout(rng, dsRestore);
++        layoutTracks.push_back(DeferredTrack { cDsImage.ptr(), rng, dsRestore });
 +      }
 +
 +      VkPipeline vkPipe = cPipeState->GetOrCreatePipeline(
@@ -921,6 +988,8 @@ index 0000000..45cb0e9
 +        cCullMode, cDepthTest, cDepthWrite, cDepthCmp);
 +
 +      if (vkPipe != VK_NULL_HANDLE) {
++        for (const auto& lt : layoutTracks)
++          lt.image->trackLayout(lt.rng, lt.layout);
 +        {
 +          VkMemoryBarrier2 preMem = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
 +          preMem.srcStageMask  = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -987,25 +1056,47 @@ index 0000000..45cb0e9
 +        m_vkd->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vkPipe);
 +
 +        if (cSsboCount > 0u) {
-+          VkDescriptorSet s1 = m_set1Ring[m_set1Cursor++ & (kSet1RingSize - 1u)];
-+          VkDescriptorBufferInfo bufInfos[NVR_EXT_BINDLESS_MAX_BUFFERS] = { };
-+          VkWriteDescriptorSet writes[NVR_EXT_BINDLESS_MAX_BUFFERS] = { };
++          Set1Slice curSlices[NVR_EXT_BINDLESS_MAX_BUFFERS] = { };
++          bool match = m_lastSet1Valid && m_lastSet1 != VK_NULL_HANDLE;
 +          for (uint32_t i = 0u; i < NVR_EXT_BINDLESS_MAX_BUFFERS; i++) {
-+            DxvkResourceBufferInfo slice = (i < cSsboCount && cSsbos[i] != nullptr)
-+              ? cSsbos[i]->getSliceInfo()
-+              : m_dummyBuffer->getSliceInfo();
-+            bufInfos[i].buffer = slice.buffer;
-+            bufInfos[i].offset = slice.offset;
-+            bufInfos[i].range  = slice.size;
-+
-+            writes[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-+            writes[i].dstSet          = s1;
-+            writes[i].dstBinding      = i;
-+            writes[i].descriptorCount = 1u;
-+            writes[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-+            writes[i].pBufferInfo     = &bufInfos[i];
++            const DxvkBuffer* bufObj = (i < cSsboCount && cSsbos[i] != nullptr)
++              ? cSsbos[i].ptr()
++              : m_dummyBuffer.ptr();
++            DxvkResourceBufferInfo slice = bufObj->getSliceInfo();
++            curSlices[i] = Set1Slice { bufObj, slice.buffer, slice.offset, slice.size };
++            if (match && (curSlices[i].obj    != m_lastSet1Slices[i].obj
++                       || curSlices[i].buffer != m_lastSet1Slices[i].buffer
++                       || curSlices[i].offset != m_lastSet1Slices[i].offset
++                       || curSlices[i].range  != m_lastSet1Slices[i].range)) {
++              match = false;
++            }
 +          }
-+          m_vkd->vkUpdateDescriptorSets(m_vkd->device(), NVR_EXT_BINDLESS_MAX_BUFFERS, writes, 0u, nullptr);
++
++          VkDescriptorSet s1 = VK_NULL_HANDLE;
++          if (match) {
++            s1 = m_lastSet1;
++          } else {
++            s1 = m_set1Ring[m_set1Cursor++ & (kSet1RingSize - 1u)];
++            VkDescriptorBufferInfo bufInfos[NVR_EXT_BINDLESS_MAX_BUFFERS] = { };
++            VkWriteDescriptorSet writes[NVR_EXT_BINDLESS_MAX_BUFFERS] = { };
++            for (uint32_t i = 0u; i < NVR_EXT_BINDLESS_MAX_BUFFERS; i++) {
++              bufInfos[i].buffer = curSlices[i].buffer;
++              bufInfos[i].offset = curSlices[i].offset;
++              bufInfos[i].range  = curSlices[i].range;
++
++              writes[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++              writes[i].dstSet          = s1;
++              writes[i].dstBinding      = i;
++              writes[i].descriptorCount = 1u;
++              writes[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++              writes[i].pBufferInfo     = &bufInfos[i];
++            }
++            m_vkd->vkUpdateDescriptorSets(m_vkd->device(), NVR_EXT_BINDLESS_MAX_BUFFERS, writes, 0u, nullptr);
++            m_lastSet1 = s1;
++            for (uint32_t i = 0u; i < NVR_EXT_BINDLESS_MAX_BUFFERS; i++)
++              m_lastSet1Slices[i] = curSlices[i];
++            m_lastSet1Valid = true;
++          }
 +
 +          VkDescriptorSet sets[2] = { m_set0, s1 };
 +          m_vkd->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, cPipeState->Layout(), 0u, 2u, sets, 0u, nullptr);
@@ -1019,32 +1110,35 @@ index 0000000..45cb0e9
 +            0u, cPushSize, cPushData.data());
 +        }
 +
++        const uint32_t maxDraw = (m_info.MaxDrawIndirectCount > 0u)
++          ? std::min<uint32_t>(cMaxDraw, m_info.MaxDrawIndirectCount)
++          : cMaxDraw;
 +        auto indSlice = cIndirectBuf->getSliceInfo();
 +        if (cIndexBuf != nullptr) {
 +          auto idxSlice = cIndexBuf->getSliceInfo();
 +          m_vkd->vkCmdBindIndexBuffer(cmd, idxSlice.buffer, idxSlice.offset, VK_INDEX_TYPE_UINT32);
-+          if (cCountBuf != nullptr && m_info.HasDrawIndirectCount) {
++          if (cCountBuf != nullptr && m_info.HasDrawIndirectCount && m_vkd->vkCmdDrawIndexedIndirectCount != nullptr) {
 +            auto cntSlice = cCountBuf->getSliceInfo();
 +            m_vkd->vkCmdDrawIndexedIndirectCount(cmd,
 +              indSlice.buffer, indSlice.offset + cIndOffset,
 +              cntSlice.buffer, cntSlice.offset + cCountOffset,
-+              cMaxDraw, cIndStride);
++              maxDraw, cIndStride);
 +          } else {
 +            m_vkd->vkCmdDrawIndexedIndirect(cmd,
 +              indSlice.buffer, indSlice.offset + cIndOffset,
-+              cMaxDraw, cIndStride);
++              maxDraw, cIndStride);
 +          }
 +        } else {
-+          if (cCountBuf != nullptr && m_info.HasDrawIndirectCount) {
++          if (cCountBuf != nullptr && m_info.HasDrawIndirectCount && m_vkd->vkCmdDrawIndirectCount != nullptr) {
 +            auto cntSlice = cCountBuf->getSliceInfo();
 +            m_vkd->vkCmdDrawIndirectCount(cmd,
 +              indSlice.buffer, indSlice.offset + cIndOffset,
 +              cntSlice.buffer, cntSlice.offset + cCountOffset,
-+              cMaxDraw, cIndStride);
++              maxDraw, cIndStride);
 +          } else {
 +            m_vkd->vkCmdDrawIndirect(cmd,
 +              indSlice.buffer, indSlice.offset + cIndOffset,
-+              cMaxDraw, cIndStride);
++              maxDraw, cIndStride);
 +          }
 +        }
 +
@@ -1052,7 +1146,11 @@ index 0000000..45cb0e9
 +
 +        {
 +          VkMemoryBarrier2 postMem = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
-+          postMem.srcStageMask  = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
++          postMem.srcStageMask  = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT
++                                | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT
++                                | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
++                                | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
++                                | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
 +                                | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
 +                                | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
 +          postMem.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
@@ -1069,6 +1167,7 @@ index 0000000..45cb0e9
 +      }
 +
 +      ctx->nvrEndRawCommands(cmd);
++      ctx->nvrSetState(std::move(savedState));
 +
 +      ctx->nvrTrack(cPipeState);
 +      for (uint32_t i = 0u; i < cTargetCount; i++) {
@@ -1094,10 +1193,10 @@ index 0000000..45cb0e9
 +}
 diff --git a/src/d3d9/d3d9_nvr_bindless.h b/src/d3d9/d3d9_nvr_bindless.h
 new file mode 100755
-index 0000000..34f84b8
+index 0000000..32d793c
 --- /dev/null
 +++ b/src/d3d9/d3d9_nvr_bindless.h
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,171 @@
 +#pragma once
 +
 +#include "d3d9_nvr_ext_api.h"
@@ -1217,12 +1316,26 @@ index 0000000..34f84b8
 +      Rc<DxvkImage>     image;
 +      Rc<DxvkImageView> view;
 +      VkImageLayout     expectedLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++      uint32_t          slot = 0u;
++    };
++    struct CsBoundSlot {
++      Rc<DxvkImage>     image;
++      Rc<DxvkImageView> view;
++      VkImageView       writtenView = VK_NULL_HANDLE;
++      VkImageLayout     expectedLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++      uint32_t          slot = 0u;
++    };
++    struct Set1Slice {
++      const DxvkBuffer* obj = nullptr;
++      VkBuffer     buffer = VK_NULL_HANDLE;
++      VkDeviceSize offset = 0u;
++      VkDeviceSize range  = 0u;
 +    };
 +
 +    bool EnsureInitialized();
 +
 +    static constexpr uint32_t kSamplerCount = 4u;
-+    static constexpr uint32_t kSet1RingSize = 64u;
++    static constexpr uint32_t kSet1RingSize = 512u;
 +
 +    D3D9DeviceEx*         m_device = nullptr;
 +    D3D9NvrExt*           m_ext = nullptr;
@@ -1242,17 +1355,21 @@ index 0000000..34f84b8
 +    VkDescriptorPool      m_set1Pool   = VK_NULL_HANDLE;
 +    VkDescriptorSet       m_set1Ring[kSet1RingSize] = { };
 +    uint32_t              m_set1Cursor = 0u;
++    VkDescriptorSet       m_lastSet1 = VK_NULL_HANDLE;
++    Set1Slice             m_lastSet1Slices[NVR_EXT_BINDLESS_MAX_BUFFERS] = { };
++    bool                  m_lastSet1Valid = false;
 +
 +    std::mutex            m_texMutex;
 +    std::unordered_map<TextureKey, uint32_t, TextureKeyHash> m_texToSlot;
 +    std::vector<RegisteredSlot> m_slots;
 +    std::vector<RegisteredSlot> m_pendingTransitions;
++    std::vector<CsBoundSlot>    m_csSlots;
 +    uint32_t              m_nextSlot = 1u;
 +  };
 +
 +}
 diff --git a/src/d3d9/d3d9_nvr_ext.cpp b/src/d3d9/d3d9_nvr_ext.cpp
-index 438cced..7b0d67c 100644
+index 438cced..d807a10 100644
 --- a/src/d3d9/d3d9_nvr_ext.cpp
 +++ b/src/d3d9/d3d9_nvr_ext.cpp
 @@ -1,5 +1,6 @@
@@ -1262,26 +1379,30 @@ index 438cced..7b0d67c 100644
  #include "d3d9_device.h"
  #include "d3d9_common_texture.h"
  #include "d3d9_surface.h"
-@@ -151,6 +152,18 @@ namespace dxvk {
+@@ -151,6 +152,22 @@ namespace dxvk {
    }
  
  
-+  void D3D9NvrExt::UploadAndGenMipsExt(D3D9CommonTexture* tex) {
++  bool D3D9NvrExt::UploadAndGenMipsExt(D3D9CommonTexture* tex) {
++    bool touched = false;
 +    if (tex->IsManaged() && tex->NeedsAnyUpload()) {
 +      m_device->UploadManagedTexture(tex);
 +      m_device->MarkTextureUploaded(tex);
++      touched = true;
 +    }
 +    if (tex->NeedsMipGen()) {
 +      m_device->EmitGenerateMips(tex);
 +      if (!m_device->IsTextureBoundAsAttachment(tex))
 +        tex->SetNeedsMipGen(false);
++      touched = true;
 +    }
++    return touched;
 +  }
 +
    HRESULT STDMETHODCALLTYPE D3D9NvrExt::QueryInterface(REFIID riid, void** ppvObject) {
      // 1.5-particles: the geometry passes' interface hangs off the extension, not the device
      if (ppvObject != nullptr && riid == __uuidof(ID3D9NvrExtGeometry)) {
-@@ -200,6 +213,14 @@ namespace dxvk {
+@@ -200,6 +217,14 @@ namespace dxvk {
        return S_OK;
      }
  
@@ -1296,7 +1417,7 @@ index 438cced..7b0d67c 100644
      return m_device->QueryInterface(riid, ppvObject);
    }
  
-@@ -615,6 +636,13 @@ namespace dxvk {
+@@ -615,6 +640,13 @@ namespace dxvk {
        info.access |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
      }
  
@@ -1311,7 +1432,7 @@ index 438cced..7b0d67c 100644
        Rc<DxvkBuffer> buffer = m_device->GetDXVKDevice()->createBuffer(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
        *ppBuffer = ref(new D3D9NvrExtBuffer(std::move(buffer), pDesc->Size));
 diff --git a/src/d3d9/d3d9_nvr_ext.h b/src/d3d9/d3d9_nvr_ext.h
-index 09fdc20..9be3946 100644
+index 09fdc20..ad741d0 100644
 --- a/src/d3d9/d3d9_nvr_ext.h
 +++ b/src/d3d9/d3d9_nvr_ext.h
 @@ -31,6 +31,7 @@ namespace dxvk {
@@ -1330,7 +1451,7 @@ index 09fdc20..9be3946 100644
 +
 +    template<typename Fn>
 +    inline void EmitCsExt(Fn&& fn);
-+    void UploadAndGenMipsExt(class D3D9CommonTexture* tex);
++    bool UploadAndGenMipsExt(class D3D9CommonTexture* tex);
 +
    private:
  

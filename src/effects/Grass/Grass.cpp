@@ -12,6 +12,7 @@
 #include "../../core/CapturedNormals.h"	// UNOFFICIAL 2026-11-12 grass records (SetForDraw: GrassBind)
 #include "../../core/DeferredRenderer.h"
 #include "../../core/DeferredLamps.h"
+#include "../../core/GpuDrivenWorld.h"
 
 void GrassShaders::RegisterConstants() {
 	TheShaderManager->RegisterConstant("TESR_GrassScale", &Constants.Scale);
@@ -481,6 +482,13 @@ static const NiSourceTexture* GrassDiffuseTexture(NiGeometry* Geometry) {
 
 bool GrassShaders::IsStaticGeometry(NiGeometry* Geometry) {
 	return IsStaticGrass(GrassDiffuseTexture(Geometry));
+}
+
+IDirect3DTexture9* GrassShaders::FindNormalMap(const NiSourceTexture* Diffuse) {
+	const GrassShaders* grass = TheShaderManager ? TheShaderManager->Shaders.Grass : nullptr;
+	if (!grass || !grass->Enabled || !grass->NormalMaps.Enabled || !(grass->NormalMaps.Strength > 0.0f) || !Diffuse)
+		return nullptr;
+	return GrassNormalMaps::Find(Diffuse);
 }
 
 void GrassShaders::OnGrassShape(NiGeometry* Geometry) {

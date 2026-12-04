@@ -21,7 +21,18 @@
 #include "ViewModelLight.h"	// UNOFFICIAL 2026-11-15 DeferredFirstPerson: the view model map's light transform for the first-person deferred sun pass
 #include "ShadowManagerInternal.h"
 #include "LeanHooks.h"	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the lamp shadows' lean caster check and cube draws
+#include "GpuDrivenWorld.h"
 using namespace ShadowManagerInternal;
+
+namespace {
+	bool SunShadowUseGpu = false;
+	bool CubeShadowUseGpu = false;
+	bool CubeShadowMinBlend = false;
+	bool SuppressGpuSunShadows = false;
+	D3DVIEWPORT9 SunShadowGpuVp = {};
+	D3DXVECTOR3 CubeShadowEyeRel = {};
+	float CubeShadowRange = 0.0f;
+}
 
 // UNOFFICIAL SkinnedShadowFaceTest ([Main.Main.Performance], default on, 2026-10-07). An animated (skinned) mesh's own
 // world bound is stale, so skinned casters used to be drawn into all six faces of every lamp cube map near them; with a
@@ -1122,6 +1133,37 @@ void ShadowManager::RenderAccums() {
 	// UNOFFICIAL 2026-10-27 displacement shadows (DisplaceShadows.h): the land near the camera with its bumps, first: a piece it cannot
 	// draw that way goes to the opaque pass below (empty outside the sun cascades)
 	DisplaceShadows::Pass.Draw(geometryPass);
+	if (SunShadowUseGpu && !SuppressGpuSunShadows &&
+		!RenderPass::BindDiffuse && !RenderPass::BindGlow && !RenderPass::FlipCull && RenderPass::LayerMode == 0 &&
+		TheShaderManager && TheShaderManager->Effects.ShadowsExteriors) {
+		GpuDrivenWorld::RenderSunShadowPass(
+			TheRenderManager->device,
+			TheShaderManager->Effects.ShadowsExteriors->Constants.ShadowViewProj,
+			SunShadowGpuVp,
+			geometryPass,
+			alphaPass,
+			skinnedGeoPass,
+			RenderPass::TwoSided,
+			SkinnedGeoShadowRenderPass::AlphaTest,
+			RenderPass::LandDrop,
+			RenderPass::LandSet);
+	}
+	else if (CubeShadowUseGpu && !SuppressGpuSunShadows &&
+		!RenderPass::BindDiffuse && !RenderPass::BindGlow && !RenderPass::FlipCull && RenderPass::LayerMode == 0 &&
+		TheShaderManager && TheShaderManager->Effects.ShadowsExteriors) {
+		GpuDrivenWorld::RenderCubeShadowPass(
+			TheRenderManager->device,
+			TheShaderManager->Effects.ShadowsExteriors->Constants.ShadowViewProj,
+			CubeShadowEyeRel,
+			CubeShadowRange,
+			SunShadowGpuVp,
+			geometryPass,
+			alphaPass,
+			skinnedGeoPass,
+			RenderPass::TwoSided,
+			SkinnedGeoShadowRenderPass::AlphaTest,
+			CubeShadowMinBlend);
+	}
 #if NVR_TEST_TOOLS
 	if (SunShadowStats::Current) {	// UNOFFICIAL 2026-10-21 test tools: the same draws, each pass named for the counts
 		SunShadowStats::BeginPass(SunShadowStats::kOpaque); geometryPass->RenderAccum();
@@ -1225,10 +1267,22 @@ void ShadowManager::DrawShadowMap(ShadowsExteriorEffect::ShadowMapSettings* Map,
 		ClearShadowCascade(rect, &Map->ClearColor);
 
 	RenderPass::TwoSided = TheSettingManager->GetSettingI("Shaders.ShadowsExteriors.Main", "TwoSidedCasters") != 0;	// UNOFFICIAL
+	ShadowsExteriorEffect* fx = TheShaderManager ? TheShaderManager->Effects.ShadowsExteriors : nullptr;
+	bool isSunCascade = false;
+	if (fx && fx->Constants.Data.z == 0.0f) {
+		for (int c = MapNear; c < MapOrtho; c++) {
+			if (Map == &fx->ShadowMaps[c]) { isSunCascade = true; break; }
+		}
+	}
+	bool useGpu = isSunCascade;
 #if NVR_TEST_TOOLS
+	if (OrthoProbe::Recording || SunShadowStats::Current) useGpu = false;
 	unsigned long long t3 = stats ? SunShadowStats::Now() : 0;
 #endif
+	SunShadowGpuVp = *rect;
+	SunShadowUseGpu = useGpu && !SuppressGpuSunShadows;
 	this->RenderAccums();
+	SunShadowUseGpu = false;
 #if NVR_TEST_TOOLS
 	if (stats) {
 		const unsigned long long t4 = SunShadowStats::Now();
@@ -1961,11 +2015,20 @@ bool ShadowManager::RenderShadowCubeMap(ShadowSceneLight** Lights, UInt32 LightI
 		dev->SetDepthStencilSurface(fx->Textures.ShadowCubeMapDepthSurface);
 
 		// UNOFFICIAL 2026-11-01 NearCubeSize: the slot's own face size (the depth surface is the largest cube's)
-		{ const UINT n = fx->CubeSizeFor(LightIndex); const D3DVIEWPORT9 vp = { 0, 0, n, n, 0.0f, 1.0f }; dev->SetViewport(&vp); }
+		const UINT n = fx->CubeSizeFor(LightIndex);
+		const D3DVIEWPORT9 vp = { 0, 0, n, n, 0.0f, 1.0f };
+		dev->SetViewport(&vp);
 		// (MovingOnto keeps the copied distances: only the depth buffer starts empty)
 		dev->Clear(0L, NULL, Layer == CubeLayer::MovingOnto ? D3DCLEAR_ZBUFFER : D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, D3DXCOLOR(1.0f, 1.0f, 1.0f, 1.0f), 1.0f, 0L);
 
+		SunShadowGpuVp = vp;
+		CubeShadowEyeRel = eyeRel;
+		CubeShadowRange = cubeRange;
+		CubeShadowMinBlend = (Layer == CubeLayer::MovingOnto);
+		CubeShadowUseGpu = true;
 		RenderAccums();
+		CubeShadowUseGpu = false;
+		CubeShadowMinBlend = false;
 	}
 
 	if (Layer == CubeLayer::MovingOnto) {
@@ -2494,6 +2557,7 @@ void ShadowManager::RenderShadowMaps() {
 
 	TheRenderManager->UpdateSceneCameraData();
 	TheRenderManager->SetupSceneCamera();
+	GpuDrivenWorld::BeginShadowFrame();
 	
 	D3DXVECTOR4 playerPos = Player->pos.toD3DXVEC4();
 	TESObjectCELL* playerCell = Player->parentCell;
@@ -2726,7 +2790,9 @@ void ShadowManager::RenderShadowMaps() {
 				if (verify >= 2 && (oneWalk || flat || leanDraws)) {
 					std::unordered_set<NiGeometry*> sharedLand;
 					if (oneWalk) sharedLand.swap(RenderPass::LandSet);
+					SuppressGpuSunShadows = true;
 					RenderShadowMap(sm, &cascadeViewProj[i]);
+					SuppressGpuSunShadows = false;
 					if (oneWalk) RenderPass::LandSet.swap(sharedLand);
 					oldRead = ReadCascadeRegion(fx, sm->ShadowMapViewPort, oldMap);
 				}
@@ -2956,7 +3022,10 @@ void ShadowManager::RenderShadowMaps() {
 						PushSunCasters(i, 1);
 						RenderPass::TwoSided = twoSided;
 						RenderPass::Lean = leanDraws;
+						SunShadowGpuVp = sm->ShadowMapViewPort;
+						SunShadowUseGpu = !SuppressGpuSunShadows;
 						this->RenderAccums();
+						SunShadowUseGpu = false;
 						RenderPass::Lean = false;
 						RenderPass::TwoSided = false;
 					}

@@ -1,6 +1,6 @@
 [_Shaders.ShadowsExteriors.Main]
 SkinnedAlphaTest = true                # UNOFFICIAL BUG FIX (2026-11-02), live: in sun shadows, characters' alpha-tested parts (hair cards, fringes, ragged cloth) cast only where their texture is solid, as alpha-tested objects already did. false = the whole card casts, as before.
-TwoSidedCasters = false                # UNOFFICIAL: sun shadows (and the volumetric light, which reads them) are cast by both sides of every object. Fixes sunlight and light shafts shining through one-sided walls (the game uses them where you never see the other side). Same picture for closed objects; a little more shadow-map drawing.
+TwoSidedCasters = true                 # UNOFFICIAL (default true since 2026-12-04): sun shadows (and the volumetric light, which reads them) are cast by both sides of every object. Fixes sunlight and light shafts shining through one-sided walls (the game uses them where you never see the other side). Same picture for closed objects; a little more shadow-map drawing.
 Quality = 4                          # Quality preset - 0: Low, 1: Medium, 2: High, 3: Full, 4: Custom (UNOFFICIAL 2026-10-27: every preset uses PCF sun shadow maps; the presets set distance and resolution; the old VSM / EVSM modes and their Mode, Format, Prefilter and MSAA settings are gone)
 Enabled = true                       # Enable sun shadows using rendered shadow maps.
 ForwardShadows = true                # Evaluate sun shadows per-object in the lighting shaders

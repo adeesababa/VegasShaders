@@ -43,6 +43,25 @@ void TransformCorners(in GpuWorldInstance inst, out vec3 c[8]) {
     }
 }
 
+void BuildHizCorners(in vec3 corners[8], out vec3 hizCorners[8], out float worldH, out float worldSpan) {
+    vec3 wmin = corners[0], wmax = corners[0];
+    for (int k = 1; k < 8; k++) {
+        wmin = min(wmin, corners[k]);
+        wmax = max(wmax, corners[k]);
+    }
+    const vec3 wext = wmax - wmin;
+    worldH = wext.z;
+    worldSpan = max(max(wext.x, wext.y), worldH);
+    const vec3 padMin = wmin - vec3(4.0);
+    const vec3 padMax = wmax + vec3(4.0, 4.0, worldH < 16.0 ? 12.0 : 4.0);
+    for (int k = 0; k < 8; k++) {
+        hizCorners[k] = vec3(
+            (k & 1) != 0 ? padMax.x : padMin.x,
+            (k & 2) != 0 ? padMax.y : padMin.y,
+            (k & 4) != 0 ? padMax.z : padMin.z);
+    }
+}
+
 void EmitCmd(uint instIdx, uint slotOffset, uint countSlot, uint cap) {
     const GpuWorldInstance inst = instances[instIdx];
     const uint local = atomicAdd(counts[countSlot], 1u);
@@ -73,50 +92,57 @@ void main() {
     const GpuWorldInstance inst = instances[idx];
     vec3 corners[8];
     TransformCorners(inst, corners);
+    vec3 hizCorners[8];
+    float worldH, worldSpan;
+    BuildHizCorners(corners, hizCorners, worldH, worldSpan);
 
-    const float nearW = max(f.hizFwd.w, 1.0) * 0.5 + 1.0;
-    float umin = 1e9, umax = -1e9, vmin = 1e9, vmax = -1e9, zMaxRev = 0.0;
-    bool crossesNear = false;
-    for (int k = 0; k < 8; k++) {
-        const vec3 wp = corners[k];
-        const vec4 clip = vec4(
-            dot(f.vpRows[0].xyz, wp) + f.vpRows[0].w,
-            dot(f.vpRows[1].xyz, wp) + f.vpRows[1].w,
-            dot(f.vpRows[2].xyz, wp) + f.vpRows[2].w,
-            dot(f.vpRows[3].xyz, wp) + f.vpRows[3].w);
-        if (clip.w <= nearW) { crossesNear = true; break; }
-        const float invW = 1.0 / clip.w;
-        const float u = (clip.x * invW * 0.5 + 0.5) * f.viewport.x;
-        const float v = (-clip.y * invW * 0.5 + 0.5) * f.viewport.y;
-        umin = min(umin, u); umax = max(umax, u);
-        vmin = min(vmin, v); vmax = max(vmax, v);
-        zMaxRev = max(zMaxRev, clamp(clip.z * invW, 0.0, 1.0));
-    }
-
-    bool visible = crossesNear;
+    bool visible = (worldSpan < 40.0);
     if (!visible) {
-        const int gw = int(f.hizDim.z), gh = int(f.hizDim.w);
-        if (gw <= 0 || gh <= 0) {
-            visible = true;
-        } else {
-            int i0 = max(int(floor((umin - 2.0) * 0.125)), 0);
-            int i1 = min(int(floor((umax + 2.0) * 0.125)), gw - 1);
-            int j0 = max(int(floor((vmin - 2.0) * 0.125)), 0);
-            int j1 = min(int(floor((vmax + 2.0) * 0.125)), gh - 1);
-            if (i0 > i1 || j0 > j1) {
-                visible = false;
+        const float nearW = max(f.hizFwd.w, 1.0) * 0.5 + 1.0;
+        float umin = 1e9, umax = -1e9, vmin = 1e9, vmax = -1e9, zMaxRev = 0.0, minW = 1e30;
+        bool crossesNear = false;
+        for (int k = 0; k < 8; k++) {
+            const vec3 wp = hizCorners[k];
+            const vec4 clip = vec4(
+                dot(f.vpRows[0].xyz, wp) + f.vpRows[0].w,
+                dot(f.vpRows[1].xyz, wp) + f.vpRows[1].w,
+                dot(f.vpRows[2].xyz, wp) + f.vpRows[2].w,
+                dot(f.vpRows[3].xyz, wp) + f.vpRows[3].w);
+            if (clip.w <= nearW) { crossesNear = true; break; }
+            minW = min(minW, clip.w);
+            const float invW = 1.0 / clip.w;
+            const float u = (clip.x * invW * 0.5 + 0.5) * f.viewport.x;
+            const float v = (-clip.y * invW * 0.5 + 0.5) * f.viewport.y;
+            umin = min(umin, u); umax = max(umax, u);
+            vmin = min(vmin, v); vmax = max(vmax, v);
+            zMaxRev = max(zMaxRev, clamp(clip.z * invW, 0.0, 1.0));
+        }
+
+        visible = crossesNear || (minW < 300.0) || (worldH < 16.0 && minW < 1200.0);
+        if (!visible) {
+            const int gw = int(f.hizDim.z), gh = int(f.hizDim.w);
+            if (gw <= 0 || gh <= 0) {
+                visible = true;
             } else {
-                int L = 0;
-                while (L < 5 && ((i1 >> L) - (i0 >> L) > 2 || (j1 >> L) - (j0 >> L) > 2)) L++;
-                const uint base = f.curHizLvl[L].x, lw = f.curHizLvl[L].y;
-                const float cmpZ = zMaxRev + 1.0e-4;
-                bool cov = true;
-                for (int y = j0 >> L; y <= (j1 >> L) && cov; y++) {
-                    for (int x = i0 >> L; x <= (i1 >> L); x++) {
-                        if (cmpZ >= midHiz[base + uint(y) * lw + uint(x)]) { cov = false; break; }
+                int i0 = max(int(floor((umin - 2.0) * 0.125)), 0);
+                int i1 = min(int(floor((umax + 2.0) * 0.125)), gw - 1);
+                int j0 = max(int(floor((vmin - 2.0) * 0.125)), 0);
+                int j1 = min(int(floor((vmax + 2.0) * 0.125)), gh - 1);
+                if (i0 > i1 || j0 > j1) {
+                    visible = false;
+                } else {
+                    int L = 0;
+                    while (L < 5 && ((i1 >> L) - (i0 >> L) > 2 || (j1 >> L) - (j0 >> L) > 2)) L++;
+                    const uint base = f.curHizLvl[L].x, lw = f.curHizLvl[L].y;
+                    const float cmpZ = zMaxRev + 1.0e-4;
+                    bool cov = true;
+                    for (int y = j0 >> L; y <= (j1 >> L) && cov; y++) {
+                        for (int x = i0 >> L; x <= (i1 >> L); x++) {
+                            if (cmpZ >= midHiz[base + uint(y) * lw + uint(x)]) { cov = false; break; }
+                        }
                     }
+                    visible = !cov;
                 }
-                visible = !cov;
             }
         }
     }
@@ -147,12 +173,15 @@ void main() {
 
     // 2. Previous-frame Hi-Z occlusion test (mirrors Occlusion::GpuHizBuf)
     bool occluded = false;
-    if (f.hizOrigin.w > 0.5) {
+    vec3 hizCorners[8];
+    float worldH, worldSpan;
+    BuildHizCorners(corners, hizCorners, worldH, worldSpan);
+    if (f.hizOrigin.w > 0.5 && worldSpan >= 40.0) {
         const float zNear = max(f.hizFwd.w, 1.0) + 1.0;
         float umin = 1e9, umax = -1e9, wmin = 1e9, wmax = -1e9, zmin = 1e30;
         bool zOk = true;
         for (int k = 0; k < 8; k++) {
-            const vec3 q = corners[k] + f.hizOrigin.xyz;
+            const vec3 q = hizCorners[k] + f.hizOrigin.xyz;
             const float z = dot(q, f.hizFwd.xyz);
             if (z < zNear) { zOk = false; break; }
             const float iz = 1.0 / z;
@@ -162,7 +191,8 @@ void main() {
             wmin = min(wmin, w); wmax = max(wmax, w);
             zmin = min(zmin, z);
         }
-        if (zOk && umin >= 0.0 && umax <= f.hizDim.x && wmin >= 0.0 && wmax <= f.hizDim.y) {
+        if (zOk && zmin >= 300.0 && !(worldH < 16.0 && zmin < 1200.0) &&
+            umin >= 0.0 && umax <= f.hizDim.x && wmin >= 0.0 && wmax <= f.hizDim.y) {
             const int w0 = int(f.hizDim.x), h0 = int(f.hizDim.y);
             int i0 = max(int(floor(umin - 1.0)), 0), i1 = min(int(floor(umax + 1.0)), w0 - 1);
             int j0 = max(int(floor(wmin - 1.0)), 0), j1 = min(int(floor(wmax + 1.0)), h0 - 1);
