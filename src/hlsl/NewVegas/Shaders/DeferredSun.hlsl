@@ -60,6 +60,9 @@ static float DSPearl = 0.0f;
 
 #include "includes/Helpers.hlsl"
 #include "includes/Object.hlsl"
+#ifndef SHADOW_DYNAMIC_SAMPLER_REG
+    #define SHADOW_DYNAMIC_SAMPLER_REG s14
+#endif
 #include "includes/Shadow.hlsl"
 #include "includes/DeferredDepth.hlsl"
 #include "includes/DeferredPixel.hlsl"
@@ -99,6 +102,7 @@ float4 DS_Sheen    : register(c18);	// (2026-11-25 SunSheen) x strength, y micro
 // UNOFFICIAL 2026-11-26 Screen-Space Shadows (core/ScreenSpaceShadows.h, Bottled Shaders port): x 1 = this span's mask is active
 float4 DS_BendSSS  : register(c19);
 sampler2D TESR_ScreenSpaceShadows : register(s13) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = POINT; MINFILTER = POINT; MIPFILTER = NONE; };
+float4 DS_SheenGate : register(c21);
 float4 DS_Fog      : register(c13);	// (2026-11-14) rgb the fog colour the records lerped with (stored curve), w 1 = the game's fog is drawn: the exact stored-curve add (FDAddFogged) from the frame's copy on s0
 #define DD TESR_DeferredDepthFrame
 
@@ -202,6 +206,28 @@ float DSCloudSunAt(float3 P, float strength) {	// (2026-11-16 fast-restart: the 
 #endif
 
 struct PS_IN { float2 uv : TEXCOORD0; float2 vpos : VPOS; };
+
+#ifndef DS_WET_FILM
+    #define DS_WET_FILM 0
+#endif
+#if DS_WET_FILM
+// UNOFFICIAL 2026-11-19 DeferredWetness: the near land's water film from the film target (r round(8 murk) + 0.99 gloss, g roughness, ba normal).
+float4 DS_WetFilm : register(c20);
+sampler2D DS_WetFilmMap : register(s12);
+    #define PUDDLES_NOMAP
+    #include "includes/Wetness.hlsl"
+#endif
+
+float DSSheenKeep(float2 uv, bool land, float r) {
+    float keep = land && DS_SheenGate.x > 0.5f ? smoothstep(0.08f, 0.25f, r) : 1.0f;
+#if DS_WET_FILM
+    [branch] if (DS_WetFilm.x > 0.5f) {
+        const float film = tex2Dlod(DS_WetFilmMap, float4(uv, 0.0f, 0.0f)).r;
+        keep *= 1.0f - smoothstep(0.0f, 0.2f, saturate((film - floor(film)) / 0.99f));
+    }
+#endif
+    return keep;
+}
 
 #ifndef DS_RT_SUN_FIRST
     #define DS_RT_SUN_FIRST 0
@@ -375,7 +401,7 @@ float4 main(PS_IN IN, out float depth : DEPTH DS_SKIN_SPEC_OUT) : COLOR0 {
         light = LandSun(Lland, sunLand, V, N, albedo.rgb, r);
         #if !(SUN_CROSSFADE && SUN_CROSSFADE_PASS)
         [branch] if (DS_Sheen.x > 0.0001f) {
-            ApplySunSheen(light, N, V, Lland, albedo.rgb, sunLand * (TESR_TerrainExtraData.x != 0.0f ? LinScale(TESR_TerrainData.z) : 1.0f), r, saturate(TESR_TerrainData.x), 4.0f, DS_Sheen.x, DS_Sheen.y, 1.0f);
+            ApplySunSheen(light, N, V, Lland, albedo.rgb, sunLand * (TESR_TerrainExtraData.x != 0.0f ? LinScale(TESR_TerrainData.z) : 1.0f), r, saturate(TESR_TerrainData.x), 4.0f, DS_Sheen.x, DS_Sheen.y, DSSheenKeep(IN.uv, true, r));
         }
         #endif
     }
@@ -387,10 +413,19 @@ float4 main(PS_IN IN, out float depth : DEPTH DS_SKIN_SPEC_OUT) : COLOR0 {
         light = getSunLightingModel(isSpec, L, sunLin, V, N, albedo.rgb, r, metal);
         #if !(SUN_CROSSFADE && SUN_CROSSFADE_PASS)
         [branch] if (DS_Sheen.x > 0.0001f) {
-            ApplySunSheen(light, N, V, L, albedo.rgb, sunLin * LIN_SCALE_LIGHT, r, metal, model, DS_Sheen.x, DS_Sheen.y, 1.0f);
+            ApplySunSheen(light, N, V, L, albedo.rgb, sunLin * LIN_SCALE_LIGHT, r, metal, model, DS_Sheen.x, DS_Sheen.y, DSSheenKeep(IN.uv, false, r));
         }
         #endif
     }
+#if DS_WET_FILM
+    [branch] if (DS_WetFilm.x > 0.5f) {
+        const float4 film = tex2Dlod(DS_WetFilmMap, uv4);
+        const float gloss = saturate((film.r - floor(film.r)) / 0.99f);
+        [branch] if (gloss > 0.001f)
+            light += WetSpecular(ShadowDecodeNormal(film.ba), V, land ? Lland : L,
+                land ? sunLand * LinScale(TESR_TerrainData.z) : sunLin * LIN_SCALE_LIGHT, film.g) * smoothstep(0.0f, 0.2f, gloss);
+    }
+#endif
     #if !(SUN_CROSSFADE && SUN_CROSSFADE_PASS)
     // UNOFFICIAL 2026-11-25 MaterialSSS Phase 2: direct/transmitted terms fold before shadow lookup (exact cascade+sunVis gating, minimal live regs).
     [branch] if (DS_SSS.x > 0.5f && abs(model - 8.0f) > 0.5f) {
@@ -399,7 +434,7 @@ float4 main(PS_IN IN, out float depth : DEPTH DS_SKIN_SPEC_OUT) : COLOR0 {
 #else
         const bool sssFol = false, sssGrass = false;
 #endif
-        const float sssSheenKeep = 1.0f - saturate(DS_Sheen.x);
+        const float sssSheenKeep = 1.0f - saturate(DS_Sheen.x) * DSSheenKeep(IN.uv, land, r);
         if (!sssFol && !sssGrass && metal < 0.25f && r > 0.42f && sssSheenKeep > 0.001f) {
             const float nmr = (1.0f - metal) * smoothstep(0.42f, 0.88f, r) * sssSheenKeep;
             light += albedo.rgb * (land ? sunLand : sunLin) * (r * r * 0.20f * (0.35f + 0.65f * (1.0f - saturate(dot(N, V)))) * max(dot(N, land ? Lland : L), 0.0f) * nmr);

@@ -180,6 +180,9 @@ float4 TESR_PuddleLook   : register(PR_LOOK);   // x roughness, y depth darkenin
 float4 TESR_PuddleShape  : register(PR_SHAPE);   // x slope start (up), y slope full, z land cavity strength, w wet ring width
 float4 TESR_PuddleStreak : register(PR_STREAK);   // w debug view (x y z: the wall streaks' strength, lane width and speed until 2026-11-18, removed; 0)
 #define PUDDLES_ON (TESR_PuddleData.w > 0.5f)
+#ifndef PUDDLE_LEVEL
+    #define PUDDLE_LEVEL TESR_PuddleData.x	// the water level GetWetness takes (UNOFFICIAL 2026-11-20 DeferredWetness: per pixel there, see its PUDDLE_LEVEL)
+#endif
 #define PUDDLE_QUALITY (TESR_PuddleData.w)
 #define PUDDLE_DEBUG (TESR_PuddleStreak.w)
 #define PUDDLES_NOT_ACTIVE_AND !PUDDLES_ON &&   // (empty without puddles: the land shaders stay byte-identical)
@@ -483,7 +486,7 @@ Wetness GetWetness(float3 position, float3 vertexNormal, float3 normal, float he
         // the large noise field shapes big irregular puddles there; bumpy ones (mud, dirt, rock) get many small pools: the material
         // tells itself apart through its own height map, no per-texture data needed.
         float open = saturate(occlusion * 2.0f) * nearFactor;
-        float level = TESR_PuddleData.x;
+        float level = PUDDLE_LEVEL;	// (2026-11-20: TESR_PuddleData.x unless the includer overrides it, Shaders/DeferredWetness.hlsl)
         float standing = 0.0f, ring = 0.0f, deep = 0.0f;
         float rain = saturate(rainWetness) * open;
         puddle = rain;
@@ -555,6 +558,18 @@ Wetness GetWetness(float3 position, float3 vertexNormal, float3 normal, float he
     #endif
         float rippleW = saturate(max(standing * TESR_PuddleLook.w, smoothstep(TESR_WetnessParams2.y, 1.0f, puddle) * 0.5f));
         wetN = WetReorient(wetN, normalize(lerp(float3(0.0f, 0.0f, 1.0f), ripple, rippleW)));
+        #ifdef DW_PUDDLE_WIND
+        // (2026-12-01 PBR puddles) Gentle ambient wind micro-ripples on calm standing water (~0.4 deg, fading to 0 at shorelines and distance)
+        [branch] if (standing > 0.05f && distance < 1400.0f) {
+            float windMask = standing * smoothstep(0.05f, 0.35f, deep) * (1.0f - smoothstep(600.0f, 1400.0f, distance));
+            float t = TESR_WetnessData.w * 1.15f;
+            float2 wp = worldPos.xy;
+            float w1 = sin(wp.x * 0.19f + wp.y * 0.11f + t);
+            float w2 = cos(wp.x * 0.13f - wp.y * 0.23f - t * 0.83f);
+            float3 windN = normalize(float3((w1 + w2 * 0.7f) * 0.007f * windMask, (w2 - w1 * 0.6f) * 0.007f * windMask, 1.0f));
+            wetN = WetReorient(wetN, windN);
+        }
+        #endif
 
         w.gloss = saturate(film);
         PuddleStandingOut = standing;
@@ -599,6 +614,13 @@ Wetness GetWetness(float3 position, float3 vertexNormal, float3 normal, float he
 float3 WetAlbedo(float3 albedo, float darkening, float porosity) {
     float d = porosity * darkening;
     return lerp(albedo, pow(max(albedo, 0.0f), 1.0f + d), 0.5f);
+}
+
+// (2026-12-01 PBR puddles) Beer-Lambert depth-driven water absorption replacing the flat x0.4 crush
+float3 PuddleWaterAbsorption(float flatten, float murk) {
+    float depth = saturate(murk);
+    float3 absorb = exp(-depth * float3(0.42f, 0.52f, 0.68f) * 1.15f);
+    return lerp(1.0f, absorb * 0.88f, saturate(flatten));
 }
 
 // The water film's highlight from one light (CS's GetWetnessSpecular: GGX, F0 0.02), N.L included.

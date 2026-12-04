@@ -1,4 +1,5 @@
 #include "Reflections.h"
+#include "../../core/RainState.h"	// UNOFFICIAL 2026-11-21 the one rain clock
 #include "../../core/RtPathTrace.h"	// UNOFFICIAL 2026-11-11 PTStandDownRT
 #include "../../core/TemporalBackbone.h"	// UNOFFICIAL 2026-11-01 SharedNoise
 #include "../../core/GpuProfiler.h"
@@ -11,18 +12,20 @@
 #include "../../core/RtCoreClient.h"	// UNOFFICIAL 2026-10-28 (RT reflections)
 #include "../../core/CapturedNormals.h"	// UNOFFICIAL 2026-10-31 MaterialBufferRoughness (the D3D9 effect's material copy)
 #include "../../core/RtCore.h"
+#include "../WetnessEffects/WetnessEffects.h"	// UNOFFICIAL 2026-11-21 the wetness now (cb.film2.z)
 #include "../../core/GlassMask.h"	// UNOFFICIAL 2026-10-29 glass reflections
 #include "../../core/WeaponMask.h"	// UNOFFICIAL 2026-11-09 the weapon's own pixels of the first-person model (RT weapon reflections, not the hands)
 #include "../../core/RtReflDenoise.h"	// UNOFFICIAL 2026-11-07 the RT reflection denoiser
 #include "../../core/RtDenoise.h"	// UNOFFICIAL 2026-11-07 (perf-history) HistoryClock
 #include "../../core/Upscaler.h"	// UNOFFICIAL 2026-10-30 DLSS RR (RayReconstructionWantsRaw: the RT resolve unblurred, no history)
 #include "../PBR/PBR.h"	// UNOFFICIAL 2026-11-07 (perf-reflfix2) the game's light scale and LampFalloff's shape for the RT lamps
-#include "../CoverMap/CoverMap.h"	// 2026-11-19 WetWorld persistent puddles handoff
 #include "RtReflLamps.h"	// UNOFFICIAL 2026-11-07 (perf-reflfix2)
 #include "../../core/FlashlightDeferred.h"	// UNOFFICIAL 2026-11-07 (perf-reflfix2) the flashlight lights RT hits and keeps its highlight in the composite
 #include "../../core/RtFlashlightCode.h"
 #include "../../core/Paths.h"	// UNOFFICIAL 2026-11-08 (perf-reflfix4) the shader files' check (LogReflShaderFiles)
 #include "../../core/FdIndirect.h"	// UNOFFICIAL 2026-11-15 DeferredReflections (full deferred renderer, phase 6: docs/next/FD-GI-RESULTS.md)
+#include "../../core/DeferredRenderer.h"
+#include "../../core/DeferredWetness.h"	// UNOFFICIAL 2026-11-20 deferred wetness step 3: the floors' water from the film
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -30,9 +33,11 @@
 namespace {
 	// UNOFFICIAL 2026-11-15 DeferredReflections ([Main.Main.Quality], live, test only; core/FdIndirect.h): while the deferred renderer runs with
 	// it on, every pass of this effect (D3D9 and Vulkan, the RT RayGen and the RT denoiser) reads the G-buffer's normal-mapped shading normal
-	// where TESR_NormalsBuffer shows the captured surface. Off: normals itself. (2026-11-18: DeferredBumpedNormals gives the same normals.)
+	// where TESR_NormalsBuffer shows the captured surface. Off: normals itself. (2026-11-18: DeferredBumpedNormals gives the same normals;
+	// 2026-11-20: so does UnifiedReflections, in the frames it is used: GBufferFrame, so "on but not used" changes nothing.)
 	IDirect3DBaseTexture9* FdReflNormals(IDirect3DDevice9* d, IDirect3DBaseTexture9* normals) {
-		if (!normals || !(FdIndirect::ReflectionsOn() || FdIndirect::BumpedNormalsOn())) return normals;
+		ReflectionsEffect* refl = TheShaderManager->Effects.Reflections;
+		if (!normals || !(FdIndirect::ReflectionsOn() || FdIndirect::BumpedNormalsOn() || (refl && refl->GBufferFrame()))) return normals;
 		std::string depthName = "TESR_DepthBuffer";
 		IDirect3DBaseTexture9** depth = TheTextureManager->GetTextureSlotByName(depthName);
 		return FdIndirect::ShadingNormals(d, normals, depth ? *depth : nullptr);
@@ -55,8 +60,25 @@ void ReflectionsEffect::UpdateSettings() {
 	Settings.MirrorLampHighlight = TheSettingManager->GetSettingF(section, "MirrorLampHighlight");
 	Settings.MirrorLampHighlight = Settings.MirrorLampHighlight == Settings.MirrorLampHighlight ? std::clamp(Settings.MirrorLampHighlight, 0.0f, 1.0f) : 1.0f;
 	Settings.WetRoughness = std::clamp(TheSettingManager->GetSettingF(section, "WetRoughness"), 0.02f, 1.0f);
+	{	// UNOFFICIAL 2026-11-20 deferred wetness step 3: the film's gloss of open ground in full rain is MaxRainWetness (Reflections.glsl FilmWetness)
+		const float maxRain = TheSettingManager->GetSettingF("Shaders.WetnessEffects.Main", "MaxRainWetness");
+		Settings.FilmRainScale = 1.0f / (std::max)(maxRain == maxRain ? maxRain : 1.0f, 0.05f);
+	}
+	// UNOFFICIAL 2026-11-21/30 DampTrace retired (damp ground always uses the unified smooth-normal path)
+	Settings.DampTrace = true;
+	// UNOFFICIAL 2026-11-30 unified reflections step 2 (missing keys default to 1 / true)
+	{
+		SettingManager::Configuration::ConfigNode uNode;
+		Settings.WetWalls = TheSettingManager->Config.FillNode(&uNode, section, "WetWalls") ? std::clamp(uNode.FloatValue, 0.0f, 1.0f) : 1.0f;
+		Settings.BumpStrength = TheSettingManager->Config.FillNode(&uNode, section, "BumpStrength") ? std::clamp(uNode.FloatValue, 0.0f, 1.0f) : 1.0f;
+		Settings.ProbeStrength = TheSettingManager->Config.FillNode(&uNode, section, "ProbeStrength") ? std::clamp(uNode.FloatValue, 0.0f, 2.0f) : 1.0f;
+		Settings.TraceAllSurfaces = !TheSettingManager->Config.FillNode(&uNode, section, "TraceAllSurfaces") || uNode.BoolValue;
+	}
+	// UNOFFICIAL 2026-11-22 (upstream 1.1.3 merge) upstream 1.1.1's forward wet film, parked until the owner decides (review: with this fork's
+	// MaxRainWetness 0.5 its damp roughness, 0.5-0.61, is past the trace's 0.35 hand-over, so wet open ground loses its mirror)
+	Settings.ForwardWetFilm = TheSettingManager->GetSettingI(section, "ForwardWetFilm") != 0;
 	Settings.MaxDistance = std::clamp(TheSettingManager->GetSettingF(section, "MaxDistance"), 200.0f, 20000.0f);
-	Settings.Steps = std::clamp(TheSettingManager->GetSettingI(section, "Steps"), 8, 64);
+	Settings.Steps = std::clamp(TheSettingManager->GetSettingI(section, "Steps"), 0, 64);	// 0 = Probes-only preset (zero ray marching)
 	Settings.Thickness = std::clamp(TheSettingManager->GetSettingF(section, "Thickness"), 0.1f, 10.0f);
 	Settings.Temporal = std::clamp(TheSettingManager->GetSettingF(section, "Temporal"), 0.0f, 0.95f);
 	// UNOFFICIAL 2026-11-09 TemporalJitterFix (core/TemporalBackbone.h ShiftReprojection; missing key: on)
@@ -93,22 +115,31 @@ void ReflectionsEffect::UpdateSettings() {
 		SettingManager::Configuration::ConfigNode strengthNode;
 		Settings.CubeStrength = TheSettingManager->Config.FillNode(&strengthNode, section, "CubeStrength") ? std::clamp(strengthNode.FloatValue, 0.0f, 2.0f) : 1.0f;
 	}
-	Settings.DebugView = std::clamp(TheSettingManager->GetSettingI(section, "DebugView"), 0, 11);	// 11: UNOFFICIAL 2026-11-09 the weapon mask (ReflectionsComposite.frag)	// 9, 10: UNOFFICIAL 2026-10-26 the Hi-Z walk's end rule / skips (HiZ)	// 8: SpecularOcclusion (diagnostic)	// 4: UNOFFICIAL 2026-10-19 the rain's wet mask; 5, 6 the light grid; 7 the material buffer
+	Settings.DebugView = std::clamp(TheSettingManager->GetSettingI(section, "DebugView"), 0, 12);	// 12: UNOFFICIAL 2026-11-20 the bend and the roughness (ReflectionsComposite.frag)	// 11: UNOFFICIAL 2026-11-09 the weapon mask (ReflectionsComposite.frag)	// 9, 10: UNOFFICIAL 2026-10-26 the Hi-Z walk's end rule / skips (HiZ)	// 8: SpecularOcclusion (diagnostic)	// 4: UNOFFICIAL 2026-10-19 the rain's wet mask; 5, 6 the light grid; 7 the material buffer
 	Settings.GridFallback = TheSettingManager->GetSettingI(section, "GridFallback") != 0;
 	Settings.GridBrightness = std::clamp(TheSettingManager->GetSettingF(section, "GridBrightness"), 0.0f, 4.0f);
 	// UNOFFICIAL 2026-10-20 MaterialAware (core/ReflMaterial.h): needs the shaders compiled with it (on at startup, with the _rmaos maps).
 	Settings.MaterialAware = ReflMaterial::CompiledIn() ? std::clamp(TheSettingManager->GetSettingI(section, "MaterialAware"), 0, 2) : 0;
 	Settings.MaterialReflect = std::clamp(TheSettingManager->GetSettingF(section, "MaterialReflect"), 0.0f, 2.0f);
+	{
+		SettingManager::Configuration::ConfigNode mNode;
+		Settings.MaterialRoughnessScale = TheSettingManager->Config.FillNode(&mNode, section, "MaterialRoughnessScale") ? std::clamp(mNode.FloatValue, 0.1f, 2.0f) : 1.0f;
+	}
 	Settings.MaterialMaxRoughness = std::clamp(TheSettingManager->GetSettingF(section, "MaterialMaxRoughness"), 0.05f, 1.0f);
-	// UNOFFICIAL 2026-10-21 ReflectAdd: live, but only compiled into the effect when above 0 at startup (ReflMaterial::AddCompiledIn).
-	Settings.ReflectAdd = ReflMaterial::AddCompiledIn() ? std::clamp(TheSettingManager->GetSettingF(section, "ReflectAdd"), 0.0f, 1.0f) : 0.0f;
-	// UNOFFICIAL 2026-10-21 SpecularOcclusion: live, compiled into the effect only when above 0 at startup (ReflMaterial::OccCompiledIn).
-	Settings.SpecularOcclusion = ReflMaterial::OccCompiledIn() ? std::clamp(TheSettingManager->GetSettingF(section, "SpecularOcclusion"), 0.0f, 1.0f) : 0.0f;
+	// UNOFFICIAL 2026-11-30 ReflectAdd and SpecularOcclusion are live in Vulkan (cb.flags); no startup latch required.
+	Settings.ReflectAdd = std::clamp(TheSettingManager->GetSettingF(section, "ReflectAdd"), 0.0f, 1.0f);
+	Settings.SpecularOcclusion = std::clamp(TheSettingManager->GetSettingF(section, "SpecularOcclusion"), 0.0f, 1.0f);
 	Settings.SpecularOcclusionLevel = std::clamp(TheSettingManager->GetSettingF(section, "SpecularOcclusionLevel"), 0.05f, 4.0f);
 	Settings.GlassReflect = std::clamp(TheSettingManager->GetSettingF(section, "GlassReflect"), 0.0f, 2.0f);	// UNOFFICIAL 2026-10-29 (core/GlassMask.h)
+	{
+		SettingManager::Configuration::ConfigNode gNode;
+		Settings.GlassRoughness = TheSettingManager->Config.FillNode(&gNode, section, "GlassRoughness") ? std::clamp(gNode.FloatValue, 0.01f, 0.5f) : 0.03f;
+	}
 	Settings.MaterialBufferRoughness = TheSettingManager->GetSettingI(section, "MaterialBufferRoughness") != 0;	// UNOFFICIAL 2026-10-30
 	Settings.CloudSky = TheSettingManager->GetSettingI(section, "CloudSky") != 0;	// UNOFFICIAL 2026-10-30
 	Settings.ReplaceForward = TheSettingManager->GetSettingI(section, "ReplaceForward") != 0;	// UNOFFICIAL 2026-11-12 (a missing key reads 0: the env-map pass as before)
+	Settings.WaterReflect = TheSettingManager->GetSettingI(section, "WaterReflect") != 0;	// UNOFFICIAL 2026-12-01 unified SSR/cube water reflections
+	Settings.WaterSkipPlanar = TheSettingManager->GetSettingI(section, "WaterSkipPlanar") != 0;	// UNOFFICIAL 2026-12-01 skip game's planar water reflection pass
 	// UNOFFICIAL 2026-10-25 Reflectivity: the PBR section's one reflectivity control reaches the floor reflections too (a missing key: 1).
 	SettingManager::Configuration::ConfigNode node;
 	Settings.ReflectivityExterior = TheSettingManager->Config.FillNode(&node, "Shaders.PBR.Main", "ReflectivityExterior") ? std::clamp(node.FloatValue, 0.0f, 3.0f) : 1.0f;
@@ -403,8 +434,8 @@ static void LogReflShaderFiles() {
 	// (2026-11-24) written by tools\nvr-dxvk\refl-hashes.py, which compile-compute.sh runs after every build: by hand it went stale (1.1.3 and
 	// 1.1.4 shipped 10 of these 11 old, so every log called the build's own files OLD and Install check showed 1 to fix). Edit the names only.
 	static const Want wants[] = {
-		{ "ReflectionsComposite", 0xC77156B6u }, { "ReflectionsRTResolve", 0x61A55DFAu }, { "ReflectionsRayGen", 0xD4DA7F17u }, { "ReflectionsTemporal", 0x1FA89EFDu },
-		{ "ReflectionsCapture", 0x1548A0C3u }, { "ReflectionsFilter", 0x0837F375u },
+		{ "ReflectionsComposite", 0x196E4114u }, { "ReflectionsRTResolve", 0x3F0D3DA0u }, { "ReflectionsRayGen", 0xF1698C44u }, { "ReflectionsTemporal", 0x795C9CD4u },
+		{ "ReflectionsCapture", 0x57D21BF4u }, { "ReflectionsFilter", 0xAA13AFC6u },
 		{ "RtReflDenoiseOursReproject", 0x68822988u }, { "Rt\\ReflectionsRT", 0x5DB278C7u },
 		{ "Rt\\ReflectionsRTAlpha", 0xDE40151Fu }, { "Rt\\ReflectionsRTTex", 0x5B941841u }, { "Rt\\ReflectionsRTTexGlow", 0xCADF2215u },
 		{ "Rt\\ReflectionsRTAlphaTex", 0xC3195738u }, { "Rt\\ReflectionsRTAlphaTexGlow", 0x77E8EF1Bu },
@@ -491,7 +522,7 @@ bool ReflectionsEffect::RtRayGen(IDirect3DDevice9* Device) {
 	// SplitTest (no helper): RayGen casts no ray, so Resolve must give the normal trace's picture exactly (the split checked on any GPU).
 	rtRays = RtCoreClient::Ready();
 	weaponFrame = rtRays && Settings.RtWeapon > 0.0f;	// UNOFFICIAL 2026-10-30 (2026-11-19: supported in RenderRect sub-rect frames too)
-	waterFrame = rtRays && Settings.RtWater && !TheShaderManager->GameState.isUnderwater;	// UNOFFICIAL 2026-10-31 (the same)
+	waterFrame = rtRays && (Settings.WaterReflect || Settings.RtWater) && !TheShaderManager->GameState.isUnderwater;	// UNOFFICIAL 2026-10-31 / 2026-12-01 unified water upgrades to RT automatically
 	if (rtRays && Settings.RtHitLamps) RtGatherLamps(Settings.RtDistance); else { RtLampCount = 0; RtFlashIndex = -1; RtFlashCode = 0.0f; }	// UNOFFICIAL 2026-10-29 (before RayGen: both passes read them)
 	if (!ExtRender(Device, Rt.MarchSurface, Rt.MarchSurface, 8, false, Rt.MarchSurface)) return false;
 	if (rtRays) {
@@ -621,7 +652,7 @@ void ReflectionsEffect::RtRideBeforeFrame(IDirect3DDevice9* Device, IDirect3DSur
 	else if (rtView != 3) why = "RaysOnly is off or an RT DebugView is set: RayGen's screen march reads the lit picture, which does not exist yet";
 	else if (RtPathTrace::Replacing()) why = "the path tracer replaces the scene this frame";
 	else if (TheShaderManager->GameState.isUnderwater) why = "under water";
-	if (!why && Textures.MaterialSurface && Settings.MaterialAware > 0) {
+	if (!why && Textures.MaterialSurface && Settings.MaterialAware > 0 && !MaterialCopySkipped()) {	// (2026-11-20 UnifiedReflections: no copy to make)
 		// CaptureMaterial reads the scene through TESR_RenderedBuffer; before ChainBegin that slot is not the scene yet, so it points at
 		// the game target's own texture for this one pass (what the frame chain publishes there later), then back.
 		IDirect3DTexture9* gameTexture = nullptr;
@@ -684,6 +715,8 @@ void ReflectionsEffect::RegisterConstants() {
 	TheShaderManager->RegisterConstant("TESR_ReflectionsGrid2", &Constants.Grid2);
 	TheShaderManager->RegisterConstant("TESR_ReflectionsGrid3", &Constants.Grid3);
 	TheShaderManager->RegisterConstant("TESR_ReflectionsMaterial", &Constants.Material);
+	TheShaderManager->RegisterConstant("TESR_ReflectionsGBuffer", &Constants.GBuffer);	// UNOFFICIAL 2026-11-20 UnifiedReflections (REFL_GBUFFER_ON)
+	TheShaderManager->RegisterConstant("TESR_ReflectionsFilm", &Constants.Film);	// UNOFFICIAL 2026-11-20 unified reflections step 2 (REFL_GBUFFER_ON)
 	TheShaderManager->RegisterConstant("TESR_ReflectionsWetFx", &Constants.WetFx);
 	TheShaderManager->RegisterConstant("TESR_ReflectionsWetFx2", &Constants.WetFx2);
 	TheShaderManager->RegisterConstant("TESR_RTWaterData", &Constants.WaterData);	// UNOFFICIAL 2026-10-31 RT water (the water shaders)
@@ -796,13 +829,7 @@ void ReflectionsEffect::UpdateConstants() {
 	// shadowed areas"): it used to follow Wet World's puddle level too, which dries over minutes, so ALL flat ground kept
 	// mirroring long after the rain (seen most in shade, where the bright surroundings stand out against the dark ground)
 	// while Wet World itself had dried everything but the puddles in hollows. The puddles keep their own wet look (Wet World).
-	float wet = std::clamp(TheShaderManager->Effects.Rain->Constants.RainAnimator.GetValue(), 0.0f, 1.0f);
-	if (exterior) {
-		if (WetWorldEffect* wetWorld = TheShaderManager->Effects.WetWorld; wetWorld && wetWorld->ReflectionsOwnPuddles()) {
-			const float persistPuddle = TheCoverMap && TheCoverMap->WetActive() ? (std::max)(TheCoverMap->Constants.Global.y, 0.25f) : 0.0f;
-			wet = (std::max)(wet, std::clamp((std::max)(wetWorld->Constants.Data.z, persistPuddle), 0.0f, 1.0f));
-		}
-	}
+	const float wet = RainState::Rain();	// (2026-11-21 the one rain clock, core/RainState.h: Wetness Effects' Raining)
 
 	const float reflectivity = exterior ? Settings.ReflectivityExterior : Settings.ReflectivityInterior;	// UNOFFICIAL 2026-10-25
 	Constants.Data.x = (exterior ? Settings.GroundSheen : Settings.InteriorFloors) * reflectivity;
@@ -810,7 +837,7 @@ void ReflectionsEffect::UpdateConstants() {
 	PuddlesShaders* puddles = TheShaderManager->Shaders.Puddles;
 	PuddlesActive = exterior && puddles && puddles->ReflectionsWanted();
 	WetnessEffectsShaders* wetFx = TheShaderManager->Shaders.Wetness;
-	const bool wetFxActive = exterior && wetFx && wetFx->Enabled && wetFx->Constants.Flags.x > 0.5f;
+	const bool wetFxActive = Settings.ForwardWetFilm && exterior && wetFx && wetFx->Enabled && wetFx->Constants.Flags.x > 0.5f;
 	const int skyMode = TheSettingManager->GetSettingI("Shaders.PBR.Main", "SkylightingMode");
 	if (wetFxActive) {
 		Constants.WetFx = D3DXVECTOR4(1.0f + (skyMode == 1 ? 2.0f : 0.0f),
@@ -833,12 +860,12 @@ void ReflectionsEffect::UpdateConstants() {
 	Constants.Data3.z = (float)Settings.DebugView;
 	// UNOFFICIAL 2026-10-28: RT DebugView 1, 2, 4 are trace colours, shown as the composite shows DebugView 6's (as they are).
 	if (Settings.RtDebugView > 0 && Settings.RtDebugView != 3 && RtWanted()) Constants.Data3.z = 6.0f;
-	Constants.Data3.w = exterior && Settings.SkyFallback ? 1.0f : 0.0f;
+	Constants.Data3.w = exterior ? (Settings.SkyFallback ? 1.0f : -1.0f) : 0.0f;	// (2026-12-03) 1 outdoors on, -1 outdoors off, 0 indoors
 	Constants.Data4.x = Settings.DrawDistance;
 	Constants.Data4.z = Settings.ReflectAdd;
 	Constants.Data4.w = Settings.SpecularOcclusion;
 	Constants.Layout.z = Settings.SpecularOcclusionLevel;
-	Constants.Layout.w = 0.0f;
+	Constants.Layout.w = Settings.MaterialRoughnessScale;
 	// UNOFFICIAL 2026-10-20 MaterialAware: x is set again by CaptureMaterial (1 only when the buffer was filled this frame).
 	Constants.Material = D3DXVECTOR4(Settings.MaterialAware == 1 && materialFilled ? 1.0f : 0.0f, Settings.MaterialMaxRoughness, Settings.MaterialReflect * reflectivity, 0.0f);
 	WeaponMask::Wanted = WeaponReflectionsActive() && !Settings.RtWeaponHands;
@@ -863,6 +890,7 @@ void ReflectionsEffect::CaptureMaterial(IDirect3DDevice9* Device) {
 	materialFilled = false;
 	Constants.Material.x = 0.0f;
 	if (!Enabled || !Effect || !Textures.MaterialSurface || Settings.MaterialAware <= 0 || TheShaderManager->GameState.isUnderwater) return;
+	if (MaterialCopySkipped()) return;	// UNOFFICIAL 2026-11-20 UnifiedReflections: the passes read the G-buffer's material themselves (no copy)
 	static GpuTimer timer("Reflections material copy");
 	GpuProfileScope gpu(timer, Device);
 	materialOnly = true;
@@ -896,11 +924,114 @@ void ReflectionsEffect::BindMaterial() {
 		for (const auto& s : point14) TheRenderManager->SetSamplerState(14, (D3DSAMPLERSTATETYPE)s[0], s[1]);
 		Constants.WetFx2.z = 1.0f;
 	}
+	// UNOFFICIAL 2026-11-20 UnifiedReflections, the D3D9 technique (REFL_GBUFFER_ON): COLOR2 on the material buffer's stage (15: no copy this
+	// frame), COLOR3 on 8 and COLOR1 on 9. Those two are the capture cubes', which only the Capture and Filter techniques read, drawn before
+	// this (CubeStep) or never in this frame (RenderCubeOnly runs without RenderBuffers); every pass after it here declares them as 2D.
+	Constants.GBuffer = D3DXVECTOR4(GBufferFrame() && FdIndirect::UnifiedCompiledIn() ? 1.0f : 0.0f, CapturedNormals::Data.y, CapturedNormals::Data.z, 0.0f);
+	Constants.Film = D3DXVECTOR4(0.0f, 0.0f, 0.0f, Settings.FilmRainScale);
+	if (Constants.GBuffer.x > 0.0f) {
+		SetPassTexture(15, CapturedNormals::MaterialTexture);
+		SetPassTexture(8, CapturedNormals::Texture);
+		SetPassTexture(9, CapturedNormals::AlbedoTexture);
+		// (2026-11-20 step 2) the film on the history's stage 7, as the Vulkan passes read it (RenderBuffers takes it off for the Temporal pass)
+		if (DeferredWetness::FilmWhole()) {
+			SetPassTexture(7, DeferredWetness::FilmTexture);
+			Constants.Film = D3DXVECTOR4(1.0f, TheShaderManager->GameState.isExterior ? Settings.RainWetness : 0.0f, 1.0f, Settings.FilmRainScale);
+			Constants.WetFx.x = 0.0f;	// (2026-11-22 upstream 1.1.3 merge) the G-buffer film is the wetness: not upstream's forward film too
+		}
+		const DWORD point[][2] = { {D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP}, {D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP},
+			{D3DSAMP_MAGFILTER, D3DTEXF_POINT}, {D3DSAMP_MINFILTER, D3DTEXF_POINT}, {D3DSAMP_MIPFILTER, D3DTEXF_NONE} };
+		for (const auto& s : point) TheRenderManager->SetSamplerState(15, (D3DSAMPLERSTATETYPE)s[0], s[1]);
+		// (8, 9: each pass's SetCT gives them the cubes' states again, so nothing set here would last; the pass's own sampler_state for
+		// NVR_ReflectionsGNormals / GAlbedo, POINT, is applied by D3DX at BeginPass, after SetCT: believed, as for every NVR_ sampler)
+		return;
+	}
 	if (!materialFilled || !Textures.MaterialTexture) return;
 	SetPassTexture(15, Textures.MaterialTexture);	// set after each pass begins (EffectRecord::PassTextures)
 	const DWORD point[][2] = { {D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP}, {D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP},
 		{D3DSAMP_MAGFILTER, D3DTEXF_POINT}, {D3DSAMP_MINFILTER, D3DTEXF_POINT}, {D3DSAMP_MIPFILTER, D3DTEXF_NONE} };
 	for (const auto& s : point) TheRenderManager->SetSamplerState(15, (D3DSAMPLERSTATETYPE)s[0], s[1]);
+}
+
+// UNOFFICIAL 2026-11-20 UnifiedReflections ([Main.Main.Quality], live, test only, off; docs/DESIGN.md "Unified reflections design" step 1): in mode 2
+// the passes read the surfaces' material from the G-buffer (Reflections.glsl GBufferMaterial, Reflections.fx.hlsl the same) and MaterialAware's
+// copy is not made. On when the switch is (FdIndirect::UnifiedReflectionsOn: mode 2, this frame's COLOR1-3) and the back end that will draw
+// reads them: the Vulkan passes always, the D3D9 technique only when compiled with it (on at startup). Decided once a frame, so every pass of
+// the frame and the copy step agree; a line in the log whenever the answer changes.
+bool ReflectionsEffect::GBufferFrame() {
+	const UINT now = TheFrameRateManager->FrameNumber;
+	if (gbufferAsked == now) return gbufferOn;
+	gbufferAsked = now;
+	const bool key = FdIndirect::Key("UnifiedReflections");
+	const bool vulkan = !ExtFailed && DxvkCompute::PassesOnRect() && !DxvkCompute::KeptOnD3D9(Name);
+	const char* why = nullptr;
+	if (key) {
+		if (!FdIndirect::UnifiedReflectionsOn()) why = "the G-buffer does not hold this frame's records (COLOR1-3)";
+		// (review 2026-11-20) the chain clears CapturedNormals::Data.x later in such a frame (EffectChain.cpp PreStep_SnowAccumulation): COLOR1-3 are
+		// at the drawn size while the effects see the upscaled frame
+		else if (TAAEffect::UpscaledBeforeEffects()) why = "the frame was upscaled before the effects (RenderScale with LowResEffects off): the G-buffer is at the drawn size";
+		else if (!vulkan && !FdIndirect::UnifiedCompiledIn()) why = "the D3D9 technique draws and was not compiled with it (turn it on before starting the game)";
+	}
+	gbufferOn = key && !why;
+	const int state = !key ? 0 : gbufferOn ? 1 : 2;
+	if (state != gbufferLogged) {
+		gbufferLogged = state;
+		if (state == 1) Logger::Log("UNOFFICIAL Reflections UnifiedReflections: on (%s): the material from the G-buffer (COLOR2 roughness, metal, model and specular bit; "
+			"COLOR1 the metal's colour; COLOR3 whether the record is the surface on screen), the shading normals; MaterialAware's copy not made", vulkan ? "the Vulkan passes" : "the D3D9 technique");
+		else if (state == 2) Logger::Log("UNOFFICIAL Reflections UnifiedReflections: on but not used now: %s", why);
+		else Logger::Log("UNOFFICIAL Reflections UnifiedReflections: off (the material from MaterialAware's copy as before)");
+	}
+	return gbufferOn;
+}
+
+bool ReflectionsEffect::MaterialCopySkipped() {
+	if (!GBufferFrame()) return false;
+	if (!(Settings.RtWeapon > 0.0f && RtWanted())) return true;
+	return CapturedNormals::VmCapturedThisFrame(TheFrameRateManager->FrameNumber);
+}
+
+// UNOFFICIAL 2026-11-20/30 unified reflections: with UnifiedReflections active outdoors in a wet frame, this effect owns wet reflections
+// out to DrawDistance (floors + WetWalls): DeferredWetness strips its sky reflection there by the same mask (DWSkyKeep) and WetnessReflections
+// skips its trace. Checked against FallbackMayDraw() directly so wet frame 1 is never triple-reflected.
+float ReflectionsEffect::WetReach() {
+	const UINT now = TheFrameRateManager->FrameNumber;
+	if (wetReachAsked == now) return wetReach;
+	wetReachAsked = now;
+	const bool vulkan = !ExtFailed && DxvkCompute::PassesOnRect() && !DxvkCompute::KeptOnD3D9(Name);
+	const NormalsEffect* normals = TheShaderManager->Effects.Normals;
+	const bool on = Enabled && Effect && normals && normals->Enabled && FdIndirect::UnifiedReflectionsOn() && (vulkan || FdIndirect::UnifiedCompiledIn()) &&
+		!TAAEffect::UpscaledBeforeEffects() &&
+		TheShaderManager->GameState.isExterior && !TheShaderManager->GameState.isUnderwater && Settings.RainWetness > 0.0f &&
+		DeferredWetness::FallbackMayDraw() &&
+		Textures.TraceSurface && Textures.BufferSurface && Textures.TempSurface && Textures.HistorySurface &&
+		!(RtPathTrace::Replacing() && TheSettingManager->GetSettingI("Main.Main.RayTracing", "PTReflectionsOff") != 0);
+	const float reach = on ? Settings.DrawDistance : 0.0f;
+	if ((reach > 0.0f) != (wetReach > 0.0f))
+		Logger::Log(reach > 0.0f ? "UNOFFICIAL Reflections UnifiedReflections: wet reflections owned out to %.0f units (WetWalls %.2f; DeferredWetness sky and WetnessEffects SSR suppressed)" :
+			"UNOFFICIAL Reflections UnifiedReflections: wet reflections handoff inactive (%.0f)", reach, Settings.WetWalls);
+	wetReach = reach;
+	return wetReach;
+}
+
+float ReflectionsEffect::UnifiedIblReach() const {
+	if (!Enabled || !Effect || TheShaderManager->GameState.isUnderwater) return 0.0f;
+	if (!FdIndirect::Key("UnifiedReflections") || !CapturedNormals::V2CompiledIn() || !DeferredRenderer::Live || DeferredRenderer::Mode() < 2) return 0.0f;
+	if (ExtFailed || !DxvkCompute::PassesOnRect() || DxvkCompute::KeptOnD3D9(Name)) return 0.0f;
+	if (TAAEffect::UpscaledBeforeEffects() || Settings.ProbeStrength <= 0.0f) return 0.0f;
+	if (Settings.DebugView != 0 || Settings.RtDebugView != 0 || Settings.RtDenoiserDebugView != 0) return 0.0f;
+	if (!CubeReady() && !Settings.SkyFallback && !Settings.GridFallback) return 0.0f;
+	if (RtPathTrace::Replacing() && TheSettingManager->GetSettingI("Main.Main.RayTracing", "PTReflectionsOff") != 0) return 0.0f;
+	return Settings.DrawDistance;
+}
+
+// core/DeferredWetness.h (it cannot include this effect's header: this file includes it)
+float DeferredWetness::ReflectionsWetReach() {
+	ReflectionsEffect* refl = TheShaderManager->Effects.Reflections;
+	return refl ? refl->WetReach() : 0.0f;
+}
+float DeferredWetness::ReflectionsWetWalls() {
+	ReflectionsEffect* refl = TheShaderManager->Effects.Reflections;
+	return refl && refl->WetReach() > 0.0f ? refl->Settings.WetWalls : 0.0f;
 }
 
 bool ReflectionsEffect::ShouldRender() {
@@ -911,12 +1042,14 @@ bool ReflectionsEffect::ShouldRender() {
 	if (RtPathTrace::Replacing() && TheSettingManager->GetSettingI("Main.Main.RayTracing", "PTReflectionsOff") != 0) return false;
 	const NormalsEffect* normals = TheShaderManager->Effects.Normals;
 	const bool surfaces = Constants.Data.x > 0.0f || Constants.Data.y > 0.0f || PuddlesActive || Constants.WetFx.x > 0.5f ||
-		(Constants.Material.x > 0.0f && Constants.Material.z > 0.0f);
+		(Constants.Material.x > 0.0f && Constants.Material.z > 0.0f) ||
+		((Constants.Material.z > 0.0f || Settings.ProbeStrength > 0.0f) && GBufferFrame()) ||	// (2026-11-20/30 UnifiedReflections: smooth trace + probe-only G-buffer surfaces)
+		(DeferredWetness::FilmWhole() && TheShaderManager->GameState.isExterior && Settings.RainWetness > 0.0f);	// (2026-11-20 the film's water: Reflections.glsl FilmWetness)
 	// UNOFFICIAL 2026-11-04 (tester: no RT gun reflection): the first-person weapon's RT reflection is traced inside this pass, so on
 	// dry ground with GroundSheen 0 (nothing else on screen reflects) it was skipped with it. RT Weapon above 0 keeps the pass on while
 	// the weapon rays can run (2026-11-19: supported in RenderRect sub-rect frames too).
 	const bool weapon = WeaponReflectionsActive();
-	const bool water = Settings.RtWater && RtWanted();
+	const bool water = (Settings.WaterReflect || Settings.RtWater) && !TheShaderManager->GameState.isUnderwater && (RtWanted() || NonRtWeaponActive());
 	nothingReflects = !surfaces;
 	if (!surfaces && Settings.RtEnabled) {
 		static bool told = false;
@@ -1034,9 +1167,10 @@ void ReflectionsEffect::RenderBuffers(IDirect3DDevice9* Device) {
 	// trace's noise moves only while TAA / FSR / DLSS averages frames, else frame 0. Off: FrameNumber % 64 with Temporal or RR, else 0.
 	Constants.Data2.w = RtNoiseFrame(temporal, rrRaw);	// (2026-11-11: the same expression, now a function)
 
-	// The surroundings cube (which updates GridStep before Capture runs), before the trace reads it.
+	// SkyPanorama before CubeStep (2026-12-01): Capture reads the fresh panorama on the very same frame (no 1-frame stale sky on
+	// load or weather cut), and any sudden sky/weather jump triggers panoSkyJumped so CubeStep flushes stale off-screen sky immediately.
+	RenderSkyPano(Device);
 	CubeStep(Device);
-	RenderSkyPano(Device);	// UNOFFICIAL 2026-10-31 SkyPanorama (before the trace and Resolve read it)
 
 	auto pass = [&](IDirect3DSurface9* target, UINT technique) {
 		Device->SetRenderTarget(0, target);
@@ -1068,6 +1202,7 @@ void ReflectionsEffect::RenderBuffers(IDirect3DDevice9* Device) {
 		IDirect3DSurface9* traceTarget = temporal ? Textures.TraceSurface : Textures.TempSurface;
 		if (!RtTrace(Device, traceTarget)) {
 			weaponFrame = Enabled && Settings.RtWeapon > 0.0f && !TheShaderManager->GameState.isUnderwater && NonRtWeaponActive();
+			waterFrame = Enabled && Settings.WaterReflect && !TheShaderManager->GameState.isUnderwater && NonRtWeaponActive();
 			pass(traceTarget, 1);	// UNOFFICIAL 2026-10-28: RT reflections, or the trace as before
 		}
 	}
@@ -1081,7 +1216,9 @@ void ReflectionsEffect::RenderBuffers(IDirect3DDevice9* Device) {
 		// UNOFFICIAL 2026-10-29 ObjectMotion: its buffer on stage 11 for Temporal only (the ortho map's stage; the trace above has read it,
 		// and the composite's SetCT binds the ortho map again). TemporalPS reads it while TESR_ObjectMotionData.x is 1.
 		if (ObjectMotion::Data.x > 0.0f && ObjectMotion::Texture) SetPassTexture(11, ObjectMotion::Texture);
+		if (Constants.Film.x > 0.0f) SetPassTexture(7, nullptr);	// (2026-11-20 step 2: the history's own stage for Temporal; the film back after)
 		pass(Textures.TempSurface, 3);
+		if (Constants.Film.x > 0.0f) SetPassTexture(7, DeferredWetness::FilmTexture);
 		Device->StretchRect(Textures.TempSurface, halfClip, Textures.HistorySurface, halfClip, D3DTEXF_NONE);
 	}
 	if (denoised) {}
@@ -1098,8 +1235,8 @@ void ReflectionsEffect::RenderBuffers(IDirect3DDevice9* Device) {
 	}
 	ClearPassTextures();
 
-	// UNOFFICIAL 2026-10-31 RT water: Buffer now holds the water's RT reflection; next frame's water shaders read it (UpdateWaterConstants).
-	if (waterFrame && rtResolved) {
+	// UNOFFICIAL 2026-10-31 / 2026-12-01 unified & RT water: Buffer now holds the water's reflection; next frame's water shaders read it (UpdateWaterConstants).
+	if (waterFrame && (rtResolved || NonRtWeaponActive())) {
 		rtWaterFrame = now;
 		rtWaterView = view;
 		rtWaterInvView = invView;
@@ -1150,7 +1287,10 @@ static void ReprojectToFrame(D3DXMATRIX& out, const D3DXMATRIX& view, const D3DX
 
 void ReflectionsEffect::UpdateWaterConstants() {
 	const UINT now = TheFrameRateManager->FrameNumber;
-	bool valid = Enabled && Settings.RtWater && rtWaterFrame != 0 && rtWaterFrame + 1 == now && RtWanted() &&
+	const bool waterOn = Settings.WaterReflect || Settings.RtWater;
+	const bool rtWater = waterOn && RtWanted();
+	const bool ssrWater = Settings.WaterReflect && NonRtWeaponActive();
+	bool valid = Enabled && (rtWater || ssrWater) && rtWaterFrame != 0 && rtWaterFrame + 1 == now &&
 		!TheShaderManager->GameState.isUnderwater && !TheShaderManager->GameState.isCameraCut;
 	const D3DXVECTOR4 camPos = TheRenderManager->CameraPosition;
 	const double move[3] = { (double)camPos.x - rtWaterCameraPos.x, (double)camPos.y - rtWaterCameraPos.y,
@@ -1159,9 +1299,11 @@ void ReflectionsEffect::UpdateWaterConstants() {
 	// The water shaders' TEXCOORD0 is camera-relative world (WorldMat; + TESR_CameraPosition = world). UNOFFICIAL 2026-11-03 RenderScale
 	// < 1: a rect frame traced the water into the top-left of Buffer; the water's inside test reads TESR_RTWaterData.w (the scale) as the edge.
 	if (valid) ReprojectToFrame(Constants.WaterReproject, rtWaterView, rtWaterProj, move, rtWaterScaleX, rtWaterScaleY);
-	Constants.WaterData = D3DXVECTOR4(valid ? 1.0f : 0.0f, valid && Settings.RtWaterSkipPlanar ? 1.0f : 0.0f, 1.0f, valid ? rtWaterScaleX : 1.0f);
+	const bool skipPlanar = Settings.WaterSkipPlanar || (rtWater && Settings.RtWaterSkipPlanar);
+	const bool cubeReady = CubeReady() && Cubes.EnvSlot != nullptr;
+	Constants.WaterData = D3DXVECTOR4(valid ? 1.0f : 0.0f, valid && skipPlanar ? (cubeReady ? (2.0f + Settings.RtWaterRoughness) : 1.0f) : 0.0f, 1.0f, valid ? rtWaterScaleX : 1.0f);
 
-	// UNOFFICIAL 2026-11-12 [Shaders.Reflections.Main] ReplaceForward (README "Replace, not add"). The composite lays the reflection over the
+	// UNOFFICIAL 2026-11-12 [Shaders.Reflections.Main] ReplaceForward (docs/EFFECTS.md "Reflections", "Replace, not add"). The composite lays the reflection over the
 	// lit picture by its Fresnel share only (4 % on stone or glass looking straight on), so the game's env-map pass, an additive cube map at
 	// the artist's strength drawn before it, stayed almost whole under it: two reflections on one surface. That pass is drawn in the world
 	// scene, before this frame's trace, so (as the water above) it reads LAST frame's Buffer: its alpha is how much of each pixel's
@@ -1221,15 +1363,17 @@ void ReflectionsEffect::UpdateWaterConstants() {
 }
 
 // UNOFFICIAL 2026-10-31 SkyPanorama ([Shaders.Reflections.RT], docs/next/FORK-RT-REFLECTIONS.md "Sky at a miss"): the sky as seen,
-// gathered from this frame's sky pixels into a 128 x 128 hemi-octahedral map (ReflectionsSkyPano.frag), kept for the directions off
-// screen. Outdoors, Vulkan passes only. Started over after a frame without it (indoors, a load, a menu) or a camera cut. The passes
+// gathered from this frame's sky pixels into a kSkyPanoSize x kSkyPanoSize hemi-octahedral map (ReflectionsSkyPano.frag), kept for the directions off
+// screen. (2026-11-26 mirror puddles: 512, was 128 = 1.4 degrees a texel, which a mirror puddle seen from above showed as hard blocks of
+// cloud, bench run 20261126-201458-slotA; 2 x 4 MB.) Outdoors, Vulkan passes only. Started over after a frame without it (indoors, a load, a menu) or a camera cut. The passes
 // after it this frame read it on t_cloudSky (material2.y 2).
+static const UINT kSkyPanoSize = 512;
 void ReflectionsEffect::RenderSkyPano(IDirect3DDevice9* Device) {
 	panoReady = false;
-	if (!Settings.RtSkyPanorama || panoFailed || !TheShaderManager->GameState.isExterior || ExtFailed || !RtPassesWanted()) return;
+	if (!Settings.RtSkyPanorama || !Settings.SkyFallback || panoFailed || !TheShaderManager->GameState.isExterior || ExtFailed || !RtPassesWanted()) return;
 	if (!pano[0]) {
 		for (int i = 0; i < 2; i++)
-			if (FAILED(Device->CreateTexture(128, 128, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &pano[i], NULL)) ||
+			if (FAILED(Device->CreateTexture(kSkyPanoSize, kSkyPanoSize, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &pano[i], NULL)) ||
 				FAILED(pano[i]->GetSurfaceLevel(0, &panoSurface[i]))) {
 				Logger::Log("UNOFFICIAL Reflections: the sky panorama could not be created; SkyPanorama is off.");
 				panoFailed = true;
@@ -1237,10 +1381,20 @@ void ReflectionsEffect::RenderSkyPano(IDirect3DDevice9* Device) {
 			}
 	}
 	const UINT now = TheFrameRateManager->FrameNumber;
-	const bool reset = panoFrame == 0 || panoFrame + 1 != now || TheShaderManager->GameState.isCameraCut;
+	const ShaderConstants& sc = TheShaderManager->ShaderConst;
+	bool skyJump = false;
+	if (panoLastSky.x >= 0.0f) {
+		const float dSky = (std::max)({ fabsf(sc.skyColor.x - panoLastSky.x), fabsf(sc.skyColor.y - panoLastSky.y), fabsf(sc.skyColor.z - panoLastSky.z) });
+		const float dHor = (std::max)({ fabsf(sc.horizonColor.x - panoLastHorizon.x), fabsf(sc.horizonColor.y - panoLastHorizon.y), fabsf(sc.horizonColor.z - panoLastHorizon.z) });
+		skyJump = (dSky > 0.06f || dHor > 0.06f);
+	}
+	panoLastSky = sc.skyColor;
+	panoLastHorizon = sc.horizonColor;
+	panoSkyJumped = skyJump;
+	const bool reset = panoFrame == 0 || panoFrame + 1 != now || TheShaderManager->GameState.isCameraCut || skyJump;
 	const int write = panoIndex ^ 1;
 	const D3DXVECTOR4 cube = Constants.Cube;
-	Constants.Cube = D3DXVECTOR4(0.0f, 128.0f, 0.0f, reset ? 1.0f : 0.0f);
+	Constants.Cube = D3DXVECTOR4(0.0f, (float)kSkyPanoSize, 0.0f, reset ? 1.0f : 0.0f);
 	panoDrawing = true;
 	Device->SetRenderTarget(0, panoSurface[write]);
 	const bool drawn = ExtRender(Device, panoSurface[write], panoSurface[write], 10, false, panoSurface[write]);
@@ -1259,7 +1413,8 @@ void ReflectionsEffect::RenderSkyPano(IDirect3DDevice9* Device) {
 // surroundings).
 bool ReflectionsEffect::PbrWantsCube() const {
 	const PBRShaders* pbr = TheShaderManager->Shaders.PBR;
-	return pbr && pbr->Enabled && (pbr->MetalSettings.CubeReflections > 0.0f || pbr->MetalSettings.EnvCubeReflections > 0.0f);
+	const bool pbrV2 = TheSettingManager && TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0;
+	return pbr && pbr->Enabled && (pbr->MetalSettings.CubeReflections > 0.0f || pbr->MetalSettings.EnvCubeReflections > 0.0f || pbrV2);
 }
 
 // (2026-11-24 review) With the Reflections effect off the cube runs for PBR only from CubeMode 1 up: CubeMode 0 (the default) is the
@@ -1375,7 +1530,7 @@ void ReflectionsEffect::RenderCubeOnly(IDirect3DDevice9* Device) {
 // what it held belongs somewhere else.
 void ReflectionsEffect::CubeStep(IDirect3DDevice9* Device) {
 	GridStep();
-	Constants.Data3.w = TheShaderManager->GameState.isExterior && Settings.SkyFallback ? 1.0f : 0.0f;
+	Constants.Data3.w = TheShaderManager->GameState.isExterior ? (Settings.SkyFallback ? 1.0f : -1.0f) : 0.0f;
 	const bool cubeOn = CubeWanted();
 	const float cubeModeFlag = !cubeOn ? 0.0f : Settings.CubeMode == 0 ? 1.0f : (Settings.CubeMode >= 2 && WorldCubeReady()) ? 3.0f : 2.0f;
 	Constants.Cube2 = D3DXVECTOR4(Settings.CubeCapture, Settings.CubeFade, (float)(cubeLevels - 1), cubeModeFlag);
@@ -1403,6 +1558,11 @@ void ReflectionsEffect::CubeStep(IDirect3DDevice9* Device) {
 	const float moved = empty ? 0.0f : (float)sqrt(dx * dx + dy * dy + dz * dz);
 	const float moveScale = 2.0f * (std::max)(Settings.CubeMoveThreshold, 16.0f);
 	float movedDecay = (std::min)(moved / moveScale, 1.0f);
+	const int skyFallbackNow = Settings.SkyFallback ? 1 : 0;
+	const bool skyFallbackChanged = cubeLastSkyFallback >= 0 && cubeLastSkyFallback != skyFallbackNow;
+	cubeLastSkyFallback = skyFallbackNow;
+	const bool skyFlush = panoSkyJumped || skyFallbackChanged;
+	panoSkyJumped = false;
 	// (2026-11-28, interiors on the bench) a restart (entering a cell, a load, a jump) also starts the world cube over at the new place, and
 	// it takes a few frames (two faces a frame) to draw its six faces: the capture restarted from the backdrop alone, and with the camera standing the world
 	// cube then seeped in at CubeFade (0.1 % a frame): the Saloon showed a blue haze, the ARK room nothing of the room behind. The first
@@ -1423,13 +1583,13 @@ void ReflectionsEffect::CubeStep(IDirect3DDevice9* Device) {
 	if (Settings.CubeMode < 2 || now - cubeWorldPendingFrame > 120) cubeWorldPending = false;
 	const D3DXVECTOR3 camDelta(camPos.x - cubeCamPos.x, camPos.y - cubeCamPos.y, camPos.z - cubeCamPos.z);
 	const D3DXVECTOR3 fwdNow(TheRenderManager->InvViewMatrix._31, TheRenderManager->InvViewMatrix._32, TheRenderManager->InvViewMatrix._33);
-	if (cubeOnly && cubeValid && !empty && !cubeWorldPending && cell == cubeCell) {
+	if (cubeOnly && cubeValid && !empty && !skyFlush && !cubeWorldPending && cell == cubeCell) {
 		const UINT age = now - cubeFrame;
 		if (age < 8u || (age < 32u && D3DXVec3LengthSq(&camDelta) < 256.0f && D3DXVec3Dot(&fwdNow, &cubeCamFwd) > 0.995f)) {
 			return;
 		}
 	}
-	RenderCube(Device, empty, movedDecay);
+	RenderCube(Device, empty || skyFlush, movedDecay);
 	cubeCell = cell;
 	cubeValid = true;
 	cubeFrame = now;
@@ -1491,9 +1651,13 @@ namespace {
 		D3DXVECTOR4	flashPos, flashDir, flashColor, flashLook;	// UNOFFICIAL 2026-11-07 (perf-reflfix2) KeepFlashlight (ReflectionsComposite.frag)
 		D3DXVECTOR4	mirrorLamp, sunDirection;	// UNOFFICIAL 2026-11-08 (perf-reflfix3) MirrorLampHighlight (ReflLampHighlight.glsl)
 		D3DXVECTOR4	puddle, puddle2;	// 2026-11-08 Puddles (PuddlesShaders::ReflectionData): the standing water's field (Reflections.glsl PuddleStanding)
+		D3DXVECTOR4	film;	// UNOFFICIAL 2026-11-20 deferred wetness step 3: x 1 = t_film holds this frame's film, y its strength, z 1 = bumped normals (Reflections.glsl FilmWetness, NormalVarianceRoughness)
+		D3DXVECTOR4	gbuffer;	// UNOFFICIAL 2026-11-20 UnifiedReflections: x 1 = the material is the G-buffer's, y z COLOR3's distance match (Reflections.glsl GBufferMaterial)
+		D3DXVECTOR4	film2;	// UNOFFICIAL 2026-11-21 x 1 = damp ground to the cube (not DampTrace), y the film's standing-water roughness (Reflections.glsl FilmWetness)
 		D3DXVECTOR4	wetFx, wetFx2;		// 2026-11-19 WetnessEffects consolidation + AlbedoBuffer/GBufferV2 flags
 		D3DXVECTOR4	skySh[9];			// TESR_SkyIrradianceObjects[0..8]
 		D3DXVECTOR4	skyLowColor, sunPosition, skyData, sunAmount, sunDiskColor, sunsetColor;	// SkylightingMode 1 WetSkyReflection
+		D3DXVECTOR4	refl2;				// UNOFFICIAL 2026-11-30 unified reflections step 2: x BumpStrength, y WetWalls, z ProbeStrength * reflectivity, w TraceAllSurfaces
 	};
 	ReflUniforms ReflUploaded;	// what the uniform buffer holds (one effect instance)
 	struct ReflPush { D3DXVECTOR4 cube; UInt32 linearIndex, pointIndex, mipIndex, pass; };
@@ -1524,13 +1688,20 @@ namespace {
 		{ 1, 24, NVR_EXT_BIND_SAMPLED_IMAGE, 23, NVR_EXT_VIEW_2D,   FALSE, 0 },	// UNOFFICIAL 2026-10-30 TESR_MaterialBuffer (index 21)
 		{ 1, 25, NVR_EXT_BIND_SAMPLED_IMAGE, 24, NVR_EXT_VIEW_2D,   FALSE, 0 },	// UNOFFICIAL 2026-10-30 TESR_CloudSkyProbe (index 22)
 		{ 1, 27, NVR_EXT_BIND_SAMPLED_IMAGE, 26, NVR_EXT_VIEW_2D,   FALSE, 0 },	// UNOFFICIAL 2026-11-09 TESR_WeaponMask (index 23; binding 26 / slot 25 are the RT passes' Rt.Bounce)
+		{ 1, 28, NVR_EXT_BIND_SAMPLED_IMAGE, 27, NVR_EXT_VIEW_2D,   FALSE, 0 },	// UNOFFICIAL 2026-11-20 DeferredWetness's film (index 24; core/DeferredWetness.h FilmTexture)
+		{ 1, 29, NVR_EXT_BIND_SAMPLED_IMAGE, 28, NVR_EXT_VIEW_2D,   FALSE, 0 },	// UNOFFICIAL 2026-11-20 the smooth normals under the bumped ones (index 25; Reflections.glsl ViewNormal)
+		{ 1, 30, NVR_EXT_BIND_SAMPLED_IMAGE, 29, NVR_EXT_VIEW_2D,   FALSE, 0 },	// UNOFFICIAL 2026-11-20 UnifiedReflections: G-buffer COLOR1 (index 26)
+		{ 1, 31, NVR_EXT_BIND_SAMPLED_IMAGE, 30, NVR_EXT_VIEW_2D,   FALSE, 0 },	// UNOFFICIAL 2026-11-20 UnifiedReflections: G-buffer COLOR3 (index 27)
 	};
 	const UINT ReflTextureCount = 16;
 	const UINT RtUniformSlot = 2;
 	const UINT RtBounceSlot = 25;	// UNOFFICIAL 2026-11-07 (perf-reflfix) Rt.Bounce (set 1, binding 26; slots 22-24 are taken)
-	const UINT ReflAlbedoSlot = 27;	// 2026-11-19 TESR_AlbedoBuffer (set 1, binding 28, ReflectionsComposite.frag)
-	const UINT ReflCapNormSlot = 28;// 2026-11-19 CapturedNormals::Texture COLOR3 (set 1, binding 29, ReflectionsComposite.frag)
-	const UINT ReflWorldCubeSlot = 29;	// 2026-11-24 TESR_ReflectionsWorldCube (set 1, binding 30, ReflectionsCapture.frag)
+	// (2026-11-22 upstream 1.1.3 merge: upstream's composite-only TESR_AlbedoBuffer / COLOR3 bindings 28 / 29 collided with ours above; the
+	// composite reads ours, bindings 30 / 31, the same textures: ReflectionsComposite.frag)
+	// (2026-11-27 upstream 1.1.5 merge: upstream's world cube took set 1 binding 30 / slot 29, which Reflections.glsl's t_gbAlbedo already
+	// holds (Capture includes it); moved to the first free pair, binding 32 / slot 31, also in ReflectionsCapture.frag. Upstream's
+	// technique-0 albedo / COLOR3 pushes stay dropped: bindings 30 / 31 above carry them.)
+	const UINT ReflWorldCubeSlot = 31;	// 2026-11-24 TESR_ReflectionsWorldCube (set 1, binding 32, ReflectionsCapture.frag)
 	const NVR_EXT_BINDING_DESC ReflRtUniformBinding = { 2, 1, NVR_EXT_BIND_UNIFORM_BUFFER, RtUniformSlot, NVR_EXT_VIEW_2D, FALSE, 0 };
 	struct ReflRtUniforms { D3DXVECTOR4 rt, rt2, sunDir, sunColor, rt3, rt4, lamps[24], rt5, sunAmbient; };	// ReflectionsRT.glsl RtConstants (std140)
 	ReflRtUniforms RtUploaded;
@@ -1582,14 +1753,6 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 				Logger::Log("UNOFFICIAL Reflections: the RT pass %s could not be set up; the normal trace is used.", rtNames[techniqueIndex - 8]);
 			}
 		}
-		else if (techniqueIndex == 0) {
-			// 2026-11-19 ReflectionsComposite.frag: + TESR_AlbedoBuffer (binding 28) and CapturedNormals COLOR3 (binding 29).
-			NVR_EXT_BINDING_DESC bindings[_countof(ReflBindings) + 2];
-			memcpy(bindings, ReflBindings, sizeof(ReflBindings));
-			bindings[_countof(ReflBindings)] = { 1, 28, NVR_EXT_BIND_SAMPLED_IMAGE, ReflAlbedoSlot, NVR_EXT_VIEW_2D, FALSE, 0 };
-			bindings[_countof(ReflBindings) + 1] = { 1, 29, NVR_EXT_BIND_SAMPLED_IMAGE, ReflCapNormSlot, NVR_EXT_VIEW_2D, FALSE, 0 };
-			pass.Pipeline = DxvkCompute::CreateGraphicsPipeline(spvNames[0], bindings, _countof(bindings), sizeof(ReflPush), true);
-		}
 		else if (techniqueIndex == 2 || techniqueIndex == 4) {
 			// UNOFFICIAL 2026-10-29: the blur passes also declare RT reflections' hit-distance share (set 1, binding 22, image slot 21;
 			// a placeholder and push cube.w 0 on frames without RT: the blur exactly as before).
@@ -1601,7 +1764,7 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 		else if (techniqueIndex == 5) {
 			NVR_EXT_BINDING_DESC bindings[_countof(ReflBindings) + 1];
 			memcpy(bindings, ReflBindings, sizeof(ReflBindings));
-			bindings[_countof(ReflBindings)] = { 1, 30, NVR_EXT_BIND_SAMPLED_IMAGE, ReflWorldCubeSlot, NVR_EXT_VIEW_CUBE, FALSE, 0 };
+			bindings[_countof(ReflBindings)] = { 1, 32, NVR_EXT_BIND_SAMPLED_IMAGE, ReflWorldCubeSlot, NVR_EXT_VIEW_CUBE, FALSE, 0 };
 			pass.Pipeline = DxvkCompute::CreateGraphicsPipeline(spvNames[techniqueIndex], bindings, _countof(bindings), sizeof(ReflPush), true);
 		}
 		else pass.Pipeline = DxvkCompute::CreateGraphicsPipeline(spvNames[techniqueIndex], ReflBindings, _countof(ReflBindings), sizeof(ReflPush), true);
@@ -1671,8 +1834,14 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 	memcpy(&uniforms.shadowOrtho, shadowOrtho, sizeof(D3DXMATRIX));
 	uniforms.reproject = Constants.Reproject;
 	uniforms.reciprocalResolution = *reciprocal;
-	uniforms.skyColor = *skyColor;
-	uniforms.horizonColor = *horizonColor;
+	// (2026-11-26 mirror puddles) the sky colours WITH [Shaders.Sky.Main]'s look (saturation, tint), as the sky is drawn: Sky's copies made
+	// for the fog (Sky.cpp UpdateFogSky; the raw colours while the look is off). The weather's raw TESR_SkyColor / HorizonColor made every
+	// reflected sky the gradient fills (a ray that meets nothing, the panorama's unseen texels) pale grey under a blue sky: bench run
+	// 20261126-194117-slotA, puddle1 noon, the puddle's reflected sky sRGB ~(194, 200, 210) against the drawn sky's (137, 176, 211).
+	const D3DXVECTOR4* lookSky = Registered("TESR_FogSkyColor");
+	const D3DXVECTOR4* lookHorizon = Registered("TESR_FogHorizonColor");
+	uniforms.skyColor = lookSky && lookHorizon ? *lookSky : *skyColor;
+	uniforms.horizonColor = lookSky && lookHorizon ? *lookHorizon : *horizonColor;
 	uniforms.waterSettings = *waterSettings;
 	uniforms.data = Constants.Data;
 	uniforms.data2 = Constants.Data2;
@@ -1691,12 +1860,15 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 	uniforms.cameraData = *cameraData;
 	uniforms.cameraPosition = *cameraPosition;
 	uniforms.sky = extSky;
-	// UNOFFICIAL 2026-10-31 RT water: z 1 = water pixels reflect with RT rays this frame (RayGen casts, the composite leaves them to
-	// the water shaders), w their roughness (Reflections.glsl Reflectivity).
-	uniforms.sky.z = waterFrame && RtWanted() ? (Settings.RtWaterSkipPlanar ? 2.0f : 1.0f) : 0.0f;	// (2026-11-05: 2 = the planar pass is skipped)
+	// UNOFFICIAL 2026-10-31 / 2026-12-01 unified & RT water: z 1 = water pixels reflect via SSR/cube/RT this frame (the composite leaves them to
+	// the water shaders), z 2 = planar pass skipped, w their roughness (Reflections.glsl Reflectivity).
+	const bool rtWaterNow = (Settings.WaterReflect || Settings.RtWater) && RtWanted();
+	const bool waterActive = waterFrame && (rtWaterNow || NonRtWeaponActive());
+	const bool skipPlanarNow = Settings.WaterSkipPlanar || (rtWaterNow && Settings.RtWaterSkipPlanar);
+	uniforms.sky.z = waterActive ? (skipPlanarNow ? 2.0f : 1.0f) : 0.0f;
 	uniforms.sky.w = Settings.RtWaterRoughness;
-	uniforms.flags = D3DXVECTOR4(ReflMaterial::CompiledIn() ? 1.0f : 0.0f, ReflMaterial::AddCompiledIn() ? 1.0f : 0.0f,
-		ReflMaterial::OccCompiledIn() ? 1.0f : 0.0f, materialBound ? 1.0f : 0.0f);
+	uniforms.flags = D3DXVECTOR4(ReflMaterial::CompiledIn() ? 1.0f : 0.0f, Settings.ReflectAdd > 0.0f ? 1.0f : 0.0f,
+		Settings.SpecularOcclusion > 0.0f ? 1.0f : 0.0f, materialBound ? 1.0f : 0.0f);
 	// UNOFFICIAL 2026-10-30 MaterialBufferRoughness: the material buffer (core/CapturedNormals.h, [Main.Main.Quality] MaterialBuffer) when
 	// this build registers it and it is made; looked up once, by name, so a build without it simply leaves this off.
 	static IDirect3DBaseTexture9** materialBuffer = nullptr;
@@ -1712,6 +1884,8 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 		Logger::Log("UNOFFICIAL Reflections MaterialBufferRoughness: %s", materialBuffer ? "TESR_MaterialBuffer found" : "no TESR_MaterialBuffer in this build: off");
 	}
 	IDirect3DBaseTexture9* matbuf = (wantMatBuf && materialBuffer && CapturedNormals::MaterialData.x > 0.5f) ? *materialBuffer : nullptr;
+	// UNOFFICIAL 2026-11-20 UnifiedReflections: COLOR2 on t_matbuf (the same texture: TESR_MaterialBuffer), COLOR1 and COLOR3 beside it
+	const bool gbuffer = GBufferFrame();
 	// UNOFFICIAL 2026-10-30 CloudSky: the cloud sky probe (VolumetricClouds RenderSkyProbe), outdoors, while it is fresh.
 	VolumetricCloudsEffect* clouds = TheShaderManager->Effects.VolumetricClouds;
 	IDirect3DTexture9* cloudSky = Settings.CloudSky && clouds && clouds->Enabled && clouds->SkyProbeReady() && TheShaderManager->GameState.isExterior ?
@@ -1767,12 +1941,43 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 	}
 	// 2026-11-08 Puddles: the puddles' field, so the SSR and RT reflections mirror them (zero: off).
 	if (PuddlesShaders* puddles = TheShaderManager->Shaders.Puddles) puddles->ReflectionData(uniforms.puddle, uniforms.puddle2);
+	// UNOFFICIAL 2026-11-20 deferred wetness step 3 (docs/DESIGN.md "Deferred wetness design"): in a frame DeferredWetness's film covers the whole screen
+	// (FilmWhole: its fallback drew after its pass; review: with the fallback off the film holds only the pass's pixels, and the rest would turn
+	// dry), the floors' water and its roughness come from the film (Reflections.glsl FilmWetness), not from the rain guess (Data.y) and the puddle
+	// field; z: the normals are the normal-mapped ones (FdReflNormals put them in), so the passes widen the roughness by their variance
+	// (NormalVarianceRoughness: the grain of a mirror on bumpy ground)
+	IDirect3DTexture9* film = DeferredWetness::FilmWhole() ? DeferredWetness::FilmTexture : nullptr;
+	// w (2026-11-20, owner's first look): 1 / MaxRainWetness, so open ground in full rain counts as fully wet, as the rain guess did
+	uniforms.film = D3DXVECTOR4(film ? 1.0f : 0.0f, TheShaderManager->GameState.isExterior ? Settings.RainWetness : 0.0f,
+		normals != SlotTexture("TESR_NormalsBuffer") ? 1.0f : 0.0f, Settings.FilmRainScale);
+	uniforms.gbuffer = D3DXVECTOR4(gbuffer ? 1.0f : 0.0f, CapturedNormals::Data.y, CapturedNormals::Data.z, Settings.GlassRoughness);
+	// (2026-11-21) film2: x damp ground to the cube, not with DampTrace and not without the cube (CubeMap off, underwater: damp ground would have
+	// only the sky then; review); y the film's roughness under standing water, from the running Puddles (TESR_PuddleData.w on, TESR_PuddleLook.x:
+	// what the surfaces were drawn with), else Wetness Effects' floor for its own puddles (0.05)
+	{
+		const PuddlesShaders* pud = TheShaderManager->Shaders.Puddles;
+		const float standing = pud && pud->Constants.Data.w > 0.5f ? std::clamp(pud->Constants.Look.x, 0.01f, 0.5f) : 0.05f;
+		// z (2026-11-21, slot A/B: the puddles' soft edges went to the cube and lost their mirror) open flat ground's damp roughness now, as
+		// Includes/Wetness.hlsl GetWetness's Puddles branch makes it: lerp(1, 0.22, saturate(wetness x MaxRainWetness)); the film's roughness
+		// lies between it and the standing water's by the standing share, so the shader can read that share back. 0: not known (no Puddles).
+		const WetnessEffectsShaders* wet = TheShaderManager->Shaders.Wetness;
+		const float rain = wet ? std::clamp(wet->Constants.Data.x * wet->Constants.Params.x, 0.0f, 1.0f) : 0.0f;
+		const float dampRough = pud && pud->Constants.Data.w > 0.5f ? 1.0f + (0.22f - 1.0f) * rain : 0.0f;
+		// w (2026-11-26) mirror puddles: [Shaders.Puddles.Main] Mirror while the Puddles run (Reflections.glsl PuddleMirror)
+		const float mirror = pud && pud->Constants.Data.w > 0.5f ? pud->Settings.Mirror : 0.0f;
+		uniforms.film2 = D3DXVECTOR4(CubeReady() ? 1.0f : 0.0f, standing, dampRough, mirror);	// (2026-11-30: bumpy damp ground always routes to pre-blurred cube when cube is ready; smooth wet asphalt & puddles keep trace)
+	}
+	{
+		const float reflScale = TheShaderManager->GameState.isExterior ? Settings.ReflectivityExterior : Settings.ReflectivityInterior;
+		uniforms.refl2 = D3DXVECTOR4(Settings.BumpStrength, Settings.WetWalls, Settings.ProbeStrength * reflScale, Settings.TraceAllSurfaces ? 1.0f : 0.0f);
+	}
 	// 2026-11-19 WetnessEffects consolidation + AlbedoBuffer/GBufferV2 F0 parity
 	IDirect3DBaseTexture9* albedoTex = CapturedNormals::AlbedoTexture && CapturedNormals::AlbedoData.x > 0.5f ?
 		(IDirect3DBaseTexture9*)CapturedNormals::AlbedoTexture : nullptr;
 	IDirect3DBaseTexture9* capNormTex = CapturedNormals::V2Compiled && CapturedNormals::Texture && CapturedNormals::Data.x > 0.5f ?
 		(IDirect3DBaseTexture9*)CapturedNormals::Texture : nullptr;
 	uniforms.wetFx = Constants.WetFx;
+	if (film) uniforms.wetFx.x = 0.0f;	// (2026-11-22 upstream 1.1.3 merge) the G-buffer film is the wetness (FilmWetness): not upstream's forward film too
 	uniforms.wetFx2 = D3DXVECTOR4(Constants.WetFx2.x, Constants.WetFx2.y, albedoTex ? 1.0f : 0.0f, capNormTex ? 1.0f : 0.0f);
 	if (SkyShaders* skySh = TheShaderManager->Shaders.Sky) {
 		memcpy(uniforms.skySh, skySh->Constants.IrradianceObjects, sizeof(uniforms.skySh));
@@ -1801,18 +2006,21 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 	// UNOFFICIAL 2026-10-29 glass reflections: the glass mask (core/GlassMask.h), or the depth as a placeholder (never read: material.w 0).
 	IDirect3DTexture9* glass = GlassMask::ThisFrame();
 	resources[20].Slot = 22; resources[20].Type = NVR_EXT_BIND_SAMPLED_IMAGE; resources[20].pResource = glass ? (IUnknown*)glass : (IUnknown*)depth;
-	resources[21].Slot = 23; resources[21].Type = NVR_EXT_BIND_SAMPLED_IMAGE; resources[21].pResource = matbuf ? (IUnknown*)matbuf : (IUnknown*)depth;	// UNOFFICIAL 2026-10-30
+	resources[21].Slot = 23; resources[21].Type = NVR_EXT_BIND_SAMPLED_IMAGE; resources[21].pResource = matbuf ? (IUnknown*)matbuf :
+		gbuffer ? (IUnknown*)CapturedNormals::MaterialTexture : (IUnknown*)depth;	// UNOFFICIAL 2026-10-30 (2026-11-20: or COLOR2 for UnifiedReflections)
 	resources[22].Slot = 24; resources[22].Type = NVR_EXT_BIND_SAMPLED_IMAGE; resources[22].pResource = skySlot ? (IUnknown*)skySlot : (IUnknown*)depth;	// UNOFFICIAL 2026-10-30 (2026-10-31: or the panorama)
-	resources[23].Slot = 26; resources[23].Type = NVR_EXT_BIND_SAMPLED_IMAGE; resources[23].pResource = weaponMask ? (IUnknown*)weaponMask : (IUnknown*)depth;	// UNOFFICIAL 2026-11-09 TESR_WeaponMask
+	resources[23].Slot = 26; resources[23].Type = NVR_EXT_BIND_SAMPLED_IMAGE; resources[23].pResource = weaponMask ? (IUnknown*)weaponMask : (IUnknown*)depth;	// UNOFFICIAL 2026-11-09 TESR_WeaponMask (or the depth: never read while weapon.x is not 2)
+	resources[24].Slot = 27; resources[24].Type = NVR_EXT_BIND_SAMPLED_IMAGE; resources[24].pResource = film ? (IUnknown*)film : (IUnknown*)depth;	// UNOFFICIAL 2026-11-20 the film (or the depth: never read while film.x is 0)
+	// UNOFFICIAL 2026-11-20 the smooth normals (TESR_NormalsBuffer) while t_normals holds the bumped ones (Reflections.glsl SmoothViewNormal: the
+	// bump's fade, the specular AA; with or without the film)
+	IDirect3DBaseTexture9* smoothNormals = SlotTexture("TESR_NormalsBuffer");
+	resources[25].Slot = 28; resources[25].Type = NVR_EXT_BIND_SAMPLED_IMAGE; resources[25].pResource = smoothNormals && uniforms.film.z > 0.5f ? (IUnknown*)smoothNormals : (IUnknown*)depth;
+	// UNOFFICIAL 2026-11-20 UnifiedReflections: COLOR1 and COLOR3 (or the depth: never read while gbuffer.x is 0). (2026-11-22 upstream 1.1.3 merge)
+	// the same two textures are upstream's composite t_albedo (wetFx2.z) and t_capNormals (wetFx2.w), aliased to these bindings in
+	// ReflectionsComposite.frag: bound whenever either reader wants them
+	resources[26].Slot = 29; resources[26].Type = NVR_EXT_BIND_SAMPLED_IMAGE; resources[26].pResource = gbuffer || albedoTex ? (IUnknown*)CapturedNormals::AlbedoTexture : (IUnknown*)depth;
+	resources[27].Slot = 30; resources[27].Type = NVR_EXT_BIND_SAMPLED_IMAGE; resources[27].pResource = gbuffer || capNormTex ? (IUnknown*)CapturedNormals::Texture : (IUnknown*)depth;
 	UINT resourceCount = _countof(ReflBindings);
-	if (techniqueIndex == 0) {
-		resources[resourceCount].Slot = ReflAlbedoSlot; resources[resourceCount].Type = NVR_EXT_BIND_SAMPLED_IMAGE;
-		resources[resourceCount].pResource = albedoTex ? (IUnknown*)albedoTex : (IUnknown*)TheTextureManager->RenderedTexture;
-		resourceCount++;
-		resources[resourceCount].Slot = ReflCapNormSlot; resources[resourceCount].Type = NVR_EXT_BIND_SAMPLED_IMAGE;
-		resources[resourceCount].pResource = capNormTex ? (IUnknown*)capNormTex : (IUnknown*)depth;
-		resourceCount++;
-	}
 	if (techniqueIndex == 5) {
 		resources[resourceCount].Slot = ReflWorldCubeSlot; resources[resourceCount].Type = NVR_EXT_BIND_SAMPLED_IMAGE;
 		resources[resourceCount].pResource = Cubes.World ? (IUnknown*)Cubes.World : (IUnknown*)Cubes.Capture[captureIndex];
@@ -1864,7 +2072,7 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 	}
 	ReflPush push = {};
 	push.cube = Constants.Cube;
-	push.pass = techniqueIndex == 4 ? 1 : (techniqueIndex == 0) ? ((Cubes.EnvSlot ? 1u : 0u) | (!rtResolved ? 2u : 0u)) : 0;	// Blur Y; Composite: bit 0 = cube bound, bit 1 = non-RT full-res weapon reflections
+	push.pass = techniqueIndex == 4 ? 1u : (techniqueIndex == 0) ? ((Cubes.EnvSlot ? 1u : 0u) | (!rtResolved ? 2u : 0u)) : 0u;	// Blur Y; Composite: bit 0 = cube bound, bit 1 = non-RT full-res weapon reflections
 	if (techniqueIndex == 2 || techniqueIndex == 4) {
 		// UNOFFICIAL 2026-10-29 RT reflections: the hit-distance share (Resolve drew it this frame) and the narrowest radius share.
 		const bool spread = rtResolved && Rt.Spread && Settings.RtContactSharpness < 1.0f;

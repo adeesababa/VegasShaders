@@ -243,7 +243,6 @@
     <ClCompile Include="..\src\effects\VolumetricFog\VolumetricFog.cpp" />
     <ClCompile Include="..\src\effects\Water\Water.cpp" />
     <ClCompile Include="..\src\effects\WaterLens\WaterLens.cpp" />
-    <ClCompile Include="..\src\effects\WetWorld\WetWorld.cpp" />
     <ClCompile Include="..\src\effects\CoverMap\CoverMap.cpp" />
     <ClCompile Include="..\lib\Detours\detours.cpp" />
     <ClCompile Include="..\lib\Detours\disasm.cpp" />
@@ -430,7 +429,6 @@
     <ClInclude Include="..\src\effects\VolumetricFog\VolumetricFog.h" />
     <ClInclude Include="..\src\effects\Water\Water.h" />
     <ClInclude Include="..\src\effects\WaterLens\WaterLens.h" />
-    <ClInclude Include="..\src\effects\WetWorld\WetWorld.h" />
     <ClInclude Include="..\src\effects\CoverMap\CoverMap.h" />
     <ClInclude Include="..\lib\Bink\bink.h" />
     <ClInclude Include="..\lib\Bink\radbase.h" />

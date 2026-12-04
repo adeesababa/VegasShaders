@@ -193,6 +193,14 @@ void AttachHooks() {
 		NVR_REDIRECT(RenderReflections),
 		NVR_REDIRECT(RenderPipboy), NVR_REDIRECT(ShowDetectorWindow), NVR_REDIRECT(LoadForm),
 	});
+	gWaterPlanarSkipHooksOk = Redirect({
+		NVR_REDIRECT(WaterMTSetupWorldRefl),
+		NVR_REDIRECT(WaterMTRenderWorldRefl),
+		NVR_REDIRECT(WaterMTSetupSkyRefl),
+		NVR_REDIRECT(WaterMTRenderSkyRefl),
+		NVR_REDIRECT(WaterMTSetupSelectiveRefl),
+		NVR_REDIRECT(WaterMTRenderSelectiveRefl),
+	});
 	if (settings->FlyCam.Enabled) Redirect({ NVR_REDIRECT(UpdateFlyCam) });
 	GrassTiming::Install();	// UNOFFICIAL 2026-11-09, test builds only, off unless [Main.Main.Performance] GrassTiming > 0 (own Detours transaction)
 

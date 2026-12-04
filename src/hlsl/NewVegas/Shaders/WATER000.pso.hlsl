@@ -18,7 +18,7 @@ uniform float4 TESR_GameTime : register(c17);
 uniform float4 TESR_HorizonColor : register(c18);
 uniform float4 TESR_SunDirection : register(c19);
 uniform float4 TESR_ReciprocalResolution : register(c20);
-uniform float4 TESR_WetWorldData : register(c21);
+uniform float4 TESR_WetnessData : register(c21);
 uniform float4 TESR_WaterShorelineParams : register(c22);
 uniform float4 TESR_WaterLODColor : register(c23);
 uniform float4 TESR_DebugVar : register(c24);
@@ -38,6 +38,7 @@ uniform sampler2D TESR_RippleSampler : register(s6) < string ResourceName = "Pre
 uniform float4 TESR_RTWaterData : register(c40); // x 1 = last frame's RT reflection holds the water, y 1 = no planar map this frame, z strength
 uniform row_major float4x4 TESR_RTWaterReproject : register(c41); // camera-relative world now -> that frame's clip space
 uniform sampler2D TESR_ReflectionsBuffer : register(s7) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = LINEAR; MINFILTER = LINEAR; MIPFILTER = NONE; };
+uniform samplerCUBE TESR_ReflectionsEnv : register(s8) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; ADDRESSW = CLAMP; MAGFILTER = LINEAR; MINFILTER = LINEAR; MIPFILTER = LINEAR; };
 
 #include "Includes/Helpers.hlsl"
 #include "Includes/Water.hlsl"
@@ -71,7 +72,7 @@ PS_OUTPUT main(PS_INPUT pa, float2 pixel_pos : VPOS) {
     float3 surface_normal = getWaveTexture(pa, flat_dist, TESR_WaveParams).xyz;
     // UNOFFICIAL LOD seam: past the fade the surface must shade exactly like the LOD water (WATER033), which has no rain
     // ripples, no depth-weighted reflection and no depth-weighted distortion; each of those is faded out with LODfade.
-    float3 rippled_normal = getRipples(pa, TESR_RippleSampler, surface_normal, flat_dist, TESR_WetWorldData.x);
+    float3 rippled_normal = getRipples(pa, TESR_RippleSampler, surface_normal, flat_dist, TESR_WetnessData.z);
     surface_normal = normalize(lerp(rippled_normal, surface_normal, lodfade));
 
     float lod_refraction_coeff = (saturate(flat_dist * 0.002) * (-4 + VarAmounts.w)) + 4;
@@ -84,7 +85,7 @@ PS_OUTPUT main(PS_INPUT pa, float2 pixel_pos : VPOS) {
         water_depth_x = water_depth.x;
     }
     float4 reflection_pos = getReflectionSamplePosition(pa, surface_normal, refraction_coeff * exterior_refraction_modifier);
-    float4 refl_c = getRTWaterReflection(pa, surface_normal, refraction_coeff * exterior_refraction_modifier, linearize(tex2Dproj(ReflectionMap, reflection_pos)), lin_horizon_color);
+    float4 refl_c = getRTWaterReflection(pa, surface_normal, eye_direction, refraction_coeff * exterior_refraction_modifier, linearize(tex2Dproj(ReflectionMap, reflection_pos)), lin_horizon_color);
 
     float4 pix = linearize(TESR_WaterLODColor) * sun_luma;
     float fresnel_w = 1.0f;

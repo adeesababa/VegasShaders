@@ -6,7 +6,6 @@
 #include "../../core/TemporalBackbone.h"	// UNOFFICIAL 2026-11-09 the dither follows the shared temporal resolve
 #include "../../core/ShaderFallback.h"	// UNOFFICIAL 2026-11-12 ShaderFallback (Terrain Blending left out of the land shaders)
 #include "../../core/RainState.h"	// UNOFFICIAL 2026-11-12 RainStateGuard
-#include "../../core/DeferredTerrainBlend.h"	// UNOFFICIAL decoupled compute Terrain Blending (Compute\TerrainBlend.spv)
 
 // Set by SettingManager::Configuration::UpdateOldDefaults (settings version 65) when a saved config already had ParallaxLite
 // on, from builds that forced its distance cap every frame; UpdateSettings then writes the suggested distance once.
@@ -34,7 +33,6 @@ void TerrainShaders::RegisterConstants() {
 // scene from anything with its own depth buffer. Only the pointer is kept, for comparing; the reference goes at once.
 void TerrainShaders::BeginWorldScene() {
 	DisplaceShadows::BeginWorld(TheRenderManager->device);	// UNOFFICIAL 2026-10-27: the land's draws noted for its shadow draws
-	DeferredTerrainBlend::BeginWorld();
 	BlendDepthState = 0;
 	BlendWorldDepth = nullptr;
 	BindsBeforeCopy = 0;
@@ -42,9 +40,6 @@ void TerrainShaders::BeginWorldScene() {
 	// UNOFFICIAL 2026-10-27: displacement's ObjectBlend (PrepareDisplaceDepth) takes the same copy, with or without blending.
 	const bool wanted = terrain && (terrain->BlendingSettings.Enabled || DxvkCompute::DisplaceDepthWanted());
 	if (!wanted || !TheShaderManager->GameState.isExterior) return;
-	if (!TheTextureManager->TerrainBlendDepthTexture && DeferredTerrainBlend::UseComputePath()) {
-		TheTextureManager->EnsureTerrainBlendDepth();
-	}
 	if (!TheTextureManager->TerrainBlendDepthTexture) return;
 	IDirect3DSurface9* depth = nullptr;
 	TheRenderManager->device->GetDepthStencilSurface(&depth);
@@ -79,9 +74,6 @@ bool TerrainShaders::CopySceneDepth() {
 		GpuProfileScope gpu(copyTimer, TheRenderManager->device);
 		TheRenderManager->ResolveDepthBuffer(TheTextureManager->TerrainBlendDepthTexture);
 		SkyCoverage::FixBlendDepth(TheRenderManager->device, TheTextureManager->TerrainBlendDepthTexture);	// UNOFFICIAL 2026-11-04 the game's MSAA (core/SkyCoverage.h)
-		if (TheShaderManager->Shaders.Terrain && TheShaderManager->Shaders.Terrain->BlendingSettings.Enabled && DeferredTerrainBlend::UseComputePath()) {
-			DeferredTerrainBlend::CapturePreLand(TheRenderManager->device);
-		}
 		BlendDepthState = 2;
 		DisplaceShadows::NoteDepthCopy();	// UNOFFICIAL 2026-10-27: its camera, for the next frame's displaced land shadows (ObjectBlend)
 		// The first few scenes, then every 3600th (about a minute): the blend needs objects drawn before the land.
@@ -230,10 +222,8 @@ void TerrainShaders::UpdateSettings() {
 	// at startup); turning it off works at once.
 	// UNOFFICIAL 2026-11-12 ShaderFallback: not while the land shaders had to be built without it (too long for the driver on native
 	// Direct3D 9): no depth copy, no shadow drop and no blend state for a blend no shader does.
-	const bool computeBlend = DeferredTerrainBlend::UseComputePath();
 	BlendingSettings.Enabled = TheSettingManager->GetSettingI("Shaders.Terrain.Blending", "Enabled") != 0 &&
-		(computeBlend || !ShaderFallback::Dropped(ShaderFallback::TerrainBlend, ShaderFallback::Land));
-	if (!BlendingSettings.Enabled) DeferredTerrainBlend::ReleaseResources();
+		!ShaderFallback::Dropped(ShaderFallback::TerrainBlend, ShaderFallback::Land);
 	BlendingSettings.Debug = TheSettingManager->GetSettingI("Shaders.Terrain.Blending", "Debug") != 0;
 	// UNOFFICIAL 2026-10-14 (ported from mrfury97's fork, 0a7cbdc5): capped at 20, deeper bands show too much of what the land
 	// covers; the band's width across the ground (GroundWidth), the land's height map at the edge, steep land, minimum pixels.

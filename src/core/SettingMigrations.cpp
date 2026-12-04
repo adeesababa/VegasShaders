@@ -535,7 +535,6 @@ void SettingManager::Configuration::UpdateOldDefaults() {
 		toTrue("Shaders.Reflections.RT", "RideMainExchange");
 		toTrue("Shaders.Reflections.RT", "FollowRenderScale");
 		toTrue("Shaders.Reflections.Main", "ReplaceForward");
-		toTrue("Shaders.WetWorld.Main", "ReflectionsOwnPuddles");
 	}
 	// 93 (2026-11-18/19, merged from claude/preset-old-values, renumbered 92 -> 93 after RT overhaul took 92): a settings file from New Vegas
 	// Reloaded itself (no [_Unofficial] SettingsVersion: never saved by this project's builds), as preset packs ship it (Caffeine, Riven).
@@ -805,6 +804,68 @@ void SettingManager::Configuration::UpdateOldDefaults() {
 		replace("Main.Main.Performance", "Occlusion", 0, 1, true);
 		replace("Main.Main.Performance", "IOWorker2", 0, 1, true);
 		moveBoolTrue107("Shaders.ShadowsExteriors.Main", "TwoSidedCasters");
+	}
+	// 108 (unified deferred wetness & reflections, WetWorld retirement, unified water reflections)
+	if (version < 108) {
+		tomlValue* wetWorld = UserSection("Shaders.WetWorld.Main");
+		tomlValue* snow = UserSection("Shaders.SnowAccumulation.Main");
+		if (wetWorld && wetWorld->is_table() && !snow) {
+			tomlValue* parentTable = UserSection("Shaders.SnowAccumulation");
+			if (!parentTable) {
+				tomlValue* shadersTable = UserSection("Shaders");
+				if (shadersTable && shadersTable->is_table()) { (*shadersTable)["SnowAccumulation"] = toml::table(); parentTable = UserSection("Shaders.SnowAccumulation"); }
+			}
+			if (parentTable && parentTable->is_table()) { (*parentTable)["Main"] = toml::table(); snow = UserSection("Shaders.SnowAccumulation.Main"); }
+		}
+		if (wetWorld && wetWorld->is_table() && snow && snow->is_table()) {
+			for (const char* key : { "PersistentMapSize", "PersistentMapResolution", "PersistentDebugView" }) {
+				if (!wetWorld->contains(key) || snow->contains(key)) continue;
+				(*snow)[key] = wetWorld->at(key);
+				changed += std::string(changed.empty() ? "" : ", ") + "Shaders.WetWorld.Main." + key + " -> Shaders.SnowAccumulation.Main." + key;
+			}
+		}
+		tomlValue* wetWorldStatus = UserSection("Shaders.WetWorld.Status");
+		const bool wetWorldOff = wetWorldStatus && wetWorldStatus->is_table() && wetWorldStatus->contains("Enabled") &&
+			wetWorldStatus->at("Enabled").is_boolean() && !wetWorldStatus->at("Enabled").as_boolean();
+		auto moveBool = [&](const char* section, const char* key, bool from, bool to) {
+			tomlValue* saved = UserSection(section);
+			if (!saved || !saved->is_table() || !saved->contains(key) || !saved->at(key).is_boolean() || saved->at(key).as_boolean() != from) return;
+			(*saved)[key] = to;
+			changed += std::string(changed.empty() ? "" : ", ") + section + "." + key + (to ? " false -> true" : " true -> false");
+		};
+		if (!wetWorldOff) {
+			moveBool("Shaders.WetnessEffects.Status", "Enabled", false, true);
+			moveBool("Shaders.Puddles.Status", "Enabled", false, true);
+		}
+		tomlValue* shaders = UserSection("Shaders");
+		if (shaders && shaders->is_table() && shaders->contains("WetWorld")) {
+			shaders->as_table().erase("WetWorld");
+			changed += std::string(changed.empty() ? "" : ", ") + "the [Shaders.WetWorld] settings removed (WetWorld is gone: Wetness Effects and Puddles are the rain wetness)";
+		}
+		replace("Shaders.WetnessEffects.Main", "MaxRainWetness", 1.0, 0.5, false);
+		replace("Shaders.WetnessEffects.Raindrops", "RaindropChance", 1.0, 0.5, false);
+		replace("Shaders.WetnessEffects.Reflections", "EdgeFade", 0.1, 0.279, false);
+		replace("Shaders.WetnessEffects.Reflections", "RoughnessCutoff", 0.5, 0.434, false);
+		replace("Shaders.WetnessEffects.Reflections", "Thickness", 30.0, 50.0, false);
+		moveBool("Shaders.WetnessEffects.Reflections", "Enabled", true, false);
+		replace("Shaders.Puddles.Main", "Cavity", 1.0, 1.993, false);
+		replace("Shaders.Puddles.Main", "Coverage", 0.25, 0.262, false);
+		replace("Shaders.Puddles.Main", "Darkening", 0.6, 1.0, false);
+		replace("Shaders.Puddles.Main", "EdgeSoftness", 0.05, 0.108, false);
+		replace("Shaders.Puddles.Main", "Ripples", 1.0, 2.0, false);
+		replace("Shaders.Puddles.Main", "Size", 420.0, 250.0, false);
+		moveBool("Shaders.Puddles.Main", "ObjectPuddles", false, true);
+		replace("Shaders.Puddles.Main", "Roughness", 0.03, 0.02, false);
+		replace("Shaders.Puddles.Main", "Roughness", 0.1, 0.02, false);
+		replace("Shaders.Puddles.Main", "Mirror", 1.0, 0.0, false);
+		moveBool("Main.Main.Quality", "DeferredWetness", false, true);
+		moveBool("Main.Main.Quality", "UnifiedReflections", false, true);
+		moveBool("Shaders.Reflections.Status", "Enabled", false, true);
+		moveBool("Shaders.Reflections.RT", "RideMainExchange", false, true);
+		moveBool("Shaders.Reflections.RT", "SkyPanorama", false, true);
+		moveBool("Shaders.Reflections.Main", "DampTrace", false, true);
+		moveBool("Shaders.Reflections.Main", "WaterReflect", false, true);
+		moveBool("Shaders.Reflections.Main", "WaterSkipPlanar", false, true);
 	}
 	if (!changed.empty())
 		Logger::Log("UNOFFICIAL settings: old defaults saved by an earlier build moved to the new defaults: %s. "

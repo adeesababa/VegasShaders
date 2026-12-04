@@ -20,6 +20,7 @@ layout(set = 1, binding = 6) uniform texture2D t_depth;       // DeferredDepth::
 layout(set = 1, binding = 7, rgba16f) uniform image2D i_scene;    // Scene HDR RT0 (unbound from RT0 during dispatch)
 layout(set = 1, binding = 8, rgba16f) uniform image2D i_skinSpec; // DeferredSkin::Spec (optional; 1x1 dummy when inactive)
 layout(set = 1, binding = 9) uniform textureCube t_envCube;      // TESR_ReflectionsEnv (stand-in 1x1 dummy cube)
+layout(set = 1, binding = 10) uniform texture2D t_wetFilm;       // DeferredWetness::FilmTexture (stand-in t_depth when inactive)
 
 layout(push_constant) uniform Push {
     uint linearSampler;   // 0: LINEAR, CLAMP (shadow atlas)
@@ -101,6 +102,7 @@ const uint kFlagViewModel        = 1u << 22u;
 const uint kFlagTileAligned      = 1u << 23u;
 const uint kFlagPbrV2            = 1u << 24u;   // [Shaders.PBR.Main] PbrV2: the PbrCore.glsl BRDF
 const uint kFlagIsInterior       = 1u << 25u;   // !GameState.isExterior: allow indoor IBL & ShadowDetail
+const uint kFlagWetFilm          = 1u << 26u;   // DeferredWetness::FilmTexture active for land lamp streaks
 
 shared uint s_tileHasLamps;
 
@@ -1249,6 +1251,25 @@ void main() {
     FDSunVisDecode(norm4.a, dlSunVisDummy, dlSpecF0Decoded);
     const float dlSpecF0 = v2 ? dlSpecF0Decoded : 0.04;
 
+    // UNOFFICIAL DeferredWetness: land wet-film streaks inside the lamp loop (matches WetLampFilm + PuddleMurkTint in Wetness.hlsl)
+    bool filmWetActive = false;
+    vec3 filmN = N;
+    float filmRough = 0.0;
+    float filmStretch = 1.0;
+    vec3 filmTint = vec3(1.0);
+    if (HasFlag(kFlagWetFilm) && isLand) {
+        const vec4 film = texelFetch(t_wetFilm, px, 0);
+        const float filmGloss = saturate((film.r - floor(film.r)) / 0.99);
+        if (filmGloss > 0.05) {
+            filmWetActive = true;
+            filmN = ShadowDecodeNormal(film.ba);
+            filmRough = film.g;
+            filmStretch = mix(1.0, 0.3, filmGloss);
+            const float murk = saturate(floor(film.r) / 8.0);
+            filmTint = mix(vec3(1.0), vec3(0.62, 0.55, 0.44), murk) * smoothstep(0.0, 0.2, filmGloss);
+        }
+    }
+
     // Precompute skin parameters once per pixel if skin
     float skinMask = 0.0, skinThin = 0.0, skinSoft = 1.0, skinSpecScale = 0.0, skinCurv = 0.0, skinVMatch = 1.0;
     vec3 skinNsoft = N;
@@ -1360,7 +1381,7 @@ void main() {
         const float geomHorizon = smoothstep(-0.15, 0.05, dot(smoothFacingN, L));
         if (!dbg1 && !isDeferredSkin && !isDeferredGrass) {
             if (!(geomHorizon > 0.0)) continue;
-            if ((isLand || !canBacklight) && !(dot(N, L) > 0.0)) continue;
+            if ((isLand || !canBacklight) && !(dot(N, L) > 0.0) && !(filmWetActive && dot(filmN, L) > 0.0)) continue;
         }
 
         const float sh = cb.dlDebug.y > 0.5 ? DLShadow(lampIdx, shadowPos, smoothFacingN, att, k) : 1.0;
@@ -1388,11 +1409,27 @@ void main() {
             const float wrap = saturate((dot(N, L) + 0.35) / 1.35);
             light += albedo4.rgb * rad * (wrap * cb.pbrReflHandoff.z * sh);
         } else if (isLand) {
-            const vec3 rad = color * EvalLampAtt(att, fp.shaped, fp.expOther);
-            vec3 lit;
-            if (cb.dlLand.y > 0.5 && pbrV2) lit = PbrV2Lamp(v2px, N, V, toLamp, toLampLen, bulbRadius) * (rad * cb.dlLand.w);
-            else if (cb.dlLand.y > 0.5) lit = max(vec3(0.0), PBRFull(cb.dlLand.z, rough < 0.0 ? 1.0 : rough, albedo4.rgb, N, V, L, rad * cb.dlLand.w, 1.0, false, 0.0, 0.0, 0.04, 1.0));
-            else lit = albedo4.rgb * (shades(N, L) * rad);
+            const float fAttLand = EvalLampAtt(att, fp.shaped, fp.expOther);
+            const vec3 rad = color * fAttLand;
+            vec3 lit = vec3(0.0);
+            if (dot(N, L) > 0.0) {
+                if (cb.dlLand.y > 0.5 && pbrV2) lit = PbrV2Lamp(v2px, N, V, toLamp, toLampLen, bulbRadius) * (rad * cb.dlLand.w);
+                else if (cb.dlLand.y > 0.5) lit = max(vec3(0.0), PBRFull(cb.dlLand.z, rough < 0.0 ? 1.0 : rough, albedo4.rgb, N, V, L, rad * cb.dlLand.w, 1.0, false, 0.0, 0.0, 0.04, 1.0));
+                else lit = albedo4.rgb * (shades(N, L) * rad);
+            }
+            if (filmWetActive) {
+                vec3 along = V - filmN * dot(V, filmN);
+                along *= inversesqrt(max(dot(along, along), 1.0e-8));
+                vec3 Hfilm = normalize(L + V);
+                float VdotHfilm = saturate(dot(V, Hfilm));
+                Hfilm = normalize(Hfilm - along * (dot(Hfilm, along) * (1.0 - filmStretch)));
+                float r2film = max(filmRough * filmRough, 0.002);
+                float powerFilm = 2.0 / (r2film * r2film) - 2.0;
+                float specFilm = pow(saturate(dot(filmN, Hfilm)), powerFilm) * ((powerFilm + 8.0) * 0.0397887);
+                float fFilm = 1.0 - VdotHfilm;
+                float f2Film = fFilm * fFilm;
+                lit += (rad * filmTint) * (specFilm * (0.02 + 0.98 * f2Film * f2Film * fFilm) * saturate(dot(filmN, L)));
+            }
             light += lit * (sh * geomHorizon);
         } else if (isDiffuseOnly) {
             const float fAtt = EvalLampAtt(att, fp.shaped, fp.expObj);
@@ -1426,11 +1463,27 @@ void main() {
             const float wrap = saturate((dot(N, L) + 0.35) / 1.35);
             light += albedo4.rgb * rad * (wrap * cb.pbrReflHandoff.z * sh);
         } else if (isLand) {
-            const vec3 rad = color * EvalLampAtt(att, fp.shaped, fp.expOther);
-            vec3 lit;
-            if (cb.dlLand.y > 0.5 && pbrV2) lit = PbrV2Lamp(v2px, N, V, toLamp, toLampLen, bulbRadius) * (rad * cb.dlLand.w);
-            else if (cb.dlLand.y > 0.5) lit = max(vec3(0.0), PBRFull(cb.dlLand.z, rough < 0.0 ? 1.0 : rough, albedo4.rgb, N, V, L, rad * cb.dlLand.w, 1.0, false, 0.0, 0.0, 0.04, 1.0));
-            else lit = albedo4.rgb * (shades(N, L) * rad);
+            const float fAttLand = EvalLampAtt(att, fp.shaped, fp.expOther);
+            const vec3 rad = color * fAttLand;
+            vec3 lit = vec3(0.0);
+            if (dot(N, L) > 0.0) {
+                if (cb.dlLand.y > 0.5 && pbrV2) lit = PbrV2Lamp(v2px, N, V, toLamp, toLampLen, bulbRadius) * (rad * cb.dlLand.w);
+                else if (cb.dlLand.y > 0.5) lit = max(vec3(0.0), PBRFull(cb.dlLand.z, rough < 0.0 ? 1.0 : rough, albedo4.rgb, N, V, L, rad * cb.dlLand.w, 1.0, false, 0.0, 0.0, 0.04, 1.0));
+                else lit = albedo4.rgb * (shades(N, L) * rad);
+            }
+            if (filmWetActive) {
+                vec3 along = V - filmN * dot(V, filmN);
+                along *= inversesqrt(max(dot(along, along), 1.0e-8));
+                vec3 Hfilm = normalize(L + V);
+                float VdotHfilm = saturate(dot(V, Hfilm));
+                Hfilm = normalize(Hfilm - along * (dot(Hfilm, along) * (1.0 - filmStretch)));
+                float r2film = max(filmRough * filmRough, 0.002);
+                float powerFilm = 2.0 / (r2film * r2film) - 2.0;
+                float specFilm = pow(saturate(dot(filmN, Hfilm)), powerFilm) * ((powerFilm + 8.0) * 0.0397887);
+                float fFilm = 1.0 - VdotHfilm;
+                float f2Film = fFilm * fFilm;
+                lit += (rad * filmTint) * (specFilm * (0.02 + 0.98 * f2Film * f2Film * fFilm) * saturate(dot(filmN, L)));
+            }
             light += lit * (sh * geomHorizon);
         } else if (isDiffuseOnly) {
             const float fAtt = EvalLampAtt(att, fp.shaped, fp.expObj);

@@ -86,7 +86,6 @@ namespace StalePresetValues {
 		{ "Shaders.Reflections.RT", "RideMainExchange", 0.0f, 92 },
 		{ "Shaders.Reflections.RT", "FollowRenderScale", 0.0f, 92 },
 		{ "Shaders.Reflections.Main", "ReplaceForward", 0.0f, 92 },
-		{ "Shaders.WetWorld.Main", "ReflectionsOwnPuddles", 0.0f, 92 },
 		{ "Shaders.PBR.Main", "VanillaBridgeDielectricMax", 0.08f, 94 },
 		{ "Main.Main.RayTracing", "ActorFlushPerSpace", 0.0f, 95 },
 		{ "Shaders.ShadowsExteriors.Main", "NightMinDarkness", 0.35f, 97 },

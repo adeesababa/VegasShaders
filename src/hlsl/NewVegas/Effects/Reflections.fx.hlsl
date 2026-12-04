@@ -33,6 +33,8 @@ float4 TESR_ReciprocalResolution;
 float4 TESR_SkyColor;
 float4 TESR_SkyLowColor;
 float4 TESR_HorizonColor;
+float4 TESR_FogSkyColor;              // (2026-11-26 mirror puddles) the sky colours with [Shaders.Sky.Main]'s look in them (Sky.cpp UpdateFogSky), for SkyAlong
+float4 TESR_FogHorizonColor;
 float4 TESR_SunPosition;
 float4 TESR_SkyData;
 float4 TESR_SunAmount;
@@ -58,6 +60,7 @@ float4 TESR_ReflectionsWetFx2;       // x MaxPuddleWetness, y PuddleRoughness, z
 float4 TESR_PuddleData;              // x water level, y Coverage, z 1 / Size, w Quality
 float4 TESR_PuddleShape;             // x slope start, y slope full, z cavity, w wet ring
 float4 TESR_PuddleLook;              // x roughness, y darkening, z edge softness, w ripples
+float4 TESR_PuddleStreak;            // (2026-11-26) x [Shaders.Puddles.Main] Mirror (Compute/Reflections.glsl PuddleMirror), w the surfaces' debug view
 
 // Declared in register order: the effect binds TESR_ samplers by declaration order (a mismatch silently swaps them).
 sampler2D TESR_RenderedBuffer : register(s0) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = LINEAR; MINFILTER = LINEAR; MIPFILTER = NONE; };
@@ -89,11 +92,34 @@ sampler2D NVR_ReflectionsSkyVis : register(s14) = sampler_state { ADDRESSU = CLA
 #ifndef REFL_MATERIAL_ON
     #define REFL_MATERIAL_ON 0
 #endif
-#if REFL_MATERIAL_ON
+// UNOFFICIAL 2026-11-20 UnifiedReflections ([Main.Main.Quality], test only; docs/DESIGN.md "Unified reflections design" step 1; core/FdIndirect.h):
+// with the renderer in mode 2 the surfaces' material is the G-buffer's own record, read per pixel (GBufferMaterial below; the Vulkan passes'
+// Reflections.glsl has the same) instead of MaterialAware's copy, which is not made then. Compiled in only when the switch is on at startup
+// (REFL_GBUFFER_ON), so that otherwise this effect is exactly what it was. While TESR_ReflectionsGBuffer.x is 1 (ReflectionsEffect::
+// BindMaterial): stage 15 holds COLOR2 in place of the copy, stage 8 COLOR3 and stage 9 COLOR1, the capture cubes' stages, which only the
+// Capture and Filter techniques read (drawn before; their shaders never touch the two names below).
+#ifndef REFL_GBUFFER_ON
+    #define REFL_GBUFFER_ON 0
+#endif
+#if REFL_MATERIAL_ON || REFL_GBUFFER_ON
 float4 TESR_ReflectionsMaterial;     // x: 1 = the buffer is read (filled this frame), y: MaxRoughness, z: MaterialReflect
 sampler2D NVR_ReflectionsMaterial : register(s15) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = POINT; MINFILTER = POINT; MIPFILTER = NONE; };
 static float SurfaceMetal = 0.0;     // set by Reflectivity: the surface's metal (0 without material data)
+#endif
+#if REFL_MATERIAL_ON
 float4 MaterialAt(float2 uv) { return TESR_ReflectionsMaterial.x > 0.5 ? tex2Dlod(NVR_ReflectionsMaterial, float4(uv, 0, 0)) : 0.0; }
+#endif
+#if REFL_GBUFFER_ON
+float4 TESR_ReflectionsGBuffer;      // x: 1 = the G-buffer's material this frame, y z: COLOR3's distance match (share, units: TESR_CapturedNormalsData y z)
+sampler2D NVR_ReflectionsGNormals : register(s8) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = POINT; MINFILTER = POINT; MIPFILTER = NONE; };
+sampler2D NVR_ReflectionsGAlbedo : register(s9) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = POINT; MINFILTER = POINT; MIPFILTER = NONE; };
+static bool SurfaceGBuffer = false;  // set by Reflectivity: the material is the G-buffer's (the composite takes a metal's colour from COLOR1)
+// UNOFFICIAL 2026-11-20 unified reflections step 2: DeferredWetness's film (core/DeferredWetness.h FilmTexture: r round(8 murk) + 0.99 gloss,
+// g roughness), on the history's stage 7 (only the Temporal technique reads that one; ReflectionsEffect::RenderBuffers takes it off for that
+// pass). x 1 = bound this frame (a whole film, with TESR_ReflectionsGBuffer.x), y the wet strength (RainWetness outdoors, 0 indoors), w 1 /
+// MaxRainWetness. As the Vulkan passes' cb.film.
+float4 TESR_ReflectionsFilm;
+sampler2D NVR_ReflectionsFilm : register(s7) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = POINT; MINFILTER = POINT; MIPFILTER = NONE; };
 #endif
 texture NoTexture;   // never set: unbinds a technique's own render target from its sampler
 
@@ -158,7 +184,9 @@ bool IsWeapon(float2 uv) {
 	return TESR_DepthConstants.z == 0.0 ? viewmodelDepth < 0.99999 : viewmodelDepth > 0.0;
 }
 
+#if !REFL_GBUFFER_ON
 float3 ViewNormal(float2 uv) { return normalize(tex2Dlod(TESR_NormalsBuffer, float4(uv, 0, 0)).xyz * 2.0 - 1.0); }
+#endif
 
 // View space -> world space direction (the view transform's rows are the camera axes in world space, see toWorld).
 float3 ViewToWorldDir(float3 v) { return mul((float3x3)TESR_ViewTransform, v); }
@@ -182,6 +210,12 @@ float OpenAbove(float2 uv, float depth) {
 
 static float SurfaceWetGloss = 0.0;
 static float SurfaceWetRough = 1.0;
+// (2026-11-26 mirror puddles: Compute/Reflections.glsl PuddleMirror, the same numbers) the standing-water share of the reflection
+// (no constant branches on it: the GBUFFER variant is at ps_3_0's 16 boolean registers; with Mirror 0 every use below is exactly as before)
+#define PuddleMirror TESR_PuddleStreak.x
+static const float MirrorPuddleShare = 0.8;
+static float SurfaceStanding = 0.0;
+static float SurfaceWetShare = 0.0;  // (2026-11-26 puddle mirror) set by Reflectivity: the reflection's share that is water on the surface (wet film, puddles); kept out of SpecularOcclusion
 
 float3 WetHash33Fx(float3 p3) {
 	p3 = frac(p3 * float3(0.1031, 0.1030, 0.0973));
@@ -228,18 +262,127 @@ void ComputeWetFxFilmFx(float2 uv, float depth, float3 worldNormal) {
 	}
 }
 
+#if REFL_GBUFFER_ON
+// UNOFFICIAL 2026-11-20 UnifiedReflections: the G-buffer's record decoded into the copy's layout (r roughness, g metal, b 1 = reflects by its
+// smoothness whatever way it faces: COLOR2's specular bit on models 1-3; b 0.5 = a known material for the floor rule; plants, skin, grass,
+// hair and eyes rough; 0 = none). None also where the record is not the surface on screen: COLOR1 unwritten, or COLOR3's camera distance not
+// the depth's (the game's own shaders, water, glass, grass, the first person drawn over it). As Compute/Reflections.glsl GBufferMaterial.
+bool GBufferRecordAt(float2 uv) {
+	[branch] if (tex2Dlod(NVR_ReflectionsGAlbedo, float4(uv, 0, 0)).a < 0.5) return false;
+	float4 c = tex2Dlod(NVR_ReflectionsGNormals, float4(uv, 0, 0));
+	float z = readDepthLod(uv);
+	[branch] if (c.a <= 0.99 || z >= farZ * 0.99) return false;
+	float d = length(ViewPosition(uv, z));
+	return abs(c.b - d) <= d * TESR_ReflectionsGBuffer.y + TESR_ReflectionsGBuffer.z;
+}
+float4 GBufferMaterial(float2 uv) {
+	float4 m = tex2Dlod(NVR_ReflectionsMaterial, float4(uv, 0, 0));
+	[branch] if (m.r <= 0.5 || !GBufferRecordAt(uv)) return 0.0;
+	float c = floor(m.r + 0.01);
+	float spec = c >= 15.5 ? 1.0 : 0.0;
+	float model = c - 16.0 * spec;
+	[branch] if (model > 4.5 && model < 9.5) return float4(1.0, 0.0, 0.5, 0.0);
+	float b = m.b < -1.99 && m.b > -3.01 ? -2.0 - m.b : m.b;   // (the path tracer's matte code back to the roughness)
+	[branch] if (b < 0.0) return 0.0;                         // no roughness recorded
+	return float4(saturate(b), saturate(frac(m.r) / 0.49), spec > 0.5 && model < 3.5 ? 1.0 : 0.5, 0.0);
+}
+// The surface's material: the G-buffer's while TESR_ReflectionsGBuffer.x is 1, else MaterialAware's copy (or none).
+float4 SurfaceMaterialAt(float2 uv) {
+	[branch] if (TESR_ReflectionsGBuffer.x > 0.5) { float4 m = GBufferMaterial(uv); SurfaceGBuffer = m.b > 0.25; return m; }
 #if REFL_MATERIAL_ON
+	return MaterialAt(uv);
+#else
+	return 0.0;
+#endif
+}
+
+// UNOFFICIAL 2026-11-20 unified reflections step 2: the Vulkan passes' normal rules (Compute/Reflections.glsl SmoothViewNormal, BumpKeep,
+// ViewNormal, NormalVarianceRoughness, FilmWetness: keep the numbers in step), so both back ends reflect the same. While
+// TESR_ReflectionsGBuffer.x is 1, stage 2 holds the normal-mapped shading normals (FdIndirect ShadingNormals); the smooth normal under them is
+// COLOR3's (world, octahedral), where the record is the surface on screen; anywhere else stage 2 holds the smooth one itself.
+float3 GBDecodeOct(float2 e) {
+	float3 n = float3(e, 1.0 - abs(e.x) - abs(e.y));
+	float t = saturate(-n.z);
+	n.xy += float2(n.x >= 0.0 ? -t : t, n.y >= 0.0 ? -t : t);
+	return normalize(n);
+}
+float3 SmoothViewNormalAt(float2 uv, float3 n) {
+	[branch] if (TESR_ReflectionsGBuffer.x > 0.5 && GBufferRecordAt(uv))
+		return normalize(mul(float4(GBDecodeOct(tex2Dlod(NVR_ReflectionsGNormals, float4(uv, 0, 0)).rg), 0.0), TESR_ViewTransform).xyz);
+	return n;
+}
+// The film's water at a pixel (0-1, x the strength) and its roughness (at most WetRoughness); 0 where no film was worked out.
+static float FilmStanding = 0.0;
+float FilmWetness(float2 uv, out float roughness) {
+	float4 f = tex2Dlod(NVR_ReflectionsFilm, float4(uv, 0, 0));
+	roughness = min(max(f.g, 0.01), WetRoughness);
+	FilmStanding = f.g > 0.001 ? 1.0 - smoothstep(TESR_PuddleLook.x + 0.02, TESR_PuddleLook.x + 0.12, f.g) : 0.0;   // (2026-11-26 mirror puddles)
+	roughness = lerp(roughness, max(TESR_PuddleLook.x, 0.01), FilmStanding * saturate(PuddleMirror * 1.0e4));
+	return f.g > 0.001 ? saturate(saturate(frac(f.r) / 0.99) * TESR_ReflectionsFilm.w) * TESR_ReflectionsFilm.y : 0.0;
+}
+// How much of the bump the reflection follows: whole up to 0.5 world units per pixel, none from 2.0; damp ground keeps 1 - DampBumpLean of it
+// at full wet (Reflections.glsl: 0 since 2026-11-20, the owner's "keep 100% of its bump").
+float BumpKeep(float2 uv) {
+	float footprint = readDepthLod(uv) * 2.0 * rectToScreen(TESR_ReciprocalResolution.xy).x / TESR_ProjectionTransform[0][0];
+	float keep = 1.0 - smoothstep(0.5, 2.0, footprint);
+	[branch] if (TESR_ReflectionsFilm.x > 0.5 && keep > 0.0) {
+		float4 f = tex2Dlod(NVR_ReflectionsFilm, float4(uv, 0, 0));
+		float wet = f.g > 0.001 ? saturate(saturate(frac(f.r) / 0.99) * TESR_ReflectionsFilm.w) : 0.0;
+		keep *= 1.0 - 0.0 * wet;
+	}
+	return keep;
+}
+// (2026-11-27) a bend under the DXT normal maps' compression error (~2 degrees: red's 5 bits store a flat 128 as 123) is not followed: a
+// mirror doubled it into a leaning, narrower reflection (Compute/Reflections.glsl BumpCodecFloor / BumpCodecFull: keep the numbers in step).
+float3 ViewNormal(float2 uv) {
+	float3 n = normalize(tex2Dlod(TESR_NormalsBuffer, float4(uv, 0, 0)).xyz * 2.0 - 1.0);
+	[branch] if (TESR_ReflectionsGBuffer.x > 0.5) {
+		float3 s = SmoothViewNormalAt(uv, n);
+		float3 bend = n - s;
+		float keep = BumpKeep(uv) * smoothstep(0.045, 0.09, length(bend));
+		[branch] if (keep < 1.0) n = normalize(s + bend * keep);
+	}
+	return n;
+}
+// Specular AA on the geometry's curvature (the smooth normal's change to the right and lower neighbour), at most 0.35^4 added to alpha^2.
+float CurvatureRoughness(float2 uv, float depth, float roughness) {
+	float3 n = SmoothViewNormalAt(uv, normalize(tex2Dlod(TESR_NormalsBuffer, float4(uv, 0, 0)).xyz * 2.0 - 1.0));
+	float sum = 0.0;
+	[unroll] for (int i = 0; i < 2; i++) {
+		float2 q = uv + (i == 0 ? float2(TESR_ReciprocalResolution.x, 0.0) : float2(0.0, TESR_ReciprocalResolution.y));
+		[branch] if (abs(readDepthLod(q) - depth) <= depth * 0.02 + 1.0) {
+			float3 d = SmoothViewNormalAt(q, normalize(tex2Dlod(TESR_NormalsBuffer, float4(q, 0, 0)).xyz * 2.0 - 1.0)) - n;
+			sum += dot(d, d);
+		}
+	}
+	float a = roughness * roughness;
+	return sqrt(sqrt(saturate(a * a + min(2.0 * 0.15915494 * sum, 0.015))));
+}
+#endif
+
+#if REFL_MATERIAL_ON || REFL_GBUFFER_ON
 // UNOFFICIAL 2026-10-20 MaterialAware: a surface whose material is known (its _rmaos map). Whatever way it faces, it reflects by how
 // smooth it is: MaterialReflect where its roughness is well under MaxRoughness, fading to nothing at MaxRoughness (rough concrete,
 // dirt and carpet stop sheening; tiles, glass, polished counters and car paint get it, walls too). The rain still wets floors that
 // face up and are open to the sky, whatever they are made of (a wet surface is smooth). Its metal tints the reflection (Composite).
 float MaterialReflectivity(float2 uv, float depth, float floorShare, float4 material, out float roughness) {
 	float worldZ = TESR_CameraPosition.z + toWorld(uv).z * depth;
-	roughness = max(material.r, 0.02);
+	float matRoughScale = TESR_ReflectionsLayout.w > 0.0 ? TESR_ReflectionsLayout.w : 1.0;
+	roughness = clamp(material.r * matRoughScale, 0.02, 1.0);
 	[branch] if (floorShare > 0.0 && abs(worldZ - TESR_WaterSettings.x) < max(2.0, depth * 0.002)) return 0.0;   // water reflects on its own
 	float maxRough = TESR_ReflectionsMaterial.y;
 	float dry = TESR_ReflectionsMaterial.z * (1.0 - smoothstep(0.6 * maxRough, maxRough, material.r));
 	float wetness = Wetness * floorShare;
+#if REFL_GBUFFER_ON
+	float wetRoughness = WetRoughness;   // (2026-11-20 step 2: the film's water, as the Vulkan passes)
+	FilmStanding = 0.0;
+	[branch] if (TESR_ReflectionsFilm.x > 0.5) wetness = floorShare > 0.0 ? FilmWetness(uv, wetRoughness) * floorShare : 0.0;
+	else if (wetness > 0.0 && RoofMaskOn > 0.5) wetness *= OpenAbove(uv, depth);
+	float amount = dry + wetness;
+	roughness = lerp(roughness, wetRoughness, wetness / max(amount, 1.0e-4));
+	SurfaceStanding = FilmStanding * saturate(wetness / max(amount, 1.0e-4));
+#else
+	// (2026-11-22 upstream 1.1.3 merge: upstream's forward film, ComputeWetFxFilmFx; this variant is the one without UnifiedReflections)
 	float standing = floorShare > 0.0 ? PuddleStandingFx(uv, depth, ViewToWorldDir(ViewNormal(uv)).z) : 0.0;
 	[branch] if ((wetness > 0.0 || standing > 0.0) && RoofMaskOn > 0.5) { float open = OpenAbove(uv, depth); wetness *= open; standing *= open; }
 	wetness = max(max(wetness, standing), SurfaceWetGloss);
@@ -247,6 +390,9 @@ float MaterialReflectivity(float2 uv, float depth, float floorShare, float4 mate
 	float wetTargetRough = TESR_ReflectionsWetFx.x > 0.5 && SurfaceWetGloss > 0.0 ? SurfaceWetRough : WetRoughness;
 	roughness = lerp(roughness, wetTargetRough, wetness / max(amount, 1.0e-4));
 	roughness = lerp(roughness, max(TESR_ReflectionsWetFx2.y, 0.01), standing);
+	SurfaceStanding = saturate(standing);
+#endif
+	SurfaceWetShare = saturate(wetness / max(amount, 1.0e-4));
 	SurfaceMetal = material.g;
 	float fade = 1.0 - smoothstep(0.7 * DrawDistance, DrawDistance, depth);
 	return min(amount, 2.0) * fade;
@@ -254,24 +400,39 @@ float MaterialReflectivity(float2 uv, float depth, float floorShare, float4 mate
 #endif
 
 // How much a surface reflects (before Fresnel) and how rough it is. 0 where it never reflects.
+#if REFL_GBUFFER_ON
+    #define Reflectivity ReflectivityOwn   // (2026-11-20 step 2: wrapped below with the specular AA)
+#endif
 float Reflectivity(float2 uv, float depth, float3 viewNormal, out float roughness) {
 	roughness = DryRoughness;
+	SurfaceWetShare = 0.0;
+	SurfaceStanding = 0.0;
 	SurfaceWetGloss = 0.0;
 	SurfaceWetRough = 1.0;
-#if REFL_MATERIAL_ON
+#if REFL_MATERIAL_ON || REFL_GBUFFER_ON
 	SurfaceMetal = 0.0;
+#endif
+#if REFL_GBUFFER_ON
+	SurfaceGBuffer = false;
 #endif
 	[branch] if (depth >= DrawDistance || depth >= farZ * 0.98 || IsWeapon(uv)) return 0.0;
 	float3 worldNormal = ViewToWorldDir(viewNormal);
 	ComputeWetFxFilmFx(uv, depth, worldNormal);
 	float floorShare = saturate((worldNormal.z - 0.75) / 0.2);
-#if REFL_MATERIAL_ON
+#if REFL_MATERIAL_ON || REFL_GBUFFER_ON
+#if REFL_GBUFFER_ON
+	float4 material = SurfaceMaterialAt(uv);
+#else
 	float4 material = MaterialAt(uv);
+#endif
 	[branch] if (material.b > 0.75) return MaterialReflectivity(uv, depth, floorShare, material, roughness);
-	float dryRoughness = material.b > 0.25 ? max(material.r, 0.02) : DryRoughness;
+	float matRoughScale = TESR_ReflectionsLayout.w > 0.0 ? TESR_ReflectionsLayout.w : 1.0;
+	float dryRoughness = material.b > 0.25 ? clamp(max(material.r, 0.02) * matRoughScale, 0.02, 1.0) : DryRoughness;
+	float dryReflect = material.b > 0.25 ? DryReflect * (1.0 - smoothstep(0.65, 0.90, dryRoughness)) : DryReflect;
 	SurfaceMetal = material.b > 0.25 ? material.g : 0.0;
 #else
 	float dryRoughness = DryRoughness;
+	float dryReflect = DryReflect;
 #endif
 	float fade = 1.0 - smoothstep(0.7 * DrawDistance, DrawDistance, depth);
 	[branch] if (floorShare <= 0.0) {
@@ -284,15 +445,38 @@ float Reflectivity(float2 uv, float depth, float3 viewNormal, out float roughnes
 	float worldZ = TESR_CameraPosition.z + toWorld(uv).z * depth;
 	[branch] if (abs(worldZ - TESR_WaterSettings.x) < max(2.0, depth * 0.002)) return 0.0;   // water reflects on its own
 	float wetness = Wetness;
+#if REFL_GBUFFER_ON
+	float wetRoughness = WetRoughness;   // (2026-11-20 step 2: the film's water, as the Vulkan passes)
+	FilmStanding = 0.0;
+	[branch] if (TESR_ReflectionsFilm.x > 0.5) wetness = FilmWetness(uv, wetRoughness);
+	else if (wetness > 0.0 && RoofMaskOn > 0.5) wetness *= OpenAbove(uv, depth);
+	float amount = dryReflect + wetness;
+	if (amount <= 0.001) return 0.0;
+	roughness = lerp(dryRoughness, wetRoughness, wetness / max(amount, 1.0e-4));
+	SurfaceStanding = FilmStanding * saturate(wetness / max(amount, 1.0e-4));
+#else
+	// (2026-11-22 upstream 1.1.3 merge: upstream's forward film, ComputeWetFxFilmFx; this variant is the one without UnifiedReflections)
 	float standing = PuddleStandingFx(uv, depth, worldNormal.z);
 	[branch] if ((wetness > 0.0 || standing > 0.0) && RoofMaskOn > 0.5) { float open = OpenAbove(uv, depth); wetness *= open; standing *= open; }
 	wetness = max(max(wetness, standing), SurfaceWetGloss);
-	float amount = DryReflect + wetness;
+	float amount = dryReflect + wetness;
+	if (amount <= 0.001) return 0.0;
 	float wetTargetRough = TESR_ReflectionsWetFx.x > 0.5 && SurfaceWetGloss > 0.0 ? SurfaceWetRough : WetRoughness;
 	roughness = lerp(dryRoughness, wetTargetRough, wetness / max(amount, 1.0e-4));
 	roughness = lerp(roughness, max(TESR_ReflectionsWetFx2.y, 0.01), standing);
+	SurfaceStanding = saturate(standing);
+#endif
+	SurfaceWetShare = saturate(wetness / max(amount, 1.0e-4));
 	return min(amount, 2.0) * floorShare * fade;   // above 1: stronger than a real surface, for taste
 }
+#if REFL_GBUFFER_ON
+    #undef Reflectivity
+float Reflectivity(float2 uv, float depth, float3 viewNormal, out float roughness) {
+	float amount = ReflectivityOwn(uv, depth, viewNormal, roughness);
+	[branch] if (TESR_ReflectionsGBuffer.x > 0.5 && amount > 0.0) roughness = CurvatureRoughness(uv, depth, roughness);
+	return amount;
+}
+#endif
 
 // Split-sum environment BRDF (Karis's fit) with roughness-damped grazing F90 (eliminates chalky white horizon rims on rough dirt/rock).
 float3 EnvironmentFresnelF0(float roughness, float NdotV, float3 F0) {
@@ -322,7 +506,7 @@ float EnvironmentFresnel(float roughness, float NdotV) {
 	return EnvironmentFresnelF0(roughness, NdotV, float3(0.04, 0.04, 0.04)).x;
 }
 
-#if REFL_MATERIAL_ON
+#if REFL_MATERIAL_ON || REFL_GBUFFER_ON
 // UNOFFICIAL 2026-11-08 (perf-reflfix4) fallback metal F0 when AlbedoBuffer is unavailable.
 float3 ReflMetalF0(float3 colour, float roughness) {
 	float3 c = saturate(colour);
@@ -381,7 +565,9 @@ float3 WetSkyReflectionLinearFx(float3 r) {
 // (2026-11-24 review) SkyGradientAlong: the same, not faded at the horizon; shared with the cube's backdrop (CubeBackdropFx).
 float3 SkyGradientAlong(float3 worldDir) {
 	float up = saturate(worldDir.z);
-	return lerp(linearize(TESR_HorizonColor.rgb), linearize(TESR_SkyColor.rgb), sqrt(up));
+	// (2026-11-26 mirror puddles) with the sky look (saturation, tint) as the sky is drawn: Compute/Reflections.glsl's cb.skyColor / horizonColor.
+	// (2026-11-27 upstream 1.1.5 merge: upstream's SkyGradientAlong / SkyAlong split, our look colours; the horizon fade moved to SkyAlong.)
+	return lerp(linearize(TESR_FogHorizonColor.rgb), linearize(TESR_FogSkyColor.rgb), sqrt(up));
 }
 float3 SkyAlong(float3 worldDir) {
 	return SkyGradientAlong(worldDir) * smoothstep(0.0, 0.15, worldDir.z);
@@ -502,7 +688,7 @@ float4 GridAlong(float3 start, float3 worldR) {
 // its Vulkan-only sky panorama and CloudSky clouds).
 float3 CubeBackdropFx(float3 ndir) {
 	[branch] if (SkyFallback > 0.0) {
-		float3 horizonLin = linearize(TESR_HorizonColor.rgb);
+		float3 horizonLin = linearize(TESR_FogHorizonColor.rgb);	// (2026-11-27 merge: the look horizon, as the Vulkan twin's cb.horizonColor)
 		float3 skyCol = SkyGradientAlong(ndir);
 		[branch] if (TESR_SunAmount.x > 0.02 && TESR_SunPosition.z > 0.0) {
 			float3 sunPos = normalize(TESR_SunPosition.xyz);
@@ -518,7 +704,7 @@ float3 CubeBackdropFx(float3 ndir) {
 		}
 		return env;
 	}
-	float3 fallbackLin = linearize(TESR_HorizonColor.rgb) * 0.15;
+	float3 fallbackLin = linearize(TESR_FogHorizonColor.rgb) * 0.15;
 	[branch] if (GridOn > 0.5) {
 		float4 g = GridAlong(0.0.xxx, ndir);
 		return lerp(fallbackLin, g.rgb, saturate(g.a));
@@ -566,7 +752,7 @@ float4 CapturePS(VSOUT IN, float2 vpos : VPOS) : COLOR0 {
 					bool usable = all(at > 0.0) && all(at < TESR_RenderScale.xy) && !IsWeapon(at) && readDepthLod(at) > 40.0;
 					float3 c = linearize(tex2Dlod(TESR_RenderedBuffer, float4(at, 0, 0)).rgb);
 					float brightest = max(c.r, max(c.g, c.b));
-					sum += usable ? c * min(1.0, 8.0 / max(brightest, 1.0e-4)) : 0.0;
+					sum += usable ? c * min(1.0, 32.0 / max(brightest, 1.0e-4)) : 0.0;	// (upstream 1.1.6: 8; our 32 kept until the owner picks)
 					found += usable ? 1.0 : 0.0;
 				}
 			}
@@ -696,7 +882,7 @@ float4 TracePS(VSOUT IN, float2 vpos : VPOS) : COLOR0 {
 	[branch] if (confidence < 1.0 && SkyFallback > 0.0) {
 		skyShare = (1.0 - confidence) * smoothstep(0.0, 0.15, worldR.z);
 		skyShare *= lerp(1.0, lerp(NVR_ReflectionsSky.y, 1.0, tex2Dlod(NVR_ReflectionsSkyVis, float4(uv, 0, 0)).b), NVR_ReflectionsSky.x);	// UNOFFICIAL 2026-10-19 (no branch on the flag)
-		sum += SkyAlong(worldR) * skyShare;
+		sum += lerp(linearize(TESR_HorizonColor.rgb), linearize(TESR_SkyColor.rgb), sqrt(saturate(worldR.z))) * skyShare;
 		confidence += skyShare;
 	}
 	colour = sum / max(confidence, 1.0e-4);
@@ -812,11 +998,17 @@ float4 CompositePS(VSOUT IN) : COLOR0 {
 		float4 env = EnvAlong(normalize(toWorld(uv)), 0.0);
 		return float4(delinearize(env.rgb * env.a), 1.0);
 	}
-#if REFL_MATERIAL_ON
+#if REFL_MATERIAL_ON || REFL_GBUFFER_ON
 	// UNOFFICIAL 2026-10-20 DebugView 7: the material buffer (MaterialAware): red the roughness, green the metal, blue the smoothness,
 	// where a material is known (dark red: rough; blue: smooth; green/yellow: metal); the rest of the picture dimmed (the floor guess).
 	[branch] if (abs(DebugView - 7.0) < 0.5) {
+#if REFL_GBUFFER_ON
+		float4 m = 0.0;   // (2026-11-20 UnifiedReflections: the G-buffer's material as Reflectivity decodes it)
+		[branch] if (TESR_ReflectionsGBuffer.x > 0.5) m = GBufferMaterial(uv);
+		else m = tex2Dlod(NVR_ReflectionsMaterial, float4(uv, 0, 0));
+#else
 		float4 m = tex2Dlod(NVR_ReflectionsMaterial, float4(uv, 0, 0));
+#endif
 		// UNOFFICIAL 2026-10-31 MaterialBufferRoughness (b 0.5): the game shader's roughness and metal, in grey (rough) to white (smooth) + green metal
 		[branch] if (m.b > 0.25 && m.b <= 0.75) return float4((1.0 - m.r).xx * float2(1.0 - m.g, 1.0), 1.0 - m.r, 1.0);
 		return m.b > 0.5 ? float4(m.r, m.g, 0.6 * (1.0 - m.r), 1.0) : float4(color.rgb * 0.15, color.a);
@@ -843,9 +1035,7 @@ float4 CompositePS(VSOUT IN) : COLOR0 {
 			float weight = (x ? fraction.x : 1 - fraction.x) * (y ? fraction.y : 1 - fraction.y);
 			weight /= 1.0 + abs(tapDepth - depth) / tolerance;
 			if (IsWeapon(tapPixelUV) != pixelWeapon) weight *= 1.0e-4;
-			float4 tap = tex2Dlod(TESR_ReflectionsBuffer, float4(at, 0, 0));
-			if (tap.a < 0.0) continue;
-			reflection += tap * weight;
+			reflection += tex2Dlod(TESR_ReflectionsBuffer, float4(at, 0, 0)) * weight;
 			weights += weight;
 		}
 	}
@@ -856,13 +1046,16 @@ float4 CompositePS(VSOUT IN) : COLOR0 {
 	// Stage 14 (NVR_ReflectionsSkyVis, unused by CompositePS) carries TESR_AlbedoBuffer when bound by BindMaterial (TESR_ReflectionsWetFx2.z > 0.5).
 	float4 albedoSample = TESR_ReflectionsWetFx2.z > 0.5 ? tex2Dlod(NVR_ReflectionsSkyVis, float4(uv, 0, 0)) : 0.0.xxxx;
 	bool albedoKnown = albedoSample.a > 0.5;
-#if REFL_MATERIAL_ON
+#if REFL_MATERIAL_ON || REFL_GBUFFER_ON
 	float3 metalF0;
 	if (albedoKnown) {
 		metalF0 = max(albedoSample.rgb, 0.02.xxx);
 	} else {
 		float3 litColour = linearize(color.rgb);
 		float3 tint = saturate(litColour / max(max(litColour.r, max(litColour.g, litColour.b)), 1.0e-4));
+#if REFL_GBUFFER_ON
+		[branch] if (SurfaceGBuffer) tint = saturate(tex2Dlod(NVR_ReflectionsGAlbedo, float4(uv, 0, 0)).rgb);   // (2026-11-20 UnifiedReflections: its own base colour, linear)
+#endif
 		metalF0 = ReflMetalF0(tint, roughness);   // (perf-reflfix4)
 	}
 	float3 f0 = lerp(0.04.xxx, metalF0, SurfaceMetal);
@@ -872,6 +1065,8 @@ float4 CompositePS(VSOUT IN) : COLOR0 {
 	float3 share = saturate(amount * EnvironmentFresnel(roughness, NdotV)).xxx * saturate(reflection.a);
 	float nonMetal = 1.0;
 #endif
+	// (2026-11-26 mirror puddles) standing water shows at least MirrorPuddleShare x Mirror of its reflection
+	share = max(share, (MirrorPuddleShare * saturate(PuddleMirror) * SurfaceStanding * saturate(amount) * saturate(reflection.a)).xxx);
 	float3 reflected = Untame(reflection.rgb / max(reflection.a, 1.0e-4));
 #ifndef REFL_SPECOCC_ON
     #define REFL_SPECOCC_ON 0
@@ -880,7 +1075,7 @@ float4 CompositePS(VSOUT IN) : COLOR0 {
 	[branch] if (TESR_ReflectionsData4.w > 0.0) {
 		float surfaceLight = luma(linearize(color.rgb));
 		float reflectedLight = max(luma(reflected) * TESR_ReflectionsLayout.z, 1.0e-6);
-		float occlusion = lerp(1.0, saturate(surfaceLight / reflectedLight), TESR_ReflectionsData4.w);
+		float occlusion = lerp(1.0, saturate(surfaceLight / reflectedLight), TESR_ReflectionsData4.w * (1.0 - SurfaceWetShare));   // (2026-11-26) not on water
 		[branch] if (abs(DebugView - 8.0) < 0.5) return float4(saturate(surfaceLight * 8.0), saturate(reflectedLight * 8.0), occlusion, 1.0);
 		share *= occlusion;
 	}

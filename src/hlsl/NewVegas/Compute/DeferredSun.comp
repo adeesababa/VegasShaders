@@ -31,6 +31,7 @@ layout(set = 1, binding = 14) uniform texture2D t_terrainShadow;  // TESR_Terrai
 layout(set = 1, binding = 15) uniform texture2D t_terrainGround;  // TESR_TerrainShadowGround (L16: the ground)
 layout(set = 1, binding = 16, rgba16f) uniform image2D i_terrainMark; // (review 2026-11-28) 1 where the land's shadow went on the sunlight
                                                                   //     here (TerrainShadowBridge::Mark; SunFar leaves it out there)
+layout(set = 1, binding = 17) uniform texture2D t_wetFilm;        // DeferredWetness::FilmTexture (stand-in t_depth unless FilmLive)
 
 layout(push_constant) uniform Push {
     uint linearSampler;   // 0: LINEAR, CLAMP (cloud shadow)
@@ -136,6 +137,8 @@ const uint kFlagSunCrossFade     = 1u << 23u;
 const uint kFlagViewModel        = 1u << 24u;
 const uint kFlagPbrV2            = 1u << 25u;   // [Shaders.PBR.Main] PbrV2: the PbrCore.glsl BRDF
 const uint kFlagTerrainShadow    = 1u << 26u;   // (2026-11-28) the land's shadow on the sunlight (rows 109-111, t_terrainShadow / t_terrainGround)
+const uint kFlagWetFilm          = 1u << 27u;   // DeferredWetness's film target holds this frame's film (DS_WET_FILM)
+const uint kFlagSheenPuddleGate  = 1u << 28u;   // SunSheen: drop it on the land's smooth pixels without film
 
 bool HasFlag(uint bit) { return (pc.flags & bit) != 0u; }
 
@@ -306,6 +309,23 @@ vec3 LandSun(vec3 L, vec3 sunLin, vec3 V, vec3 N, vec3 albedo, float r) {
         return max(vec3(0.0), PBRSun(clamp(cb.terrainData.x, 0.0, 1.0), r, graded, N, V, L, sunLin * LinScale(cb.terrainData.z), 0.04, false, 0.0, 0.0));
     }
     return albedo * shades(N, L) * sunLin;
+}
+
+// UNOFFICIAL (DS_WET_FILM): Includes/Wetness.hlsl WetSpecular, the water film's highlight from one light (GGX, F0 0.02), N.L included.
+vec3 WetSpecular(vec3 N, vec3 V, vec3 L, vec3 light, float roughness) {
+    const vec3 H = normalize(L + V);
+    const float NdotL = saturate(dot(N, L));
+    const float NdotV = saturate(dot(N, V)) + 1e-4;
+    const float NdotH = saturate(dot(N, H));
+    const float VdotH = saturate(dot(V, H));
+    const float a = roughness * roughness;
+    const float a2 = a * a;
+    const float d = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    const float D = a2 / (3.14159265 * d * d);
+    const float k = a * 0.5;
+    const float vis = 0.25 / ((NdotL * (1.0 - k) + k) * (NdotV * (1.0 - k) + k));
+    const float F = 0.02 + 0.98 * pow(1.0 - VdotH, 5.0);
+    return light * (D * vis * F * NdotL);
 }
 
 // ---- Skin (SkinDeferred.hlsl + Skin.hlsl) ----
@@ -1221,6 +1241,14 @@ void main() {
         cavityMul = EvalMicroCavity(px, N, Nw, normals.b, cavStrength, cavDistFade);
     }
 
+    vec4 film = vec4(0.0);
+    float filmGloss = 0.0;
+    if (HasFlag(kFlagWetFilm)) {
+        film = texelFetch(t_wetFilm, px, 0);
+        filmGloss = saturate((film.r - floor(film.r)) / 0.99);
+    }
+    const float filmSheenKeep = 1.0 - smoothstep(0.0, 0.2, filmGloss);
+
     float sssAmbScalar = 0.0;
     vec3 light;
     if (skinPx) {
@@ -1232,21 +1260,26 @@ void main() {
         } else if (land) {
             light = LandSun(Lland, sunLand, V, N, albedo.rgb, r);
             if (cb.dsSheen.x > 0.0001) {
-                ApplySunSheen(light, N, V, Lland, albedo.rgb, sunLand * (cb.terrainExtraData.x != 0.0 ? LinScale(cb.terrainData.z) : 1.0), r, clamp(cb.terrainData.x, 0.0, 1.0), 4.0, cb.dsSheen.x, cb.dsSheen.y, 1.0, !HasFlag(kFlagPbrV2));
+                const float sheenKeep = (HasFlag(kFlagSheenPuddleGate) ? smoothstep(0.08, 0.25, r) : 1.0) * filmSheenKeep;
+                ApplySunSheen(light, N, V, Lland, albedo.rgb, sunLand * (cb.terrainExtraData.x != 0.0 ? LinScale(cb.terrainData.z) : 1.0), r, clamp(cb.terrainData.x, 0.0, 1.0), 4.0, cb.dsSheen.x, cb.dsSheen.y, sheenKeep, !HasFlag(kFlagPbrV2));
             }
         } else {
             const float isSpec = FDSunSpecular(albedo.a, m.r);
             light = GetSunLightingModel(isSpec, L, sunLin, V, N, albedo.rgb, rawR, roughScale, metal, dsSpecF0, dsSpecFade, cavityMul);
             if (cb.dsSheen.x > 0.0001) {
-                ApplySunSheen(light, N, V, L, albedo.rgb, sunLin * LinScale(cb.pbrData.z), r, metal, model, cb.dsSheen.x, cb.dsSheen.y, 1.0, !HasFlag(kFlagPbrV2));
+                ApplySunSheen(light, N, V, L, albedo.rgb, sunLin * LinScale(cb.pbrData.z), r, metal, model, cb.dsSheen.x, cb.dsSheen.y, filmSheenKeep, !HasFlag(kFlagPbrV2));
             }
+        }
+        if (filmGloss > 0.001) {
+            light += WetSpecular(ShadowDecodeNormal(film.ba), V, land ? Lland : L,
+                land ? sunLand * LinScale(cb.terrainData.z) : sunLin * LinScale(cb.pbrData.z), film.g) * smoothstep(0.0, 0.2, filmGloss);
         }
         // UNOFFICIAL 2026-11-25 MaterialSSS Phase 2 (parity with DeferredSun.hlsl): fold before GetSunShadow so backlit pixels test cascades accurately.
         if (HasFlag(kFlagMaterialSSS) && abs(model - 8.0) > 0.5) {
             const bool isExt = HasFlag(kFlagIsExterior);
             const vec3 effSun = land ? sunLand : sunLin;
             const vec3 effL = land ? Lland : L;
-            const float sssSheenKeep = 1.0 - clamp(cb.dsSheen.x, 0.0, 1.0);
+            const float sssSheenKeep = 1.0 - clamp(cb.dsSheen.x, 0.0, 1.0) * filmSheenKeep;
             if (!HasFlag(kFlagPbrV2) && !foliage && !grassF && metal < 0.25 && r > 0.42 && sssSheenKeep > 0.001) {
                 const float nmr = (1.0 - metal) * smoothstep(0.42, 0.88, r) * sssSheenKeep;
                 light += albedo.rgb * effSun * (r * r * 0.20 * (0.35 + 0.65 * (1.0 - clamp(dot(N, V), 0.0, 1.0))) * max(dot(N, effL), 0.0) * nmr);

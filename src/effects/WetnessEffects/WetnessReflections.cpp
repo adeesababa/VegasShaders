@@ -3,11 +3,16 @@
 #include "../../core/DxvkCompute.h"
 #include "WetnessReflections.h"
 #include "../../core/FdIndirect.h"	// UNOFFICIAL 2026-11-18 DeferredBumpedNormals
+#include "../../core/ManyLamps.h"	// UNOFFICIAL 2026-11-19 DeferredWetLampFilm (the lamp table)
+#include "../../core/DeferredTransparents.h"	// ... (the table's header: EnableHeader)
+#include "../../core/DeferredRenderer.h"
+#include "../../core/DeferredWetness.h"	// UNOFFICIAL 2026-11-19 DeferredWetness (the land's film target)
 
 void WetnessReflectionsEffect::RegisterConstants() {
 	TheShaderManager->RegisterConstant("TESR_WetnessReflectionData", &Constants.Data);
 	TheShaderManager->RegisterConstant("TESR_WetnessReflectionFade", &Constants.Fade);
 	TheShaderManager->RegisterConstant("TESR_WetnessReflectionBump", &Constants.Bump);	// UNOFFICIAL 2026-11-18 DeferredBumpedNormals
+	TheShaderManager->RegisterConstant("TESR_WetnessLampFilm", &Constants.LampFilm);	// UNOFFICIAL 2026-11-19 DeferredWetLampFilm
 }
 
 // Part of Wetness Effects: [Shaders.WetnessEffects.Reflections], switched on there. It has no Status of its
@@ -22,35 +27,45 @@ void WetnessReflectionsEffect::UpdateSettings() {
 	Settings.RoughnessCutoff = std::clamp(TheSettingManager->GetSettingF(main, "RoughnessCutoff"), 0.05f, 1.0f);
 	Settings.EdgeFade = std::clamp(TheSettingManager->GetSettingF(main, "EdgeFade"), 0.01f, 0.5f);
 	Settings.MaxCameraDistance = std::clamp(TheSettingManager->GetSettingF(main, "MaxCameraDistance"), 500.0f, 50000.0f);
+	Settings.LampFilm = TheSettingManager->GetSettingI("Main.Main.Quality", "DeferredWetLampFilm") != 0;	// UNOFFICIAL 2026-11-19
+	if (Settings.LampFilm) DeferredTransparents::EnableHeader();	// the table's header (camera, view axes, froxel grid) is written only once asked for
 	Settings.DebugView = TheSettingManager->GetSettingI(main, "DebugView") != 0;
 }
 
 void WetnessReflectionsEffect::UpdateConstants() {
 	Constants.Data = D3DXVECTOR4(Settings.Strength, Settings.MaxDistance, Settings.Thickness, Settings.Steps);
 	Constants.Fade = D3DXVECTOR4(Settings.RoughnessCutoff, Settings.EdgeFade, Settings.DebugView ? 1.0f : 0.0f, Settings.MaxCameraDistance);
-	Constants.Bump.y = (float)TheSettingManager->GetSettingI("Shaders.PBR.Main", "SkylightingMode");
 }
 
-// Yields to Reflections when Reflections is active (Reflections owns wet-film & puddle reflections across SSR, Vulkan and RT + denoiser).
-// Falls back to this standalone pass only when the user explicitly disables Reflections. Supports both SkylightingMode 0 and 1.
+// Only while something is wet: Wetness Effects on and active (its flag, set while anything is wet or
+// a shore is near), its Reflections on, outdoors and above water.
+// The debug view runs outdoors whatever the weather, so it shows that nothing is wet too.
 bool WetnessReflectionsEffect::ShouldRender() {
 	if (!Settings.Enabled) return false;
 	if (!TheShaderManager->GameState.isExterior || TheShaderManager->GameState.isUnderwater) return false;
 	WetnessEffectsShaders* Wetness = TheShaderManager->Shaders.Wetness;
 	if (!Wetness || !Wetness->Enabled) return false;
-	if (TheShaderManager->Effects.Reflections && TheShaderManager->Effects.Reflections->Enabled &&
-		TheShaderManager->Effects.Reflections->IsLoaded() && TheShaderManager->Effects.Reflections->ShouldRender())
-		return false;
 	if (Settings.DebugView) return true;
+	// UNOFFICIAL 2026-11-30 unified reflections step 3: when Unified Reflections owns all wet surfaces (floors + wet walls) and the
+	// land lamp film already drew (or lamp film is off), skip the redundant WetnessEffects SSR pass completely.
+	if (DeferredWetness::ReflectionsWetReach() > 0.0f && DeferredWetness::ReflectionsWetWalls() >= 0.99f &&
+		(!Settings.LampFilm || DeferredWetness::LampFilmDrawn)) return false;
+	// Fallback D3D9 technique only supports SkylightingMode 0; Vulkan pass supports both.
+	if ((ExtFailed || !DxvkCompute::PassesOn() || DxvkCompute::KeptOnD3D9(Name)) &&
+		TheSettingManager->GetSettingI("Shaders.PBR.Main", "SkylightingMode") != 0) return false;
 	return Wetness->Constants.Flags.x > 0.5f && Settings.Strength > 0.0f;
 }
 
-// UNOFFICIAL 2026-11-18 [Main.Main.Quality] DeferredBumpedNormals (live, test only, off; core/FdIndirect.h, docs/bumped-normals-study.md):
+// UNOFFICIAL 2026-11-18 [Main.Main.Quality] DeferredBumpedNormals (live, test only, off; core/FdIndirect.h, archive/2026-11-25.zip vs/repo-docs-archive/bumped-normals-study.md):
 // the shader's NVR_WetShadingNormals (s4) has no texture slot, so it is set here before every Render (EffectChain): the G-buffer's
 // normal-mapped shading normal while the switch is on, else TESR_NormalsBuffer itself; TESR_WetnessReflectionBump.x says which (0: the
 // shader takes exactly its old path). The caller clears the stage after the Render (ClearPassTextures).
 void WetnessReflectionsEffect::BindShadingNormals(IDirect3DDevice9* Device) {
 	Constants.Bump.x = 0.0f;
+	Constants.Bump.y = 0.0f;
+	Constants.Bump.z = 0.0f;
+	Constants.Bump.w = 0.0f;
+	Constants.LampFilm.x = 0.0f;
 	shadingNormals = nullptr;
 	if (!Enabled || !Effect || !ShouldRender()) return;	// Render draws nothing: no shading-normals pass for it either
 	std::string normalsName = "TESR_NormalsBuffer", depthName = "TESR_DepthBuffer";
@@ -65,6 +80,33 @@ void WetnessReflectionsEffect::BindShadingNormals(IDirect3DDevice9* Device) {
 	Constants.Bump.x = shading != normals ? 1.0f : 0.0f;
 	shadingNormals = shading;
 	SetPassTexture(4, shading);	// set after each pass begins (EffectRecord::PassTextures)
+	// UNOFFICIAL 2026-11-19 [Main.Main.Quality] DeferredWetLampFilm (live, bug fix, default on; Effects/WetnessReflections.fx.hlsl
+	// WetLampFilmSum): the lamps' streak on the wet film for the pixels the deferred renderer drew. The lamp table on s3 and the G-buffer's
+	// albedo on s7; off (or no table / G-buffer v2 this session): x 0 and the shader adds nothing.
+	const bool film = Settings.LampFilm && FdIndirect::Base() && DeferredRenderer::Live && DeferredRenderer::Mode() >= 2 && ManyLamps::Table &&
+		ManyLamps::FroxelRows() && ManyLamps::TileRowsWanted() && CapturedNormals::AlbedoTexture && CapturedNormals::AlbedoData.x > 0.5f &&
+		CapturedNormals::MaterialTexture && CapturedNormals::MaterialData.x > 0.5f;
+	// (2026-11-28 1.1.6 merge: upstream retired the lamp table's worker thread, LampTableThread: the table is complete here, no FinishTable)
+	Constants.LampFilm = D3DXVECTOR4(film ? 1.0f : 0.0f, (float)ManyLamps::ListTexelsNow(), (float)ManyLamps::TableRowsNow(), (float)ManyLamps::TileRow());
+	// UNOFFICIAL 2026-11-19 DeferredWetness (core/DeferredWetness.h): the film as that pass left it this frame, on s8, read where it wrote one (the
+	// near land, and since 2026-11-20 objects and parallax; the G-buffer on s6 / s7 says which) in place of this pass's own wetness there (y 1)
+	const bool gbuffer = CapturedNormals::AlbedoTexture && CapturedNormals::AlbedoData.x > 0.5f && CapturedNormals::MaterialTexture && CapturedNormals::MaterialData.x > 0.5f;
+	// (2026-11-20 step 3) or the fallback's (every other pixel's film: DeferredWetness::Fallback ran right before this pass)
+	const bool landFilm = DeferredWetness::FilmReady() && gbuffer;
+	Constants.Bump.y = landFilm ? 1.0f : 0.0f;
+	Constants.Bump.z = landFilm && DeferredWetness::LampFilmDrawn ? 1.0f : 0.0f;	// (2026-11-20) the land pass drew the land's streaks, shadowed
+	// UNOFFICIAL 2026-11-20 unified reflections step 2 (effects/Reflections/Reflections.cpp WetReach): the Reflections effect mirrors the wet floors
+	// alone this frame, out to w: no trace on those floors (walls, steep slopes and far floors keep it; the lamps' streaks everywhere)
+	Constants.Bump.w = DeferredWetness::ReflectionsWetReach();
+	// (stages 5-8: past the TESR_ samplers, which EffectRecord binds by declaration order, s0-s3)
+	SetPassTexture(5, film ? (IDirect3DBaseTexture9*)ManyLamps::Table : normals);
+	SetPassTexture(6, film || landFilm ? (IDirect3DBaseTexture9*)CapturedNormals::MaterialTexture : normals);
+	SetPassTexture(7, film || landFilm ? (IDirect3DBaseTexture9*)CapturedNormals::AlbedoTexture : normals);
+	SetPassTexture(8, landFilm ? (IDirect3DBaseTexture9*)DeferredWetness::FilmTexture : normals);
+	std::string depthVmName = "TESR_DepthBufferViewModel";
+	IDirect3DBaseTexture9** depthVmSlot = TheTextureManager->GetTextureSlotByName(depthVmName);
+	IDirect3DBaseTexture9* depthVM = depthVmSlot ? *depthVmSlot : nullptr;
+	SetPassTexture(9, depthVM ? depthVM : normals);
 }
 
 bool WetnessReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* RenderedSurface, UINT techniqueIndex, bool ClearRenderTarget, IDirect3DSurface9* SourceBuffer) {
@@ -140,6 +182,7 @@ bool WetnessReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurf
 	memcpy(u.wetData, &Constants.Data, sizeof(u.wetData));
 	memcpy(u.wetFade, &Constants.Fade, sizeof(u.wetFade));
 	memcpy(u.wetBump, &Constants.Bump, sizeof(u.wetBump));
+	u.wetBump[1] = (float)TheSettingManager->GetSettingI("Shaders.PBR.Main", "SkylightingMode");	// Vulkan shader reads y as SkylightingMode, not D3D9 landFilm
 	copyOpt("TESR_WetnessData", u.wetnessData, sizeof(u.wetnessData));
 	copyOpt("TESR_WetnessParams", u.wetnessParams, sizeof(u.wetnessParams));
 	copyOpt("TESR_WetnessParams2", u.wetnessParams2, sizeof(u.wetnessParams2));

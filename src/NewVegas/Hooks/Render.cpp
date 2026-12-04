@@ -52,7 +52,6 @@
 #include "../../core/DeferredFirstPerson.h"	// UNOFFICIAL 2026-11-15 the first-person view model through the deferred renderer (+ GearWeather)
 #include "../../core/WorldSurface.h"	// UNOFFICIAL 2026-11-24 world-space detail & weathering over deferred world surfaces
 #include "../../core/BloodFluid.h"	// UNOFFICIAL 2026-11-28 FP32 Vulkan compute viscous blood fluid sim + deferred G-buffer injection
-#include "../../core/DeferredTerrainBlend.h"	// UNOFFICIAL decoupled compute Terrain Blending (Compute\TerrainBlend.spv)
 #include "../../core/DeferredTransparents.h"	// UNOFFICIAL 2026-11-15 forward+ for the blended list ([Main.Main.Quality] DeferredTransparents)
 #include "../../core/DeferredDepth.h"	// UNOFFICIAL 2026-11-14 DeferredDepth: the world depth for the deferred passes
 #include "../../core/Occlusion.h"	// UNOFFICIAL 2026-11-29 Occlusion: the occluder grid after the depth copy
@@ -944,6 +943,7 @@ void __fastcall RenderHook(Main* This, UInt32 edx, BSRenderedTexture* RenderedTe
 	PointShadowForward::UpdateKeepLamps();	// UNOFFICIAL 2026-11-19: keep lamps whose radius reaches the view active indoors and outdoors even when RenderShadowMaps is skipped
 	DeferredLamps::BeginFrame();	// UNOFFICIAL 2026-10-31 DeferredLamps
 	DeferredSun::BeginFrame();	// UNOFFICIAL 2026-11-14 DeferredSun
+	DeferredWetness::BeginFrame();	// UNOFFICIAL 2026-11-19 DeferredWetness
 	DeferredFirstPerson::BeginFrame();	// UNOFFICIAL 2026-11-15 DeferredFirstPerson / GearWeather (off: nothing)
 	DeferredDistant::BeginFrame();	// UNOFFICIAL 2026-11-14 DeferredDistant (its F10 line)
 	LandLamps::BeginFrame();	// UNOFFICIAL 2026-10-30 LandAllLamps
@@ -2952,7 +2952,7 @@ namespace GrassFirst {
 		const UInt8* a = (const UInt8*)accumulator;
 		if (*(const UInt32*)(a + 0x19C) != 0 || a[0x164] || a[0x165]) return false;
 		TerrainShaders* terrain = TheShaderManager->Shaders.Terrain;
-		if (terrain && terrain->BlendingSettings.Enabled && !DeferredTerrainBlend::UseComputePath()) {
+		if (terrain && terrain->BlendingSettings.Enabled) {
 			static bool told = false;
 			if (!told) { told = true; Logger::Log("UNOFFICIAL GrassFirst: off while terrain blending is on (its depth copy would contain the grass); the grass still casts its sun shadows (drawn into the shadow map only, before the land)"); }
 			return false;
@@ -2970,7 +2970,7 @@ namespace GrassFirst {
 		const UInt8* a = (const UInt8*)accumulator;
 		if (*(const UInt32*)(a + 0x19C) != 0 || a[0x164] || a[0x165]) return false;
 		TerrainShaders* terrain = TheShaderManager->Shaders.Terrain;
-		return terrain && terrain->BlendingSettings.Enabled && !DeferredTerrainBlend::UseComputePath();
+		return terrain && terrain->BlendingSettings.Enabled;
 	}
 
 	// UNOFFICIAL 2026-10-26 LampsDepthFirst (core/OnePassDepth.h): the main list's one many-lamp (OPT) passes first, depth only, then
@@ -3307,7 +3307,6 @@ namespace GrassFirst {
 				LARGE_INTEGER t1 = prof ? MainListProf::Now() : LARGE_INTEGER{};
 				if (prof) MainListProf::DefDepthSum += MainListProf::DiffMs(t0, t1);
 				ShaderSplit::MarkStage("DFR SKIN PRE"); DeferredSkin::BeforePasses(dev);
-				ShaderSplit::MarkStage("TERRAIN BLEND"); DeferredTerrainBlend::Apply(dev);
 				ShaderSplit::MarkStage("WORLD SURF"); WorldSurface::Apply(dev);
 				ShaderSplit::MarkStage("BLOOD FLUID"); BloodFluid::Apply(dev);
 				LARGE_INTEGER t2 = prof ? MainListProf::Now() : LARGE_INTEGER{};
@@ -6260,6 +6259,53 @@ void __fastcall RenderFirstPersonHook(Main* This, UInt32 edx, NiDX9Renderer* Ren
 
 using RenderReflectionsMethod = void(__thiscall*)(WaterManager*, NiCamera*, ShadowSceneNode*);
 RenderReflectionsMethod RenderReflections = reinterpret_cast<RenderReflectionsMethod>(Hooks::RenderReflections);
+
+bool gWaterPlanarSkipHooksOk = false;
+static bool gSkipWaterPlanarThisFrame = false;
+
+WaterMTSetupWorldReflFn WaterMTSetupWorldRefl = reinterpret_cast<WaterMTSetupWorldReflFn>(Hooks::WaterMTSetupWorldRefl);
+WaterMTRenderWorldReflFn WaterMTRenderWorldRefl = reinterpret_cast<WaterMTRenderWorldReflFn>(Hooks::WaterMTRenderWorldRefl);
+WaterMTSetupSkyReflFn WaterMTSetupSkyRefl = reinterpret_cast<WaterMTSetupSkyReflFn>(Hooks::WaterMTSetupSkyRefl);
+WaterMTRenderSkyReflFn WaterMTRenderSkyRefl = reinterpret_cast<WaterMTRenderSkyReflFn>(Hooks::WaterMTRenderSkyRefl);
+WaterMTSetupSelectiveReflFn WaterMTSetupSelectiveRefl = reinterpret_cast<WaterMTSetupSelectiveReflFn>(Hooks::WaterMTSetupSelectiveRefl);
+WaterMTRenderSelectiveReflFn WaterMTRenderSelectiveRefl = reinterpret_cast<WaterMTRenderSelectiveReflFn>(Hooks::WaterMTRenderSelectiveRefl);
+
+static void SkipWaterAccumSlot(WaterManager* This) {
+	// UpdatePlaceableWater increments TESWaterSystem::iAccumulationCount (+0x00) just before calling each MTSetup*ReflectionTexture,
+	// and WaitOnThreadStage spins until every stage up to that count completes. Decrementing keeps MT stage numbers contiguous.
+	if (This && *reinterpret_cast<int*>(This) > 0) --(*reinterpret_cast<int*>(This));
+	static bool logged = false;
+	if (!logged) {
+		logged = true;
+		Logger::Log("UNOFFICIAL Reflections: unified/RT water: skipping planar water reflection camera sub-passes (DepthMap & wading stay live every frame).");
+	}
+}
+
+void __fastcall WaterMTSetupWorldReflHook(WaterManager* This, UInt32 edx, NiCamera* apCamera) {
+	if (gSkipWaterPlanarThisFrame) { SkipWaterAccumSlot(This); return; }
+	WaterMTSetupWorldRefl(This, apCamera);
+}
+void __fastcall WaterMTRenderWorldReflHook(WaterManager* This, UInt32 edx) {
+	if (gSkipWaterPlanarThisFrame) return;
+	WaterMTRenderWorldRefl(This);
+}
+void __fastcall WaterMTSetupSkyReflHook(WaterManager* This, UInt32 edx, NiCamera* apCamera) {
+	if (gSkipWaterPlanarThisFrame) { SkipWaterAccumSlot(This); return; }
+	WaterMTSetupSkyRefl(This, apCamera);
+}
+void __fastcall WaterMTRenderSkyReflHook(WaterManager* This, UInt32 edx) {
+	if (gSkipWaterPlanarThisFrame) return;
+	WaterMTRenderSkyRefl(This);
+}
+void __fastcall WaterMTSetupSelectiveReflHook(WaterManager* This, UInt32 edx, NiCamera* apCamera, void* apWaterGroup, bool abLOD) {
+	if (gSkipWaterPlanarThisFrame) { SkipWaterAccumSlot(This); return; }
+	WaterMTSetupSelectiveRefl(This, apCamera, apWaterGroup, abLOD);
+}
+void __fastcall WaterMTRenderSelectiveReflHook(WaterManager* This, UInt32 edx, void* apWaterGroup) {
+	if (gSkipWaterPlanarThisFrame) return;
+	WaterMTRenderSelectiveRefl(This, apWaterGroup);
+}
+
 void __fastcall RenderReflectionsHook(WaterManager* This, UInt32 edx, NiCamera* Camera, ShadowSceneNode* SceneNode) {
 	SessionLog::StageScope stage("the water reflection");
 	// UNOFFICIAL 2026-11-12 [Main.Main.Scope] Water: the game's reflection renders in a frame a scope's picture was drawn for, and
@@ -6269,45 +6315,19 @@ void __fastcall RenderReflectionsHook(WaterManager* This, UInt32 edx, NiCamera* 
 		if ((const void*)Camera == ScopeCamera::LastCamera) ScopeCamera::ReflectionCallsExtra++;
 	}
 	ReflectionProbe::HookCamera = Camera;
-	// UNOFFICIAL 2026-10-31 RT water ([Shaders.Reflections.RT] WaterSkipPlanar): the water shaders read the RT reflection this frame,
-	// not the planar map, so the planar pass is not drawn (ReflectionsEffect::UpdateWaterConstants decides, once a frame).
-	// (2026-11-05 rtfull-lake3) but not on every frame: the pass also draws maps the water shaders read besides the reflection (the
-	// water's depth: its see-through depth and shore), and skipped from the first frame after a load they were never drawn: streaky,
-	// see-through water with the lake floor showing (og-lake). Drawn on every WaterPlanarRefresh-th frame (and the first), else skipped.
-	if (ReflectionsEffect* reflections = TheShaderManager->Effects.Reflections) {
-		if (reflections->WaterSkipsPlanar()) {
-			static UInt32 lastDrawn = 0, refreshFrame = 0xFFFFFFFFu;
-			static int refresh = 1;
-			static D3DXVECTOR3 lastCamPos(0.0f, 0.0f, 0.0f), lastCamFwd(0.0f, 0.0f, 0.0f);
-			static bool haveCam = false;
-			const UInt32 frame = TheFrameRateManager->FrameNumber;
-			if (refreshFrame != frame) { refreshFrame = frame; refresh = TheSettingManager->GetSettingI("Shaders.Reflections.RT", "WaterPlanarRefresh"); }
-			bool moved = false;
-			if (refresh > 1 && TheRenderManager) {
-				const D3DXVECTOR3 camPos(TheRenderManager->CameraPosition.x, TheRenderManager->CameraPosition.y, TheRenderManager->CameraPosition.z);
-				const D3DXVECTOR3 camFwd(TheRenderManager->CameraForward.x, TheRenderManager->CameraForward.y, TheRenderManager->CameraForward.z);
-				if (!haveCam) moved = true;
-				else {
-					const D3DXVECTOR3 d = camPos - lastCamPos;
-					const float dotFwd = camFwd.x * lastCamFwd.x + camFwd.y * lastCamFwd.y + camFwd.z * lastCamFwd.z;
-					moved = (d.x * d.x + d.y * d.y + d.z * d.z > 16.0f) || (dotFwd < 0.999996f);	// > 4 units or > ~0.16 deg turn
-				}
-			}
-			if (refresh <= 0 || (!moved && frame - lastDrawn < (UInt32)refresh)) {
-				static bool logged = false;
-				if (!logged) { logged = true; Logger::Log("UNOFFICIAL Reflections: RT water: the planar water reflection pass is skipped while RT holds the water (drawn every %d frames for the water's other maps).", refresh); }
-				return;
-			}
-			lastDrawn = frame;
-			if (TheRenderManager) {
-				lastCamPos = D3DXVECTOR3(TheRenderManager->CameraPosition.x, TheRenderManager->CameraPosition.y, TheRenderManager->CameraPosition.z);
-				lastCamFwd = D3DXVECTOR3(TheRenderManager->CameraForward.x, TheRenderManager->CameraForward.y, TheRenderManager->CameraForward.z);
-				haveCam = true;
-			}
-		}
-	}
+	// UNOFFICIAL 2026-12-01 surgical planar skip: TESWaterSystem::UpdateWaterSystem (0x004E1BC0) updates EyePos, wading ripples,
+	// and the screen-space DepthMap every frame. Skipping 0x004E1BC0 froze DepthMap and made the shoreline slide with the camera.
+	// When WaterSkipsPlanar() is true and our 6 planar sub-pass hooks attached, let 0x004E1BC0 run every frame and skip only the
+	// planar reflection camera setup/render sub-passes inside UpdatePlaceableWater.
+	ReflectionsEffect* reflections = TheShaderManager->Effects.Reflections;
+	const bool skipPlanar = gWaterPlanarSkipHooksOk && reflections && reflections->WaterSkipsPlanar();
+	struct PlanarSkipGuard {
+		explicit PlanarSkipGuard(bool on) { gSkipWaterPlanarThisFrame = on; }
+		~PlanarSkipGuard() { gSkipWaterPlanarThisFrame = false; }
+	} planarSkipGuard(skipPlanar);
+
 	if (!TheSettingManager->SettingsMain.Main.ForceReflections) {
-		// Hooked for profiling in this mode: the game's reflection pass, unchanged unless CheapReflections is on.
+		// Hooked for profiling in this mode: the game's water update pass, unchanged unless CheapReflections is on.
 		static GpuTimer reflectionsTimer("Water reflections (game)");
 		static CpuTimer reflectionsCpuTimer("Water reflections (CPU)");
 		CpuProfileScope cpu(reflectionsCpuTimer);
@@ -6317,7 +6337,9 @@ void __fastcall RenderReflectionsHook(WaterManager* This, UInt32 edx, NiCamera* 
 		ShaderSplit::BeginContext(ShaderSplit::Reflections);
 		RenderReflections(This, Camera, SceneNode);
 		ShaderSplit::EndContext();
-		if (VolumetricCloudsEffect* clouds = TheShaderManager->Effects.VolumetricClouds) clouds->EndReflectionPass(TheRenderManager->device);	// UNOFFICIAL
+		if (!skipPlanar) {
+			if (VolumetricCloudsEffect* clouds = TheShaderManager->Effects.VolumetricClouds) clouds->EndReflectionPass(TheRenderManager->device);	// UNOFFICIAL
+		}
 		return;
 	}
 	
@@ -6341,7 +6363,9 @@ void __fastcall RenderReflectionsHook(WaterManager* This, UInt32 edx, NiCamera* 
 		ShaderSplit::BeginContext(ShaderSplit::Reflections);
 		RenderReflections(This, Camera, SceneNode);
 		ShaderSplit::EndContext();
-		if (VolumetricCloudsEffect* clouds = TheShaderManager->Effects.VolumetricClouds) clouds->EndReflectionPass(TheRenderManager->device);	// UNOFFICIAL
+		if (!skipPlanar) {
+			if (VolumetricCloudsEffect* clouds = TheShaderManager->Effects.VolumetricClouds) clouds->EndReflectionPass(TheRenderManager->device);	// UNOFFICIAL
+		}
 	}
 	shadowParams->x = savedShadow;
 	parallaxParams->x = savedParallax;

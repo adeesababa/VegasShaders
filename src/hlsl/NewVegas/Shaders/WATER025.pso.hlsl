@@ -36,6 +36,13 @@ uniform sampler2D DisplacementMap : register(s3);
 uniform sampler2D DepthMap : register(s4);
 uniform sampler2D TESR_samplerWater : register(s5) < string ResourceName = "Water\water_NRM.dds"; > = sampler_state { ADDRESSU = WRAP; ADDRESSV = WRAP; ADDRESSW = WRAP; MAGFILTER = ANISOTROPIC; MINFILTER = ANISOTROPIC; MIPFILTER = ANISOTROPIC; } ;
 
+// UNOFFICIAL 2026-12-01 unified water reflections on wading interior autowater (Includes/Water.hlsl getRTWaterReflection)
+#define RT_WATER
+uniform float4 TESR_RTWaterData : register(c72);
+uniform row_major float4x4 TESR_RTWaterReproject : register(c73);
+uniform sampler2D TESR_ReflectionsBuffer : register(s6) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = LINEAR; MINFILTER = LINEAR; MIPFILTER = NONE; };
+uniform samplerCUBE TESR_ReflectionsEnv : register(s7) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; ADDRESSW = CLAMP; MAGFILTER = LINEAR; MINFILTER = LINEAR; MIPFILTER = LINEAR; };
+
 #include "Includes/Helpers.hlsl"
 #include "Includes/Water.hlsl"
 
@@ -79,7 +86,8 @@ PS_OUTPUT main(PS_INPUT pa, float2 pixel_pos : VPOS) {
     pix = getLightTravel(refracted_depth, lin_shallow_color, lin_deep_color, 0.5, TESR_WaterSettings, pix);
     pix = getTurbidityFog(refracted_depth, lin_shallow_color, TESR_WaterVolume, sun_luma, pix);
     //color = getDiffuse(surfaceNormal, lightDir, eyeDirection, distance, linFogColor, color);
-    pix = getFresnel(surface_normal, eye_direction, lin_fog_color, TESR_WaveParams.w, pix);
+    float4 refl_c = getRTWaterReflection(pa, surface_normal, eye_direction, refraction_coeff * interior_refraction_modifier, lin_fog_color, lin_fog_color);
+    pix = getFresnel(surface_normal, eye_direction, refl_c, TESR_WaveParams.w, pix);
 
 	for (int k= 0; k< 12; k++){
 	    pix = getPointLightSpecular(surface_normal, TESR_ShadowLightPosition[k], posn, eye_direction, TESR_LightColor[k].rgb * TESR_LightColor[k].w, pix);

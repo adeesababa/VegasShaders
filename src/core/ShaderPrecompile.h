@@ -12,6 +12,7 @@
 #include "LateInteriors.h"	// UNOFFICIAL 2026-11-16 fast-restart (the Interior records' jobs after the start's)
 #include "LightFreeRecords.h"	// UNOFFICIAL 2026-11-16 fast-restart (the lighting-free records on the workers)
 #include "CompileProgress.h"	// UNOFFICIAL 2026-11-20: startup shader-compile progress overlay
+#include "DeferredWetness.h"	// UNOFFICIAL 2026-11-26 faster-shader-compile (the LightFreeWet records' jobs)
 
 // UNOFFICIAL 2026-10-14 (user: "can u make the nvr shader compiler run in parallel threads"). The game asks for its shaders
 // one at a time while it starts, and NVR compiled each replacement right there: preprocess, compare with the cache, compile
@@ -296,6 +297,10 @@ namespace ShaderPrecompile {
 		// the deferred renderer's default) compiled one after another on the main thread at load: 96 of them, 50 s of the owner's 11-16 cold
 		// start. Queued here with the same folder, cache folder and defines as that load, so LoadShader takes the workers' results.
 		const bool lightFree = LightFreeRecords::WantedAtStartup();
+		const bool lightFreeWet = lightFree && DeferredWetness::WantedAtStartup();
+		auto lightFreeWetTemplate = [](const ShaderTemplate& tmpl) {
+			return tmpl.Name && (!strcmp(tmpl.Name, "TerrainTemplate") || !strcmp(tmpl.Name, "ObjectTemplate") || !strcmp(tmpl.Name, "ParallaxTemplate"));
+		};
 		std::unordered_set<std::string> templated;
 		for (const auto& [CollectionName, Pointer] : TheShaderManager->ShaderNames) {
 			ShaderCollection* Collection = Pointer ? *Pointer : nullptr;
@@ -316,7 +321,10 @@ namespace ShaderPrecompile {
 					if (interiorShadows && name.size() > 4 && name.compare(name.size() - 4, 4, ".pso") == 0 && PointShadowForward::Eligible(name.c_str(), Template))
 						addInterior(name, Template);
 				}
-				if (lightFree && LightFreeRecords::Eligible(name.c_str(), Template)) Add(name.c_str(), NULL, LightFreeRecords::kCache, Template, LightFreeRecords::Overrides());
+				if (lightFree && LightFreeRecords::Eligible(name.c_str(), Template)) {
+					const bool wet = lightFreeWet && lightFreeWetTemplate(Template);
+					Add(name.c_str(), NULL, wet ? LightFreeRecords::kWetCache : LightFreeRecords::kCache, Template, wet ? LightFreeRecords::WetOverrides() : LightFreeRecords::Overrides());
+				}
 				if (DeferredSkin::WantedAtStartup() && DeferredSkin::Eligible(name.c_str(), Template))
 					Add(name.c_str(), NULL, DeferredSkin::kCache, Template, skinDeferred);
 			}

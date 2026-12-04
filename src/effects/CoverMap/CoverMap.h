@@ -36,12 +36,10 @@ public:
 
 	// The readers. *Active: the effect must keep drawing (something may still be wet / snowy in the map, or it rains / snows) even
 	// when its own single amount is 0. *Technique: the technique to draw with (the persistent one once the map holds data).
-	bool	WetActive() const;
 	bool	SnowActive() const;
-	UINT	WetTechnique(WetWorldEffect* wetWorld, UINT normal) const;
 	UINT	SnowTechnique(SnowAccumulationEffect* snow) const;
 
-	// RenderEffectsPreTonemapping, before SnowAccumulation and WetWorld: updates the map when needed and sets the readers' constants.
+	// RenderEffectsPreTonemapping, before SnowAccumulation: updates the map when needed and sets the readers' constants.
 	void	RenderUpdate(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget);
 	// RenderEffects, last: the debug view (PersistentDebugView), through the frame chain.
 	void	RenderDebug(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* SourceSurface);
@@ -109,7 +107,7 @@ private:
 	double				lastCommit = 0.0;
 	bool				clockSet = false;
 	bool				lastRaining = false, lastSnowing = false;
-	float				rainNow = 0.0f;		// WetWorld's rain amount (0 .. 1) last frame
+	float				rainNow = 0.0f;		// the wet half's rain amount (always 0 since 2026-11-21: the wet half is off)
 	bool				snowNow = false;
 	bool				resyncWet = true, resyncSnow = true;
 	unsigned int		tickFrame = ~0u;

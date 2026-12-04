@@ -13,6 +13,7 @@
 #include "CapturedNormals.h"
 #include "DeferredDepth.h"
 #include "DeferredRenderer.h"
+#include "DeferredWetness.h"	// UNOFFICIAL 2026-11-27: the land's height code in the material target
 #include "DxvkCompute.h"
 #include "LinearScene.h"
 #include "PassSums.h"
@@ -44,7 +45,7 @@ namespace WorldSurface {
 	struct ComputePush {
 		UINT pointSampler;
 		UINT noiseSampler;
-		UINT pad0;
+		UINT landOut;	// 1: deferred wetness keeps the land's height in the material fraction
 		UINT pad1;
 	};
 	struct ComputeConstants {
@@ -162,6 +163,7 @@ namespace WorldSurface {
 			{ 1, NVR_EXT_BIND_SAMPLER,        noiseSamp,                        0, 0, 0, FALSE },
 		};
 		ComputePush push = {};
+		push.landOut = DeferredWetness::CompiledIn() ? 1u : 0u;
 		NVR_EXT_DISPATCH_DESC dispatch = {};
 		dispatch.pPipeline = ComputePipeline;
 		dispatch.BindingCount = _countof(bindings);
@@ -463,6 +465,8 @@ namespace WorldSurface {
 		d->SetPixelShaderConstantF(10, gammaVec, 1);
 		d->SetPixelShaderConstantF(11, &amb.x, 1);
 		d->SetPixelShaderConstantF(12, &sh[0].x, 9);
+		const float flags[4] = { DeferredWetness::CompiledIn() ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f };
+		d->SetPixelShaderConstantF(21, flags, 1);
 
 		const float x0 = (float)box.left - 0.5f, y0 = (float)box.top - 0.5f;
 		const float x1 = (float)box.right - 0.5f, y1 = (float)box.bottom - 0.5f;

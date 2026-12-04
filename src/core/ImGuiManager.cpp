@@ -23,7 +23,6 @@
 #include "RtAmbient.h"
 #include "RtFogVisibility.h"	// UNOFFICIAL 2026-11-13: the Ray tracing page's "Light shafts" status line
 #include "PtApplies.h"	// UNOFFICIAL 2026-11-12: what each effect does while the path traced picture replaces the scene (the notes)
-#include "DeferredTerrainBlend.h"
 #include "GpuDrivenWorld.h"
 #include "../effects/Reflections/Reflections.h"
 #include "../effects/AmbientOcclusion/AmbientOcclusion.h"
@@ -609,7 +608,6 @@ static bool FollowDeviceState() {
 			MaterialSSSProto::ReleaseDefaultPool();
 			Occlusion::ReleaseResources();
 			GpuDrivenWorld::ReleaseResources();
-			DeferredTerrainBlend::ReleaseResources();
 			if (TheShaderManager && TheShaderManager->Effects.VolumetricClouds) TheShaderManager->Effects.VolumetricClouds->OnDeviceLost();
 		}
 		gOverlay.deviceLost = true;

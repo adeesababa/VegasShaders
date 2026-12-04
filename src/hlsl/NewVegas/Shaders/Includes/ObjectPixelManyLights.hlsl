@@ -370,10 +370,19 @@ PS_OUTPUT main(PS_INPUT IN) {
         #define LIGHT_FINISH lightRoughness, metallic
         #include "includes/ManyLightsDirect.hlsl"
         #undef LIGHT_FINISH
+        #ifdef NVR_LIGHT_DEFERRED
+        float unifiedKeep4 = 1.0f;
+        [branch] if (TESR_PBRMetalLook.w < -1.0f) {
+            const float uReach = -TESR_PBRMetalLook.w;
+            unifiedKeep4 = SHADOW_WP_VALID(IN) ? smoothstep(0.7f * uReach, uReach, length(SHADOW_WP_LOAD(IN))) : 0.0f;
+        }
+        dielKS4 *= unifiedKeep4;
         lighting += getAmbientLighting(AmbientColor.rgb, baseColor.rgb * (1.0f - metallic) * (1.0f - dielKS4), skyNormal,
                                        SHADOW_WP_VALID(IN) ? 1.0f : 0.0f);
-        #ifdef NVR_LIGHT_DEFERRED
-        [branch] if (TESR_SharpSky.w <= 0.5f)
+        [branch] if (TESR_SharpSky.w <= 0.5f && unifiedKeep4 > 0.001f)
+        #else
+        lighting += getAmbientLighting(AmbientColor.rgb, baseColor.rgb * (1.0f - metallic) * (1.0f - dielKS4), skyNormal,
+                                       SHADOW_WP_VALID(IN) ? 1.0f : 0.0f);
         #endif
         {
         #if defined(NVR_LIVE_CUBE) && !defined(NVR_SLOT_TIGHT)
@@ -385,11 +394,21 @@ PS_OUTPUT main(PS_INPUT IN) {
             float metalWpValid4 = SHADOW_WP_VALID(IN) ? 1.0f : 0.0f;
             float3 metalWp4 = SHADOW_WP_LOAD(IN);
             float upReflect4 = metalWpValid4 > 0.0f ? reflect(normalize(metalWp4), metalWorldNormal4).z : 0.0f;
+            #ifdef NVR_LIGHT_DEFERRED
+            lighting += getSurfaceIBL(AmbientColor.rgb, baseColor.rgb, lightRoughness, ndv4, upReflect4, metalWpValid4,
+                                      metalWp4, metalWorldNormal4, skyNormal, saturate(viewNorm4.z), metallic, dielKS4) * unifiedKeep4;
+            #else
             lighting += getSurfaceIBL(AmbientColor.rgb, baseColor.rgb, lightRoughness, ndv4, upReflect4, metalWpValid4,
                                       metalWp4, metalWorldNormal4, skyNormal, saturate(viewNorm4.z), metallic, dielKS4);
+            #endif
         #else
+            #ifdef NVR_LIGHT_DEFERRED
+            lighting += getSurfaceIBL(AmbientColor.rgb, baseColor.rgb, lightRoughness, ndv4, 0.0f, 0.0f,
+                                      (0.0f).xxx, (0.0f).xxx, (0.0f).xxx, saturate(viewNorm4.z), metallic, dielKS4) * unifiedKeep4;
+            #else
             lighting += getSurfaceIBL(AmbientColor.rgb, baseColor.rgb, lightRoughness, ndv4, 0.0f, 0.0f,
                                       (0.0f).xxx, (0.0f).xxx, (0.0f).xxx, saturate(viewNorm4.z), metallic, dielKS4);
+            #endif
         #endif
         }
     }

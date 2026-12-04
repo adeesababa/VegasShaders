@@ -31,6 +31,17 @@ namespace FdIndirect {
 	// UNOFFICIAL 2026-11-19: RT GI always splits diffuse albedo by (1 - metal) so metals receive zero diffuse GI (reflections carry metal indirect).
 	inline bool ALAlbedoOn() { return Base() && MaterialNow() && CapturedNormals::AlbedoTexture && CapturedNormals::AlbedoData.x > 0.5f && (Key("DeferredALAlbedo") || RtAmbient::Current.GI); }
 	inline bool RRGuidesOn() { return Base() && MaterialNow() && Key("DeferredRRGuides"); }
+	// UNOFFICIAL 2026-11-20 UnifiedReflections (live, docs/DESIGN.md "Unified reflections design"): with the renderer in mode 2
+	// Reflections reads its material straight from the G-buffer instead of MaterialAware's copy, and always the shading normals below.
+	inline bool UnifiedReflectionsOn() {
+		return Base() && MaterialNow() && CapturedNormals::AlbedoTexture && CapturedNormals::AlbedoData.x > 0.5f &&
+			CapturedNormals::Texture && CapturedNormals::Data.x > 0.0f && Key("UnifiedReflections");
+	}
+	inline int UnifiedStartup = -1;
+	inline bool UnifiedCompiledIn() {
+		if (UnifiedStartup < 0) UnifiedStartup = CapturedNormals::V2CompiledIn() && Key("UnifiedReflections") ? 1 : 0;
+		return UnifiedStartup == 1;
+	}
 	// UNOFFICIAL 2026-11-18/19 DeferredBumpedNormals (live, default on; docs/bumped-normals-study.md): feeds the G-buffer's normal-mapped
 	// shading normals (with distance fade and grazing silhouette softening) to Reflections (SSR, Vulkan & RT), WetnessReflections, WetWorld,
 	// and DLSS Ray Reconstruction guide normals. AO, bounce light and shadows keep the smooth normals buffer so they never shimmer or self-shadow.

@@ -797,7 +797,6 @@ bool ShadowsExteriorEffect::FadedContactUnread() {
 #endif
 	auto draws = [](EffectRecord* effect) { return effect && effect->Enabled && effect->Effect && effect->ShouldRender(); };
 	return SunFaded && Constants.ShadowFade.z == 0.0f && Settings.Exteriors.Darkness >= 0.0f &&
-		!draws(TheShaderManager->Effects.WetWorld) &&
 		!draws(TheShaderManager->Effects.Underwater) && !draws(TheShaderManager->Effects.Debug);
 }
 
@@ -1270,7 +1269,6 @@ void ShadowsExteriorEffect::RecreateTextures(bool cascades, bool ortho, bool cub
 		if (TheShaderManager->Effects.Rain) TheShaderManager->Effects.Rain->ClearSampler("TESR_OrthoMapBuffer", 19);
 		if (TheShaderManager->Effects.Snow) TheShaderManager->Effects.Snow->ClearSampler("TESR_OrthoMapBuffer", 19);
 		if (TheShaderManager->Effects.SnowAccumulation) TheShaderManager->Effects.SnowAccumulation->ClearSampler("TESR_OrthoMapBuffer", 19);
-		if (TheShaderManager->Effects.WetWorld) TheShaderManager->Effects.WetWorld->ClearSampler("TESR_OrthoMapBuffer", 19);
 
 		// UNOFFICIAL 2026-11-09 (crash log 2026-11-08 14:07, Ortho.Resolution 2 -> 3, access violation on the dxvk-cs thread 12 s later):
 		// the game's own shaders (SLS*, PAR*, SKIN* ...) sample the ortho map too, and each holds its own cached pointer to the texture

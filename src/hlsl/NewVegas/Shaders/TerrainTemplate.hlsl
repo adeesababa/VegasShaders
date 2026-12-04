@@ -340,7 +340,15 @@ float TerrainLampShadow(float3 lampPos, float3 vis, float3 p0, float3 p1, float3
 // there): seven-layer land goes without the cover test (open everywhere). The layers' height maps shape the wetness and the puddles
 // (WETNESS_HEIGHT, c158: [Shaders.WetnessEffects.Main] HeightAwareness, CreviceFill, NormalAwareness), as in Physically-Based-Reloaded.
 // (2026-11-13 fork port) the lamp record's water layer (WETNESS_ALT_REGS) only with Puddles (WETNESS_EFFECTS 2+): Wetness Effects alone as before
-#if defined(PS) && defined(WETNESS_EFFECTS) && !defined(WETNESS_OFF) && FORWARD_SHADOWS && !SUN_CROSSFADE && !(TERRAIN_LAMP_RT && defined(NUM_PT_LIGHTS) && WETNESS_EFFECTS < 2)
+// UNOFFICIAL 2026-11-19 DeferredWetness (core/DeferredWetness.h, Shaders/DeferredWetness.hlsl):
+// the lighting-free record (LAMPS_DEFERRED 2) with DEFERRED_WETNESS leaves the water layer to that pass.
+#if defined(PS) && defined(DEFERRED_WETNESS) && defined(NVR_LIGHT_DEFERRED) && defined(WETNESS_EFFECTS) && CAPTURED_NORMALS_ON >= 4
+    #define TERRAIN_WET_DEFERRED
+    #if WETNESS_EFFECTS >= 2
+float4 TESR_PuddleData : register(c174);
+    #endif
+#endif
+#if defined(PS) && defined(WETNESS_EFFECTS) && !defined(WETNESS_OFF) && !defined(TERRAIN_WET_DEFERRED) && FORWARD_SHADOWS && !SUN_CROSSFADE && !(TERRAIN_LAMP_RT && defined(NUM_PT_LIGHTS) && WETNESS_EFFECTS < 2)
     #define TERRAIN_WETNESS
     #if TERRAIN_LAMP_RT && defined(NUM_PT_LIGHTS)
         #define WETNESS_ALT_REGS    // 2026-11-09: the lamp slots hold c146-c173 here; the water layer takes c2, c4-c17, c98-c99 (Wetness.hlsl)
@@ -367,6 +375,9 @@ float TerrainLampShadow(float3 lampPos, float3 vis, float3 p0, float3 p1, float3
     #define WETNESS_RAINDROPS
     #define WETNESS_HEIGHT      // the land's height maps shape the wetness: water gathers in the crevices
     #include "includes/Wetness.hlsl"
+    #ifdef PUDDLES_LEAN
+        #define TERRAIN_HEIGHT_LATE
+    #endif
 #endif
 
 
@@ -723,18 +734,35 @@ PS_OUTPUT main(PS_INPUT pin) {
 
     #ifdef TERRAIN_WETNESS	// UNOFFICIAL 2026-11-04 Wetness Effects: the albedo darkens before any light sees it (land is porous: full darkening)
         float3 wetWorldNormal = normalize(mul(combinedNormal, tbnMat));	// tangent space -> the land piece's (world-aligned) space
+        #ifdef TERRAIN_HEIGHT_LATE
+        surfaceHeight = 0.0f;
+        float heightWeight = 0.0f;
+        [unroll] for (int wh = 0; wh < texLayers; wh++) {
+            surfaceHeight += wts[wh] * (hStat[wh] > 0.0f ? tex2Dgrad(BaseMap[wh], offsetUV, odx, ody).a : 0.5f);
+            heightWeight += wts[wh];
+        }
+        surfaceHeight = heightWeight > 0.0f ? surfaceHeight / heightWeight : 0.5f;
+        #else
         // surfaceHeight was already accumulated from the BaseMap fetches inside blendDiffuseMaps* above.
+        #endif
         #ifdef PUDDLES_COMPILED
         // 2026-11-11 Puddles (user: puddles jumped at the land's quad seams, a wet quad beside a dry one): each layer's height counts
         // against its OWN average (its last mip), so only its cracks and bumps matter, not how high its height map sits overall; a layer
         // without one adds nothing. Only while there is water (the field reads the height only then).
         [branch] if (TESR_PuddleData.x > 0.001f && PUDDLES_ON) {
             float detail = 0.0f;
-            float heightWeight = 0.0f;
+        #ifdef TERRAIN_HEIGHT_LATE
+            [unroll] for (int wa = 0; wa < texLayers; wa++)
+                if (hStat[wa] > 0.0f) detail += wts[wa] * (tex2Dgrad(BaseMap[wa], offsetUV, odx, ody).a - tex2Dlod(BaseMap[wa], float4(offsetUV, 0.0f, 14.0f)).a);
+            float detailWeight = 0.0f;
+            [unroll] for (int ww = 0; ww < texLayers; ww++) detailWeight += wts[ww];
+            surfaceHeight = saturate(0.5f + (detailWeight > 0.0f ? detail / detailWeight : 0.0f));
+        #else
+            float detailWeight = 0.0f;
             // 2026-11-12: a layer without a height map gives its colour's brightness detail instead (dark cracks and gaps read as low)
             [unroll] for (int wa = 0; wa < texLayers; wa++) {
                 [branch] if (wts[wa] != 0 || TESR_TerrainParallaxIso.y < 0.5f) {
-                    heightWeight += wts[wa];
+                    detailWeight += wts[wa];
                 #ifdef PUDDLES_LEAN	// (the lamp record: height maps only)
                     if (hStat[wa] > 0.0f) detail += wts[wa] * (tex2Dgrad(BaseMap[wa], offsetUV, odx, ody).a - tex2Dlod(BaseMap[wa], float4(offsetUV, 0.0f, 14.0f)).a);
                 #else
@@ -745,7 +773,8 @@ PS_OUTPUT main(PS_INPUT pin) {
                 #endif
                 }
             }
-            surfaceHeight = saturate(0.5f + (heightWeight > 0.0f ? detail / heightWeight : 0.0f));
+            surfaceHeight = saturate(0.5f + (detailWeight > 0.0f ? detail / detailWeight : 0.0f));
+        #endif
         }
         #endif
         Wetness wet = GetWetness(camPos, geoN, wetWorldNormal, surfaceHeight);
@@ -906,6 +935,30 @@ PS_OUTPUT main(PS_INPUT pin) {
     // with tessellation the normal its evaluation shader passes on), before the layers' normal maps. Alpha 1 also with terrain blending's
     // Smooth fade (the land drawn blended over objects): the land's normal replaces what is there, with its depth.
     po.capturedNormal = CapturedNormalOut(pin.nrmO.xyz, camPos);
+    #ifdef TERRAIN_WET_DEFERRED
+    {
+        float wetH = 0.0f;
+        float wetW = 0.0f;
+        [unroll] for (int wh = 0; wh < texLayers; wh++) {
+            wetH += wts[wh] * (hStat[wh] > 0.0f ? tex2Dgrad(BaseMap[wh], offsetUV, odx, ody).a : 0.5f);
+            wetW += wts[wh];
+        }
+        wetH = wetW > 0.0f ? wetH / wetW : 0.5f;
+        #if WETNESS_EFFECTS >= 2
+        [branch] if (TESR_PuddleData.x > 0.001f && TESR_PuddleData.w > 0.5f) {
+            float detail = 0.0f;
+            [unroll] for (int wa = 0; wa < texLayers; wa++) {
+                float4 here = tex2Dgrad(BaseMap[wa], offsetUV, odx, ody);
+                float4 mean = tex2Dlod(BaseMap[wa], float4(offsetUV, 0.0f, 14.0f));
+                const float3 lumW = float3(0.3f, 0.59f, 0.11f);
+                detail += wts[wa] * (hStat[wa] > 0.0f ? here.a - mean.a : 0.6f * (dot(here.rgb, lumW) - dot(mean.rgb, lumW)));
+            }
+            wetH = saturate(0.5f + (wetW > 0.0f ? detail / wetW : 0.0f));
+        }
+        #endif
+        po.capturedPad2.r += 0.99f * saturate(wetH) - GBV2_SPEC_BIT;
+    }
+    #endif
     #if defined(NVR_LIGHT_DEFERRED) && CAPTURED_NORMALS_ON >= 4
         // UNOFFICIAL 2026-11-16 fd-sunvis (Includes/DeferredPixel.hlsl FDSunVisCode): the height self-shadow (the crack shadows) this record's sun
         // would have had, for DeferredSun ([Shaders.ShadowsExteriors.Deferred] LandCrackShadow is the pass's); no highlight F0 (none recorded)

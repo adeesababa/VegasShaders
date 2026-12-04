@@ -13,15 +13,20 @@ void main() {
     float amount = Reflectivity(pixelUV, depth, N, roughness);
     if (amount <= 0.0) { o_color = vec4(0.0); return; }
 
-    vec3 position = SurfacePosition(pixelUV, depth);
+    // (2026-11-21, Reflections.glsl FilmWetness) damp ground's share of the reflection: no screen trace and no random spread there, the
+    // cube / grid / sky along the plain mirror direction at the film's own roughness. Standing water traces as before.
+    float damp = SurfaceDamp;
+    bool dampOnly = damp > 0.999;
+    vec3 position = SurfacePosition(pixelUV, depth);   // (2026-11-27 upstream 1.1.5 merge: upstream's SurfacePosition, our damp share above)
     vec3 V = normalize(position);   // eye -> surface
     bool weapon = WeaponAt(pixelUV);
     const bool mirrorPixel = roughness < 0.03;
     vec3 R;
-    if (weapon) {
-        // Weapons read the pre-filtered 360-degree surroundings cubemap by roughness (EnvAlong),
-        // so use the exact normal-mapped mirror direction instead of jittered GGX / AboveSurface.
+    if (weapon || SurfaceProbeOnly) {
+        // Weapons and Probe-Only tier read the pre-filtered 360-degree surroundings cubemap + light grid + sky by roughness,
+        // so use the exact mirror direction with zero GGX jitter and zero screen-space ray marching.
         R = reflect(V, N);
+        if (!weapon) R = AboveSurface(pixelUV, position, R);
     } else {
         // Spread the reflected direction by the roughness: a GGX half vector round the normal, a new one every frame.
         float a = roughness * roughness;
@@ -34,29 +39,36 @@ void main() {
         vec3 H = normalize(tangent * (sinTheta * cos(phi)) + bitangent * (sinTheta * sin(phi)) + N * cosTheta);
         // (2026-11-06) a mirror (roughness under 0.03) traces the exact mirror ray, the same every frame (no spread, a fixed march offset
         // below): no noise to average, so ReflectionsTemporal keeps no history there (the history smeared what mirrors show)
-        if (mirrorPixel) H = N;
+        // (2026-11-21) damp ground: the plain mirror direction too. (2026-11-27 upstream 1.1.5 merge: kept inside upstream's non-weapon branch)
+        if (mirrorPixel || dampOnly) H = N;
         R = reflect(V, H);
         if (dot(R, N) <= 0.0) R = reflect(V, N);   // spread below the surface: the plain mirror direction
         R = AboveSurface(pixelUV, position, R);   // (2026-11-05) never under the real surface (a tilted normal map at a low angle)
     }
 
     // March: steps that grow along the ray (fine near the surface, coarse far off), the first one shifted by the noise.
+    // (2026-12-01 unified water) Extend march reach & step floor on lakes/rivers and reject self-water intersections INSIDE the march
+    // and refinement loops so grazing water rays skim smoothly across the lake plane to hit distant mountains, Hoover Dam, piers and houses.
+    float marchLen = SurfaceWater ? max(RayLength, 32000.0) : RayLength;
+    float marchSteps = SurfaceWater ? max(Steps, 36.0) : Steps;
     float jitter = mirrorPixel ? 0.5 : GradientNoise(vpos + vec2(11.0, 71.0));
     float lastT = 0.0;
     float lastZ = position.z;
     float hitT = -1.0;
-    bool searching = !weapon;
-    for (float i = 1.0; i <= Steps && searching; i += 1.0) {
-        float s = (i - 1.0 + jitter) / Steps;
-        float t = RayLength * s * s + 2.0;
+    bool searching = !weapon && !SurfaceProbeOnly;
+    for (float i = 1.0; i <= marchSteps && searching; i += 1.0) {
+        float s = (i - 1.0 + jitter) / marchSteps;
+        float t = marchLen * s * s + 2.0;
         vec3 p = position + R * t;
         vec2 at = ToScreen(p);
         if (p.z <= nearZ || any(lessThanEqual(at, vec2(0.0))) || any(greaterThanEqual(at, cb.renderScale.xy))) searching = false;   // off the screen
         else {
             float sceneZ = readDepthLod(at);
             float behind = p.z - sceneZ;
-            float thickness = (max(abs(p.z - lastZ), 20.0) * 1.5 + t * 0.03) * ThicknessScale;
-            if (behind > 0.0 && behind < thickness && sceneZ < farZ * 0.98) { hitT = t; searching = false; }
+            float thickSlope = SurfaceWater ? 0.045 : 0.03;
+            float thickness = (max(abs(p.z - lastZ), 20.0) * 1.5 + t * thickSlope) * ThicknessScale;
+            bool isSelfWater = SurfaceWater && abs(cb.cameraPosition.z + toWorld(at).z * sceneZ - cb.waterSettings.x) < max(6.0, sceneZ * 0.004);
+            if (!isSelfWater && behind > 0.0 && behind < thickness && sceneZ < farZ * 0.98) { hitT = t; searching = false; }
             else { lastT = t; lastZ = p.z; }
         }
     }
@@ -68,23 +80,36 @@ void main() {
         for (int r = 0; r < RefineSteps; r++) {
             float m = 0.5 * (lo + hi);
             vec3 q = position + R * m;
-            if (q.z > readDepthLod(ToScreen(q))) hi = m; else lo = m;
+            vec2 qAt = ToScreen(q);
+            float qZ = readDepthLod(qAt);
+            bool qSelf = SurfaceWater && abs(cb.cameraPosition.z + toWorld(qAt).z * qZ - cb.waterSettings.x) < max(6.0, qZ * 0.004);
+            if (!qSelf && q.z > qZ) hi = m; else lo = m;
         }
         vec2 hit = ToScreen(position + R * hi);
+        float hitDepth = readDepthLod(hit);
+        bool selfWaterHit = SurfaceWater && abs(cb.cameraPosition.z + toWorld(hit).z * hitDepth - cb.waterSettings.x) < max(6.0, hitDepth * 0.004);
         vec3 hitNormal = ViewNormal(hit);
-        // Not the weapon (it is not where the depth says, for the world), not the back of something.
-        if (!IsWeapon(hit) && dot(hitNormal, R) < 0.2) {
+        // Not the weapon (it is not where the depth says, for the world), not the back of something, and not the water plane itself.
+        if (!IsWeapon(hit) && !selfWaterHit && dot(hitNormal, R) < 0.2) {
             colour = linearize(textureLod(sampler2D(t_rendered, LINEAR_S), hit, 0.0).rgb);
             vec2 edge = min(rectToScreen(hit), 1.0 - rectToScreen(hit));
-            confidence = saturate(min(edge.x, edge.y) * 12.0) * (1.0 - smoothstep(0.75, 1.0, hi / RayLength));
+            confidence = saturate(min(edge.x, edge.y) * 12.0) * (1.0 - smoothstep(0.75, 1.0, hi / marchLen));
         }
     }
+    vec3 hitColour = colour;
+    float hitConf = confidence;
+    confidence *= 1.0 - damp;   // (2026-11-21) the damp share is the fallbacks' below
     // What the ray did not find on screen: the surroundings cube and (GridFallback) the light grid along it, then (outdoors)
     // the sky if it points up into it. Each fills only the share still missing (premultiplied sums).
     vec3 sum = colour * confidence;
     vec3 worldR = ViewToWorldDir(R);
     float screenShare = confidence, cubeShare = 0.0, gridShare = 0.0, skyShare = 0.0;   // (DebugView 6)
     vec4 grid = vec4(0.0), env = vec4(0.0);
+    // (2026-11-26 mirror puddles, Reflections.glsl OpenSkyShare) a near-mirror ray into open sky: the sky panorama first, as RT misses
+    if (confidence < 1.0) {
+        float open = (1.0 - confidence) * OpenSkyShare(ViewToWorldDir(position), worldR, roughness);
+        if (open > 0.0) { sum += PanoAlong(worldR) * open; confidence += open; skyShare = open; }
+    }
     if (CubeOn > 0.0 && confidence < 1.0) env = EnvAlong(worldR, roughness);
     float gridFirst = smoothstep(0.15, 0.35, roughness);
     bool gridUseful = (gridFirst > 0.0 || env.a < 1.0) && !(SkyFallback > 0.0 && RoofMaskOn < 0.5 && worldR.z >= 0.15);
@@ -101,10 +126,18 @@ void main() {
     if (confidence < 1.0 && SkyFallback > 0.0) {
         skyShare = (1.0 - confidence) * smoothstep(0.0, 0.15, worldR.z);
         skyShare *= mix(1.0, mix(cb.sky.y, 1.0, textureLod(sampler2D(t_skyVis, LINEAR_S), uv, 0.0).b), cb.sky.x);
-        sum += SkyAlong(worldR) * skyShare;
+        sum += SkyGradientAlong(worldR) * skyShare;
         confidence += skyShare;
     }
     colour = sum / max(confidence, 1.0e-4);
+    // (2026-11-21, owner: "pointlights isn't reflecting anymore") the cube's blur at damp ground's roughness smears a fire or a lamp away.
+    // Damp ground still marches the screen along its mirror direction (no random spread: stable) and takes a hit only where it is far
+    // brighter than what the fallbacks gave (lamps, fires, neon): a dark hit (the ground) or a miss never replaces the cube, so the
+    // sky / ground flip that speckled stays out.
+    if (damp > 0.0 && hitConf > 0.0) {
+        float ratio = luma(hitColour) / max(luma(colour), 1.0e-4);
+        colour = mix(colour, hitColour, damp * hitConf * smoothstep(3.0, 8.0, ratio));
+    }
     // Diagnostics: 5 what the light grid gives along every reflected ray, 6 where each share came from.
     if (DebugView > 4.5) {
         if (DebugView < 5.5) colour = grid.rgb;
@@ -112,8 +145,15 @@ void main() {
         o_color = vec4(Tame(colour), 1.0);
         return;
     }
+    // (2026-12-01 unified water) When planar water is still drawn (!WaterPlanarSkipped), keep only crisp screen-space hits
+    // so misses fall back seamlessly to the planar reflection map instead of replacing distant lakes with the coarse 128px cube.
+    if (SurfaceWater && !WaterPlanarSkipped) {
+        colour = hitColour;
+        confidence = screenShare;
+    }
     // Fireflies: a lower cap on rough surfaces; everything after this pass averages in the compressed space (Tame).
     float brightest = max(colour.r, max(colour.g, colour.b));
-    colour *= min(1.0, mix(BrightestReflection, 3.0, saturate(roughness * 2.0)) / max(brightest, 1.0e-4));
+    float capRough = mix(roughness, min(roughness, DampMaxRoughness), damp);   // (2026-11-21: damp ground's glints capped as when traced)
+    colour *= min(1.0, mix(BrightestReflection, 3.0, saturate(capRough * 2.0)) / max(brightest, 1.0e-4));
     o_color = vec4(Tame(colour) * confidence, confidence);
 }

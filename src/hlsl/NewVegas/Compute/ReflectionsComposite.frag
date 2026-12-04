@@ -6,8 +6,10 @@
 #include "ReflLampHighlight.glsl"   // (2026-11-08 perf-reflfix3) MirrorLampHighlight
 #include "ReflMetalF0.glsl"         // (2026-11-08 perf-reflfix4) fallback metal F0 when AlbedoBuffer is unavailable
 
-layout(set = 1, binding = 28) uniform texture2D t_albedo;      // TESR_AlbedoBuffer (CapturedNormals::AlbedoTexture; cb.wetFx2.z > 0.5)
-layout(set = 1, binding = 29) uniform texture2D t_capNormals;  // CapturedNormals::Texture (COLOR3, GBufferV2 FDSunVisDecode; cb.wetFx2.w > 0.5)
+// (2026-11-22 upstream 1.1.3 merge) upstream's t_albedo (binding 28) and t_capNormals (29) are the textures Reflections.glsl declares as
+// t_gbAlbedo (30) and t_gbNormals (31), whose bindings 28 / 29 here hold this fork's film and smooth normals: read through those
+#define t_albedo t_gbAlbedo          // TESR_AlbedoBuffer (CapturedNormals::AlbedoTexture; cb.wetFx2.z > 0.5)
+#define t_capNormals t_gbNormals     // CapturedNormals::Texture (COLOR3, GBufferV2 FDSunVisDecode; cb.wetFx2.w > 0.5)
 
 float pow5(float x) { float x2 = x * x; return x2 * x2 * x; }
 
@@ -202,8 +204,11 @@ void main() {
         return;
     }
     // REFL_MATERIAL_ON, DebugView 7: the material buffer (an unbound one reads 0, as in D3D9).
-    if (MaterialOn && abs(DebugView - 7.0) < 0.5) {
-        vec4 m = cb.flags.w > 0.5 ? textureLod(sampler2D(t_material, POINT_S), ruv, 0.0) : vec4(0.0);
+    // (2026-11-20 UnifiedReflections: the G-buffer's material as Reflectivity decodes it; the floor rule's known materials in grey (rough) to
+    // white (smooth) + green metal, as the D3D9 view shows MaterialBufferRoughness's)
+    if ((MaterialOn || GBufferOn) && abs(DebugView - 7.0) < 0.5) {
+        vec4 m = GBufferOn ? GBufferMaterial(ruv) : cb.flags.w > 0.5 ? textureLod(sampler2D(t_material, POINT_S), ruv, 0.0) : vec4(0.0);
+        if (GBufferOn && m.b > 0.25 && m.b <= 0.75) { o_color = vec4(vec2(1.0 - m.r) * vec2(1.0 - m.g, 1.0), 1.0 - m.r, 1.0); return; }
         o_color = m.b > 0.5 ? vec4(m.r, m.g, 0.6 * (1.0 - m.r), 1.0) : vec4(color.rgb * 0.15, color.a);
         return;
     }
@@ -226,6 +231,14 @@ void main() {
     float amount = Reflectivity(ruv, depth, N, roughness);
     if (SurfaceWater) { o_color = color; return; }   // UNOFFICIAL 2026-10-31 RT water: the water shaders lay it on next frame
     if (amount <= 0.0) { o_color = DebugView > 0.0 ? vec4(color.rgb * 0.15, color.a) : color; return; }
+    // UNOFFICIAL 2026-11-20 DebugView 12 (diagnostic): on the reflecting pixels, red how far the normal map bends the reflection away from the
+    // smooth normal (full red at 20 degrees; 0 without the normal-mapped normals), green the roughness the reflection is blurred with (after
+    // Mirror and the specular AA: 1 full green). Dimmed: no reflection.
+    if (abs(DebugView - 12.0) < 0.5) {
+        const float bend = acos(clamp(dot(N, SmoothViewNormal(ruv)), -1.0, 1.0));
+        o_color = vec4(saturate(bend / 0.349), saturate(roughness), 0.0, 1.0);
+        return;
+    }
 
     bool pixelWeapon = WeaponAt(ruv);
     float effRough = pixelWeapon ? sqrt(clamp(roughness * roughness + normalVar * 0.55, 0.0004, 1.0)) : roughness;
@@ -289,17 +302,25 @@ void main() {
     }
 
     float NdotV = saturate(dot(-V, N));
+    // (2026-11-21, Reflections.glsl FilmWetness) damp ground's reflection is the cube at the film's own roughness (0.61 at MaxRainWetness 0.5),
+    // but its STRENGTH stays what the traced damp ground had (the Fresnel at most DampMaxRoughness 0.3): at that roughness the split-sum
+    // Fresnel falls to a quarter at 5 degrees, the owner's test10 look ("no reflections"). A blurred sheen at the old strength, not a mirror.
+    float fresnelRough = mix(effRough, min(effRough, max(DampMaxRoughness, WetRoughness)), SurfaceDamp);
     // Read AlbedoBuffer for both world and 1st-person weapon pixels; on weapons, non-PBR diffuse textures paint dark blued
     // steel at low linear values (~0.03-0.08), so remap perceptual brightness into realistic conductor F0 [0.30..0.90]
     // instead of letting dark diffuse albedo crush metal reflections down to dielectric 0.04.
     vec4 albedoSample = cb.wetFx2.z > 0.5 ? textureLod(sampler2D(t_albedo, POINT_S), ruv, 0.0) : vec4(0.0);
     bool albedoKnown = albedoSample.a > 0.5;
     float baseDielectricF0 = DecodeGBufferF0(ruv);
-    if (SurfaceWetGloss > 0.0 || Wetness > 0.0) baseDielectricF0 = max(baseDielectricF0, 0.04 * max(SurfaceWetGloss, saturate(Wetness)));
+    // (2026-12-01 PBR puddles) Real water has IOR 1.33 -> F0 = 0.02 (~2% looking straight down so submerged mud/pebbles stay clear,
+    // rising naturally to 40-85% at grazing angles), instead of dry stone's 0.04.
+    float waterMask = saturate(max(SurfaceWetShare, SurfaceStanding));
+    if (waterMask > 0.0) baseDielectricF0 = mix(baseDielectricF0, 0.02, waterMask);
+    else if (SurfaceWetGloss > 0.0 || Wetness > 0.0) baseDielectricF0 = mix(baseDielectricF0, 0.02, max(SurfaceWetGloss, saturate(Wetness)));
     float dielectricF0 = mix(baseDielectricF0, 1.0, SurfaceMirror);
     vec3 f0 = vec3(dielectricF0);
     vec3 share;
-    if (MaterialOn || (pixelWeapon && SurfaceMetal > 0.0)) {
+    if (MaterialOn || GBufferOn || (pixelWeapon && SurfaceMetal > 0.0)) {
         vec3 metalF0;
         if (pixelWeapon && !SurfaceRmaos) {
             // Non-PBR weapon diffuse textures paint dark blued steel at linear ~0.03-0.08 (sRGB 0.2-0.3); map perceptual
@@ -327,8 +348,11 @@ void main() {
                 weaponTint = hue * (pMax * mix(0.18, 0.90, brightMetal));
             }
             metalF0 = ReflMetalF0(weaponTint, effRough);
-        } else if (albedoKnown) {
-            metalF0 = mix(max(albedoSample.rgb, vec3(0.02)), vec3(1.0), SurfaceMirror);
+        } else if (albedoKnown || SurfaceGBuffer) {
+            // (2026-11-30 unified reflections step 1) unified G-buffer / albedo F0: true linear base colour, with ReflMetalF0 keeping
+            // near-black mirror panels (< 0.06 roughness) neutral silver instead of tinting them dark.
+            vec3 baseRgb = albedoKnown ? albedoSample.rgb : textureLod(sampler2D(t_gbAlbedo, POINT_S), ruv, 0.0).rgb;
+            metalF0 = mix(ReflMetalF0(max(baseRgb, vec3(0.02)), effRough), vec3(1.0), SurfaceMirror);
         } else {
             vec3 litColour = linearize(color.rgb);
             vec3 tint = saturate(litColour / max(max(litColour.r, max(litColour.g, litColour.b)), 1.0e-4));
@@ -337,7 +361,9 @@ void main() {
         float pearlAmt = clamp(cb.sunDirection.w, 0.0, 1.0);
         metalF0 = ApplyPearlescence(metalF0, NdotV, pearlAmt, SurfaceMetal);
         f0 = mix(vec3(dielectricF0), metalF0, SurfaceMetal);
-        vec3 baseFres = EnvironmentFresnelF0Tinted(effRough, NdotV, f0, PearlF90Tint(metalF0, pearlAmt, SurfaceMetal)) * MultiScatterMetalBoost(metalF0, effRough, NdotV, SurfaceMetal);
+        // (2026-11-27 upstream 1.1.5 merge: upstream's tinted, multi-scattered base and clear coat, with our fresnelRough, the damp
+        // film's smoother Fresnel, in place of the plain roughness; the multi-scatter boost keeps the metal's own roughness)
+        vec3 baseFres = EnvironmentFresnelF0Tinted(fresnelRough, NdotV, f0, PearlF90Tint(metalF0, pearlAmt, SurfaceMetal)) * MultiScatterMetalBoost(metalF0, effRough, NdotV, SurfaceMetal);
         float clearcoatAmt = clamp(cb.mirrorLamp.w, 0.0, 1.0) * smoothstep(0.05, 0.45, SurfaceMetal);
         if (clearcoatAmt > 0.001) baseFres *= CandyCoatAbsorption(metalF0, NdotV, clearcoatAmt, SurfaceMetal);
         vec3 coatShare = clearcoatAmt > 0.001 ? saturate(amount * EnvironmentFresnelF0(0.06, NdotV, vec3(0.04)) * clearcoatAmt) * saturate(reflection.a) : vec3(0.0);
@@ -347,12 +373,30 @@ void main() {
     }
     else {
         float weaponRoughFade = pixelWeapon ? (1.0 - smoothstep(0.45, 0.78, effRough)) : 1.0;
-        share = saturate(amount * EnvironmentFresnelF0(effRough, NdotV, f0)) * weaponRoughFade * saturate(reflection.a);
+        share = saturate(amount * EnvironmentFresnelF0(fresnelRough, NdotV, f0)) * weaponRoughFade * saturate(reflection.a);
+    }
+    // (2026-11-30 unified reflections step 2) Horizon occlusion: fade bumped reflections whose mirror ray dips below the smooth
+    // geometric surface (prevents bright grazing rims and speckles on bumpy rocks, walls, and damp ground; exempt on mirrors/puddles).
+    if (!pixelWeapon && cb.film.z > 0.5) {
+        vec3 smoothN = SmoothViewNormal(ruv);
+        vec3 Rview = reflect(V, N);
+        float horizon = saturate(1.0 + 1.2 * dot(Rview, smoothN));
+        horizon *= horizon;
+        share *= mix(horizon, 1.0, max(SurfaceMirror, SurfaceStanding));
+    }
+    // (2026-12-01 PBR puddles) Optional PuddleMirror boost scales with grazing angle (pow(1 - NdotV, 1.5)) instead of forcing a flat
+    // opaque top-down mercury sheet; at PuddleMirror = 0 standing water uses pure physical water Fresnel (F0 = 0.02).
+    if (PuddleMirror > 0.0 && SurfaceStanding > 0.0) {
+        float grazingBoost = pow(saturate(1.0 - NdotV), 1.5);
+        float mirrorFloor = MirrorPuddleShare * saturate(PuddleMirror) * mix(0.04, 1.0, grazingBoost);
+        share = max(share, vec3(mirrorFloor * SurfaceStanding * saturate(amount) * saturate(reflection.a)));
     }
     vec3 reflected = Untame(reflection.rgb / max(reflection.a, 1.0e-4));
     if (any(isnan(reflected)) || any(isinf(reflected)) || isnan(reflection.a)) { o_color = color; return; }
     // REFL_SPECOCC_ON: SpecularOcclusion (world floor attenuation + roughness-aware occlusion on shadowed weapons).
-    float specOcc = pixelWeapon ? cb.data4.w * 0.75 * smoothstep(0.08, 0.45, effRough) : cb.data4.w * (1.0 - SurfaceMirror);
+    // (2026-11-26 puddle mirror) water on the surface (SurfaceWetShare: wet film, puddles) is not occluded: its darkness is the water darkening the ground
+    // (2026-11-27 upstream 1.1.5 merge: upstream's weapon term 0.75 x smoothstep(0.08, 0.45), our wet share on the world)
+    float specOcc = pixelWeapon ? cb.data4.w * 0.75 * smoothstep(0.08, 0.45, effRough) : cb.data4.w * (1.0 - SurfaceMirror) * (1.0 - SurfaceWetShare);
     if (SpecOccOn && specOcc > 0.0) {
         float surfaceLight = luma(linearize(color.rgb));
         float reflectedLight = max(luma(reflected) * cb.layoutData.z, 1.0e-6);
@@ -366,9 +410,9 @@ void main() {
     if (DebugView > 0.5) { o_color = vec4(delinearize(reflected * share), color.a); return; }
 
     vec3 lin = linearize(color.rgb);
-    // 1. Subtract forward WetSkyReflection on wet surfaces so Reflections replaces it cleanly under SkylightingMode 0 & 1.
+    // 1. Subtract forward WetSkyReflection on wet surfaces when using legacy WetFx (DeferredWetness FilmOn already strips its sky via DWSkyKeep).
     vec3 forwardEnvSpec = vec3(0.0);
-    if (cb.wetFx.x > 0.5 && SurfaceWetGloss > 0.0 && !IsWeapon(ruv)) {
+    if (!FilmOn && cb.wetFx.x > 0.5 && SurfaceWetGloss > 0.0 && !IsWeapon(ruv)) {
         vec3 worldN = ViewToWorldDir(N);
         vec3 worldV = -normalize(toWorld(ruv));
         vec3 worldR = reflect(-worldV, worldN);

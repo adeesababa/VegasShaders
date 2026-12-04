@@ -15,6 +15,7 @@
 #include "DeferredDepth.h"	// UNOFFICIAL 2026-11-14 DeferredDistant: the exact linear view z for the pass (DL_LINEAR_DEPTH)
 #include "DeferredDistant.h"
 #include "DeferredFog.h"	// UNOFFICIAL 2026-11-14 the stored-curve fog (DeferredLamps.hlsl DL_FOG_EXACT)
+#include "DeferredWetness.h"	// UNOFFICIAL 2026-11-20 the land's wet film (DeferredLamps.comp t_wetFilm + D3D9 DL_LAND_FILM_ONLY)
 #include "DxvkCompute.h"	// UNOFFICIAL 2026-11-19 (Phase 2B): Vulkan Compute DeferredLamps pass
 #include "MaterialSSSProto.h"	// UNOFFICIAL 2026-11-25 MaterialSSS point-lamp & interior-dir SSS
 
@@ -66,6 +67,9 @@ namespace DeferredLamps {
 	inline ShaderRecordPixel* LandPass = nullptr;	// the land lamp pass (DL_LAND_ONLY), drawn right after the lamp pass with the same state
 	inline bool LandPassFailed = false;
 	inline bool LandCompiled = false;			// the lamp pass has the split (DL_LAND_SPLIT, EnsurePass's level 0) and the land pass loaded
+	// UNOFFICIAL 2026-11-20 DeferredWetness: the land film pass (DL_LAND_FILM_ONLY), drawn right after the land lamp pass on D3D9 fallback
+	inline ShaderRecordPixel* LandFilmPass = nullptr;
+	inline bool LandFilmPassFailed = false;
 	inline bool Past16Unshadowed = false;		// the lamp pass loaded at a DL_PAST16_LIT level (lamps past a pixel's 16th lit unshadowed)
 	inline bool ShadowedThisFrame = false;		// the world run drew its shadow passes with Shadows on this frame (reset in BeginFrame)
 	// EffectChain.cpp PreStep_ShadowPlan: the deferred lamp pass shadowed its lamps from the atlas this frame, as the forward lamp-shadow shaders
@@ -362,6 +366,15 @@ namespace DeferredLamps {
 				landOverrides[m++] = { "DL_LAND_ONLY", "1" };
 				landOverrides[m] = { NULL, NULL };
 				LandPass = (ShaderRecordPixel*)ShaderRecord::LoadShader("DeferredLampLand.pso", NULL, tmpl, "Deferred\\Land\\Pass\\", landOverrides);
+				if (LandPass && DeferredWetness::CompiledIn() && LightFreeRecords::PuddlesIn() && !LandFilmPass && !LandFilmPassFailed) {
+					static D3DXMACRO filmOverrides[14] = {};
+					for (int f = 0; f <= m; f++) filmOverrides[f] = landOverrides[f];
+					filmOverrides[m] = { "DL_LAND_FILM_ONLY", "1" };
+					filmOverrides[m + 1] = { NULL, NULL };
+					LandFilmPass = (ShaderRecordPixel*)ShaderRecord::LoadShader("DeferredLampLandFilm.pso", NULL, tmpl, "Deferred\\Land\\Film\\", filmOverrides);
+					if (LandFilmPass) Logger::Log("UNOFFICIAL DeferredLamps: the land film pass loaded (DL_LAND_FILM_ONLY)");
+					else { LandFilmPassFailed = true; Logger::Log("[WARNING] UNOFFICIAL DeferredLamps: the land film pass did not load"); }
+				}
 				if (LandPass) Logger::Log("UNOFFICIAL DeferredLamps: the land lamp pass loaded (DeferredLamps.hlsl DL_LAND_ONLY: the land's lamps with the forward land's model)");
 				else { LandPassFailed = true; Logger::Log("[WARNING] UNOFFICIAL DeferredLamps: the land lamp pass did not load: the land's lamps take the objects' model and falloff, as in 1.1.0"); }
 			}
@@ -557,6 +570,7 @@ namespace DeferredLamps {
 				{ 1, 7, NVR_EXT_BIND_STORAGE_IMAGE,  7, NVR_EXT_VIEW_2D,   TRUE,  0 }, // i_scene
 				{ 1, 8, NVR_EXT_BIND_STORAGE_IMAGE,  8, NVR_EXT_VIEW_2D,   TRUE,  0 }, // i_skinSpec
 				{ 1, 9, NVR_EXT_BIND_SAMPLED_IMAGE,  9, NVR_EXT_VIEW_CUBE, FALSE, 0 }, // t_envCube
+				{ 1, 10, NVR_EXT_BIND_SAMPLED_IMAGE, 10, NVR_EXT_VIEW_2D,  FALSE, 0 }, // t_wetFilm
 				{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D,   FALSE, 0 }, // Constants
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        0, NVR_EXT_VIEW_2D,   FALSE, 0 }, // linearSampler
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        1, NVR_EXT_VIEW_2D,   FALSE, 4 }, // pointSampler
@@ -822,6 +836,10 @@ namespace DeferredLamps {
 		// UNOFFICIAL 2026-12-01 PBR v2 ([Shaders.PBR.Main] PbrV2, live): kFlagPbrV2, IBL params and the table PbrCore.glsl reads.
 		if (pbrV2On) flags |= 1u << 24u;
 		if (!exterior) flags |= 1u << 25u;
+		const bool wetFilmLive = !Vm.on && landLive && DeferredWetness::FilmLive && DeferredWetness::FilmTexture &&
+			DebugView == 0 && (linear || fogExact) && TheSettingManager &&
+			TheSettingManager->GetSettingI("Main.Main.Quality", "DeferredWetLampFilm") != 0;
+		if (wetFilmLive) flags |= 1u << 26u;	// kFlagWetFilm
 		memcpy(cb.pbrIbl, &PBRShaders::IblParams, sizeof(cb.pbrIbl));
 		memcpy(cb.pbrAmb, &PBRShaders::IblAmbient, sizeof(cb.pbrAmb));
 		memset(cb.pbrReflHandoff, 0, sizeof(cb.pbrReflHandoff));
@@ -832,12 +850,17 @@ namespace DeferredLamps {
 				cb.pbrIbl[2] *= handoff;
 				cb.pbrAmb[3] *= handoff;
 			}
-		} else if (refl && refl->Enabled && refl->Settings.MaterialAware == 1 && refl->Settings.MaterialReflect > 0.0f) {
+		} else if (refl) {
 			const float reflScale = (TheShaderManager && TheShaderManager->Shaders.PBR)
 				? (exterior ? TheShaderManager->Shaders.PBR->ReflectivitySettings.Exterior : TheShaderManager->Shaders.PBR->ReflectivitySettings.Interior)
 				: 1.0f;
-			cb.pbrReflHandoff[0] = std::clamp(refl->Settings.MaterialReflect * reflScale, 0.0f, 1.0f);
-			cb.pbrReflHandoff[1] = std::clamp(refl->Settings.MaterialMaxRoughness, 0.05f, 1.0f);
+			if (refl->UnifiedIblReach() > 0.0f) {
+				cb.pbrReflHandoff[0] = (std::clamp)((std::max)(refl->Settings.MaterialReflect, refl->Settings.ProbeStrength) * reflScale, 0.0f, 1.0f);
+				cb.pbrReflHandoff[1] = 1.0f;
+			} else if (refl->Enabled && refl->Settings.MaterialAware == 1 && refl->Settings.MaterialReflect > 0.0f) {
+				cb.pbrReflHandoff[0] = std::clamp(refl->Settings.MaterialReflect * reflScale, 0.0f, 1.0f);
+				cb.pbrReflHandoff[1] = std::clamp(refl->Settings.MaterialMaxRoughness, 0.05f, 1.0f);
+			}
 		}
 		if (!Vm.on && CapturedNormals::V2CompiledIn() && hasLampBinds &&
 			TheShaderManager && TheShaderManager->Shaders.Grass &&
@@ -884,6 +907,7 @@ namespace DeferredLamps {
 			{ 7, NVR_EXT_BIND_STORAGE_IMAGE,  target,                           0, 0, 0, FALSE },
 			{ 8, NVR_EXT_BIND_STORAGE_IMAGE,  SkinSpecSurface ? SkinSpecSurface : ComputeSpecDummySurf, 0, 0, 0, FALSE },
 			{ 9, NVR_EXT_BIND_SAMPLED_IMAGE,  envCube,                          0, 0, 0, FALSE },
+			{ 10, NVR_EXT_BIND_SAMPLED_IMAGE, wetFilmLive ? static_cast<IDirect3DBaseTexture9*>(DeferredWetness::FilmTexture) : depthTex, 0, 0, 0, FALSE },
 			{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, ComputeUbo,                       0, 0, sizeof(cb), FALSE },
 			{ 0, NVR_EXT_BIND_SAMPLER,        DxvkCompute::LinearClamp(),       0, 0, 0, FALSE },
 			{ 1, NVR_EXT_BIND_SAMPLER,        DxvkCompute::PointClamp(),        0, 0, 0, FALSE },
@@ -990,6 +1014,7 @@ namespace DeferredLamps {
 			return false;
 		}
 		if (!Vm.on && Shadows) ShadowedThisFrame = true;
+		if (wetFilmLive) DeferredWetness::LampFilmDrawn = true;
 		if (kdDispatched) AppliedKeepDarkeningThisFrame = true;
 		if (linearZ) StatLinearZ++;
 		if (fogExact) StatFogExact++;
@@ -1098,7 +1123,8 @@ namespace DeferredLamps {
 		IDirect3DVertexBuffer9* vb = nullptr; UINT vbOffset = 0, vbStride = 0; DWORD fvf = 0;
 		d->GetVertexShader(&vs); d->GetPixelShader(&ps); d->GetVertexDeclaration(&decl); d->GetFVF(&fvf); d->GetStreamSource(0, &vb, &vbOffset, &vbStride);
 		// 15: (2026-11-03 rtfwd) the RT lamp trace's result; 7, last: (2026-11-14) DL_LINEAR_DEPTH's view z, saved and touched only with DeferredDistant
-		static const DWORD kStages[] = { 0, 1, 3, 4, 5, 8, 9, 10, 11, 12, 15, 7 };
+		// 6: (2026-11-20) the land pass's wet film (DL_WET_FILM)
+		static const DWORD kStages[] = { 0, 1, 3, 4, 5, 6, 8, 9, 10, 11, 12, 15, 7 };
 		constexpr int kStageCount = sizeof(kStages) / sizeof(kStages[0]);
 		const int stageCount = DeferredDistant::CompiledIn() ? kStageCount : kStageCount - 1;
 		IDirect3DBaseTexture9* tex[kStageCount] = {};
@@ -1191,6 +1217,7 @@ namespace DeferredLamps {
 		// getPointLightLighting): x 1 = the land loop runs (LandLampModel, and the pass has it), y UsePBR, z its metal saturate(TerrainData.x),
 		// w its light scale LinScale(TerrainData.z), decoded here as PBR.cpp decodes LinearScales (pow(s, gamma) when gamma > 1)
 		bool landLive = false;
+		bool filmLive = false;
 		{
 			float land[2][4] = {};
 			auto constant = [](const char* name) -> const float* {
@@ -1208,6 +1235,13 @@ namespace DeferredLamps {
 				land[1][1] = terrainExtra[0] != 0.0f ? 1.0f : 0.0f;
 				land[1][2] = (std::min)((std::max)(terrain[0], 0.0f), 1.0f);
 				land[1][3] = g > 1.0f ? powf(s > 0.0f ? s : 0.0f, g) : s;
+				if (LandFilmPass && DeferredWetness::FilmLive && DeferredWetness::FilmTexture && DebugView == 0 && (linear || fogExact) &&
+					TheSettingManager->GetSettingI("Main.Main.Quality", "DeferredWetLampFilm") != 0) {
+					land[0][0] = 1.0f;
+					filmLive = true;
+					d->SetTexture(6, DeferredWetness::FilmTexture);
+					DeferredWetness::LampFilmDrawn = true;
+				}
 			}
 			d->SetPixelShaderConstantF(13, land[0], 2);
 		}
@@ -1289,6 +1323,14 @@ namespace DeferredLamps {
 		if (landLive) {	// UNOFFICIAL 2026-11-16 fd-batchA item 3: the land lamp pass, the same state (as the skin pass below); its pixels are the ones the lamp
 			d->SetPixelShader(LandPass->ShaderHandle);	// pass clipped (under the exact fog: the light target's clear 0 there, blend off: a write)
 			draw(0);	// (DeferredTiledLight: the lamp tiles, or the full-screen quad)
+			if (filmLive) {
+				DWORD blendWas = TRUE;
+				d->GetRenderState(D3DRS_ALPHABLENDENABLE, &blendWas);
+				if (!blendWas) d->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+				d->SetPixelShader(LandFilmPass->ShaderHandle);
+				draw(0);
+				if (!blendWas) d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+			}
 			d->SetPixelShader(Pass->ShaderHandle);
 			StatLand++;
 		}

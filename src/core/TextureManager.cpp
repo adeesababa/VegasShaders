@@ -478,18 +478,6 @@ void TextureManager::SetWaterReflectionMap(IDirect3DBaseTexture9* ReflectionMap)
 	Rebind(TheTextureManager->WaterReflectionMapTextures, ReflectionMap);
 }
 
-bool TextureManager::EnsureTerrainBlendDepth() {
-	if (TerrainBlendDepthTexture) return true;
-	if (!TheRenderManager || !TheRenderManager->device) return false;
-	IDirect3DTexture9* tex = nullptr;
-	if (FAILED(MakeReadableDepth(TheRenderManager->device, TheRenderManager->width, TheRenderManager->height, &tex)) || !tex) {
-		return false;
-	}
-	TerrainBlendDepthTexture = tex;
-	NvAPI_D3D9_RegisterResource(TerrainBlendDepthTexture);
-	return true;
-}
-
 
 // Debug: writes a texture's top level to .\Test\<name>.jpg.
 void TextureManager::DumpToFile(IDirect3DTexture9* Source, const char* FileName) {

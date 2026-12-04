@@ -28,6 +28,7 @@
 #include "MaterialSSSProto.h"	// UNOFFICIAL 2026-11-25 MaterialSSS Phase 2
 #include "ScreenSpaceShadows.h"	// UNOFFICIAL 2026-11-26 Bottled Shaders Screen-Space Shadows (GPL-3.0 + Bend Apache-2.0)
 #include "TerrainShadowBridge.h"	// UNOFFICIAL 2026-11-28 mountain shadows on the sunlight (compute: kFlagTerrainShadow, rows 109-111)
+#include "DeferredWetness.h"	// UNOFFICIAL 2026-11-19 DeferredWetness: the land's water layer, drawn inside Apply; the film's sun highlight
 #include "RainState.h"
 #include <unordered_set>
 
@@ -51,15 +52,20 @@ namespace DeferredSun {
 		t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
 		return t * t * (3.0f - 2.0f * t);
 	}
-	inline void FillSheenConst(bool isVm, float out[4]) {
+	inline void FillSheenConst(bool isVm, bool filmLive, float out[4], bool& puddleGate) {
 		(void)isVm;	// (2026-12-01 pbr-sunsheen) 1st-person gear also gets EON rough diffuse + cloth/dust Charlie sheen
-		const ShaderManager* const sm = TheShaderManager;
+		ShaderManager* const sm = TheShaderManager;
 		float sheenOn = (sm && sm->GameState.isExterior && sm->GameState.dayLight > 0.02f && SunSheen > 0.0f)
 			? SunSheen * SmoothStep01(0.02f, 0.15f, sm->GameState.dayLight) : 0.0f;
 		if (sheenOn > 0.0f) sheenOn *= 1.0f - RainState::Factor();
+		puddleGate = false;
+		if (sheenOn > 0.0f && !filmLive && sm) {
+			auto it = sm->FindConstant("TESR_PuddleData");
+			puddleGate = it != sm->ConstantsTable.end() && it->second && it->second->x > 0.001f;
+		}
 		const float sheenRough = SunSheenRoughness < 0.45f ? 0.45f : (SunSheenRoughness > 0.95f ? 0.95f : SunSheenRoughness);
-		const float clearcoat = (TheShaderManager && TheShaderManager->Shaders.PBR) ? TheShaderManager->Shaders.PBR->MetalSettings.Clearcoat : 0.0f;
-		const float pearlescence = (TheShaderManager && TheShaderManager->Shaders.PBR) ? TheShaderManager->Shaders.PBR->MetalSettings.Pearlescence : 0.0f;
+		const float clearcoat = (sm && sm->Shaders.PBR) ? sm->Shaders.PBR->MetalSettings.Clearcoat : 0.0f;
+		const float pearlescence = (sm && sm->Shaders.PBR) ? sm->Shaders.PBR->MetalSettings.Pearlescence : 0.0f;
 		out[0] = sheenOn; out[1] = sheenRough; out[2] = clearcoat; out[3] = pearlescence;
 	}
 	inline float BlendMatchSunDisc(D3DXVECTOR3& toSun, bool& has) {
@@ -168,6 +174,7 @@ namespace DeferredSun {
 	inline std::unordered_set<IDirect3DPixelShader9*> FoliageHandles;
 	inline bool FoliageCompiled = false;
 	inline ShaderRecordPixel* PassFade = nullptr;	// UNOFFICIAL 2026-11-15 fd-smoothsun: the pass with the sun steps' fade (SunFadeDeferred), drawn while one runs
+	inline bool WetFilmCompiled = false;	// UNOFFICIAL 2026-11-19 DeferredWetness: the pass has the film's sun highlight (DS_WET_FILM)
 	inline unsigned long long StatFrames = 0, StatPasses = 0, StatSkipped = 0, StatRefusedMixed = 0, StatLinearDepth = 0, StatConverted = 0, StatFogExact = 0;
 	// UNOFFICIAL 2026-11-14 (bench batch 2: outdoors the pass never drew and the lighting-free records' pixels had no sun) the safety rule:
 	// the lighting-free records may be bound only in frames the pass will light. A refusal found in Apply after they drew (nothing else can be
@@ -291,7 +298,7 @@ namespace DeferredSun {
 	inline bool Wanted() {
 		return WantedAtStartup() && ((Pass && !PassFailed) || ComputeEligible(false)) && !Fail.Blocked() &&
 			LinearScene::Live && CapturedNormals::AlbedoCompiledIn() && CapturedNormals::MaterialCompiledIn() && !CapturedNormals::Failed &&
-			Tes && Tes->directionalLight;
+			Tes && Tes->directionalLight && !DeferredWetness::Broken();
 	}
 	// UNOFFICIAL 2026-11-15 (batch 3: DeferredRenderer 2's "[WARNING] the DeferredSun pass cannot run" at frame 1, before anything was
 	// ready) why the pass will NOT run for this session, or null while it only is not ready yet (the first frames: LinearScene not live yet,
@@ -313,8 +320,9 @@ namespace DeferredSun {
 	// define list (the forward shaders' own shadow options) and INTERIOR_SHADOWS 0 (the outdoor sun lookups compiled in; indoors
 	// GetSunShadowMaps returns 1 by its own exterior gate, as for the forward records).
 	inline void LoadShaders() {
+		DeferredWetness::LoadShaders();	// UNOFFICIAL 2026-11-19 (first: DS_WET_FILM below only when its pass loaded)
 		if (!WantedAtStartup() || Pass || PassFailed) return;
-		static D3DXMACRO overrides[] = { { "INTERIOR_SHADOWS", "0" }, { NULL, NULL }, { NULL, NULL }, { NULL, NULL }, { NULL, NULL }, { NULL, NULL }, { NULL, NULL } };	// (room for the five optional defines + the terminator)
+		static D3DXMACRO overrides[] = { { "INTERIOR_SHADOWS", "0" }, { NULL, NULL }, { NULL, NULL }, { NULL, NULL }, { NULL, NULL }, { NULL, NULL }, { NULL, NULL }, { NULL, NULL } };	// (room for the six optional defines + the terminator)
 		int n = 1;
 		// UNOFFICIAL 2026-11-14 foliage (DeferredFoliage.h, which needs this pass and GBufferV2): its branch only with the key on at startup
 		FoliageCompiled = GBufferV2();	// Main.Main.Quality.DeferredFoliage locked on for DeferredRenderer = 2
@@ -338,6 +346,9 @@ namespace DeferredSun {
 		// UNOFFICIAL 2026-11-15 DeferredSkin (core/DeferredSkin.h, DeferredSun.hlsl FD_SKIN): the skin's own sun on the deferred skin's pixels
 		if (DeferredLamps::SkinCompiledIn()) overrides[n++] = { "FD_SKIN", "1" };
 		if (LightFreeRecords::HairDeferred()) overrides[n++] = { "FD_HAIR", "1" };	// UNOFFICIAL 2026-11-15 DeferredHair: model 8 takes the sun here too
+		// UNOFFICIAL 2026-11-19 DeferredWetness (core/DeferredWetness.h; DeferredSun.hlsl DS_WET_FILM): the wet film's sun highlight on the near land
+		WetFilmCompiled = DeferredWetness::CompiledIn();
+		if (WetFilmCompiled) overrides[n++] = { "DS_WET_FILM", "1" };
 		ShaderTemplate tmpl = {};
 		tmpl.Name = "DeferredSun";
 		Pass = (ShaderRecordPixel*)ShaderRecord::LoadShader("DeferredSun.pso", NULL, tmpl, "Deferred\\Sun\\", overrides);
@@ -352,11 +363,12 @@ namespace DeferredSun {
 			Pass = (ShaderRecordPixel*)ShaderRecord::LoadShader("DeferredSun.pso", NULL, tmpl, "Deferred\\Sun\\Lean\\", overrides);
 			if (Pass) {
 				DeferredLamps::SkinWanted = 0;	// (no FD_SKIN in the lamp passes, no skin lamp pass: DeferredSkin stays forward)
+				WetFilmCompiled = false;	// (2026-11-19: no film highlight; DeferredWetness's albedo, normal, ambient and sky stay)
 				LightFreeRecords::HairWanted = 0;	// (the HAIR records stay forward)
 				EffectStatus::Level("DeferredSun.pso", "loaded without its test-only parts (see the DeferredSun line)", false);	// (ShaderRecord's FAILED line for the full one)
-				Logger::Log("[WARNING] UNOFFICIAL DeferredSun: the sun pass did not load with its test-only parts (%s%s%s): compiled without them, they stay off this session "
-					"(the skin and hair draw forward); the deferred renderer stays on", TheSettingManager->GetSettingI("Main.Main.Quality", "DeferredRtSunFirst") ? "DeferredRtSunFirst " : "",
-					skin ? "DeferredSkin " : "", hair ? "DeferredHair" : "");
+				Logger::Log("[WARNING] UNOFFICIAL DeferredSun: the sun pass did not load with its test-only parts (%s%s%s%s): compiled without them, they stay off this session "
+					"(the skin and hair draw forward; the wet land has no film highlight); the deferred renderer stays on", TheSettingManager->GetSettingI("Main.Main.Quality", "DeferredRtSunFirst") ? "DeferredRtSunFirst " : "",
+					skin ? "DeferredSkin " : "", hair ? "DeferredHair " : "", DeferredWetness::CompiledIn() ? "DeferredWetness's film highlight" : "");
 			}
 		}
 		if (Pass) {
@@ -389,6 +401,7 @@ namespace DeferredSun {
 	// Once a frame (Render.cpp, with DeferredLamps::BeginFrame).
 	inline void BeginFrame() {
 		FdTestFault::BeginFrame();	// (2026-11-16 fd-batchB, test only: DebugVar4)
+		DeferredWetness::BeginFrame();	// (2026-11-19: no film until its pass draws one this frame)
 		Live = Wanted() && CapturedNormals::AlbedoCompiledIn() && CapturedNormals::MaterialCompiledIn() && !CapturedNormals::Failed;
 		SunFadeDeferred::PassLive = Live && (PassFade || ComputeEligible(false));	// (2026-11-15 fd-smoothsun: the sun steps by half a degree while this pass draws it)
 		if (!WantedAtStartup()) return;
@@ -612,6 +625,7 @@ namespace DeferredSun {
 				{ 1, 14, NVR_EXT_BIND_SAMPLED_IMAGE,  14, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_terrainShadow (2026-11-28)
 				{ 1, 15, NVR_EXT_BIND_SAMPLED_IMAGE,  15, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_terrainGround
 				{ 1, 16, NVR_EXT_BIND_STORAGE_IMAGE,  16, NVR_EXT_VIEW_2D,   TRUE,  0 }, // i_terrainMark (review 2026-11-28)
+				{ 1, 17, NVR_EXT_BIND_SAMPLED_IMAGE,  17, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_wetFilm
 				{ 2, 0,  NVR_EXT_BIND_UNIFORM_BUFFER, 0,  NVR_EXT_VIEW_2D,   FALSE, 0 }, // Constants
 				{ 0, 0,  NVR_EXT_BIND_SAMPLER,        0,  NVR_EXT_VIEW_2D,   FALSE, 0 }, // linearSampler
 				{ 0, 0,  NVR_EXT_BIND_SAMPLER,        1,  NVR_EXT_VIEW_2D,   FALSE, 4 }, // pointSampler
@@ -772,7 +786,10 @@ namespace DeferredSun {
 		float fog[4] = {};
 		const bool fogExact = !Vm.on && LinearCompiled && DebugView == 0 && DeferredFog::Params(fog);
 		if (fogExact) memcpy(cb.dsFog, fog, 16);
-		FillSheenConst(Vm.on, cb.dsSheen);
+		const bool filmLive = !Vm.on && WetFilmCompiled && DeferredWetness::FilmLive && DeferredWetness::FilmTexture;
+		IDirect3DBaseTexture9* filmTex = filmLive ? static_cast<IDirect3DBaseTexture9*>(DeferredWetness::FilmTexture) : nullptr;
+		bool sheenPuddleGate = false;
+		FillSheenConst(Vm.on, filmLive, cb.dsSheen, sheenPuddleGate);
 		if (cfg.shadowDetailEnabled) {
 			cb.dsShadowDetail[0] = (std::max)(0.0f, (std::min)(2.0f, cfg.shadowDetailBumpedSky));
 			cb.dsShadowDetail[1] = (std::max)(0.0f, (std::min)(2.0f, cfg.shadowDetailWarmBounce));
@@ -814,6 +831,8 @@ namespace DeferredSun {
 			// UNOFFICIAL 2026-12-01 PBR v2 ([Shaders.PBR.Main] PbrV2, live): kFlagPbrV2.
 			if (TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0) flags |= 1u << 25u;
 		}
+		if (filmTex) flags |= 1u << 27u;	// kFlagWetFilm
+		if (sheenPuddleGate) flags |= 1u << 28u;	// kFlagSheenPuddleGate
 		// UNOFFICIAL 2026-11-28 mountain shadows on the sunlight (core/TerrainShadowBridge.h): outdoors, the map live and published this frame,
 		// and SunFar's Vulkan pass running (only it can leave the land's part out on the pixels lit here). The first person too: its
 		// position is near the camera, and SunFar leaves out the pixels the world's G-buffer marks deferred under it.
@@ -860,13 +879,18 @@ namespace DeferredSun {
 				cb.pbrIbl[2] *= handoff;
 				cb.pbrAmb[3] *= handoff;
 			}
-		} else if (refl && refl->Enabled && refl->Settings.MaterialAware == 1 && refl->Settings.MaterialReflect > 0.0f) {
+		} else if (refl) {
 			const bool isExt = TheShaderManager && TheShaderManager->GameState.isExterior;
 			const float reflScale = (TheShaderManager && TheShaderManager->Shaders.PBR)
 				? (isExt ? TheShaderManager->Shaders.PBR->ReflectivitySettings.Exterior : TheShaderManager->Shaders.PBR->ReflectivitySettings.Interior)
 				: 1.0f;
-			cb.pbrReflHandoff[0] = std::clamp(refl->Settings.MaterialReflect * reflScale, 0.0f, 1.0f);
-			cb.pbrReflHandoff[1] = std::clamp(refl->Settings.MaterialMaxRoughness, 0.05f, 1.0f);
+			if (refl->UnifiedIblReach() > 0.0f) {
+				cb.pbrReflHandoff[0] = (std::clamp)((std::max)(refl->Settings.MaterialReflect, refl->Settings.ProbeStrength) * reflScale, 0.0f, 1.0f);
+				cb.pbrReflHandoff[1] = 1.0f;
+			} else if (refl->Enabled && refl->Settings.MaterialAware == 1 && refl->Settings.MaterialReflect > 0.0f) {
+				cb.pbrReflHandoff[0] = std::clamp(refl->Settings.MaterialReflect * reflScale, 0.0f, 1.0f);
+				cb.pbrReflHandoff[1] = std::clamp(refl->Settings.MaterialMaxRoughness, 0.05f, 1.0f);
+			}
 		}
 		memcpy(cb.pbrDfg, kPbrDfgLut, sizeof(cb.pbrDfg));	// PBR v2 table (read only when kFlagPbrV2 is set)
 		if (FAILED(ext->UpdateBuffer(ComputeUbo, 0, sizeof(cb), &cb))) return false;
@@ -894,6 +918,7 @@ namespace DeferredSun {
 			{ 14, NVR_EXT_BIND_SAMPLED_IMAGE, terrainOn ? static_cast<IDirect3DBaseTexture9*>(TerrainShadowBridge::Heights) : depthTex, 0, 0, 0, FALSE },
 			{ 15, NVR_EXT_BIND_SAMPLED_IMAGE, terrainOn ? static_cast<IDirect3DBaseTexture9*>(TerrainShadowBridge::Ground) : depthTex, 0, 0, 0, FALSE },
 			{ 16, NVR_EXT_BIND_STORAGE_IMAGE, terrainOn ? TerrainMarkSurf : ComputeSpecDummySurf, 0, 0, 0, FALSE },
+			{ 17, NVR_EXT_BIND_SAMPLED_IMAGE, filmTex ? filmTex : depthTex,   0, 0, 0, FALSE },
 			{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, ComputeUbo,                       0, 0, sizeof(cb), FALSE },
 			{ 0, NVR_EXT_BIND_SAMPLER,        DxvkCompute::LinearClamp(),       0, 0, 0, FALSE },
 			{ 1, NVR_EXT_BIND_SAMPLER,        DxvkCompute::PointClamp(),        0, 0, 0, FALSE },
@@ -940,6 +965,8 @@ namespace DeferredSun {
 	inline void Apply(IDirect3DDevice9* d) {
 		const unsigned binds = LightFreeBindsThisSpan, older = OlderBindsThisSpan;
 		LightFreeBindsThisSpan = OlderBindsThisSpan = 0;
+		// UNOFFICIAL 2026-11-19 DeferredWetness: on every return below, the land's COLOR2.r code put back if its pass did not run
+		struct WetGuard { IDirect3DDevice9* d; bool on; ~WetGuard() { if (on) DeferredWetness::EnsureRestored(d); } } wetGuard{ d, !Vm.on && binds != 0 };
 		if (!Live || !binds) return;
 		// 2026-11-14 fd-fixes: no mixed-span refusal any more. A span with both a "sun kept" record (LAMPS_DEFERRED 1 / 3) and a lighting-free
 		// one is lit: the pixels are told apart on both layouts (Includes/DeferredPixel.hlsl). Under GBufferV2 the sun-kept records write
@@ -967,7 +994,25 @@ namespace DeferredSun {
 		D3DSURFACE_DESC t = {};
 		target->GetDesc(&t);
 
+		// Convert to linear light using LinearScene::Convert (D3D9 pass and full DeferredWetness add in linear light).
+		auto toLinear = [&]() -> bool {
+			if (LinearScene::Linear || Vm.on) return true;
+			if (!LinearScene::Convert(d, target, true)) {
+				target->Release(); StatSkipped++;
+				if (LinearScene::Fail.failed) SkipFrame("LinearScene failed (see its line)");
+				else Latch("LinearScene's conversion to linear light failed");
+				return false;
+			}
+			StatConverted++;
+			return true;
+		};
+
 		const bool linearDepth = !Vm.on && DeferredDepth::EnsureLinear(d);	// (the world's view z: not the view model's)
+		// UNOFFICIAL 2026-11-19 DeferredWetness (core/DeferredWetness.h): the land's water layer, before the sun lights the albedo and normal it makes wet
+		if (!Vm.on) {
+			if (DeferredWetness::CompiledIn() && linearDepth && DeferredWetness::WetNow() && !toLinear()) return;
+			DeferredWetness::Apply(d, target, linearDepth);
+		}
 		if (!DeferredDepth::Ready() && !linearDepth && !Vm.on) DeferredDepth::FillFrame(d);	// the ray mapping (TESR_DeferredDepthFrame) without the copy
 		if (!Vm.on) LogSources(linearDepth);
 		if (linearDepth) StatLinearDepth++;
@@ -975,7 +1020,7 @@ namespace DeferredSun {
 		// UNOFFICIAL 2026-11-23 Interior DeferredSun fold: indoors on Vulkan compute, pass directional fill params to
 		// DeferredLamps so both interior directional lighting and froxel lamps run in a single compute dispatch.
 		if (TheShaderManager && !TheShaderManager->GameState.isExterior && !Vm.on && DebugView == 0 &&
-			!SunFadeDeferred::Fading && !SkylightingMode1 && !ComputeFailed &&
+			!SunFadeDeferred::Fading && !SkylightingMode1 && !ComputeFailed && !(WetFilmCompiled && DeferredWetness::FilmLive) &&
 			!DxvkCompute::KeptOnD3D9("DeferredSun") && DeferredLamps::CanFoldInteriorDir(d, t)) {
 			const NiPoint3& dir = sun->direction;
 			D3DXVECTOR3 toSun(-dir.x, -dir.y, -dir.z);
@@ -1025,15 +1070,7 @@ namespace DeferredSun {
 		}
 		if (!Pass || PassFailed) { target->Release(); StatSkipped++; return; }
 		// Compute fallback / D3D9 pass: D3D9 ps_3_0 adds in linear light, so convert now if still on stored curve.
-		if (!LinearScene::Linear && !Vm.on) {
-			if (!LinearScene::Convert(d, target, true)) {
-				target->Release(); StatSkipped++;
-				if (LinearScene::Fail.failed) SkipFrame("LinearScene failed (see its line)");
-				else Latch("LinearScene's conversion to linear light failed");
-				return;
-			}
-			StatConverted++;
-		}
+		if (!toLinear()) return;
 
 		auto* rs = TheRenderManager->renderState;
 		D3DVIEWPORT9 savedVp = {}; d->GetViewport(&savedVp);
@@ -1148,10 +1185,25 @@ namespace DeferredSun {
 			const float sss[4] = { (sssMode >= 1 && sssMode <= 3) ? 1.0f : 0.0f, (TheShaderManager && TheShaderManager->GameState.isExterior) ? 1.0f : 0.0f, 0.0f, 0.0f };
 			d->SetPixelShaderConstantF(17, sss, 1);
 		}
+		// (2026-11-19 DeferredWetness, DS_WET_FILM) c20.x 1 = the film target holds this frame's land film, on s12 (point; put back below)
+		if (WetFilmCompiled) {
+			const bool film = DeferredWetness::FilmLive && !Vm.on;
+			const float wetFilm[4] = { film ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f };
+			d->SetPixelShaderConstantF(20, wetFilm, 1);
+			rs->SetTexture(12, film ? DeferredWetness::FilmTexture : nullptr);
+			if (film) {
+				TheRenderManager->SetSamplerState(12, D3DSAMP_MINFILTER, D3DTEXF_POINT); TheRenderManager->SetSamplerState(12, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+				TheRenderManager->SetSamplerState(12, D3DSAMP_MIPFILTER, D3DTEXF_NONE); TheRenderManager->SetSamplerState(12, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+				TheRenderManager->SetSamplerState(12, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP); TheRenderManager->SetSamplerState(12, D3DSAMP_SRGBTEXTURE, FALSE);
+			}
+		}
 		{
 			float dsSheen[4];
-			FillSheenConst(Vm.on, dsSheen);
+			bool puddleGate = false;
+			FillSheenConst(Vm.on, WetFilmCompiled && DeferredWetness::FilmLive && !Vm.on, dsSheen, puddleGate);
 			d->SetPixelShaderConstantF(18, dsSheen, 1);
+			const float gate[4] = { puddleGate ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f };
+			d->SetPixelShaderConstantF(21, gate, 1);
 		}
 		// UNOFFICIAL 2026-11-26 Screen-Space Shadows (core/ScreenSpaceShadows.h): this span's mask (TESR_ScreenSpaceShadows, bound by name on s13
 		// by SetCT) taken by the world's pass; never by the first-person pass (the view model is not in the depth the march read)

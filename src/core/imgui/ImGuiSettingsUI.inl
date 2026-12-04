@@ -218,8 +218,7 @@ static const RestartSetting kRestartSettings[] = {
 	{ "Shaders.PBR.Rmaos",                    "SpecularFromMap",    RestartRule::Changed },	// RMAOS_SPEC_OFF (2026-11-02)
 	{ "Shaders.Reflections.Main",             "MaterialAware",      RestartRule::TurnOn },	// REFL_MATERIAL_ON (core/ReflMaterial.h)
 	{ "Shaders.Reflections.Main",             "CubeResolution",     RestartRule::Changed },	// live cube textures made at start (Reflections.cpp)
-	{ "Shaders.Reflections.Main",             "ReflectAdd",         RestartRule::TurnOn },	// REFL_ADD_ON (Reflections.fx.hlsl)
-	{ "Shaders.Reflections.Main",             "SpecularOcclusion",  RestartRule::TurnOn },	// REFL_SPECOCC_ON (Reflections.fx.hlsl)
+	// (2026-11-30: ReflectAdd and SpecularOcclusion are live in Vulkan via cb.flags; no restart needed)
 	{ "Shaders.PBR.Linear",                   "PreDecode",          RestartRule::Changed },
 	{ "Shaders.Sky.Physical",                 "Enabled",            RestartRule::TurnOn },
 	{ "Shaders.Terrain.Blending",             "Enabled",            RestartRule::TurnOn },
@@ -462,10 +461,48 @@ static const char* InactiveReason(const char* section, const char* key) {
 	if (sec == "Shaders.Reflections.Main" && is({ "GridBrightness" }) && NumericSetting(section, "GridFallback") == 0.0f)
 		return "Only used with GridFallback on.";
 	// UNOFFICIAL 2026-10-20 MaterialAware (core/ReflMaterial.h): the material comes from the _rmaos maps.
-	if (sec == "Shaders.Reflections.Main" && is({ "MaterialAware", "MaterialReflect", "MaterialMaxRoughness" }) && NumericSetting("Shaders.PBR.Rmaos", "Enabled") == 0.0f)
+	// (2026-11-20/12-01: under UnifiedReflections, MaterialReflect/MaterialMaxRoughness read the G-buffer even without _rmaos.)
+	bool UnifiedReflectionsHidesKey(const std::string& section, const std::string& key);
+	const bool unifiedRefl = UnifiedReflectionsHidesKey("Shaders.Reflections.Main", "MaterialAware");
+	if (sec == "Shaders.Reflections.Main" && is({ "MaterialAware" }) && NumericSetting("Shaders.PBR.Rmaos", "Enabled") == 0.0f)
 		return "Only used with the _rmaos maps on ([Shaders.PBR.Rmaos] Enabled): the materials come from them.";
-	if (sec == "Shaders.Reflections.Main" && is({ "MaterialReflect", "MaterialMaxRoughness" }) && NumericSetting(section, "MaterialAware") != 1.0f)
+	if (sec == "Shaders.Reflections.Main" && is({ "MaterialReflect", "MaterialRoughnessScale", "MaterialMaxRoughness" }) && !unifiedRefl &&
+		NumericSetting("Shaders.PBR.Rmaos", "Enabled") == 0.0f)
+		return "Only used with the _rmaos maps on ([Shaders.PBR.Rmaos] Enabled): the materials come from them.";
+	if (sec == "Shaders.Reflections.Main" && is({ "MaterialReflect", "MaterialRoughnessScale", "MaterialMaxRoughness" }) && NumericSetting(section, "MaterialAware") != 1.0f &&
+		!unifiedRefl)
 		return "Only used with MaterialAware 1.";
+	if (sec == "Shaders.Reflections.Main" && is({ "MaterialRoughnessScale" }) &&
+		NumericSetting(section, "MaterialReflect") <= 0.0f && NumericSetting(section, "ProbeStrength") <= 0.0f)
+		return "Only used when Smooth surfaces (MaterialReflect) or Probe reflections (ProbeStrength) is above 0.";
+	if (sec == "Shaders.Reflections.Main" && is({ "Roughness" }) &&
+		NumericSetting(section, "GroundSheen") <= 0.0f && NumericSetting(section, "InteriorFloors") <= 0.0f && NumericSetting(section, "Mirror") <= 0.0f)
+		return "Only used when Dry roads & ground, Dry indoor floors, or Mirror-floor override is above 0.";
+	if (sec == "Shaders.Reflections.Main" && is({ "GlassRoughness" }) && NumericSetting(section, "GlassReflect") <= 0.0f)
+		return "Only used when Windows & glass (GlassReflect) is above 0.";
+	if (sec == "Shaders.Reflections.Main" && is({ "WaterSkipPlanar" }) && NumericSetting(section, "WaterReflect") == 0.0f)
+		return "Only used with Unified water reflections (WaterReflect) on.";
+	if (sec == "Shaders.Reflections.Main" &&
+		is({ "CubeMode", "CubeStrength", "CubeResolution", "CubeDistance", "CubeFaceInterval", "CubeMoveThreshold", "CubeRefreshSeconds", "CubeLean", "CubeCapture", "CubeFade" }) &&
+		NumericSetting(section, "CubeMap") == 0.0f)
+		return "Only used while Environment cube (CubeMap) is enabled.";
+	if (sec == "Shaders.Reflections.Main" &&
+		is({ "CubeDistance", "CubeFaceInterval", "CubeMoveThreshold", "CubeRefreshSeconds", "CubeLean" }) &&
+		NumericSetting(section, "CubeMode") < 2.0f)
+		return "Only used with CubeMode 2 (3D World Cubemap).";
+	if (sec == "Shaders.Reflections.Main" && is({ "MaxDistance", "Thickness", "TraceAllSurfaces" }) &&
+		NumericSetting(section, "Steps") <= 0.0f)
+		return "Not used in Probes-only mode (Steps = 0).";
+	if (sec == "Shaders.Reflections.Main" && is({ "MirrorSmoothOnly" }) && NumericSetting(section, "Mirror") <= 0.0f)
+		return "Only used while Mirror floors (Mirror) is above 0.";
+	if (sec == "Shaders.Reflections.Main" && is({ "SpecularOcclusionLevel" }) && NumericSetting(section, "SpecularOcclusion") <= 0.0f)
+		return "Only used while SpecularOcclusion is above 0.";
+	if (sec == "Shaders.Reflections.RT" && is({ "WeaponMetal", "WeaponRoughness", "WeaponHands" }) &&
+		NumericSetting(section, "Weapon") <= 0.0f)
+		return "Only used when Weapon reflection strength is above 0.";
+	if (sec == "Shaders.Reflections.RT" && is({ "WaterRoughness" }) &&
+		NumericSetting("Shaders.Reflections.Main", "WaterReflect") == 0.0f && NumericSetting(section, "Water") == 0.0f)
+		return "Only used with Unified water reflections on.";
 	// UNOFFICIAL 2026-10-21 cloth indoors (core/ClothWind.h BeginFrame): the indoor set is read only while its switch is on; indoors
 	// there is no weather, so the weather's wind is never used there.
 	if (sec == "Shaders.Cloth.Interiors" && !is({ "Enabled" }) && NumericSetting(section, "Enabled") == 0.0f)
@@ -607,9 +644,7 @@ static const char* InactiveReason(const char* section, const char* key) {
 		(!DxvkCompute::Available() || NumericSetting("Main.Main.Performance", "NvrDxvkClouds") == 0.0f))
 		return "Only used when the DXVK fork is loaded and NvrDxvkClouds (Main > Performance > DXVK) is on.";
 
-	// WetWorld vs WetnessEffects & Puddles
-	if (sec == "Shaders.WetWorld.Main" && TheSettingManager->GetMenuShaderEnabled("WetnessEffects"))
-		return "Replaced while WetnessEffects is on (turn WetnessEffects off to use the legacy WetWorld effect).";
+	// Puddles need WetnessEffects (WetWorld was removed 2026-11-21: Wetness Effects and Puddles are the rain wetness)
 	if (sec == "Shaders.Puddles.Main" && !TheSettingManager->GetMenuShaderEnabled("WetnessEffects"))
 		return "Requires WetnessEffects to be enabled (Weather and water > WetnessEffects).";
 
@@ -633,8 +668,49 @@ static bool IsInternalSetting(const std::string& section, const std::string& key
 
 // UNOFFICIAL 2026-11-12: an Internal setting ([Main.Menu.Developer] Internal) while the settings file does not ask for them
 // (ShowInternal): never a row, on its page, in the search or in the simple views, and not counted as a hidden developer setting.
+// UNOFFICIAL 2026-11-20 deferred wetness step 3 (SettingManager::RainWetnessOneSwitch): with DeferredWetness on, Puddles has no switch of its own
+// in the menu (it follows "Rain wetness", Wetness Effects' switch), and the Reflections effect takes the floors' water from the film, so
+// ReflectionPuddles does nothing there: hidden (its saved value stays). WetRoughness stays: it is the wet mirror's blur (2026-11-20,
+// Reflections.glsl FilmWetness). (2026-11-21: WetWorld, whose switch was hidden here too, is removed.)
+static bool RainWetnessLinked(const std::string& shader) {
+	if (!TheSettingManager->RainWetnessOneSwitch()) return false;
+	return shader == "Puddles";
+}
+
+// UNOFFICIAL 2026-11-20/30/12-01 unified reflections: while UnifiedReflections is on, hide the retired/redundant reflection
+// switches (DeferredReflections, DeferredBumpedNormals, MaterialAware, MaterialBufferRoughness, DampTrace, ForwardWetFilm,
+// WetnessEffects.Reflections.*, and RT's duplicate Water/WaterSkipPlanar which Main.WaterReflect/WaterSkipPlanar now drive).
+static bool UnifiedReflectionsHides(const std::string& section, const std::string& key) {
+	const bool listed = (section == "Main.Main.Quality" && (key == "DeferredReflections" || key == "DeferredBumpedNormals")) ||
+		(section == "Shaders.Reflections.Main" && (key == "MaterialAware" || key == "MaterialBufferRoughness" || key == "DampTrace" || key == "ForwardWetFilm")) ||
+		(section == "Shaders.Reflections.RT" && (key == "Water" || key == "WaterSkipPlanar" || key == "WaterPlanarRefresh")) ||
+		(section == "Shaders.WetnessEffects.Reflections");
+	return listed && TheSettingManager->GetSettingI("Main.Main.Quality", "UnifiedReflections") != 0;
+}
+bool UnifiedReflectionsHidesKey(const std::string& section, const std::string& key) { return UnifiedReflectionsHides(section, key); }	// (the "not used" notes, above it)
+
+// UNOFFICIAL 2026-11-20 (owner: "what can we remove from the menu"): under Rain wetness, settings that no pass reads, hidden (saved values stay).
+// Wetness Effects: with Puddles on (Quality above 0) GetWetness takes the Puddles branch (Includes/Wetness.hlsl PUDDLES_ON, every record, first
+// person included), which replaces the CS noise puddle these five shaped. (2026-11-21: WetWorld's dead keys went with WetWorld.)
+static bool RainWetnessDeadKey(const std::string& section, const std::string& key) {
+	static const char* const kWetnessPuddle[] = { "MaxPuddleWetness", "PuddleRadius", "PuddleMaxAngle", "HeightAwareness", "CreviceFill" };
+	auto listed = [&key](const char* const* names, size_t count) {
+		for (size_t i = 0; i < count; i++) if (key == names[i]) return true;
+		return false;
+	};
+	if (section == "Shaders.WetnessEffects.Main")
+		return listed(kWetnessPuddle, _countof(kWetnessPuddle)) && TheSettingManager->RainWetnessOneSwitch() &&
+			TheSettingManager->GetMenuShaderEnabled("Puddles") && TheSettingManager->GetSettingI("Shaders.Puddles.Main", "Quality") > 0;
+	return false;
+}
+
 static bool InternalHidden(const std::string& section, const std::string& key) {
 	if (ShelvedEffects::Key(section, key)) return true;	// UNOFFICIAL 2026-11-16: a shelved effect or key (release builds only), whatever ShowInternal says
+	if (UnifiedReflectionsHides(section, key)) return true;	// (2026-11-20)
+	if (section == "Shaders.Puddles.Main" && key == "ReflectionPuddles" && TheSettingManager->RainWetnessOneSwitch()) return true;	// (2026-11-20, RainWetnessLinked)
+	if (RainWetnessDeadKey(section, key)) return true;	// (2026-11-20)
+	// (2026-11-20, owner: "what can we remove from the menu") Reflections' Hi-Z walk: measured slower, its other keys test only (defaults.toml)
+	if (section == "Shaders.Reflections.Main" && (key.compare(0, 3, "HiZ") == 0 || key == "DampTrace" || key == "ForwardWetFilm")) return !gMenu.showInternal;	// (2026-11-21: DampTrace, an A/B test key)
 	return !gMenu.showInternal && IsInternalSetting(section, key);
 }
 
@@ -658,7 +734,7 @@ static bool IsOnOffInteger(const SettingManager::Configuration::ConfigNode& node
 		{ "Shaders.DitherBuster.Main", "DebugView" }, { "Shaders.PBR.Metal", "DebugView" },
 		{ "Shaders.ShadowsExteriors.SunSmoothing", "SmoothSun" }, { "Shaders.ShadowsExteriors.SunSmoothing", "QuantizeSun" },
 		{ "Shaders.CloudShadows.Main", "HazardLog" }, { "Shaders.CloudShadows.Main", "FlickerWatch" },
-		{ "Shaders.HandBlood.Main", "DebugView" }, { "Shaders.WetWorld.Main", "HudDebug" },
+		{ "Shaders.HandBlood.Main", "DebugView" },
 	};
 	for (const auto& o : onOff) if (!strcmp(o[0], node.Section) && !strcmp(o[1], node.Key)) return true;
 	return node.Description.compare(0, 5, "[0-1]") == 0;
@@ -971,6 +1047,7 @@ static const char* const kPtLevels[] = { "0 - Quality", "1 - Balanced", "2 - Per
 static const char* const kDeferredSkinSSSModes[] = { "0 - Off", "1 - Classic blur", "2 - Burley SSS (sharp highlights)" };
 static const char* const kMaterialSSSModes[] = { "0 - Off", "1 - In-pass scatter & transmission", "2 - In-pass + Burley screen scatter" };
 static const char* const kRealSunPathModes[] = { "0 - Vanilla overhead arc", "1 - Physical tilted arc", "2 - Seasonal calendar tilt" };
+static const char* const kReflectionCubeModes[] = { "0 - Screen capture only", "1 - Screen + Sky & Light Grid", "2 - 3D World Cubemap (default)" };
 static const char* const kSmokeTests[] = {
 	"0 - Normal", "1 - Smoke in green", "2 - No muzzle flash light", "3 - Smoke not drawn", "4 - Nothing drawn at all",
 };
@@ -998,6 +1075,7 @@ static const Choices* ChoicesFor(const char* section, const char* key) {
 		{ "Main.Main.Quality.DeferredSkinSSS", NAMES(kDeferredSkinSSSModes) },
 		{ "Main.Main.Quality.MaterialSSS", NAMES(kMaterialSSSModes) },
 		{ "Shaders.ShadowsExteriors.Deferred.RealSunPath", NAMES(kRealSunPathModes) },
+		{ "Shaders.Reflections.Main.CubeMode", NAMES(kReflectionCubeModes) },
 	};
 	#undef NAMES
 	const auto found = kBySetting.find(std::string(section) + "." + key);
@@ -1205,13 +1283,14 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.AmbientOcclusion.RT", "GlowDirectInterior", "Direct light from glowing objects indoors", nullptr, "Indoors, this replaces the setting of the same name without Interior. -1 uses that setting indoors too." },
 	// Reflections
 	{ "Shaders.Reflections.RT", "Enabled", "Ray-traced reflections", nullptr, "Rays fill in what normal reflections miss: things off screen or hidden behind something. Needs Reflections on." },
-	{ "Shaders.Reflections.RT", nullptr, "Surfaces that get rays",
+	{ "Shaders.Reflections.RT", nullptr, "RT ray roughness cutoff",
 		"Shiny only: MaxRoughness=0.35 | Shiny and satin: MaxRoughness=0.5 | Most surfaces: MaxRoughness=0.75",
-		"How rough a surface can be and still get ray-traced reflections; rougher ones keep the screen-space reflections. Wet ground counts "
-		"by Reflections' WetRoughness: if it is rougher than this, puddles get no rays." },
-	{ "Shaders.Reflections.RT", "Weapon", "Weapon reflections", nullptr, "Your first-person weapon reflects its surroundings (the live 360-degree cube on all DXVK GPUs, or ray-traced hits when RT reflections are on). Strongest on metal parts." },
+		"Maximum surface roughness that traces hardware ray-traced reflections; rougher surfaces stay on the SSR / 3D cube probe tier. Damp ground follows WetRoughness; standing puddles stay smooth (~0.03) and keep RT rays." },
+	{ "Shaders.Reflections.RT", "Weapon", "Weapon reflection strength", nullptr, "Your first-person weapon reflects its surroundings (the live 360-degree cube on all DXVK GPUs, or ray-traced hits when RT reflections are on). Strongest on metal parts." },
+	{ "Shaders.Reflections.RT", "WeaponMetal", "Weapon metal tint", nullptr, "How strongly metallic weapon parts tint and intensify reflections. 0 treats the whole weapon as non-metal (dielectric)." },
+	{ "Shaders.Reflections.RT", "WeaponRoughness", "Weapon reflection roughness", nullptr, "Reflection roughness for the first-person weapon (0.02 = mirror chrome, 0.28 = satin gunmetal, 1.0 = matte), preserving per-part _rmaos/material contrast." },
 	{ "Shaders.Reflections.RT", "WeaponHands", "Hands and arms reflect too", nullptr, "Off: only the gun reflects. On: your hands, gloves and arms reflect like the gun (the whole first-person model)." },
-	{ "Shaders.Reflections.RT", "Water", "Ray-traced water reflections", nullptr, "Water reflects the world with rays instead of the old reflection map." },
+	{ "Shaders.Reflections.RT", "WaterRoughness", "Water reflection roughness", nullptr, "Reflection roughness on lakes, rivers and interior water before wave normals break up the image (0.00-0.02 = crisp mirror, higher = softer/blurred water reflections)." },
 	// Light shafts and fog (UNOFFICIAL 2026-11-07 ptaaa-fog)
 	// (2026-11-13: said "Sunbeams through windows": it is outdoors only, and it adds no shafts of its own. A tester: "no worky".)
 	{ "Shaders.VolumetricLight.RT", "Enabled", "Ray-traced light shafts and fog", nullptr, "Outdoors only. The sunbeams past trees, fences and buildings, and the "
@@ -1415,14 +1494,14 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.PBR.Metal", "FirstPerson", "Metal on your weapon (fallback / gate)", nullptr, "Heuristic metal strength on non-_rmaos weapons. On _rmaos weapons with MetalFromMap on, acts as an on/off gate (>0)." },
 	{ "Shaders.PBR.Metal", "World", "Metal look on the world (fallback / gate)", nullptr, "Heuristic metal strength on non-_rmaos world objects. On _rmaos world objects with MetalFromMap on, acts as an on/off gate (>0)." },
 	{ "Shaders.PBR.Metal", "Roughness", "Fallback metal finish (non-RMAOS)", nullptr, "Finish of bare metal on objects without an _rmaos map (low = mirror, high = rough cast). Bypassed by _rmaos maps." },
-	{ "Shaders.PBR.Metal", "Reflections", "Metal reflection strength", nullptr, "How strongly metal reflects the sky and its surroundings." },
-	{ "Shaders.PBR.Metal", "CubeReflections", "Metal reflects its surroundings", nullptr, "Reflects what is really around it, such as the street, neon and lamps. Needs Reflections on." },
+	{ "Shaders.PBR.Metal", "Reflections", "Metal reflection strength", nullptr, "How strongly metal reflects the sky and its surroundings in forward shading." },
+	{ "Shaders.PBR.Metal", "CubeReflections", "Forward metal cube gate", nullptr, "Forward-pass blend gate for the live surroundings cube on metallic objects (0 = off, 1 = on). Overall cube sharpness and brightness live in Reflections > 360 environment cube." },
 	{ "Shaders.PBR.Metal", "Clearcoat", "Lacquer clearcoat on metal", nullptr, "Adds a crisp glossy clearcoat layer over metallic surfaces." },
 	{ "Shaders.PBR.Metal", "Pearlescence", "Iridescent metal sheen", nullptr, "Adds a viewing-angle anodized/iridescent hue shift on metallic surfaces." },
 	// PBR (EnvMaps)
 	{ "Shaders.PBR.EnvMaps", "Lighting", "Chrome reflections follow the light", nullptr, "Makes chrome shine follow the light around it, so it is dull in a dark cave and bright at noon." },
 	{ "Shaders.PBR.EnvMaps", "Strength", "Chrome reflection brightness", nullptr, "How bright chrome and glass reflections are in the light." },
-	{ "Shaders.PBR.EnvMaps", "CubeReflections", "Chrome shows its surroundings", nullptr, "Reflects what is really around it, such as the street, neon and lamps. Needs Reflections on." },
+	{ "Shaders.PBR.EnvMaps", "CubeReflections", "Forward chrome/glass cube gate", nullptr, "Forward-pass blend gate that swaps the game's baked chrome cubemap for the live surroundings cube (0 = game cube, 1 = live cube). Overall cube sharpness and brightness live in Reflections > 360 environment cube." },
 	// PBR (MaterialRules)
 	{ "Shaders.PBR.MaterialRules", "Enabled", "Material types by texture", nullptr, "Sorts surfaces by texture (guns, glass, wood, rock) so only the right ones look metal or polished." },
 	// PBR (Rmaos)
@@ -1455,32 +1534,39 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.PBR.LampFalloff", "Falloff", "Lamp falloff speed", nullptr, "How fast a lamp dims with distance. Small gives a bright spot and a long dim tail." },
 	{ "Shaders.PBR.LampFalloff", "Brightness", "Lamp brightness", nullptr, "How bright lamps are while this is on." },
 	// Reflections (Main)
-	// 2026-11-05: one choice that sets every setting the floor reflections' visibility depends on, so each look shows what it says
-	// (separately, Specular occlusion hid sharp reflections on dark floors and physically faint floors showed only lamps).
-	{ "Shaders.Reflections.Main", nullptr, "Look",
-		"Realistic: Mirror=0.0 Roughness=0.4 InteriorFloors=0.0 GroundSheen=0.0 SpecularOcclusion=1.0 | "
+	{ "Shaders.Reflections.Main", nullptr, "Quality",
+		"Probes only (fastest): Steps=0 TraceAllSurfaces=false | Low (floors & wet): Steps=12 TraceAllSurfaces=false | Medium (all surfaces): Steps=24 TraceAllSurfaces=true | High (all surfaces): Steps=40 TraceAllSurfaces=true",
+		"Probes only skips ray marching and uses the 3D world cubemap, light grid and sky (fastest). Low traces floors and wet ground; Medium and High trace all smooth surfaces." },
+	{ "Shaders.Reflections.Main", nullptr, "Floor style",
+		"Realistic (materials only): Mirror=0.0 Roughness=0.4 InteriorFloors=0.0 GroundSheen=0.0 SpecularOcclusion=1.0 | "
 		"Glossy floors: Mirror=0.3 Roughness=0.12 InteriorFloors=1.0 GroundSheen=1.0 SpecularOcclusion=0.0 | "
 		"Mirror (showcase): Mirror=1.0 Roughness=0.02 InteriorFloors=2.0 GroundSheen=2.0 SpecularOcclusion=0.0",
-		"Realistic: only shiny materials (tiles, glass, metal, wet ground) reflect, as in life: mostly lamps and bright things show. "
-		"Glossy floors: every floor gets a clear sheen with people and objects in it. Mirror: every floor is a perfect mirror, to show "
-		"off reflections (and ray-traced ones). Turning Specular occlusion back on (Realistic) takes a restart." },
-	{ "Shaders.Reflections.Main", "GroundSheen", "Dry ground reflections", nullptr, "How much dry ground, such as roads and pavements, mirrors its surroundings. Streets pick up neon and lamps at night." },
-	{ "Shaders.Reflections.Main", "RainWetness", "Wet ground reflections", nullptr, "How much rain makes the ground mirror neon, lamps and sky. Covered areas stay dry." },
-	{ "Shaders.Reflections.Main", "InteriorFloors", "Floor reflections indoors", nullptr, "How much floors indoors mirror the room, wood and carpet too." },
-	{ "Shaders.Reflections.Main", "Roughness", "Dry reflection blur", nullptr, "Lower gives mirror-like dry reflections; higher blurs them to a glow." },
-	{ "Shaders.Reflections.Main", "Mirror", "Mirror floors", nullptr, "0 is real polished stone: you mostly see bright lamps in it unless you look along the floor. 1 turns reflecting floors into true mirrors that show people and objects at any angle. Use with Dry reflection blur near 0.02." },
-	{ "Shaders.Reflections.Main", "WetRoughness", "Wet reflection blur", nullptr, "Lower gives sharp mirror-like reflections in puddles; higher blurs them." },
-	{ "Shaders.Reflections.Main", "MaterialReflect", "Smooth surface reflections", nullptr, "How much smooth materials such as tiles, glass and polished counters reflect. Needs material maps on." },
-	{ "Shaders.Reflections.Main", "DrawDistance", "Reflection distance", nullptr, "How far away surfaces still reflect." },
-	{ "Shaders.Reflections.Main", nullptr, "Quality",
-		"Low: Steps=12 | Medium: Steps=24 | High: Steps=40",
-		"Higher gives steadier reflections with fewer gaps, and costs more." },
-	{ "Shaders.Reflections.Main", "CubeMode", "Environment reflections mode", nullptr, "How the live surroundings cube fills: 0 captures screen view only while Reflections is on, 1 keeps it updated for PBR metal/chrome too and fills unseen directions with sky and light grid, 2 (default) also renders a staggered 3D world cubemap so weapons, metal, and glass reflect overhead and behind you." },
-	// UNOFFICIAL 2026-11-27 cube-visible
-	{ "Shaders.Reflections.Main", "CubeStrength", "Environment reflections strength", nullptr, "How clearly the live surroundings cube shows in reflections: on your weapon, metal, chrome and glass, wet ground and puddles. 0 none, 1 as blurred as each surface's roughness, up to 2 sharper on smooth metal and mirrors. Never brighter than the surface's own reflectance, and dark where the surroundings are dark." },
-	{ "Shaders.Reflections.Main", "CubeResolution", "Environment cube resolution", nullptr, "Resolution per face for the live surroundings cubemap (64, 128, or 256). Higher gives sharper reflections on chrome and glossy surfaces. Needs a restart." },
+		"Sets the overall floor style. Realistic reflects only genuinely shiny materials (tiles, metal, glass, rain, puddles). Glossy floors gives all roads and indoor floors a clear sheen. Mirror turns dry floors into sharp showcase mirrors (puddles always keep physical water Fresnel under Weather & water > Puddles)." },
+	// Surfaces & materials
+	{ "Shaders.Reflections.Main", "MaterialReflect", "Smooth surfaces", nullptr, "How strongly glossy materials (polished tiles, metal, counters, lacquer) reflect from the G-buffer." },
+	{ "Shaders.Reflections.Main", "MaterialRoughnessScale", "Object reflection roughness", nullptr, "Scales reflection roughness on objects, metals, tiles and world materials (1.0 = authored roughness; lower = sharper/glossier, higher = softer/blurrier)." },
+	{ "Shaders.Reflections.Main", "ProbeStrength", "Ambient probes (metal & rough)", nullptr, "Probe-only reflections (live 3D world cube + light grid + sky, zero ray marching) on metals and rough-to-satin surfaces." },
+	{ "Shaders.Reflections.Main", "BumpStrength", "Surface bump detail", nullptr, "How strongly normal maps bend reflections (filtering out DXT flat-normal tilt noise). 0 keeps reflections smooth." },
+	{ "Shaders.Reflections.Main", "DrawDistance", "Reflection distance", nullptr, "Maximum distance (game units) at which surfaces still reflect." },
+	// Rain & wet surfaces
+	{ "Shaders.Reflections.Main", "RainWetness", "Wet ground & streets", nullptr, "How strongly rain wetness reflects neon, lamps and sky outdoors. Covered areas stay dry." },
+	{ "Shaders.Reflections.Main", "WetWalls", "Wet walls & slopes", nullptr, "How strongly vertical walls, rocks and steep slopes reflect in rain. 0 limits wet reflections to flat ground." },
+	{ "Shaders.Reflections.Main", "WetRoughness", "Damp surface roughness", nullptr, "Reflection roughness on damp rain-soaked streets, dirt and walls (0.02 = sharp wet mirror, 0.08 = balanced sheen, 1.0 = matte). Standing puddles use Puddle reflection roughness below." },
+	// Water & glass
+	{ "Shaders.Reflections.Main", "WaterReflect", "Unified water reflections", nullptr, "Lakes, rivers and interior water reflect through the unified SSR + 3D world cubemap pass (with RT when enabled), bent by water waves." },
+	{ "Shaders.Reflections.Main", "WaterSkipPlanar", "Skip game planar water pass", nullptr, "Skips only the game's extra planar water reflection camera pass while keeping water depth, wading and shorelines live every frame." },
+	{ "Shaders.Reflections.Main", "GlassReflect", "Windows & glass", nullptr, "Reflection strength on translucent glass windows, bottles and shop fronts." },
+	{ "Shaders.Reflections.Main", "GlassRoughness", "Glass reflection roughness", nullptr, "Reflection roughness on translucent glass windows, bottles and shop fronts (0.01-0.03 = crisp glass, higher = frosted/blurred)." },
+	// Dry floor overrides
+	{ "Shaders.Reflections.Main", "GroundSheen", "Dry roads & ground", nullptr, "Extra reflection sheen on dry outdoor roads and ground even without rain or shiny material maps. 0 keeps dry dirt/asphalt non-mirror." },
+	{ "Shaders.Reflections.Main", "InteriorFloors", "Dry indoor floors", nullptr, "Extra reflection sheen on all indoor floors (wood, stone and carpet). 0 lets only genuinely glossy surfaces reflect indoors." },
+	{ "Shaders.Reflections.Main", "Roughness", "Dry floor roughness", nullptr, "Reflection roughness on dry floor overrides (GroundSheen / InteriorFloors; scales material floors too). Low gives sharp floor mirrors; higher blurs them into a soft sheen." },
+	{ "Shaders.Reflections.Main", "Mirror", "Mirror-floor override", nullptr, "0 uses realistic dielectric Fresnel on dry floors; 1 forces dry floors into full mirrors at all angles. Does not override physical water Fresnel on puddles." },
+	// 360° environment cube
+	{ "Shaders.Reflections.Main", "CubeMode", "Environment cube mode", nullptr, "How the live surroundings cube fills: 0 captures screen view only while Reflections is on, 1 fills unseen directions with sky and light grid, 2 (default) renders a 360-degree 3D world cubemap so weapons, metal, glass and fast camera turns reflect everything around you." },
+	{ "Shaders.Reflections.Main", "CubeStrength", "Environment cube strength", nullptr, "Clarity and brightness of the 360-degree surroundings cube across weapons, metal, chrome, glass, puddles and off-screen water. 0 off, 1 physical roughness blur, up to 2 sharper on smooth surfaces." },
+	{ "Shaders.Reflections.Main", "CubeResolution", "Environment cube resolution", nullptr, "Resolution per face of the live surroundings cubemap (64, 128, or 256). Higher gives crisper reflections on chrome and water edges. Needs a restart." },
 	{ "Shaders.Reflections.Main", "CubeDistance", "Environment cube distance", nullptr, "Maximum capture distance for 3D objects and point lamps in world-cubemap mode (mode 2)." },
-	// UNOFFICIAL 2026-11-27 cheaper world cube
 	{ "Shaders.Reflections.Main", "CubeFaceInterval", "Environment cube update interval", nullptr, "Frames between redraws of one face of the world cube (mode 2) once it is complete. Higher is cheaper while you move; reflections follow a little later." },
 	{ "Shaders.Reflections.Main", "CubeMoveThreshold", "Environment cube move distance", nullptr, "How far you move before the world cube (mode 2) is redrawn around you. Standing still in steady light it costs nothing. 0 redraws all the time." },
 	{ "Shaders.Reflections.Main", "CubeRefreshSeconds", "Environment cube refresh", nullptr, "Seconds after which a world-cube face is redrawn anyway, for doors and moving lamps. 0 never." },
@@ -1732,10 +1818,6 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.SnowAccumulation.Main", "Persistent", "Snow stays where it fell (spot by spot)", nullptr, "Snow builds up and melts spot by spot, so sheltered ground stays clear. Needs snowfall." },
 	{ "Shaders.SnowAccumulation.Main", "PersistentFootprints", "Footprints in snow", nullptr, "Your steps leave footprints in the snow." },
 	{ "Shaders.SnowAccumulation.Main", "PersistentDrifts", "Snow drifts in hollows", nullptr, "More snow gathers in hollows and against walls, less on ridges." },
-	// WetWorld (Main)
-	{ "Shaders.WetWorld.Main", "Persistent", "Ground stays wet where rain fell", nullptr, "Rain wets only the ground it reaches, so covered spots stay dry and puddles form in the open." },
-	{ "Shaders.WetWorld.Main", "PersistentWetTime", "Hours of rain to wet the ground", nullptr, "Game hours of rain before open ground is fully wet." },
-	{ "Shaders.WetWorld.Main", "PersistentDryTime", "Hours for wet ground to dry", nullptr, "Game hours for wet ground to dry in full sun. Shade takes longer." },
 	// Water (Default)
 	{ "Shaders.Water.Default", "reflectivity", "Reflections", nullptr, "How strongly the water mirrors its surroundings." },
 	{ "Shaders.Water.Default", "choppiness", "Wave sharpness", nullptr, "Higher gives sharper, more defined wave crests." },
@@ -2198,6 +2280,9 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.WetnessEffects.HudRaindrops", "DropSize", "Drop size", nullptr, "Bigger gives larger drops." },
 	{ "Shaders.WetnessEffects.HudRaindrops", "Darkness", "Wet darkening", nullptr, "How much each drop darkens the surface under it, as if soaking in." },
 	{ "Shaders.WetnessEffects.HudRaindrops", "WetTime", "Time to get wet or dry", nullptr, "Seconds of heavy rain for a surface to wet through, and to dry off again." },
+	// Puddles (Main)
+	{ "Shaders.Puddles.Main", "Roughness", "Puddle reflection roughness", nullptr, "Reflection roughness on standing rain puddles (0.01-0.03 = crisp mirror puddle, higher = softer/rippled reflections)." },
+	{ "Shaders.Puddles.Main", "Mirror", "Puddle grazing reflection boost", nullptr, "0 is physical water Fresnel (transparent straight down showing mud/pebbles, mirroring at grazing angles). Above 0 boosts grazing reflections for a wetter stylised look without turning top-down puddles into opaque chrome." },
 	// Wetness (Reflections)
 	{ "Shaders.WetnessEffects.Reflections", "Enabled", "Wet reflections", nullptr, "Wet ground and objects reflect what is on screen, not just the sky. Needs Wetness Effects on." },
 	{ "Shaders.WetnessEffects.Reflections", "Strength", "Reflection strength", nullptr, "How much of the reflection shows the scene instead of the sky." },
@@ -2402,6 +2487,26 @@ static bool RenderScaleCombo(const char* section, float& val) {
 // or stepped past them, and one saved past a limit (a hand-edited file) shows the limit the effect reads it at. The limits are read from
 // the defaults' own comment, so the menu and the settings file say the same; the effects clamp what they read to the same numbers (the
 // ranges and the code's clamps were compared once: 0 differ). Only "[a-b]" counts; "[1, 2, 4, 8]" lists and plain text are left alone.
+static bool IsCubeResolutionSetting(const char* section, const char* key) {
+	return !strcmp(section, "Shaders.Reflections.Main") && !strcmp(key, "CubeResolution");
+}
+static bool CubeResolutionCombo(int& val) {
+	static const int sizes[] = { 64, 128, 256 };
+	static const char* const names[] = { "64 px (Low)", "128 px (Medium, default)", "256 px (High)" };
+	int current = -1;
+	for (int i = 0; i < 3; i++) if (val == sizes[i]) current = i;
+	char custom[40];
+	sprintf_s(custom, "Custom (%d px)", val);
+	const int picked = NamePicker("##v", current >= 0 ? names[current] : custom, names, 3, current);
+	if (picked >= 0) { val = sizes[picked]; return true; }
+	if (ImGui::IsItemHovered() && (gMenu.plusKey || gMenu.minusKey)) {
+		const int base = current >= 0 ? current : (val <= 64 ? 0 : val >= 256 ? 2 : 1);
+		val = sizes[ImClamp(base + (gMenu.plusKey ? 1 : -1), 0, 2)];
+		return true;
+	}
+	return false;
+}
+
 static bool DocumentedRange(const std::string& description, float& lo, float& hi) {
 	return SettingManager::Configuration::ParseDocumentedRange(description, lo, hi);
 }
@@ -2456,6 +2561,37 @@ static const std::unordered_map<std::string, FloatRange> kFloatSliders = {
 	{ "Shaders.ShadowsExteriors.Deferred.SunAzimuthOffset", { -180.0f, 180.0f, "%.0f" } },
 	{ "Shaders.ShadowsExteriors.Deferred.SunSheen", { 0.0f, 2.0f, "%.2f" } },
 	{ "Shaders.ShadowsExteriors.Deferred.SunSheenRoughness", { 0.45f, 0.95f, "%.2f" } },
+	// Unified Reflections sliders
+	{ "Shaders.Reflections.Main.GroundSheen", { 0.0f, 2.0f, "%.2f" } },
+	{ "Shaders.Reflections.Main.RainWetness", { 0.0f, 2.0f, "%.2f" } },
+	{ "Shaders.Reflections.Main.WetWalls", { 0.0f, 1.0f, "%.2f" } },
+	{ "Shaders.Reflections.Main.InteriorFloors", { 0.0f, 2.0f, "%.2f" } },
+	{ "Shaders.Reflections.Main.Roughness", { 0.02f, 1.0f, "%.2f" } },
+	{ "Shaders.Reflections.Main.WetRoughness", { 0.02f, 1.0f, "%.2f" } },
+	{ "Shaders.Reflections.Main.Mirror", { 0.0f, 1.0f, "%.2f" } },
+	{ "Shaders.Reflections.Main.MaterialReflect", { 0.0f, 2.0f, "%.2f" } },
+	{ "Shaders.Reflections.Main.MaterialRoughnessScale", { 0.1f, 2.0f, "%.2f" } },
+	{ "Shaders.Reflections.Main.MaterialMaxRoughness", { 0.05f, 1.0f, "%.2f" } },
+	{ "Shaders.Reflections.Main.ProbeStrength", { 0.0f, 2.0f, "%.2f" } },
+	{ "Shaders.Reflections.Main.BumpStrength", { 0.0f, 1.0f, "%.2f" } },
+	{ "Shaders.Reflections.Main.GlassReflect", { 0.0f, 2.0f, "%.2f" } },
+	{ "Shaders.Reflections.Main.GlassRoughness", { 0.01f, 0.5f, "%.2f" } },
+	{ "Shaders.Puddles.Main.Roughness", { 0.01f, 0.5f, "%.2f" } },
+	{ "Shaders.Reflections.Main.DrawDistance", { 500.0f, 50000.0f, "%.0f" } },
+	{ "Shaders.Reflections.Main.MaxDistance", { 200.0f, 20000.0f, "%.0f" } },
+	{ "Shaders.Reflections.Main.Temporal", { 0.0f, 0.95f, "%.2f" } },
+	{ "Shaders.Reflections.Main.BlurRadius", { 0.0f, 8.0f, "%.1f" } },
+	{ "Shaders.Reflections.Main.CubeStrength", { 0.0f, 2.0f, "%.2f" } },
+	{ "Shaders.Reflections.Main.CubeDistance", { 1024.0f, 16384.0f, "%.0f" } },
+	{ "Shaders.Reflections.Main.SpecularOcclusion", { 0.0f, 1.0f, "%.2f" } },
+	{ "Shaders.Reflections.Main.SpecularOcclusionLevel", { 0.05f, 4.0f, "%.2f" } },
+	{ "Shaders.Reflections.Main.ReflectAdd", { 0.0f, 1.0f, "%.2f" } },
+	{ "Shaders.Reflections.RT.MaxRoughness", { 0.02f, 1.0f, "%.2f" } },
+	{ "Shaders.Reflections.RT.Distance", { 200.0f, 30000.0f, "%.0f" } },
+	{ "Shaders.Reflections.RT.Weapon", { 0.0f, 2.0f, "%.2f" } },
+	{ "Shaders.Reflections.RT.WeaponMetal", { 0.0f, 1.0f, "%.2f" } },
+	{ "Shaders.Reflections.RT.WeaponRoughness", { 0.02f, 1.0f, "%.2f" } },
+	{ "Shaders.Reflections.RT.WaterRoughness", { 0.0f, 0.5f, "%.2f" } },
 };
 
 // ---- Setting rows ------------------------------------------------------------------------------------------------------------
@@ -2634,6 +2770,11 @@ static bool DrawIntSetting(SettingRow& row) {
 	if (!choices && (stored == 0 || stored == 1) && IsOnOffInteger(node)) {
 		bool on = stored != 0;
 		if (MenuWidgets::Toggle("##v", &on)) wanted = on ? 1 : 0;
+		hovered = ImGui::IsItemHovered();
+	}
+	else if (IsCubeResolutionSetting(node.Section, node.Key)) {
+		ImGui::SetNextItemWidth(row.controlW);
+		CubeResolutionCombo(wanted);
 		hovered = ImGui::IsItemHovered();
 	}
 	else if (choices) {
@@ -3095,6 +3236,7 @@ static void NewRenderRun(std::vector<NewEntry>& entries, const NewGroup& group) 
 	for (size_t i = group.Begin; i < group.End; i++) {
 		NewEntry& e = entries[i];
 		if (!e.Valid || drawnKeys.count(e.Key)) continue;
+		if (InternalHidden(e.Section, e.Key)) continue;	// UNOFFICIAL 2026-11-20 (review): the hides that come and go (UnifiedReflectionsHides, ReflectionPuddles); the list is cached
 		if (e.Status) {
 			NewShaderSwitchRow(e);
 			continue;

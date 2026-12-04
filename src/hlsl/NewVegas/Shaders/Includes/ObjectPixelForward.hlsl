@@ -429,13 +429,20 @@ PS_OUTPUT main(PS_INPUT IN) {
             lighting = getSunLightingFull(IN.lightDir.xyz, PSLightColor[0].rgb * sunAndProj, IN.viewDir.xyz, normal.xyz, foldAlbedo, foldRough, foldMetal);
             float3 foldView = normalize(IN.viewDir.xyz);
             float foldNdotV = saturate(dot(normal.xyz, foldView));
+            float foldUnifiedKeep = 1.0f;
+            #if defined(LAMPS_DEFERRED) && LAMPS_DEFERRED >= 2
+                [branch] if (TESR_PBRMetalLook.w < -1.0f) {
+                    const float uReach = -TESR_PBRMetalLook.w;
+                    foldUnifiedKeep = foldValid > 0.0f ? smoothstep(0.7f * uReach, uReach, length(IN.shadowWorldPos.xyz)) : 0.0f;
+                }
+            #endif
             float foldDielKS = 0.0f;
             #if defined(RMAOS) && !defined(NVR_SLOT_TIGHT)
                 [branch] if (RMAOS_ACTIVE
                 #ifdef NVR_LIGHT_DEFERRED
                     && TESR_SharpSky.w <= 0.5f
                 #endif
-                ) foldDielKS = getDielectricEnvBRDF(foldRough, foldNdotV);
+                ) foldDielKS = getDielectricEnvBRDF(foldRough, foldNdotV) * foldUnifiedKeep;
             #endif
             lighting += getAmbientLighting(AmbientColor.rgb, foldAlbedo * (1.0f - foldMetal) * (1.0f - foldDielKS), faceNormal, foldValid);
             #ifdef NVR_LIGHT_DEFERRED
@@ -443,14 +450,14 @@ PS_OUTPUT main(PS_INPUT IN) {
             #endif
             {
             #if defined(RMAOS) && !defined(NVR_SLOT_TIGHT)
-            [branch] if (foldMetal > 0.0f || RMAOS_ACTIVE)
+            [branch] if (foldUnifiedKeep > 0.001f && (foldMetal > 0.0f || RMAOS_ACTIVE))
             #else
-            [branch] if (foldMetal > 0.0f)
+            [branch] if (foldUnifiedKeep > 0.001f && foldMetal > 0.0f)
             #endif
             {
                 lighting += getSurfaceIBL(AmbientColor.rgb, foldAlbedo, foldRough, foldNdotV,
                                           0.0f, 0.0f, IN.shadowWorldPos.xyz, faceNormal, faceNormal, saturate(foldView.z),
-                                          foldMetal, foldDielKS);
+                                          foldMetal, foldDielKS) * foldUnifiedKeep;
             }
             }
             float foldReach = 1.0f;
@@ -558,13 +565,20 @@ PS_OUTPUT main(PS_INPUT IN) {
         lighting = getSunLighting(IN.lightDir.xyz, PSLightColor[0].rgb * sunAndProj, IN.viewDir.xyz, normal.xyz, surface.rgb, metalRoughness, metallic);
         float3 metalView = normalize(IN.viewDir.xyz);
         float metalNdotV = saturate(dot(normal.xyz, metalView));
+        float unifiedKeep = 1.0f;
+        #if defined(LAMPS_DEFERRED) && LAMPS_DEFERRED >= 2
+            [branch] if (TESR_PBRMetalLook.w < -1.0f) {
+                const float uReach = -TESR_PBRMetalLook.w;
+                unifiedKeep = skyValid > 0.0f ? smoothstep(0.7f * uReach, uReach, length(IN.shadowWorldPos.xyz)) : 0.0f;
+            }
+        #endif
         float dielKS = 0.0f;
         #if defined(RMAOS) && !defined(NVR_SLOT_TIGHT)
             [branch] if (RMAOS_ACTIVE
             #ifdef NVR_LIGHT_DEFERRED
                 && TESR_SharpSky.w <= 0.5f
             #endif
-            ) dielKS = getDielectricEnvBRDF(metalRoughness, metalNdotV);
+            ) dielKS = getDielectricEnvBRDF(metalRoughness, metalNdotV) * unifiedKeep;
         #endif
         lighting += getAmbientLighting(AmbientColor.rgb, surface.rgb * (1.0f - metallic) * (1.0f - dielKS), faceNormal, skyValid);
         #ifdef NVR_LIGHT_DEFERRED
@@ -572,9 +586,9 @@ PS_OUTPUT main(PS_INPUT IN) {
         #endif
         {
         #if defined(RMAOS) && !defined(NVR_SLOT_TIGHT)
-        [branch] if (metallic > 0.0f || RMAOS_ACTIVE)
+        [branch] if (unifiedKeep > 0.001f && (metallic > 0.0f || RMAOS_ACTIVE))
         #else
-        [branch] if (metallic > 0.0f)
+        [branch] if (unifiedKeep > 0.001f && metallic > 0.0f)
         #endif
         {
             #if CAPTURED_NORMALS_ON >= 4 && !defined(ONLY_SPECULAR)
@@ -596,7 +610,7 @@ PS_OUTPUT main(PS_INPUT IN) {
             lighting += getSurfaceIBL(AmbientColor.rgb, surface.rgb, metalRoughness, metalNdotV,
                                       upReflect, upKnown ? 1.0f : 0.0f,
                                       IN.shadowWorldPos.xyz, metalWorldNormal, faceNormal, saturate(metalView.z),
-                                      metallic, dielKS);
+                                      metallic, dielKS) * unifiedKeep;
         }
         }
         #ifdef OBJ_LAMP2

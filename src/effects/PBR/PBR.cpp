@@ -130,7 +130,8 @@ void PBRShaders::UpdateSettings() {
 	Constants.MetalLook.y = std::clamp(TheSettingManager->GetSettingF("Shaders.PBR.Metal", "PolishedRoughness"), 0.05f, 1.0f);
 	MetalSettings.Reflections = std::clamp(TheSettingManager->GetSettingF("Shaders.PBR.Metal", "Reflections"), 0.0f, 4.0f);
 	Constants.MetalLook.z = MetalSettings.Reflections;	// times Reflectivity in UpdateConstants
-	Constants.MetalLook.w = TheSettingManager->GetSettingI("Shaders.PBR.Metal", "DebugView") ? 1.0f : 0.0f;
+	MetalSettings.DebugView = TheSettingManager->GetSettingI("Shaders.PBR.Metal", "DebugView") != 0;
+	Constants.MetalLook.w = MetalSettings.DebugView ? 1.0f : 0.0f;
 	// UNOFFICIAL SharpSky (SkyAmbient.hlsl SkyAmbientSharpened): metal and the env maps take the sky from the direction they
 	// reflect, sharper, rather than its smooth average. 0 = the plain sky.
 	Constants.SharpSky.x = std::clamp(TheSettingManager->GetSettingF("Shaders.PBR.Metal", "SharpSky"), 0.0f, 1.0f);
@@ -438,6 +439,7 @@ void PBRShaders::UpdateConstants() {
 	const float reflectivity = TheShaderManager->GameState.isExterior ? ReflectivitySettings.Exterior : ReflectivitySettings.Interior;
 	Constants.Math.y = reflectivity - 1.0f;
 	Constants.MetalLook.z = MetalSettings.Reflections * reflectivity;
+	Constants.MetalLook.w = MetalSettings.DebugView ? 1.0f : (reflections ? -reflections->UnifiedIblReach() : 0.0f);
 	Constants.Env.w = reflectivity - 1.0f;
 	IblParams = D3DXVECTOR4(
 		IblEnvCube ? cubeShare : 0.0f,
