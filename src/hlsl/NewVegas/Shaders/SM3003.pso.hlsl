@@ -156,6 +156,8 @@ PixOut main(PixIn src_c) {
     float sun_occ = 1.0f;
 #endif
 
+    int n_lights = (int)min(ToggleNumLights.x + ToggleNumLights.y, 4.0f);
+
 #if INTERIOR_SHADOWS && !HAIR_FP
     // UNOFFICIAL forward point-light shadows (Includes/PointShadowForward.hlsl). Light i of the draw is LightData pair i;
     // the DLL leaves a directional light 0 without a shadow. Attenuation as in the loop below.
@@ -165,15 +167,13 @@ PixOut main(PixIn src_c) {
     #define HAIR_PT_ATT(k) saturate(1.0f - sqr(saturate(length(LightData[(k) * 2 + 1].xyz - src_c.f_obj_pos_in.xyz) / max(LightData[(k) * 2 + 1].w, 0.0001f))))
     float3 ptShadow[4] = { (float3)1.0f, (float3)1.0f, (float3)1.0f, (float3)1.0f };
     [branch] if (NVR_PointShadowParams.x > 0.0f) {
-        ptShadow[0] = POINT_SHADOW_LOOKUP(0, HAIR_PT_ATT(0));
-        ptShadow[1] = POINT_SHADOW_LOOKUP(1, HAIR_PT_ATT(1));
-        ptShadow[2] = POINT_SHADOW_LOOKUP(2, HAIR_PT_ATT(2));
-        ptShadow[3] = POINT_SHADOW_LOOKUP(3, HAIR_PT_ATT(3));
+        if (n_lights > 0) ptShadow[0] = POINT_SHADOW_LOOKUP(0, HAIR_PT_ATT(0));
+        if (n_lights > 1) ptShadow[1] = POINT_SHADOW_LOOKUP(1, HAIR_PT_ATT(1));
+        if (n_lights > 2) ptShadow[2] = POINT_SHADOW_LOOKUP(2, HAIR_PT_ATT(2));
+        if (n_lights > 3) ptShadow[3] = POINT_SHADOW_LOOKUP(3, HAIR_PT_ATT(3));
     }
     #undef HAIR_PT_ATT
 #endif
-
-    int n_lights = (int)min(ToggleNumLights.x + ToggleNumLights.y, 4.0f);
 
     float3 diff_sum = 0.0f;
     float3 spec_sum = 0.0f;
@@ -190,8 +190,9 @@ PixOut main(PixIn src_c) {
     const bool beam_on = FLASH_BEAM_ON && SHADOW_VS_PRESENT(src_c.f_shadow_pos.w);
     const float3 beam_obj = src_c.f_beam_obj.xyz * rsqrt(max(dot(src_c.f_beam_obj.xyz, src_c.f_beam_obj.xyz), 1.0e-12f));
 
-    [unroll]
+    [loop]
     for (int li_v = 0; li_v < HAIR_GAME_LIGHTS; li_v++) {
+        [branch] if (li_v >= n_lights) break;
         float3 lc_v = PBRLight(LightData[li_v * 2].rgb);
         float3 gc_c = LightData[li_v * 2].rgb;   // UNOFFICIAL HairHighlight: the game's colour (stored curve, no PBR strength)
 #if INTERIOR_SHADOWS && !HAIR_FP

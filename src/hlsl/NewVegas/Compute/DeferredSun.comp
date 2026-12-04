@@ -24,12 +24,19 @@ layout(set = 1, binding = 9, rgba16f) uniform image2D i_skinSpec; // DeferredSki
 layout(set = 1, binding = 10) uniform texture2D t_sssMask;        // TESR_ScreenSpaceShadows (stand-in t_depth if inactive)
 layout(set = 1, binding = 11) uniform texture2D t_shadowAtlasOld; // TESR_ShadowAtlasOld (stand-in t_depth if inactive)
 layout(set = 1, binding = 12) uniform texture2D t_shadowDynamic;  // TESR_ShadowDynamic (stand-in t_depth if inactive)
+layout(set = 1, binding = 13) uniform textureCube t_envCube;      // TESR_ReflectionsEnv (stand-in 1x1 dummy cube)
+// UNOFFICIAL 2026-11-28 mountain shadows in the deferred sun (core/TerrainShadowBridge.h, kFlagTerrainShadow): the land's shadow heights
+// and the map's ground, as the SunFar pass reads them (effects/TerrainShadows.h); stand-ins t_depth unless the flag is set.
+layout(set = 1, binding = 14) uniform texture2D t_terrainShadow;  // TESR_TerrainShadowBuffer (G16R16: r upper, g lower shadow height)
+layout(set = 1, binding = 15) uniform texture2D t_terrainGround;  // TESR_TerrainShadowGround (L16: the ground)
+layout(set = 1, binding = 16, rgba16f) uniform image2D i_terrainMark; // (review 2026-11-28) 1 where the land's shadow went on the sunlight
+                                                                  //     here (TerrainShadowBridge::Mark; SunFar leaves it out there)
 
 layout(push_constant) uniform Push {
     uint linearSampler;   // 0: LINEAR, CLAMP (cloud shadow)
     uint pointSampler;    // 4: POINT, CLAMP (shadow atlas, char shadow, rt sun)
     uint flags;           // 8: feature flags bitmask
-    uint pad;             // 12
+    uint mipSampler;      // 12: LINEAR, CLAMP, MIPFILTER LINEAR (t_envCube)
 } pc;
 
 layout(set = 2, binding = 0, std140) uniform Constants {
@@ -91,6 +98,14 @@ layout(set = 2, binding = 0, std140) uniform Constants {
     vec4  skyIrradianceTerrain[9]; // 95..103: TESR_SkyIrradianceTerrain[0..8]
     vec4  terrainSkyData;          // 104: TESR_TerrainSkyData
     vec4  dsShadowDetail;          // 105: (BumpedSkylight, WarmBounce, SkySheen, MicroCavity)
+    vec4  pbrIbl;                  // 106: PBR v2 IBL (cubeWeight, maxMip, metalReflScale, invCubeStrength)
+    vec4  pbrAmb;                  // 107: PBR v2 linear cell ambient.rgb + dielReflScale
+    vec4  pbrReflHandoff;          // 108: (worldReflWeight, maxRough, 0, 0) for Reflections <-> PBR v2 IBL handoff
+    vec4  terrainRel;             // 109: (2026-11-28) TESR_TerrainShadowData made camera-relative: x west edge - camera x, y north edge - camera y,
+                                  //      z 1 / width (units), w strength (0: off)
+    vec4  terrainRange;           // 110: TESR_TerrainShadowRange: x lowest encoded height, y encoded range, z bias, w blur
+    vec4  terrainParams;          // 111: x 1 / height (units) (TESR_TerrainShadowParams.x), y camera z (world), z unused, w Contrast
+    vec4  pbrDfg[1024];        // 112..1135: PBR v2 table (src/core/PbrDfgLut.h; PbrCore.glsl PBR_DFG)
 } cb;
 
 // Flag bits (must match DeferredSun.h)
@@ -119,6 +134,8 @@ const uint kFlagIsExterior       = 1u << 21u;
 const uint kFlagSSShadows        = 1u << 22u;
 const uint kFlagSunCrossFade     = 1u << 23u;
 const uint kFlagViewModel        = 1u << 24u;
+const uint kFlagPbrV2            = 1u << 25u;   // [Shaders.PBR.Main] PbrV2: the PbrCore.glsl BRDF
+const uint kFlagTerrainShadow    = 1u << 26u;   // (2026-11-28) the land's shadow on the sunlight (rows 109-111, t_terrainShadow / t_terrainGround)
 
 bool HasFlag(uint bit) { return (pc.flags & bit) != 0u; }
 
@@ -126,13 +143,15 @@ bool HasFlag(uint bit) { return (pc.flags & bit) != 0u; }
 #include "DeferredCommon.glsl"
 
 const float kSkinF0 = 0.028;
-const float kSkinLobe0 = 0.75;
-const float kSkinLobe1 = 1.3;
-const float kSkinLobeMix = 0.15;
-const vec3  kSkinTransmitTint = vec3(1.0, 0.28, 0.12);
+const float kSkinLobe0 = 0.55;
+const float kSkinLobe1 = 1.35;
+const float kSkinLobeMix = 0.22;
+const float kSkinSheenAlpha = 0.1225;
+const float kSkinSheenF0 = 0.045;
+const vec3  kSkinTransmitTint = vec3(1.0, 0.16, 0.14);
 const float kSkinTransmitDistortion = 0.3;
 const float kSkinTransmitPower = 4.0;
-const vec3  kSkinPenumbraTint = vec3(0.3, 0.06, 0.04);
+const vec3  kSkinPenumbraTint = vec3(0.58, 0.14, 0.12);
 const float kFdSkinCodeBase = 4.0;
 const float kFdSkinCodeMin = 3.5;
 
@@ -177,35 +196,99 @@ vec3 DDRay(vec2 vpos) {
     return cb.dd[2].xyz + cb.dd[0].xyz * (ndc.x * cb.dd[0].w) + cb.dd[1].xyz * (ndc.y * cb.dd[1].w);
 }
 
-vec3 EvalSunSheen(vec3 N, vec3 V, vec3 L, vec3 albedo, vec3 sunColor, float r, float metal, float isSpecular, float strength, float rSheen) {
-    float dry = clamp(1.0 - metal, 0.0, 1.0);
-    if (strength <= 0.0001 || dry <= 0.001) return vec3(0.0);
-    float NdotL = clamp(dot(N, L), 0.0, 1.0);
-    if (NdotL <= 1.0e-4) return vec3(0.0);
-    float NdotV = clamp(dot(N, V), 0.0, 1.0);
-    vec3 H = normalize(V + L);
-    float NdotH = clamp(dot(N, H), 0.0, 1.0);
-    float roughW = isSpecular > 0.5 ? smoothstep(0.18, 0.50, r) : 1.0;
-    float a = rSheen * rSheen;
-    float a2 = a * a;
-    float dDenom = NdotH * NdotH * (a2 - 1.0) + 1.0;
-    float broadD = a2 / max(3.14159265 * dDenom * dDenom, 1.0e-4);
-    float fGraz = pow(1.0 - NdotV, 3.0);
-    float fSheen = 0.04 + 0.14 * fGraz;
-    vec3 glaze = sunColor * (broadD * fSheen * NdotL * 0.65);
-    float litGate = smoothstep(0.0, 0.22, NdotL);
-    float graze = pow(1.0 - NdotV, 2.5);
-    float retro = 0.5 + 0.5 * clamp(dot(V, L), 0.0, 1.0);
-    float orenLift = (0.28 * NdotL + 0.38 * graze * litGate) * (0.75 + 0.45 * retro);
-    float albLuma = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
-    vec3 sheenTint = mix(albedo, vec3(albLuma * 0.70 + 0.30), 0.40);
-    vec3 dustSheen = sunColor * sheenTint * orenLift;
-    return (glaze + dustSheen) * (strength * dry * roughW);
+// UNOFFICIAL 2026-12-01 pbr-sunsheen: EON (Energy-Preserving Oren-Nayar, 2024) rough diffuse + Charlie/Neubelt grazing sheen
+// (Shaders/DeferredSun.hlsl ApplySunSheen, keep in step). Strictly energy-conserving, preserves black levels, scales with real roughness.
+float EonG(float mu) {
+    return (1.0 - mu) * (0.286945 + (-0.018752 - 0.198366 * mu) * mu);
+}
+vec3 EvalEONDiffuse(vec3 albedo, float NdotV, float NdotL, float LdotV, float r) {
+    if (r <= 1.0e-4) return albedo;
+    const float AF = 1.0 / (1.0 + 0.2877934 * r);
+    const float s = LdotV - NdotL * NdotV;
+    const float t = s > 0.0 ? max(max(NdotL, NdotV), 1.0e-4) : 1.0;
+    const vec3 f_ss = albedo * (AF * (1.0 + r * (s / t)));
+    const float Eo = AF * (1.0 + r * EonG(NdotV));
+    const float Ei = AF * (1.0 + r * EonG(NdotL));
+    const float Eavg = AF * (1.0 + 0.072488 * r);
+    const vec3 rho_ms = (albedo * albedo * Eavg) / max(vec3(1.0) - albedo * (1.0 - Eavg), vec3(1.0e-4));
+    const vec3 f_ms = rho_ms * (max(1.0 - Eo, 0.0) * max(1.0 - Ei, 0.0) / max(1.0 - Eavg, 1.0e-4));
+    return f_ss + f_ms;
+}
+float CharlieAlbedo(float NdotV, float alpha) {
+    return clamp(mix(0.65, 0.54, alpha) * pow(max(1.0 - NdotV, 1.0e-5), mix(2.2, 1.15, alpha)) + mix(0.02, 0.14, alpha), 0.0, 0.95);
+}
+void ApplySunSheen(inout vec3 light, vec3 N, vec3 V, vec3 L, vec3 albedo, vec3 sunColor, float r, float metal, float model, float strength, float rSheen, float dryKeep, bool applyEon) {
+    const float dry = clamp(1.0 - metal, 0.0, 1.0);
+    const float NdotL = clamp(dot(N, L), 0.0, 1.0);
+    if (strength <= 0.0001 || dry <= 0.001 || NdotL <= 1.0e-4) return;
+    const float NdotV = clamp(dot(N, V), 0.0, 1.0);
+    const float LdotV = clamp(dot(L, V), -1.0, 1.0);
+    const vec3 hSum = V + L;
+    const float hLen2 = dot(hSum, hSum);
+    const vec3 H = hLen2 > 1.0e-6 ? hSum * inversesqrt(hLen2) : N;
+    const float NdotH = clamp(dot(N, H), 0.0, 1.0);
+    const float LdotH = clamp(dot(L, H), 0.0, 1.0);
+
+    // 1. EON rough diffuse delta over Lambertian (clamped at rEon <= r so white furnace <= 1.0 at all strengths; PbrV2 uses Chan 2018 instead)
+    if (applyEon) {
+        const float rEon = clamp(r * min(strength, 1.0), 0.0, 1.0);
+        const vec3 eonDiff = EvalEONDiffuse(albedo, NdotV, NdotL, LdotV, rEon);
+        const float f0Approx = 0.04 + 0.96 * pow(max(1.0 - LdotH, 1.0e-5), 5.0) * (1.0 - r * dry);
+        light = max(light + (eonDiff - albedo) * ((1.0 - f0Approx) * dry * NdotL) * sunColor, vec3(0.0));
+    }
+
+    // 2. Charlie NDF + Neubelt visibility grazing sheen (material-classed, energy-conserving base scale, wet-gated)
+    if (dryKeep <= 0.001) return;
+    const bool isCloth = abs(model - 3.0) < 0.5;
+    const float clothMask = isCloth ? smoothstep(0.20, 0.55, r) : 0.0;
+    const float dustMask = !isCloth ? (r * r * smoothstep(0.35, 0.75, r)) : 0.0;
+    const float sheenWeight = dry * strength * dryKeep * (isCloth ? 0.42 * clothMask : 0.20 * dustMask);
+    if (sheenWeight <= 1.0e-4) return;
+
+    const float albLuma = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
+    const vec3 sheenTint = mix(albedo, vec3(albLuma), 0.35);
+    const vec3 sheenColor = clamp(sheenTint * sheenWeight, vec3(0.0), vec3(0.85));
+
+    const float alpha = clamp(rSheen * rSheen, 0.08, 1.0);
+    const float invA = 1.0 / alpha;
+    const float sin2H = clamp(1.0 - NdotH * NdotH, 1.0e-4, 1.0);
+    const float D = (2.0 + invA) * pow(sin2H, 0.5 * invA) * 0.5;
+    const float Vis = 0.25 / max(NdotL + NdotV - NdotL * NdotV, 1.0e-4);
+    const float eSheen = max(CharlieAlbedo(NdotV, alpha), CharlieAlbedo(NdotL, alpha));
+    const float maxSheen = max(sheenColor.r, max(sheenColor.g, sheenColor.b));
+    const float baseScale = 1.0 - clamp(maxSheen * eSheen, 0.0, 0.65);
+    light = max(light * baseScale + sheenColor * (D * Vis * NdotL) * sunColor, vec3(0.0));
 }
 
-vec3 GetSunLightingModel(float specular, vec3 toSun, vec3 radiance, vec3 toEye, vec3 N, vec3 baseColor, float r, float metal, float specF0Diel, float specFade) {
+float PbrV2MicroRough(float baseRough, float pixelCav, float albLum, float metal, bool hasSpecBit) {
+    const float cavDelta = (pixelCav < 1.0)
+        ? (1.0 - pixelCav) * 0.30
+        : (hasSpecBit ? -min(pixelCav - 1.0, 0.45) * 0.12 : 0.0);
+    const float grimeDelta = (hasSpecBit && metal < 0.25)
+        ? (1.0 - smoothstep(0.025, 0.15, albLum)) * 0.14 * (1.0 - metal)
+        : 0.0;
+    return clamp(baseRough + cavDelta + grimeDelta, 0.04, 1.0);
+}
+
+vec3 GetSunLightingModel(float specular, vec3 toSun, vec3 radiance, vec3 toEye, vec3 N, vec3 baseColor, float rawR, float roughScale, float metal, float specF0Diel, float specFade, float pixelCav) {
     const vec3 scaled = radiance * LinScale(cb.pbrData.z);
     const vec3 graded = mix(vec3(luma(baseColor)), baseColor, cb.pbrExtraData.x);
+    if (HasFlag(kFlagPbrV2)) {
+        const vec3 nrm = normalize(N);
+        const float albLum = luma(baseColor);
+        const float rMatte = PbrV2MicroRough(clamp(PbrV2MatteRough(rawR) * roughScale, 0.04, 1.0), pixelCav, albLum, metal, false);
+        const float rSpec = PbrV2MicroRough(clamp(rawR * roughScale, 0.04, 1.0), pixelCav, albLum, metal, true);
+        if (specular <= 0.5) {
+            return PbrV2Sun(metal, rMatte, graded, nrm, toEye, toSun, scaled, kPbrV2MatteF0, 0.0, 0.0);
+        }
+        const vec3 lit = PbrV2Sun(metal, rSpec, graded, nrm, toEye, toSun, scaled, specF0Diel, clamp(cb.dsSheen.z, 0.0, 1.0), clamp(cb.dsSheen.w, 0.0, 1.0));
+        if (specFade < 0.9999) {
+            const vec3 matteLit = PbrV2Sun(metal, rMatte, graded, nrm, toEye, toSun, scaled, kPbrV2MatteF0, 0.0, 0.0);
+            return mix(matteLit, lit, specFade);
+        }
+        return lit;
+    }
+    const float r = clamp(rawR * roughScale, 0.04, 1.0);
     if (specular > 0.5) {
         const vec3 sunLit = PBRSun(metal, r, graded, N, toEye, toSun, scaled, specF0Diel, true, clamp(cb.dsSheen.z, 0.0, 1.0), clamp(cb.dsSheen.w, 0.0, 1.0));
         if (specFade < 0.9999) {
@@ -219,6 +302,7 @@ vec3 GetSunLightingModel(float specular, vec3 toSun, vec3 radiance, vec3 toEye, 
 vec3 LandSun(vec3 L, vec3 sunLin, vec3 V, vec3 N, vec3 albedo, float r) {
     if (cb.terrainExtraData.x != 0.0) {
         const vec3 graded = mix(vec3(luma(albedo)), albedo, cb.terrainExtraData.y);
+        if (HasFlag(kFlagPbrV2)) return PbrV2Sun(clamp(cb.terrainData.x, 0.0, 1.0), r, graded, N, V, L, sunLin * LinScale(cb.terrainData.z), 0.04, 0.0, 0.0);
         return max(vec3(0.0), PBRSun(clamp(cb.terrainData.x, 0.0, 1.0), r, graded, N, V, L, sunLin * LinScale(cb.terrainData.z), 0.04, false, 0.0, 0.0));
     }
     return albedo * shades(N, L) * sunLin;
@@ -265,7 +349,7 @@ vec3 SkinDiffusion(vec3 N, vec3 Nsoft, vec3 L, float skinCurvature) {
     const vec3 NdotL = vec3(dot(Nsoft, L), dot(normalGreen, L), dot(normalBlue, L));
     if (skinCurvature > 0.002) {
         const float c = skinCurvature;
-        const vec3 lambda = vec3(2.4 * pow(c, -1.5), 28.0 / (c * c), 71.0 / (c * c));
+        const vec3 lambda = vec3(2.0 * pow(c, -1.4), 34.0 / (c * c), 82.0 / (c * c));
         return SkinSGIrradiance(NdotL, lambda);
     }
     return clamp(NdotL, 0.0, 1.0);
@@ -301,13 +385,34 @@ vec3 SkinSpecularSun(vec3 N, vec3 V, vec3 L, vec3 light, float skinRough, float 
                            BRDFPi(r1, fres, NdotV, NdotL, NdotH, false) * n1, kSkinLobeMix);
     return lobes * (NdotL * skinSpecScale * SkinVanillaMatch()) * light;
 }
+vec3 SkinTransmittance(float d) {
+    const float dd = -d * d;
+    return vec3(0.233, 0.455, 0.649) * exp(dd / 0.0064)
+         + vec3(0.100, 0.336, 0.344) * exp(dd / 0.0484)
+         + vec3(0.118, 0.198, 0.000) * exp(dd / 0.187)
+         + vec3(0.113, 0.007, 0.007) * exp(dd / 0.567)
+         + vec3(0.358, 0.004, 0.000) * exp(dd / 1.99)
+         + vec3(0.078, 0.000, 0.000) * exp(dd / 7.41);
+}
+vec3 SkinSheen(vec3 N, vec3 V, vec3 L, vec3 light) {
+    const vec3 H = normalize(V + L);
+    const float NdotL = clamp(dot(N, L), 1.0e-5, 1.0);
+    const float NdotV = clamp(abs(dot(N, V)) + 1.0e-5, 0.0, 1.0);
+    const float NdotH = clamp(dot(N, H), 0.0, 1.0);
+    const float VdotH = clamp(dot(V, H), 0.0, 1.0);
+    const float invAlpha = 1.0 / kSkinSheenAlpha;
+    const float dPi = (2.0 + invAlpha) * pow(max(1.0 - NdotH * NdotH, 1.0e-6), invAlpha * 0.5) * 0.5;
+    const float visibility = 0.25 / max(NdotL + NdotV - NdotL * NdotV, 1.0e-5);
+    const float fresnel = Fresnel(vec3(kSkinSheenF0), vec3(1.0), VdotH).x;
+    return (dPi * visibility * fresnel * NdotL) * light;
+}
 vec3 SkinSunLight(vec3 albedo, vec3 N, vec3 Ngeo, vec3 Nsoft, vec3 V, vec3 L, vec3 light, float shadow,
                   float skinRough, float skinSpecScale, float skinThinness, float skinCurvature, out vec3 specular) {
     L = normalize(L);
     const float geometricNdotL = dot(Ngeo, L);
     const vec3 scattered = SkinDiffusion(N, Nsoft, L, skinCurvature);
     const vec3 direct = min(scattered, vec3(clamp(dot(N, L), 0.0, 1.0)));
-    const vec3 wrapped = scattered - direct;
+    const vec3 wrapped = (scattered - direct) * vec3(1.12, 0.72, 0.62);
     float selfShadowed = clamp((0.05 - geometricNdotL) / 0.15, 0.0, 1.0);
     selfShadowed = selfShadowed * selfShadowed * (3.0 - 2.0 * selfShadowed) * clamp(cb.skinLook.z, 0.0, 1.0);
     const vec3 shadowColor = SkinShadow(shadow);
@@ -316,8 +421,9 @@ vec3 SkinSunLight(vec3 albedo, vec3 N, vec3 Ngeo, vec3 Nsoft, vec3 V, vec3 L, ve
     const float farSide = clamp(0.3 - geometricNdotL, 0.0, 1.0);
     const vec3 transmitDir = normalize(L + Nsoft * kSkinTransmitDistortion);
     const float back = pow(clamp(dot(V, -transmitDir), 0.0, 1.0), kSkinTransmitPower);
-    const vec3 transmitted = albedo * SkinLinearColor(kSkinTransmitTint) * (back * thin * farSide * cb.skinMaterial.w * shadow);
-    specular = SkinSpecularSun(N, V, L, light, skinRough, skinSpecScale) * shadow;
+    const vec3 specTint = SkinLinearColor(SkinTransmittance(0.28 / max(skinThinness, 0.25)) * vec3(1.15, 0.65, 0.60));
+    const vec3 transmitted = albedo * specTint * (back * thin * farSide * cb.skinMaterial.w * mix(0.35, 1.0, shadow));
+    specular = SkinSpecularSun(N, V, L, light, skinRough, skinSpecScale) * shadow + SkinSheen(N, V, L, light) * (0.30 * shadow);
     return (diffuse + transmitted) * light;
 }
 vec3 FDSkinThroughTap(float lsZ, float occluder, float worldPerDepth, float tBias, vec3 d) {
@@ -502,8 +608,9 @@ float EvalMicroCavity(ivec2 px, vec3 N, vec3 Nw, float camDist, float strength, 
     const float tol = camDist * 0.02 + 2.0;
     const vec3 P0 = N - Nw;
 
+    const float div1 = SampleCavityRing(px, 1, P0, Nw, camDist, tol, vpMin, vpMax);
     const float div3 = SampleCavityRing(px, 3, P0, Nw, camDist, tol, vpMin, vpMax);
-    const float div = clamp(div3 * 2.8, -1.0, 1.0);
+    const float div = clamp((0.60 * div1 + 0.40 * div3) * 3.0, -1.0, 1.0);
 
     const float steep = 1.0 - clamp(dot(N, Nw), 0.0, 1.0);
     const float nonConvex = 1.0 - smoothstep(0.0, 0.25, div);
@@ -752,6 +859,27 @@ float DSCloudSunAt(vec3 P, float strength) {
     vec2 edge = min(suv, 1.0 - suv);
     float inside = saturate(min(edge.x, edge.y) * 10.0);
     return mix(1.0, textureLod(sampler2D(t_cloudShadow, NVR_SAMPLER(pc.linearSampler)), suv, 0.0).r, inside * strength);
+}
+// UNOFFICIAL 2026-11-28 the land's shadow (mountains), as the SunFar pass works it out (Effects/SunFar.fx.hlsl TerrainShadow, after Conor's
+// port of Community Shaders' Terrain Shadows): 1 lit, toward 0 where the land between the point and the sun is higher than the light
+// that reaches it; faded out at the map's edge. P is camera-relative, so the map's edges come camera-relative too (precision).
+float DSTerrainShadow(vec3 P) {
+    if (cb.terrainRel.w <= 0.0) return 1.0;
+    const vec2 uv = vec2((P.x - cb.terrainRel.x) * cb.terrainRel.z, (cb.terrainRel.y - P.y) * cb.terrainParams.x);
+    const vec2 edge = min(uv, 1.0 - uv);
+    const float inside = saturate(min(edge.x, edge.y) * 20.0);
+    if (inside <= 0.0) return 1.0;
+    const vec2 shadowEnc = textureLod(sampler2D(t_terrainShadow, NVR_SAMPLER(pc.linearSampler)), uv, 0.0).rg;
+    const float groundEnc = textureLod(sampler2D(t_terrainGround, NVR_SAMPLER(pc.linearSampler)), uv, 0.0).r;
+    const vec3 encoded = vec3(shadowEnc, groundEnc) * cb.terrainRange.y + cb.terrainRange.x;
+    const vec2 heights = encoded.xy - cb.terrainRange.z;
+    // Never below the map's ground: the simplified LOD land dips under it in places and would shadow its own slope.
+    const float z = max(P.z + cb.terrainParams.y, encoded.z);
+    const float lower = heights.y - cb.terrainRange.w;
+    const float transition = heights.x + cb.terrainRange.w - lower;
+    float lit = transition <= 0.0 ? (z >= heights.x ? 1.0 : 0.0) : saturate((z - lower) / transition);
+    lit = saturate((lit - 0.5) * cb.terrainParams.w + 0.5);   // Contrast: a steeper edge
+    return mix(1.0, lit, cb.terrainRel.w * inside);
 }
 float GetOldSunShadowPass(vec3 P, vec3 Nw, bool skinPx, out float covered) {
     float nDL = dot(Nw, cb.shadowCrossFade.yzw);
@@ -1041,7 +1169,8 @@ void main() {
     float viewZ = storedZ;
     if (cb.dsCtrl.y > 0.5) {
         const float linearZ = HasFlag(kFlagDepthIsLinear) ? rawDepth : DDViewZ(rawDepth, cb.dd[2].w, cb.dd[4].w);
-        if (!HasFlag(kFlagDepthAgree) || abs(linearZ - storedZ) <= storedZ * (1.0 / 512.0) + 0.5) {
+        const bool distClamped = normals.b >= 64000.0 && linearZ > 60000.0;
+        if (!HasFlag(kFlagDepthAgree) || distClamped || abs(linearZ - storedZ) <= storedZ * (1.0 / 512.0) + 0.5) {
             viewZ = linearZ;
         }
     }
@@ -1064,8 +1193,13 @@ void main() {
     const vec3 Nw = (foliage && grassF && cb.dsCtrl.w > 1.5) ? vec3(0.0, 0.0, 1.0) : ShadowDecodeNormal(normals.rg);
     const float model = FDModel(m.r);
     const bool land = abs(model - 4.0) < 0.5;
-    const float r = GBufferRoughness(m.b);
-    const float metal = clamp((m.r - floor(m.r)) / 0.49, 0.0, 1.0);
+    const float rawR = GBufferRoughness(m.b);
+    const float rawMetal = clamp((m.r - floor(m.r)) / 0.49, 0.0, 1.0);
+    const bool objScale = !skinPx && !land && !foliage;
+    const float roughScale = objScale ? max(1.0 + cb.pbrMath.w, 0.05) : 1.0;
+    const float metalScale = objScale ? max(1.0 + cb.pbrMath.z, 0.0) : 1.0;
+    const float r = (objScale && rawR >= 0.0) ? clamp(rawR * roughScale, 0.04, 1.0) : rawR;
+    const float metal = clamp(rawMetal * metalScale, 0.0, 1.0);
     const vec3 L = cb.dsSun.xyz;
     const vec3 sunLin = LinColor(cb.dsSunColor.rgb) * cb.dsSun.w;
     const vec3 Lland = cb.dsLandSun.w > 0.5 ? cb.dsLandSun.xyz : L;
@@ -1076,6 +1210,16 @@ void main() {
     sunVis = (land && cb.dsVis.x < 0.5) ? 1.0 : sunVis;
     const float dsSpecF0 = (cb.dsVis.y > 0.5 && !land) ? specF0 : 0.04;
     const float dsSpecFade = cb.dsVis.w > 0.0 ? clamp(1.0 - (length(P) - cb.dsVis.z) * cb.dsVis.w, 0.0, 1.0) : 1.0;
+
+    const bool pbrV2On = HasFlag(kFlagPbrV2);
+    const bool sdSkip = skinPx || foliage || abs(model - 8.0) < 0.5 || abs(model - 5.0) < 0.5 || abs(model - 7.0) < 0.5 || FDFarLand(m.r) > 0.5;
+    const float aoScale = max(cb.pbrData.x, 0.0);
+    const float cavStrength = cb.dsShadowDetail.w * aoScale;
+    const float cavDistFade = 1.0 - smoothstep(1400.0, 3800.0, normals.b);
+    float cavityMul = 1.0;
+    if (!sdSkip && !HasFlag(kFlagViewModel) && cavStrength > 0.001 && bumped > 0.5 && cavDistFade > 0.001) {
+        cavityMul = EvalMicroCavity(px, N, Nw, normals.b, cavStrength, cavDistFade);
+    }
 
     float sssAmbScalar = 0.0;
     vec3 light;
@@ -1088,13 +1232,13 @@ void main() {
         } else if (land) {
             light = LandSun(Lland, sunLand, V, N, albedo.rgb, r);
             if (cb.dsSheen.x > 0.0001) {
-                light += EvalSunSheen(N, V, Lland, albedo.rgb, sunLand * (cb.terrainExtraData.x != 0.0 ? LinScale(cb.terrainData.z) : 1.0), r, clamp(cb.terrainData.x, 0.0, 1.0), 1.0, cb.dsSheen.x, cb.dsSheen.y);
+                ApplySunSheen(light, N, V, Lland, albedo.rgb, sunLand * (cb.terrainExtraData.x != 0.0 ? LinScale(cb.terrainData.z) : 1.0), r, clamp(cb.terrainData.x, 0.0, 1.0), 4.0, cb.dsSheen.x, cb.dsSheen.y, 1.0, !HasFlag(kFlagPbrV2));
             }
         } else {
             const float isSpec = FDSunSpecular(albedo.a, m.r);
-            light = GetSunLightingModel(isSpec, L, sunLin, V, N, albedo.rgb, r, metal, dsSpecF0, dsSpecFade);
+            light = GetSunLightingModel(isSpec, L, sunLin, V, N, albedo.rgb, rawR, roughScale, metal, dsSpecF0, dsSpecFade, cavityMul);
             if (cb.dsSheen.x > 0.0001) {
-                light += EvalSunSheen(N, V, L, albedo.rgb, sunLin * LinScale(cb.pbrData.z), r, metal, isSpec, cb.dsSheen.x, cb.dsSheen.y);
+                ApplySunSheen(light, N, V, L, albedo.rgb, sunLin * LinScale(cb.pbrData.z), r, metal, model, cb.dsSheen.x, cb.dsSheen.y, 1.0, !HasFlag(kFlagPbrV2));
             }
         }
         // UNOFFICIAL 2026-11-25 MaterialSSS Phase 2 (parity with DeferredSun.hlsl): fold before GetSunShadow so backlit pixels test cascades accurately.
@@ -1102,8 +1246,9 @@ void main() {
             const bool isExt = HasFlag(kFlagIsExterior);
             const vec3 effSun = land ? sunLand : sunLin;
             const vec3 effL = land ? Lland : L;
-            if (!foliage && !grassF && metal < 0.25 && r > 0.42) {
-                const float nmr = (1.0 - metal) * smoothstep(0.42, 0.88, r);
+            const float sssSheenKeep = 1.0 - clamp(cb.dsSheen.x, 0.0, 1.0);
+            if (!HasFlag(kFlagPbrV2) && !foliage && !grassF && metal < 0.25 && r > 0.42 && sssSheenKeep > 0.001) {
+                const float nmr = (1.0 - metal) * smoothstep(0.42, 0.88, r) * sssSheenKeep;
                 light += albedo.rgb * effSun * (r * r * 0.20 * (0.35 + 0.65 * (1.0 - clamp(dot(N, V), 0.0, 1.0))) * max(dot(N, effL), 0.0) * nmr);
             }
             if (isExt && L.z > 0.02 && metal < 0.35) {
@@ -1112,8 +1257,8 @@ void main() {
                 light += albedo.rgb * vec3(0.36, 0.25, 0.14) * (bs * 0.70);
                 sssAmbScalar = bs * 0.30 * (foliage ? 1.0 : sunVis);
             }
-            if (abs(model - 3.0) < 0.5) {
-                light += mix(vec3(1.0), albedo.rgb, 0.55) * sunLin * (0.12 * pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 3.2) * clamp(dot(Nw, L) * 0.65 + 0.35, 0.0, 1.0));
+            if (abs(model - 3.0) < 0.5 && sssSheenKeep > 0.001) {
+                light += mix(vec3(1.0), albedo.rgb, 0.55) * sunLin * (0.12 * sssSheenKeep * pow(max(1.0 - clamp(dot(N, V), 0.0, 1.0), 1.0e-5), 3.2) * clamp(dot(Nw, L) * 0.65 + 0.35, 0.0, 1.0));
             }
             const bool isPlant = (foliage && !grassF) || abs(model - 5.0) < 0.5;
             const bool isGrass = grassF || abs(model - 7.0) < 0.5;
@@ -1151,13 +1296,18 @@ void main() {
             shadow *= mix(sss, 1.0, sssFade);
         }
     }
+    // UNOFFICIAL 2026-11-28 mountain shadows: on the sunlight here, before fog and sky light (SunFar leaves this pixel's land part out)
+    if (HasFlag(kFlagTerrainShadow)) {
+        if (dot(light, vec3(1.0)) > 0.0) shadow *= DSTerrainShadow(P);
+        imageStore(i_terrainMark, px, vec4(1.0));   // this pixel's sunlight is done here: SunFar leaves the land's part out
+    }
 
     if (skinPx) {
         float skinMask, skinThin, skinSoft;
         FDSkinDecode(normals.a, skinMask, skinThin, skinSoft);
         const float wet = clamp(cb.skinLook.y, 0.0, 1.0);
         const float skinSpecScale = skinMask * 2.0 * cb.skinMaterial.x * (1.0 + wet);
-        const float skinCurvature = cb.skinDebug.w > 0.5 ? 0.0 : clamp(skinThin * cb.skinMaterial.z, 0.0, 1.0);
+        const float skinCurvature = clamp(skinThin * cb.skinMaterial.z, 0.0, 1.0) * (cb.skinDebug.w > 0.5 ? 0.55 : 1.0);
         if (cb.skinSSS.w > 0.5) skinThin = 0.0;
         const vec3 skinNsoft = normalize(mix(Nw, N, skinSoft));
         const vec3 skinSun = sunLin * LinScale(cb.pbrData.z);
@@ -1165,6 +1315,17 @@ void main() {
         light = SkinSunLight(albedo.rgb, N, Nw, skinNsoft, V, L, skinSun, shadow, r, skinSpecScale, skinThin, skinCurvature, skinSpecular);
         light += skinSpecular;
         light += FDSkinSunTransmission(P, Nw, V, L, albedo.rgb, skinSun);
+        if (HasFlag(kFlagIsExterior) && L.z > 0.02) {
+            const float sunElev = smoothstep(0.02, 0.25, L.z);
+            const float litFace = shadow * clamp(dot(Nw, L), 0.0, 1.0);
+            const float shadowGate = mix(1.0, 0.25, litFace);
+            const vec3 bounceDir = normalize(vec3(-L.x, -L.y, -0.35));
+            const float oppLobe = clamp(dot(skinNsoft, bounceDir), 0.0, 1.0);
+            const float groundLobe = clamp(0.55 - 0.55 * skinNsoft.z, 0.0, 1.0);
+            const float wbStr = max(cb.dsShadowDetail.y, 0.65);
+            light += albedo.rgb * skinSun * vec3(1.0, 0.76, 0.56) * ((0.60 * oppLobe + 0.40 * groundLobe) * sunElev * shadowGate * 0.16 * wbStr);
+            light += albedo.rgb * vec3(0.20, 0.11, 0.08) * (luma(skinSun) * sunElev * (1.0 - litFace) * 0.16);
+        }
         if (HasFlag(kFlagSkinSpecActive)) {
             const vec3 specTotal = skinSpecular + SkinSkyReflection(V, Nw, N, r, skinSpecScale);
             if (dot(specTotal, vec3(1.0)) > 0.0) {
@@ -1184,11 +1345,9 @@ void main() {
 
     float indirectMul = 1.0;
     vec3 indirectAdd = vec3(0.0);
-    const bool sdSkip = skinPx || foliage || abs(model - 8.0) < 0.5 || abs(model - 5.0) < 0.5 || abs(model - 7.0) < 0.5 || FDFarLand(m.r) > 0.5;
-    if (!sdSkip && dot(cb.dsShadowDetail, vec4(1.0)) > 0.001) {
+    if (!sdSkip && (pbrV2On || dot(cb.dsShadowDetail, vec4(1.0)) > 0.001)) {
         const bool isExt = HasFlag(kFlagIsExterior);
         const float sdDistFade = 1.0 - smoothstep(2500.0, 7000.0, viewZ);
-        const float cavDistFade = 1.0 - smoothstep(1400.0, 3800.0, viewZ);
         const vec3 N_eff = normalize(mix(Nw, N, 0.85));
         const vec3 graded = land
             ? (cb.terrainExtraData.x != 0.0 ? mix(vec3(luma(albedo.rgb)), albedo.rgb, cb.terrainExtraData.y) : albedo.rgb)
@@ -1228,7 +1387,7 @@ void main() {
             const float bounceW = (0.65 * oppLobe + 0.35 * groundLobe) * sunElev * shadowGate * (land ? 0.55 : 1.0) * sdDistFade;
             indirectAdd += graded * nonMetal * effSun * bounceTint * (bounceW * 0.14 * cb.dsShadowDetail.y);
         }
-        if (isExt && cb.dsShadowDetail.z > 0.001 && skyScale > 1.0e-5 && nonMetal > 0.001 && sdDistFade > 0.001) {
+        if (!pbrV2On && isExt && cb.dsShadowDetail.z > 0.001 && skyScale > 1.0e-5 && nonMetal > 0.001 && sdDistFade > 0.001) {
             const float rEff = clamp(r, 0.35, 0.96);
             const float f0 = land ? 0.035 : clamp(dsSpecF0, 0.02, 0.05);
             const vec3 R = reflect(-V, N_eff);
@@ -1242,8 +1401,61 @@ void main() {
             const float brdf = EnvBRDFApprox(vec3(f0), rEff, NdotV).x;
             indirectAdd += LinColor(skyRad) * (brdf * skyScale * horizon * skyUp * nonMetal * 0.55 * cb.dsShadowDetail.z * sdDistFade);
         }
-        if (cb.dsShadowDetail.w > 0.001 && bumped > 0.5 && cavDistFade > 0.001) {
-            indirectMul *= EvalMicroCavity(px, N, Nw, normals.b, cb.dsShadowDetail.w, cavDistFade);
+        if (!HasFlag(kFlagViewModel) && cavStrength > 0.001 && bumped > 0.5 && cavDistFade > 0.001) {
+            indirectMul *= cavityMul;
+        }
+        if (pbrV2On && abs(model - 9.0) > 0.5 && abs(model - 10.0) > 0.5) {
+            const bool hasSpec = land || FDSunSpecular(albedo.a, m.r) > 0.5;
+            const float baseRV2 = land ? (rawR < 0.0 ? 1.0 : rawR) : clamp((hasSpec ? rawR : PbrV2MatteRough(rawR)) * roughScale, 0.04, 1.0);
+            const float rV2 = land ? baseRV2 : PbrV2MicroRough(baseRV2, cavityMul, luma(albedo.rgb), effMetal, hasSpec);
+            const float f0V2 = land ? 0.04 : (hasSpec ? dsSpecF0 : kPbrV2MatteF0);
+            const float coatV2 = (!land && hasSpec) ? clamp(cb.dsSheen.z, 0.0, 1.0) : 0.0;
+            const float pearlV2 = (!land && hasSpec) ? clamp(cb.dsSheen.w, 0.0, 1.0) : 0.0;
+            const PbrV2Pixel v2Ibl = PbrV2Setup(graded, effMetal, rV2, f0V2, N, V, coatV2, pearlV2);
+            const vec3 R = PbrV2DominantDir(N, V, rV2);
+            vec3 envRad;
+            float localLum;
+            if (isExt) {
+                const vec3 skyRad = mix(SkySHSharp(R, land), SkySHDiffuse(R, land), clamp(rV2 * 1.15, 0.0, 1.0));
+                envRad = LinColor(skyRad) * max(skyScale, 0.05);
+                localLum = luma(envRad) + luma(sunLin) * (0.06 * shadow * sunVis);
+            } else {
+                const vec3 cellAmb = max(cb.pbrAmb.rgb, vec3(0.0));
+                const float hemi = 0.62 + 0.38 * clamp(R.z * 0.5 + 0.5, 0.0, 1.0);
+                const float metalCubeW = smoothstep(0.35, 0.85, effMetal);
+                envRad = mix(cellAmb, max(cellAmb * 1.05, vec3(0.0005)), metalCubeW) * hemi;
+                const float ambLum = luma(cellAmb);
+                localLum = mix(ambLum, max(ambLum * 1.35, 0.003), metalCubeW);
+            }
+            vec3 coatEnvRad = envRad;
+            if (cb.pbrIbl.x > 0.001) {
+                const float lod = PbrV2CubeLod(rV2, cb.pbrIbl.y, cb.pbrIbl.w);
+                const vec4 sharpC = textureLod(samplerCube(t_envCube, NVR_SAMPLER(pc.mipSampler)), R, lod);
+                const vec4 coarseC = sharpC.a < 0.996 ? textureLod(samplerCube(t_envCube, NVR_SAMPLER(pc.mipSampler)), R, min(lod + 2.0, cb.pbrIbl.y)) : sharpC;
+                envRad = PbrV2MatchEnvCube(envRad, sharpC, coarseC, cb.pbrIbl.x, localLum, cb.pbrIbl.w, effMetal);
+                if (v2Ibl.clearcoat > 0.0) {
+                    const vec3 Rc = reflect(-V, Nw);
+                    const float cLod = PbrV2CubeLod(0.06, cb.pbrIbl.y, cb.pbrIbl.w);
+                    const vec4 cSharp = textureLod(samplerCube(t_envCube, NVR_SAMPLER(pc.mipSampler)), Rc, cLod);
+                    const vec4 cCoarse = cSharp.a < 0.996 ? textureLod(samplerCube(t_envCube, NVR_SAMPLER(pc.mipSampler)), Rc, min(cLod + 2.0, cb.pbrIbl.y)) : cSharp;
+                    coatEnvRad = PbrV2MatchEnvCube(coatEnvRad, cSharp, cCoarse, cb.pbrIbl.x, localLum, cb.pbrIbl.w, 1.0);
+                }
+            }
+            const float rawAo = clamp(cavityMul, 0.25, 1.0) * clamp(1.0 - 0.25 * (1.0 - sunVis), 0.75, 1.0);
+            const float ao = clamp(mix(1.0, rawAo, min(aoScale, 1.5)), 0.15, 1.0);
+            const float coatHor = PbrHorizonOcc(reflect(-V, Nw), Nw);
+            float reflKeep = 1.0;
+            if (cb.pbrReflHandoff.x > 0.001 && !land && hasSpec) {
+                const float maxR = max(cb.pbrReflHandoff.y, 0.05);
+                const float reflCov = cb.pbrReflHandoff.x * (1.0 - smoothstep(0.6 * maxR, maxR, rV2));
+                reflKeep = 1.0 - reflCov * 0.85;
+            }
+            const float intPolished = smoothstep(0.55, 0.15, rV2) * smoothstep(0.25, 0.70, effMetal);
+            const float intMetalGate = mix(smoothstep(0.75, 0.28, rV2), 1.0, intPolished);
+            const float metalScaleIbl = cb.pbrIbl.z * reflKeep * (isExt ? 1.0 : intMetalGate);
+            const float dielScaleIbl = cb.pbrAmb.w * reflKeep * (isExt ? 1.0 : (smoothstep(0.45, 0.12, rV2) * 0.28));
+            indirectMul *= mix(1.0, clamp(1.0 - luma(PbrV2IblEnvSpec(v2Ibl, rV2)) * dielScaleIbl, 0.0, 1.0), nonMetal);
+            indirectAdd += PbrV2EvalIblSpec(v2Ibl, N, Nw, V, rV2, effMetal, ao, envRad, metalScaleIbl, dielScaleIbl, coatEnvRad, coatHor);
         }
     }
 

@@ -172,7 +172,7 @@ bool HudRaindropsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* 
 		float shadowOrtho[16];
 		float data[4], time[4], shade[4], debug[4];
 	} uniforms = {};
-	auto orthoMatIt = TheShaderManager->ConstantsTable.find("TESR_ShadowCameraToLightTransformOrtho");
+	auto orthoMatIt = TheShaderManager->FindConstant("TESR_ShadowCameraToLightTransformOrtho");
 	if (orthoMatIt != TheShaderManager->ConstantsTable.end() && orthoMatIt->second) {
 		memcpy(uniforms.shadowOrtho, orthoMatIt->second, sizeof(uniforms.shadowOrtho));
 	}

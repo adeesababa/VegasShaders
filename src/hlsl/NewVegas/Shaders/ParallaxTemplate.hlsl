@@ -176,6 +176,13 @@
     #define NVR_LAMP_SUMS
     sampler2D NVR_LampRunStart : register(s6);
 #endif
+// UNOFFICIAL material rules (Object.hlsl): per-texture classes in c197-c199, compiled in when [Shaders.PBR.MaterialRules] Enabled is on.
+#ifndef MATERIAL_RULES_ON
+    #define MATERIAL_RULES_ON 0
+#endif
+#if defined(PS) && MATERIAL_RULES_ON
+    #define MATERIAL_RULES
+#endif
 // UNOFFICIAL _rmaos maps (Object.hlsl): the main lit passes only (the lamp-only and specular-only passes take s2 for the height
 // map). Compiled in only when [Shaders.PBR.Rmaos] Enabled is on at startup (RMAOS_ON, ShaderRecord::LoadShader).
 #ifndef RMAOS_ON
@@ -695,6 +702,14 @@ PS_OUTPUT main(PS_INPUT pin)
         PSLightColor[lightIndex] = float4(LinColor(PSLightColorIn[lightIndex].rgb), PSLightColorIn[lightIndex].a);
     #ifdef PAR_AMBIENT
         AmbientColor = float4(LinColor(AmbientColorIn.rgb), AmbientColorIn.a);
+        [branch] if (TESR_SharpSky.w > 0.5f && TESR_PBRExtraData.y <= 1.0e-4f && TESR_LinearLighting.x > 1.0f) {
+            const float ambLum = dot(max(AmbientColor.rgb, 0.0f), float3(0.2126f, 0.7152f, 0.0722f));
+            if (ambLum > 1.0e-6f) {
+                const float3 softAmb = pow(max(AmbientColor.rgb, 0.0f), 0.56f);
+                const float softLum = dot(softAmb, float3(0.2126f, 0.7152f, 0.0722f));
+                AmbientColor.rgb = softAmb * (ambLum / max(softLum, 1.0e-6f));
+            }
+        }
     #endif
 #endif
 #if defined(NVR_LIGHT_DEFERRED) && !defined(NO_LIGHT)
@@ -943,6 +958,7 @@ PS_OUTPUT main(PS_INPUT pin)
     #endif
     litSum.rgb = outCol;
     litSum.rgb = RmaosDebug(litSum.rgb, albedoPx.rgb);	// UNOFFICIAL [Shaders.PBR.Rmaos] DebugView
+    litSum.rgb = MaterialRulesDebug(litSum.rgb, albedoPx.rgb);	// UNOFFICIAL [Shaders.PBR.MaterialRules] DebugView
 
     // Fog.
     #ifdef PAR_FOG

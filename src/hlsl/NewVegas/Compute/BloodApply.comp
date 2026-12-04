@@ -58,7 +58,7 @@ layout(set = 2, binding = 0, std140) uniform ApplyUBO {
     vec4  ambient;  // xyz = flat outdoor ambient, w = skyScale
     vec4  skySH[9]; // TESR_SkyIrradianceObjects[0..8]
     PatchInfo     patches[64];
-    SplatInfo     splats[128];
+    SplatInfo     splats[256];
     FootprintInfo footprints[64];
     vec4          patchColor[64];
 } cb;
@@ -109,9 +109,12 @@ vec2 EvalFloorSpatter(SplatInfo s, vec3 W, vec3 Ns) {
     if (dz > 20.0) return vec2(0.0);
 
     const vec2 dxy = W.xy - s.originRad.xy;
-    const float rad = max(s.originRad.w, 3.0);
+    const float spAge = max(s.ageMeta.x, 0.0);
+    const float growT = saturate(spAge / 0.65);
+    const float grow = mix(0.26, 1.0, 1.0 - pow(1.0 - growT, 3.0));
+    const float rad = max(s.originRad.w, 3.0) * grow;
     const float stretch = max(s.dirReach.w, 1.0);
-    const float boundR = rad * stretch * 1.95;
+    const float boundR = rad * stretch * 1.45;
     if (dot(dxy, dxy) > boundR * boundR) return vec2(0.0);
 
     const float dirLen = length(s.dirReach.xy);
@@ -121,7 +124,7 @@ vec2 EvalFloorSpatter(SplatInfo s, vec3 W, vec3 Ns) {
     const float sCoord = dot(dxy, side);
 
     const vec2 pLoc = vec2(fCoord / (fCoord > 0.0 ? stretch : 0.88), sCoord);
-    const float spanR = rad * 1.65;
+    const float spanR = rad * 1.25;
     vec2 u = pLoc / spanR;
     if (dot(u, u) > 1.15) return vec2(0.0);
 
@@ -217,7 +220,7 @@ vec2 EvalWallSplat(SplatInfo s, vec3 pos, vec3 tangent, vec3 bitangent) {
 
 shared int  s_minX, s_maxX, s_minY, s_maxY;
 shared uint s_patchMask[2]; // 64 bits for patches 0..63
-shared uint s_splatMask[4]; // 128 bits for splats 0..127
+shared uint s_splatMask[8]; // 256 bits for splats 0..255
 
 void main() {
     const ivec2 localPx = ivec2(gl_GlobalInvocationID.xy);
@@ -289,6 +292,8 @@ void main() {
         s_patchMask[0] = 0u; s_patchMask[1] = 0u;
         s_splatMask[0] = 0u; s_splatMask[1] = 0u;
         s_splatMask[2] = 0u; s_splatMask[3] = 0u;
+        s_splatMask[4] = 0u; s_splatMask[5] = 0u;
+        s_splatMask[6] = 0u; s_splatMask[7] = 0u;
     }
     barrier();
 
@@ -313,12 +318,12 @@ void main() {
             }
         }
         const int splatCount = cb.counts2.y;
-        for (int pass = 0; pass < 2; pass++) {
+        for (int pass = 0; pass < 4; pass++) {
             const int si = int(tid) + pass * 64;
             if (si < splatCount) {
                 const SplatInfo s = cb.splats[si];
                 const float rXY = (s.ageMeta.w < -0.5)
-                    ? (max(s.originRad.w, 3.0) * max(s.dirReach.w, 1.0) * 1.95)
+                    ? (max(s.originRad.w, 3.0) * max(s.dirReach.w, 1.0) * 1.45)
                     : (s.dirReach.w + s.originRad.w + s.ageMeta.w);
                 if (tMax.x >= (s.originRad.x - rXY) && tMin.x <= (s.originRad.x + rXY) &&
                     tMax.y >= (s.originRad.y - rXY) && tMin.y <= (s.originRad.y + rXY)) {
@@ -414,8 +419,9 @@ void main() {
     }
 
     // 2. Directional Wall / Rock / Slope / Ceiling Blasts, Animated Vertical Drips & Ground Spatters (culled to tile overlap)
-    if ((s_splatMask[0] | s_splatMask[1] | s_splatMask[2] | s_splatMask[3]) != 0u) {
-        for (int word = 0; word < 4; word++) {
+    if ((s_splatMask[0] | s_splatMask[1] | s_splatMask[2] | s_splatMask[3] |
+         s_splatMask[4] | s_splatMask[5] | s_splatMask[6] | s_splatMask[7]) != 0u) {
+        for (int word = 0; word < 8; word++) {
             uint mask = s_splatMask[word];
             while (mask != 0u) {
                 const int bit = findLSB(mask);
@@ -532,17 +538,14 @@ void main() {
         }
     }
 
-    if (hSum <= 0.0009 && max(spatterCore, spatterMist) <= 0.0012) return;
+    if (hSum <= 0.0008 && max(spatterCore, spatterMist) <= 0.0012) return;
 
-    // 4. Composite Deep Warm Arterial Optics & Porous Ground Soak into G-Buffer
+    // 4. Composite Unified Beer-Lambert Blood Optics & Porous Ground Soak into G-Buffer
     const vec4 nVol = textureLod(sampler3D(t_noise, NVR_SAMPLER(pc.noiseSampler)), W * 0.038, 0.0);
     const vec4 nPore = textureLod(sampler3D(t_noise, NVR_SAMPLER(pc.noiseSampler)), W * 0.24, 0.0);
     const float hEff = hSum * mix(0.84, 1.16, nVol.g);
 
     const float visScale = distFade * saturate(cb.params.x);
-    const float wetMask = hEff > 0.0009 ? smoothstep(0.0010, 0.0038, hEff) * visScale : 0.0;
-    const float filmMask = hEff > 0.0012 ? smoothstep(0.0014, 0.0058, hEff) * visScale : 0.0;
-
     const float origMetal = saturate((m.r - floor(m.r + 0.004)) / 0.49);
     const float origRough = m.b < -1.5 ? -2.0 - m.b : (m.b < 0.0 ? 1.0 : m.b);
     const bool hasN = abs(m.g) <= 1.001;
@@ -552,49 +555,49 @@ void main() {
     const float albLuma0 = dot(albedo.rgb, vec3(0.2126, 0.7152, 0.0722));
     const float nCrevice = saturate(1.0 - dot(N, Ns));
     const float poreMask = saturate(mix(0.82, 0.34, smoothstep(0.04, 0.36, albLuma0)) + nCrevice * 0.65 + (nPore.r - 0.5) * 0.42);
-    const float spMistEff = spatterMist * visScale * mix(0.55, 1.0, poreMask);
+    const float grain = mix(0.55, 1.35, poreMask) * mix(0.72, 1.28, nPore.g);
+    const float fluidDepth = max(hEff - 0.0008, 0.0) * grain * (bMovie ? 48.0 : 40.0) * visScale;
     const float spCoreEff = spatterCore * visScale * mix(0.68, 1.0, poreMask);
-    const float spCov = saturate(max(spCoreEff * 0.88, spMistEff * 0.64));
+    const float spMistEff = pow(smoothstep(0.32, 0.92, spatterMist), 2.0) * 0.18 * visScale * mix(0.55, 1.0, poreMask);
+    const float spatterDepth = spCoreEff * 2.4 + spMistEff * 0.45;
+    const float bloodDepth = max(fluidDepth, spatterDepth) + min(fluidDepth, spatterDepth) * 0.35;
 
-    if (max(wetMask, spCov) <= 1.0e-4) return;
+    if (bloodDepth <= 1.0e-4) return;
 
     const float fluidAge = wSum > 1.0e-5 ? saturate(ageMassSum / wSum) : 0.0;
     const float spAge = spatterW > 1.0e-5 ? saturate(spatterAgeSum / spatterW) : 0.0;
-    const float age = hSum > 0.001 ? fluidAge : spAge;
+    const float fWeight = fluidDepth;
+    const float sWeight = spatterDepth;
+    const float wTot = max(fWeight + sWeight, 1.0e-5);
+    const float age = (fluidAge * fWeight + spAge * sWeight) / wTot;
 
     const vec3 kDefCol = vec3(0.68, 0.02, 0.015);
     const vec3 fluidCol = clamp(wSum > 1.0e-5 ? (fluidColSum / wSum) : (spatterW > 1.0e-5 ? (spatterColSum / spatterW) : kDefCol), vec3(0.005), vec3(1.0));
     const vec3 spatterCol = clamp(spatterW > 1.0e-5 ? (spatterColSum / spatterW) : fluidCol, vec3(0.005), vec3(1.0));
-    const vec3 activeCol = hSum > 0.001 ? mix(spatterCol, fluidCol, smoothstep(0.001, 0.004, hSum)) : spatterCol;
+    const vec3 bloodCol = (fluidCol * fWeight + spatterCol * sWeight) / wTot;
+    const vec3 bNorm = clamp(bloodCol / max(max(bloodCol.r, max(bloodCol.g, bloodCol.b)), 1.0e-4), vec3(0.005), vec3(1.0));
+    const vec3 bDeep = pow(bNorm, vec3(1.15));
 
-    const vec3 fNorm = clamp(fluidCol / max(max(fluidCol.r, max(fluidCol.g, fluidCol.b)), 1.0e-4), vec3(0.02), vec3(1.0));
-    const vec3 sNorm = clamp(spatterCol / max(max(spatterCol.r, max(spatterCol.g, spatterCol.b)), 1.0e-4), vec3(0.02), vec3(1.0));
-    const vec3 aNorm = clamp(activeCol / max(max(activeCol.r, max(activeCol.g, activeCol.b)), 1.0e-4), vec3(0.02), vec3(1.0));
-
-    // Deep blood-soaked floor apron -> steep Beer-Lambert absorption matching horror dark crimson or creature blood
-    const float soakMask = saturate(max(wetMask, max(spMistEff * 0.92, spCoreEff)));
-    const vec3 soakTint = mix(vec3(0.018), vec3(0.14), aNorm);
+    // Photo-1 deep obsidian-crimson Beer-Lambert optics (creature-tinted via bNorm/bDeep)
+    const float soakMask = saturate(1.0 - exp(-bloodDepth * 2.6));
+    const float filmMask = smoothstep(0.10, 0.72, bloodDepth);
+    const vec3 soakTint = mix(vec3(0.018), vec3(0.14), pow(bNorm, vec3(0.85)));
     const vec3 wetFloor = albedo.rgb * mix(vec3(1.0), soakTint * mix(1.0, 1.4, origMetal), soakMask * 0.96);
-    const float optDepth = hEff * (bMovie ? 44.0 : 36.0);
-    const vec3 fluidSigma = mix(vec3(82.0), vec3(9.5), pow(fNorm, vec3(0.65)));
-    const vec3 trans = exp(-fluidSigma * optDepth);
+    const vec3 sigma = mix(vec3(82.0), vec3(9.5), pow(bNorm, vec3(0.65)));
+    const vec3 trans = exp(-sigma * (bloodDepth * 0.85));
+    const vec3 freshCore = mix(vec3(0.00018), vec3(bMovie ? 0.0130 : 0.0095), bDeep);
+    const vec3 dryCore   = mix(vec3(0.00020), vec3(bMovie ? 0.0048 : 0.0036), bDeep);
+    const vec3 bloodCore = mix(freshCore, dryCore, age);
+    const vec3 a = wetFloor * trans + bloodCore * (1.0 - trans);
 
-    const vec3 freshDeep = fluidCol * (bMovie ? 0.0205 : 0.0147);
-    const vec3 dryDeep   = (fluidCol + vec3(0.012)) * (bMovie ? 0.0074 : 0.0056);
-    const vec3 fluidBlood = mix(freshDeep, dryDeep, fluidAge);
-    const vec3 spatterTint = spatterCol * mix(0.0235, 0.0088, spAge) + vec3(0.00045);
-    const vec3 spatterSigma = mix(vec3(50.0), vec3(5.5), pow(sNorm, vec3(0.65)));
-    const vec3 spatterAlb = mix(wetFloor, wetFloor * exp(-spatterSigma * (spCoreEff * 1.1 + spMistEff * 0.35)) + spatterTint * spCoreEff, spCov * 0.90);
-    const vec3 a = mix(spatterAlb, wetFloor * trans + fluidBlood * (1.0 - trans), filmMask);
+    const float wetRough = mix(bMovie ? 0.042 : 0.052, bMovie ? 0.38 : 0.48, pow(age, 1.35));
+    const float haloRough = min(origRough, mix(0.20, 0.58, age));
+    float rough = mix(origRough, haloRough, soakMask * 0.82);
+    rough = mix(rough, min(rough, wetRough), filmMask);
+    const float metal = origMetal * (1.0 - saturate(max(filmMask, soakMask * 0.75)));
 
-    const float wetRough = mix(bMovie ? 0.038 : 0.048, bMovie ? 0.38 : 0.50, pow(age, 1.35));
-    const float haloRough = min(origRough, mix(0.22, 0.62, age));
-    const float spRough = mix(origRough, min(origRough, mix(0.14, 0.62, spAge)), spCov * 0.72);
-    float rough = mix(spRough, haloRough, wetMask * 0.78);
-    rough = mix(rough, wetRough, filmMask);
-    const float metal = origMetal * (1.0 - max(filmMask, spCoreEff * 0.75));
-
-    N = normalize(mix(N, Ns, filmMask * mix(0.94, 0.45, age)));
+    const float poolLevel = smoothstep(0.22, 1.8, fluidDepth) * mix(0.78, 0.25, age);
+    N = normalize(mix(N, Ns, poolLevel));
     if (cb.params.y > 1.0e-4 && (wSum > 1.0e-4 || dot(wallNormalBoost, wallNormalBoost) > 1.0e-6)) {
         vec2 tilt = vec2(0.0);
         if (wSum > 1.0e-4) {
@@ -613,7 +616,7 @@ void main() {
         + cb.skySH[4].rgb * (Ns.x * Ns.y) + cb.skySH[5].rgb * (Ns.y * Ns.z) + cb.skySH[6].rgb * (3.0 * Ns.z * Ns.z - 1.0)
         + cb.skySH[7].rgb * (Ns.x * Ns.z) + cb.skySH[8].rgb * (Ns.x * Ns.x - Ns.y * Ns.y);
     const vec3 skyTerm = pow(max(shE, vec3(0.0)), vec3(cb.gamma.x * 0.5)) * cb.ambient.w;
-    const vec3 ambFallback = max(cb.ambient.rgb + skyTerm, vec3(0.025));
+    const vec3 ambFallback = max(cb.ambient.rgb + skyTerm, vec3(0.003));
 
     const vec3 oDiff = albedo.rgb * (1.0 - origMetal);
     const vec3 nDiff = a * (1.0 - metal);
@@ -624,11 +627,11 @@ void main() {
     const vec3 chanTrust = smoothstep(vec3(0.03), vec3(0.10), oDiff);
     const vec3 estIrrad = oLum > 0.015 ? mix(scalarIrrad, chanIrrad, chanTrust) : ambFallback;
     const float metFade = origMetal > 0.02 ? mix(1.0, saturate(metal / origMetal), 0.65 * origMetal) : 1.0;
-    const vec3 newLin = mix(sLin, estIrrad * nDiff * metFade, saturate(max(max(wetMask, filmMask), spCov)));
+    const vec3 newLin = mix(sLin, estIrrad * nDiff * metFade, saturate(max(soakMask, filmMask)));
     const vec3 outScene = cb.gamma.z > 0.5 ? newLin : pow(max(newLin, vec3(0.0)), vec3(cb.gamma.y));
 
     const vec2 e = hasN ? WSEncode(N) : m.ga;
-    const float outSpec = (isStatic && max(filmMask, spCoreEff * 0.75) > 0.12 && age < 0.75) ? 16.0 : specular;
+    const float outSpec = (isStatic && filmMask > 0.10 && age < 0.78) ? 16.0 : specular;
     imageStore(i_scene, px, vec4(outScene, scene.a));
     imageStore(i_albedo, px, vec4(a, albedo.a));
     imageStore(i_material, px, vec4(model + outSpec + 0.49 * saturate(metal), e.x, saturate(rough), e.y));

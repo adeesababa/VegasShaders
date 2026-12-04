@@ -62,13 +62,13 @@ bool LocalExposureEffect::ExtRenderFrame(IDirect3DDevice9* Device) {
 		float renderScale[4];
 	} uniforms = {};
 
-	auto tmIt = TheShaderManager->ConstantsTable.find("TESR_ToneMapping");
+	auto tmIt = TheShaderManager->FindConstant("TESR_ToneMapping");
 	if (tmIt != TheShaderManager->ConstantsTable.end() && tmIt->second) {
 		memcpy(uniforms.toneMapping, tmIt->second, sizeof(uniforms.toneMapping));
 	}
 	memcpy(uniforms.size, &Constants.Size, sizeof(uniforms.size));
 	memcpy(uniforms.blur, &Constants.Blur, sizeof(uniforms.blur));
-	auto rsIt = TheShaderManager->ConstantsTable.find("TESR_RenderScale");
+	auto rsIt = TheShaderManager->FindConstant("TESR_RenderScale");
 	if (rsIt != TheShaderManager->ConstantsTable.end() && rsIt->second) {
 		memcpy(uniforms.renderScale, rsIt->second, sizeof(uniforms.renderScale));
 	}

@@ -37,11 +37,13 @@ float readDepth(vec2 coord) {
 //   OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
 //   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 //   CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-// CAS: a 3x3 neighbourhood; the soft minimum and maximum of the cross (b d e f h) and of the full 3x3 give how much headroom the pixel
-// has before it would clip ("amp"); the four cross neighbours get a negative weight w = amp * peak, so low-contrast detail is sharpened
-// more and strong edges are left nearly alone (no halos). One weight for all three channels (green's, as AMD's default path).
+// CAS: a 3x3 neighbourhood in approximate gamma-2.0 linear light (c*c in, sqrt out, matching AMD ffx_cas.h CasInput); the soft
+// minimum and maximum of the cross (b d e f h) and of the full 3x3 give per-channel headroom before clipping ("amp"); the four cross
+// neighbours get a negative per-channel weight w = amp * peak, so low-contrast detail (including pure red/blue neon) is sharpened
+// while strong edges stay clean without halos or ringing.
 vec3 casTap(vec2 offset) {
-    return textureLod(sampler2D(t_rendered, NVR_SAMPLER(pc.samplerIndex)), uv + offset * pc.reciprocalResolution.xy, 0.0).rgb;
+    vec3 c = saturate(textureLod(sampler2D(t_rendered, NVR_SAMPLER(pc.samplerIndex)), uv + offset * pc.reciprocalResolution.xy, 0.0).rgb);
+    return c * c;
 }
 vec4 casSharpen() {
     vec4 color = textureLod(sampler2D(t_rendered, NVR_SAMPLER(pc.samplerIndex)), uv, 0.0);
@@ -53,7 +55,8 @@ vec4 casSharpen() {
     const vec3 b = casTap(vec2( 0.0, -1.0));
     const vec3 c = casTap(vec2( 1.0, -1.0));
     const vec3 d = casTap(vec2(-1.0,  0.0));
-    const vec3 e = color.rgb;
+    const vec3 eRaw = saturate(color.rgb);
+    const vec3 e = eRaw * eRaw;
     const vec3 f = casTap(vec2( 1.0,  0.0));
     const vec3 g = casTap(vec2(-1.0,  1.0));
     const vec3 h = casTap(vec2( 0.0,  1.0));
@@ -62,10 +65,10 @@ vec4 casSharpen() {
     vec3 mx = max(max(max(d, e), max(f, b)), h);
     mn += min(min(min(mn, a), min(c, g)), i);
     mx += max(max(max(mx, a), max(c, g)), i);
-    const float amp = sqrt(saturate(min(mn.g, 2.0 - mx.g) / max(mx.g, 1.0e-5)));
+    const vec3 amp = sqrt(saturate(min(mn, 2.0 - mx) / max(mx, vec3(1.0e-5))));
     const float peak = -1.0 / mix(8.0, 5.0, saturate(pc.sharpeningData.x));
-    const float w = amp * peak;
-    const vec3 sharpened = saturate(((b + d + f + h) * w + e) / (1.0 + 4.0 * w));
+    const vec3 w = amp * peak;
+    const vec3 sharpened = sqrt(saturate(((b + d + f + h) * w + e) / (1.0 + 4.0 * w)));
     return vec4(mix(color.rgb, sharpened, falloff), color.a);
 }
 

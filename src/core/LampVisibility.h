@@ -126,7 +126,7 @@ namespace LampVisibility {
 		}
 		if (!Compile(d)) return;
 		auto constant = [](const char* name) -> const D3DXVECTOR4* {
-			auto found = TheShaderManager->ConstantsTable.find(name);
+			auto found = TheShaderManager->FindConstant(name);
 			return found == TheShaderManager->ConstantsTable.end() ? nullptr : found->second;
 		};
 		const D3DXVECTOR4* scale = constant("TESR_RenderScale");

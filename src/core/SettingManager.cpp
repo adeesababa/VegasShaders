@@ -8,6 +8,10 @@
 #include "StalePresetValues.h"	// UNOFFICIAL 2026-11-18: settings step 90 moves the old defaults presets and scripts saved
 #include "ShelvedEffects.h"	// UNOFFICIAL 2026-11-16: a release build reads [Shaders.ShadowsInteriors.Capsules] Enabled as off
 #include "UnsavedSettings.h"	// 2026-11-25 (unsaved marks): which settings the menu marks as not saved yet
+#include <atomic>	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x settings): FillNode's memo write counter
+#include <optional>
+#include "LeanHooks.h"	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x settings): FillNodeLean, the GetSettingI/F front cache
+#include "GpuProfiler.h"	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x settings): GpuTimer::Enabled (F10 counters and self-checks)
 
 // A settings file in <game>\Data\NVSE\Plugins (the game folder is read once, Paths::GameRoot: common-dialog calls can change the
 // current directory later). 2026-11-02 Vegas Shaders: forWrite gives the new name (VegasShaders.toml...); a read takes the new
@@ -162,6 +166,7 @@ static std::vector<std::string> WarnUnknownKeys(const tomlValue& User, const tom
 * Reads the defaults file and the user's settings file, then the Max Quality layer (UNOFFICIAL) and the old-default migrations.
 */
 void SettingManager::Configuration::Init() {
+	LeanWriteScope leanWrite;	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): every tree is replaced below: FillNode's memo bypassed until the end, then emptied
 
 	char userFile[MAX_PATH], defaultsFile[MAX_PATH];
 	ConfigPathOf(userFile, Paths::File::UserSettings);
@@ -263,11 +268,319 @@ void SettingManager::Configuration::Init() {
 }
 
 
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, settings: fillnode-memo-nothrow + fillnode-generation-memo). FillNode on the frame
+// thread while LeanHooks is on: a memo of each (section, key) text's result in front of FillNodeNoThrow, today's read without exceptions.
+// FillNode reads nothing but the trees (TomlConfig, DefaultConfig, MaxQualityConfig), MaxQualityActive and GetSettingRange (the defaults
+// again), so while none of them is written its result for one (section, key) cannot change. Every writer holds a LeanWriteScope
+// (SetValueIn, which FillNode's default write-back, SetValue and PeekSaved go through; Init, which also sets MaxQualityActive; the
+// migrations; PeekSavedEnd), whatever LeanHooks is: NodeMemoWrites moves on entry and on exit, any thread, and the memo is emptied before
+// its next use. A read that wrote a default back, logged a line (not found in the user's file, wrong type) or stopped at a table / array
+// default is not kept, so the write-back and the log lines stay where they are today. A hit writes exactly the node fields today's read
+// writes (Section, Key, MidSection to their NUL, all 80 bytes of Value, Description, Type, Reboot, MaxQuality, LongValue, the three typed
+// values for non-String settings only; a false only MaxQuality).
+namespace {
+	struct NodeMemoEntry {
+		bool ok = false, maxQuality = false, boolValue = false;
+		UInt32 type = 0;
+		int intValue = 0;
+		float floatValue = 0.0f;
+		char value[80] = {};
+		std::string longValue;	// String settings
+		const std::string* note = nullptr;	// the defaults' first comment (Description is it after its leading blanks); stable until Init
+		size_t noteSkip = 0;
+	};
+	struct LeanFill {	// what FillNodeNoThrow tells FillNodeLean about one read
+		bool memoizable = true;	// no write-back, no log line, not the table / array false
+		const std::string* note = nullptr;
+		size_t noteSkip = 0;
+	};
+	std::unordered_map<std::string, NodeMemoEntry>* NodeMemo = nullptr;	// frame thread only; made on first use, never freed
+	std::string NodeMemoKey;	// section, NUL, key (no C string holds a NUL, so it names one pair)
+	std::atomic<UInt32> NodeMemoWrites{ 0 };	// moved by every LeanWriteScope, on entry and on exit
+	std::atomic<int> NodeMemoWriting{ 0 };	// LeanWriteScopes open now (any thread): the memo is neither used nor filled
+	UInt32 NodeMemoSeen = 0;	// NodeMemoWrites when the memo was last emptied
+	unsigned NodeMemoFlips = 0, NodeMemoTick = 0;
+	bool NodeMemoBusy = false, NodeMemoBroken = false;
+	constexpr size_t kNodeMemoMax = 4096;
+}
+
+SettingManager::Configuration::LeanWriteScope::LeanWriteScope() { NodeMemoWriting++; NodeMemoWrites++; }
+SettingManager::Configuration::LeanWriteScope::~LeanWriteScope() { NodeMemoWrites++; NodeMemoWriting--; }
+
+// FindSection without exceptions and without using up the steps: the same table, or nullptr for a missing step or a step that is a value
+// (today's catch), for every input.
+static tomlValue* FindSectionNoThrow(tomlValue* table, const StringList& steps) {
+	tomlValue* level = table;
+	for (const std::string& step : steps) {
+		if (!level->is_table()) return nullptr;
+		auto& entries = level->as_table();
+		const auto found = entries.find(step);
+		if (found == entries.end()) return nullptr;
+		level = &found->second;
+	}
+	return level;
+}
+
+// FillNodeToday statement for statement, without its exceptions and copies: the section path split once and both trees walked by
+// FindSectionNoThrow, find in place of at() (a key the defaults lack returns the false today's caught out_of_range gives), references in
+// place of the copied values (toml::format of a value is the same text without its comments), a whole number in a float setting
+// converted into a value of its own. The same node, result, log lines and write-back for every input.
+static bool FillNodeNoThrow(SettingManager::Configuration& config, SettingNode* node, const char* section, const char* key, LeanFill& fill) {
+	using NodeType = SettingManager::Configuration::NodeType;
+
+	node->MaxQuality = false;
+
+	StringList steps;
+	SettingManager::Configuration::StorageKeys(section, &steps);
+	tomlValue* userTable = FindSectionNoThrow(&config.TomlConfig, steps);
+	tomlValue* defaultTable = FindSectionNoThrow(&config.DefaultConfig, steps);
+	if (!defaultTable || !defaultTable->is_table()) return false;
+	if (userTable && !userTable->is_table()) userTable = nullptr;
+	{
+		const char* firstDot = strchr(section, '.');
+		if (strlen(section) >= sizeof(node->Section) || strlen(key) >= sizeof(node->Key) || !firstDot || !strchr(firstDot + 1, '.')) return false;
+	}
+
+	bool usedDefault = true;
+	std::string text;
+	try {
+		auto& defaults = defaultTable->as_table();
+		const auto inDefaults = defaults.find(key);
+		if (inDefaults == defaults.end()) return false;	// (today: at() threw out_of_range, caught below)
+		const tomlValue& fallback = inDefaults->second;
+		const tomlValue* setting = &fallback;
+		if (userTable) {
+			auto& users = userTable->as_table();
+			const auto inUser = users.find(key);
+			if (inUser != users.end()) {
+				setting = &inUser->second;
+				usedDefault = false;
+			}
+			else {
+				Logger::Log("Setting %s.%s not found in user config, getting from defaults", section, key);
+				fill.memoizable = false;
+			}
+		}
+
+		const auto& notes = fallback.comments();
+		node->Description = notes.empty() ? std::string() : TrimLeadingSpaces(notes.front());
+		if (!notes.empty()) {
+			fill.note = &notes.front();
+			while (fill.noteSkip < fill.note->size() && ((*fill.note)[fill.noteSkip] == ' ' || (*fill.note)[fill.noteSkip] == '\t')) fill.noteSkip++;
+		}
+
+		auto requireType = [&](bool matches, const char* typeName) {
+			if (matches) return;
+			Logger::Log("Setting %s.%s has wrong type in user config: Should be %s.", section, key, typeName);
+			fill.memoizable = false;
+			setting = &fallback;
+		};
+
+		if (fallback.is_integer()) {
+			requireType(setting->is_integer(), "an int");
+			node->Type = NodeType::Integer;
+			text = toml::format(*setting);
+			StoreInt(node, (int)setting->as_integer());
+		}
+		else if (fallback.is_floating()) {
+			std::optional<tomlValue> converted;
+			if (setting->is_integer()) {
+				converted.emplace();
+				*converted = toml::value((double)setting->as_integer());
+				setting = &*converted;
+			}
+			requireType(setting->is_floating(), "a float");
+			node->Type = NodeType::Float;
+			text = toml::format(*setting, 0, 5);
+			StoreFloat(node, (float)setting->as_floating());
+		}
+		else if (fallback.is_boolean()) {
+			requireType(setting->is_boolean(), "a bool");
+			node->Type = NodeType::Boolean;
+			StoreBool(node, setting->as_boolean());
+			text = SettingManager::ToString<bool>(node->BoolValue);
+		}
+		else if (fallback.is_string()) {
+			requireType(setting->is_string(), "a string");
+			node->Type = NodeType::String;
+			text = setting->as_string();
+			node->LongValue = text;
+		}
+		else {
+			fill.memoizable = false;
+			return false;	// a table or an array, not one setting
+		}
+	}
+	catch (const std::out_of_range&) {
+		fill.memoizable = false;
+		return false;
+	}
+
+	strcpy(node->Section, section);
+	strcpy(node->Key, key);
+	PutNodeText(node->Value, text.c_str());
+	if (node->Type != NodeType::String) node->LongValue.clear();
+	node->Reboot = false;
+
+	const char* midFrom = strchr(section, '.') + 1;
+	const size_t midLength = strchr(midFrom, '.') - midFrom;
+	memcpy(node->MidSection, midFrom, midLength);
+	node->MidSection[midLength] = 0;
+
+	if (usedDefault) {
+		fill.memoizable = false;
+		config.SetValueIn(config.TomlConfig, node);
+	}
+
+	if (config.MaxQualityActive) {
+		if (tomlValue* layer = FindSectionNoThrow(&config.MaxQualityConfig, steps); layer && layer->is_table()) {
+			auto found = layer->as_table().find(key);
+			if (found != layer->as_table().end()) {
+				const tomlValue& forced = found->second;
+				bool applied = true;
+				if (node->Type == NodeType::Integer && forced.is_integer()) {
+					StoreInt(node, (int)forced.as_integer());
+					PutNodeText(node->Value, toml::format(forced).c_str());
+				}
+				else if (node->Type == NodeType::Float && (forced.is_floating() || forced.is_integer())) {
+					StoreFloat(node, forced.is_floating() ? (float)forced.as_floating() : (float)forced.as_integer());
+					strcpy(node->Value, SettingManager::ToString<float>(node->FloatValue).c_str());
+				}
+				else if (node->Type == NodeType::Boolean && forced.is_boolean()) {
+					StoreBool(node, forced.as_boolean());
+					strcpy(node->Value, SettingManager::ToString<bool>(node->BoolValue).c_str());
+				}
+				else applied = false;
+				node->MaxQuality = applied;
+			}
+		}
+	}
+
+	float lo = 0.0f, hi = 0.0f;
+	if ((node->Type == NodeType::Float || node->Type == NodeType::Integer) && config.GetSettingRange(section, key, lo, hi)) {
+		if (node->Type == NodeType::Float) {
+			const float cur = std::isfinite(node->FloatValue) ? node->FloatValue : lo;
+			const float clamped = std::clamp(cur, lo, hi);
+			if (!std::isfinite(node->FloatValue) || clamped != node->FloatValue) {
+				StoreFloat(node, clamped);
+				PutNodeText(node->Value, toml::format(toml::value((double)clamped), 0, 5).c_str());
+			}
+		} else {
+			const int low = (int)std::lround(lo);
+			const int high = (int)std::lround(hi);
+			const int clamped = std::clamp(node->IntValue, low, high);
+			if (clamped != node->IntValue) {
+				StoreInt(node, clamped);
+				PutNodeText(node->Value, SettingManager::ToString<int>(clamped).c_str());
+			}
+		}
+	}
+
+	return true;
+}
+
+// F10 self-check (1 memo hit in 1024, while the GPU profile runs): today's read into the caller's node (the caller gets it), compared with
+// the memo on the fields today's read writes; a difference is logged once and turns the memo off for the session.
+static __declspec(noinline) bool NodeMemoCheck(SettingManager::Configuration& config, SettingNode* node, const char* section, const char* key, const NodeMemoEntry& memo) {
+	using NodeType = SettingManager::Configuration::NodeType;
+	LeanSettingsStats::NodeChecks++;
+	const bool ok = config.FillNodeToday(node, section, key);
+	bool same = ok == memo.ok && node->MaxQuality == memo.maxQuality;
+	if (same && ok) {
+		const std::string description = memo.note ? memo.note->substr(memo.noteSkip) : std::string();
+		same = node->Type == memo.type && !memcmp(node->Value, memo.value, sizeof(node->Value)) && !node->Reboot && node->Description == description &&
+			(memo.type == NodeType::String ? node->LongValue == memo.longValue :
+				node->LongValue.empty() && node->BoolValue == memo.boolValue && node->IntValue == memo.intValue && !memcmp(&node->FloatValue, &memo.floatValue, sizeof(float)));
+	}
+	if (!same) {
+		LeanSettingsStats::NodeMismatches++;
+		NodeMemoBroken = true;
+		Logger::Log("LEAN HOOKS settings: FillNode memo self-check: [%s] %s differs from today's read: the memo is off for the rest of the session", section, key);
+	}
+	return ok;
+}
+
+static __declspec(noinline) bool FillNodeLean(SettingManager::Configuration& config, SettingNode* node, const char* section, const char* key) {
+	using NodeType = SettingManager::Configuration::NodeType;
+	LeanFill fill;
+	if (NodeMemoBroken || NodeMemoBusy || NodeMemoWriting.load() != 0) {	// (Busy: a FillNode inside FillNodeNoThrow, which none makes today)
+		if (GpuTimer::Enabled) LeanSettingsStats::NodeBypassed++;
+		return FillNodeNoThrow(config, node, section, key, fill);
+	}
+	const UInt32 writes = NodeMemoWrites.load();
+	if (!NodeMemo) NodeMemo = new std::unordered_map<std::string, NodeMemoEntry>();
+	if (writes != NodeMemoSeen || NodeMemoFlips != LeanHooks::Flips) {	// a tree was written (or LeanHooks flipped) since: start again
+		NodeMemo->clear();
+		NodeMemoSeen = writes;
+		NodeMemoFlips = LeanHooks::Flips;
+	}
+	NodeMemoKey.assign(section);
+	NodeMemoKey.push_back('\0');
+	NodeMemoKey.append(key);
+	const auto kept = NodeMemo->find(NodeMemoKey);
+	if (kept != NodeMemo->end()) {
+		const NodeMemoEntry& memo = kept->second;
+		if (GpuTimer::Enabled) {
+			LeanSettingsStats::NodeHits++;
+			if ((++NodeMemoTick & 1023) == 0) return NodeMemoCheck(config, node, section, key, memo);
+		}
+		node->MaxQuality = memo.maxQuality;
+		if (!memo.ok) return false;
+		if (memo.note) node->Description.assign(*memo.note, memo.noteSkip, std::string::npos);
+		else node->Description.clear();
+		node->Type = memo.type;
+		if (memo.type == NodeType::String) node->LongValue = memo.longValue;
+		else {
+			node->BoolValue = memo.boolValue;
+			node->IntValue = memo.intValue;
+			node->FloatValue = memo.floatValue;
+			node->LongValue.clear();
+		}
+		strcpy(node->Section, section);
+		strcpy(node->Key, key);
+		memcpy(node->Value, memo.value, sizeof(node->Value));
+		node->Reboot = false;
+		const char* midFrom = strchr(section, '.') + 1;
+		const size_t midLength = strchr(midFrom, '.') - midFrom;
+		memcpy(node->MidSection, midFrom, midLength);
+		node->MidSection[midLength] = 0;
+		return true;
+	}
+	if (GpuTimer::Enabled) LeanSettingsStats::NodeMisses++;
+	NodeMemoBusy = true;
+	const bool ok = FillNodeNoThrow(config, node, section, key, fill);
+	NodeMemoBusy = false;
+	// kept only if no tree was written while it read (its own default write-back included) and no writer is open now
+	if (!fill.memoizable || NodeMemoWrites.load() != writes || NodeMemoWriting.load() != 0 || NodeMemo->size() >= kNodeMemoMax) return ok;
+	NodeMemoEntry& memo = (*NodeMemo)[NodeMemoKey];
+	memo.ok = ok;
+	memo.maxQuality = node->MaxQuality;
+	if (ok) {
+		memo.type = node->Type;
+		memcpy(memo.value, node->Value, sizeof(memo.value));
+		if (node->Type == NodeType::String) memo.longValue = node->LongValue;
+		else {
+			memo.boolValue = node->BoolValue;
+			memo.intValue = node->IntValue;
+			memo.floatValue = node->FloatValue;
+		}
+		memo.note = fill.note;
+		memo.noteSkip = fill.noteSkip;
+	}
+	return ok;
+}
+
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): FillNodeLean above on the frame thread while LeanHooks is on; otherwise today's read.
+bool SettingManager::Configuration::FillNode(ConfigNode* node, const char* section, const char* key) {
+	if (LeanHooks::On && LeanHooks::OnFrameThread()) return FillNodeLean(*this, node, section, key);
+	return FillNodeToday(node, section, key);
+}
+
 /*
 * Fills a node with one setting: the user's value when their config has it, else the default (the defaults also give the type
 * and the description). False when the defaults do not have the setting.
 */
-bool SettingManager::Configuration::FillNode(ConfigNode* node, const char* section, const char* key) {
+bool SettingManager::Configuration::FillNodeToday(ConfigNode* node, const char* section, const char* key) {
 
 	node->MaxQuality = false;	// UNOFFICIAL: before the defaults write-back below (a reused node must not route it to Max Quality)
 
@@ -545,7 +858,29 @@ bool SettingManager::Configuration::GetSettingRange(const char* section, const c
 	CachedRange entry{ false, 0.0f, 0.0f };
 	StringList steps;
 	StorageKeys(section, &steps);
-	if (tomlValue* defaultTable = FindSection(&DefaultConfig, &steps); defaultTable && defaultTable->is_table()) {
+	if (LeanHooks::On && LeanHooks::OnFrameThread()) {
+		// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the lookup below without exceptions (FindSectionNoThrow, find for at()); the
+		// same default value, or none where today's caught a throw, so the same entry.
+		if (tomlValue* defaultTable = FindSectionNoThrow(&DefaultConfig, steps); defaultTable && defaultTable->is_table()) {
+			auto& defaults = defaultTable->as_table();
+			if (const auto found = defaults.find(key); found != defaults.end()) {
+				try {
+					const tomlValue& fallback = found->second;
+					if (fallback.is_integer() || fallback.is_floating()) {
+						const float defVal = fallback.is_integer() ? (float)fallback.as_integer() : (float)fallback.as_floating();
+						for (const std::string& note : fallback.comments()) {
+							float lo = 0.0f, hi = 0.0f;
+							if (ParseDocumentedRange(note, lo, hi) && defVal >= lo - 1e-4f && defVal <= hi + 1e-4f) {
+								entry = { true, lo, hi };
+								break;
+							}
+						}
+					}
+				} catch (const std::out_of_range&) {}
+			}
+		}
+	}
+	else if (tomlValue* defaultTable = FindSection(&DefaultConfig, &steps); defaultTable && defaultTable->is_table()) {
 		try {
 			const tomlValue& fallback = defaultTable->at(key);
 			if (fallback.is_integer() || fallback.is_floating()) {
@@ -672,6 +1007,7 @@ void SettingManager::Configuration::MergeTables(tomlValue& Into, const tomlValue
 }
 
 void SettingManager::Configuration::SetValueIn(tomlValue& Target, ConfigNode* node) {
+	LeanWriteScope leanWrite;	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): a tree may be written below: FillNode's memo is emptied (any thread)
 
 	StringList steps;
 	StorageKeys(node->Section, &steps);
@@ -843,6 +1179,7 @@ void SettingManager::LoadSettings() {
 	SettingsMain.Main.SkipRedundantConstants = boolSetting(performance, "SkipRedundantConstants", true);
 	SettingsMain.Main.BatchBoneUploads = boolSetting(performance, "BatchBoneUploads", true);
 	SettingsMain.Main.FastConstantMapSort = boolSetting(performance, "FastConstantMapSort", true);
+	SettingsMain.Main.LeanHooks = boolSetting(performance, "LeanHooks", true);	// UNOFFICIAL 2026-11-30 engine-cpu-2x (LeanHooks.h)
 	SettingsMain.Main.SkinnedShadowFaceTest = boolSetting(performance, "SkinnedShadowFaceTest", true);
 	SettingsMain.Main.HiddenObjectCulling = boolSetting(performance, "HiddenObjectCulling", false);
 	SettingsMain.Main.PreDecodeCache = boolSetting(performance, "PreDecodeCache", false);	// UNOFFICIAL 2026-10-21 cpulimits
@@ -1371,7 +1708,86 @@ static const CachedSetting* CachedNode(SettingManager* manager, const char* sect
 	return &slot->second;
 }
 
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, settings: getsetting-front-memo + getsetting-literal-front-cache). GetSettingI / GetSettingF's
+// locked read (CachedNode's i and f) with a front cache, on the frame thread only, for reads whose section and key both point into this DLL's
+// read-only .rdata (string literals: the same pointer is always the same text, so no strcmp); any other read takes the locked read. An entry
+// is a copy of the SettingCache entry of one revision, taken under the lock with that revision and the SettingsCache switch it was read with
+// (kept only while the cache was on), and used only while SettingsRevision still equals that revision: within a revision SettingCache never
+// changes an entry, so a hit returns exactly what the locked read returns. ForcedOff and the PBR.Linear lines run after it as today. Open
+// addressing, never more than half full, no eviction (a stale revision is refreshed in place); wiped when LeanHooks flips.
+namespace {
+	struct FrontSlot { const char* section; const char* key; UInt32 revision; int i; float f; };
+	constexpr unsigned kFrontSlots = 4096, kFrontMax = kFrontSlots / 2;
+	FrontSlot Front[kFrontSlots];
+	unsigned FrontUsed = 0, FrontFlips = 0, FrontTick = 0;
+	bool FrontBroken = false;
+	inline unsigned FrontHome(const char* section, const char* key) {
+		return (((UInt32)(uintptr_t)section * 0x9E3779B1u + (UInt32)(uintptr_t)key) * 0x85EBCA77u) >> 20;	// 12 bits: kFrontSlots
+	}
+}
+
+static __declspec(noinline) void LeanCachedRead(SettingManager* manager, const char* section, const char* key, int& i, float& f) {
+	const bool admitted = !FrontBroken && LeanHooks::OnFrameThread() && LeanHooks::InRdata(section) && LeanHooks::InRdata(key);
+	bool checking = false;
+	int keptI = 0;
+	float keptF = 0.0f;
+	if (admitted) {
+		if (FrontFlips != LeanHooks::Flips) { memset(Front, 0, sizeof(Front)); FrontUsed = 0; FrontFlips = LeanHooks::Flips; }
+		for (unsigned at = FrontHome(section, key);; at = (at + 1) & (kFrontSlots - 1)) {
+			const FrontSlot& slot = Front[at];
+			if (!slot.section) break;
+			if (slot.section != section || slot.key != key) continue;
+			if (slot.revision != manager->SettingsRevision) break;	// kept from another revision: read again and refreshed below
+			if (!GpuTimer::Enabled) { i = slot.i; f = slot.f; return; }
+			LeanSettingsStats::FrontHits++;
+			if ((++FrontTick & 1023) != 0) { i = slot.i; f = slot.f; return; }
+			checking = true;	// F10 self-check, 1 hit in 1024: the locked read below (what the caller gets), compared with the entry
+			keptI = slot.i;
+			keptF = slot.f;
+			break;
+		}
+		if (!checking && GpuTimer::Enabled) LeanSettingsStats::FrontMisses++;
+	}
+	else if (GpuTimer::Enabled) LeanSettingsStats::FrontBypassed++;
+	UInt32 revision;
+	bool cacheOn;
+	{
+		std::lock_guard<std::mutex> lock(SettingCacheLock);
+		CachedSetting scratch;
+		const CachedSetting* node = CachedNode(manager, section, key, scratch);
+		i = node->i;
+		f = node->f;
+		revision = SettingCacheRevision;
+		cacheOn = SettingCacheOn;
+	}
+	if (checking) {
+		LeanSettingsStats::FrontChecks++;
+		if (i != keptI || memcmp(&f, &keptF, sizeof(float)) != 0) {
+			LeanSettingsStats::FrontMismatches++;
+			FrontBroken = true;
+			Logger::Log("LEAN HOOKS settings: GetSetting front cache self-check: [%s] %s differs from the locked read: the front cache is off for the rest of the session", section, key);
+		}
+		return;
+	}
+	if (!admitted || !cacheOn) return;
+	for (unsigned at = FrontHome(section, key);; at = (at + 1) & (kFrontSlots - 1)) {	// probed again: a read inside CachedNode may have taken a slot
+		FrontSlot& slot = Front[at];
+		if (slot.section == section && slot.key == key) { slot.revision = revision; slot.i = i; slot.f = f; return; }
+		if (!slot.section) {
+			if (FrontUsed < kFrontMax) { slot = { section, key, revision, i, f }; FrontUsed++; }
+			return;
+		}
+	}
+}
+
 int SettingManager::GetSettingI(const char* section, const char* key) {
+	if (LeanHooks::On) {	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the locked read below through the front cache (LeanCachedRead), the same i
+		int i;
+		float f;
+		LeanCachedRead(this, section, key, i, f);
+		if constexpr (ShelvedEffects::Active) { if (ShelvedEffects::ForcedOff(section, key, i)) return 0; }
+		return i;
+	}
 	std::lock_guard<std::mutex> lock(SettingCacheLock);
 	CachedSetting scratch;
 	const CachedSetting* node = CachedNode(this, section, key, scratch);
@@ -1381,7 +1797,12 @@ int SettingManager::GetSettingI(const char* section, const char* key) {
 
 float SettingManager::GetSettingF(const char* section, const char* key) {
 	float value;
-	{
+	if (LeanHooks::On) {	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the locked read below through the front cache (LeanCachedRead), the same f
+		int i;
+		LeanCachedRead(this, section, key, i, value);
+		if constexpr (ShelvedEffects::Active) { if (ShelvedEffects::ForcedOff(section, key, value != 0.0f)) return 0.0f; }
+	}
+	else {
 		std::lock_guard<std::mutex> lock(SettingCacheLock);
 		CachedSetting scratch;
 		value = CachedNode(this, section, key, scratch)->f;
@@ -1418,6 +1839,18 @@ char* SettingManager::GetSettingS(const char* section, const char* key, char* ou
 
 bool SettingManager::GetSettingRange(const char* section, const char* key, float& outMin, float& outMax) {
 	return Config.GetSettingRange(section, key, outMin, outMax);
+}
+
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x settings): the F10 line of the lean settings reads and of FindConstant (LeanSettingsStats).
+void LeanSettingsLog(double perFrame) {
+	using namespace LeanSettingsStats;
+	Logger::Log("LEAN HOOKS settings: FillNode memo %.1f hits, %.1f misses, %.1f bypassed per frame, %u kept%s (self-check: %u of %u sampled differed) | GetSettingI/F front cache %.1f hits, %.1f misses, %.1f not literal or another thread per frame, %u kept%s (self-check: %u of %u differed) | FindConstant %.1f hits, %.1f misses, %.1f not literal or another thread per frame, %u kept (self-check: %u of %u differed)",
+		NodeHits * perFrame, NodeMisses * perFrame, NodeBypassed * perFrame, NodeMemo ? (unsigned)NodeMemo->size() : 0u, NodeMemoBroken ? ", OFF" : "", NodeMismatches, NodeChecks,
+		FrontHits * perFrame, FrontMisses * perFrame, FrontBypassed * perFrame, FrontUsed, FrontBroken ? ", OFF" : "", FrontMismatches, FrontChecks,
+		ConstHits * perFrame, ConstMisses * perFrame, ConstBypassed * perFrame, ConstKept, ConstMismatches, ConstChecks);
+	NodeHits = NodeMisses = NodeBypassed = NodeChecks = NodeMismatches = 0;
+	FrontHits = FrontMisses = FrontBypassed = FrontChecks = FrontMismatches = 0;
+	ConstHits = ConstMisses = ConstBypassed = ConstChecks = ConstMismatches = 0;
 }
 
 
@@ -1630,6 +2063,7 @@ std::vector<SettingManager::Configuration::ConfigNode> SettingManager::PeekSaved
 
 void SettingManager::PeekSavedEnd(const std::vector<Configuration::ConfigNode>& live) {
 	if (live.empty()) return;
+	Configuration::LeanWriteScope leanWrite;	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): Max Quality's tables are put back below
 	for (const SettingNode& now : live) {
 		SettingNode node = now;
 		Config.SetValue(&node);

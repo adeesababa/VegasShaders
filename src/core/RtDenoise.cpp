@@ -81,7 +81,7 @@ namespace RtDenoise {
 			return found == TheTextureManager->TextureNames.end() || !found->second ? nullptr : *found->second;
 		}
 		const D3DXVECTOR4* Constant(const char* name) {
-			auto found = TheShaderManager->ConstantsTable.find(name);
+			auto found = TheShaderManager->FindConstant(name);
 			return found == TheShaderManager->ConstantsTable.end() ? nullptr : found->second;
 		}
 

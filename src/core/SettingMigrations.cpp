@@ -6,6 +6,7 @@
 extern bool ParallaxLiteDistanceMigrationPending;  // effects/Terrain.cpp (version 65)
 
 void SettingManager::Configuration::UpdateOldDefaults() {
+	LeanWriteScope leanWrite;	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the migrations write the user's tree directly: FillNode's memo bypassed, then emptied
 	if (!TomlConfig.is_table()) return;
 	int version = 0;
 	if (TomlConfig.contains("_Unofficial")) {
@@ -747,7 +748,7 @@ void SettingManager::Configuration::UpdateOldDefaults() {
 		moveFloatSaved("Shaders.PBR.EnvMaps", "Strength", 1.8, 1.2);
 		moveFloatSaved("Shaders.PBR.EnvMaps", "WithMetal", 0.85, 0.25);
 	}
-	// 104 (2026-11-29, perf-2x Wave 1+2): enable ParallaxLite + 1280 reach, Grass.LOD.MinPixels 4.5, CachedDistantShadows, CubeFaceCopySkip, LampShadowMoveTolerance 6.0, Atlas Size 4096.
+	// 104 (2026-11-29, perf-2x Wave 1+2): enable ParallaxLite + 1280 reach, Grass.LOD.MinPixels 4.5, CachedDistantShadows, CubeFaceCopySkip, LampShadowMoveTolerance 6.0.
 	if (version < 104) {
 		auto moveFloat104 = [&](const char* section, const char* key, double oldVal, double newVal) {
 			tomlValue* saved = UserSection(section);
@@ -771,9 +772,24 @@ void SettingManager::Configuration::UpdateOldDefaults() {
 		moveBoolTrue104("Main.Main.ReducedQuality", "CachedDistantShadows");
 		moveBoolTrue104("Main.Main.Performance", "CubeFaceCopySkip");
 		moveFloat104("Main.Main.ReducedQuality", "LampShadowMoveTolerance", 0.0, 6.0);
-		moveFloat104("Shaders.ShadowsInteriors.Atlas", "Size", 8192.0, 4096.0);
 		moveFloat104("Shaders.Terrain.Parallax", "MaxDistance", 2048.0, 1280.0);
 		moveFloat104("Shaders.Grass.LOD", "MinPixels", 3.0, 4.5);
+	}
+	// 105 (2026-11-30, indoor shadow flicker fix): restore LightPoints 24, DrawDistance 4000, and PointShadowInterval 1
+	// so multi-lamp interiors don't swap shadow slots as the player walks and moving 3rd-person shadows don't stutter.
+	if (version < 105) {
+		replace("Shaders.ShadowsInteriors.Main", "LightPoints", 10, 24, true);
+		replace("Shaders.ShadowsInteriors.Main", "DrawDistance", 2800, 4000, true);
+		replace("Main.Main.ReducedQuality", "PointShadowInterval", 2, 1, true);
+	}
+	// 106 (2026-12-02, 1.1.6 public release): BloodFluid remains under development, so reset test builds' saved true -> false once.
+	if (version < 106) {
+		if (tomlValue* saved = UserSection("Shaders.BloodFluid.Status")) {
+			if (saved->contains("Enabled") && saved->at("Enabled").is_boolean() && saved->at("Enabled").as_boolean()) {
+				(*saved)["Enabled"] = false;
+				changed += std::string(changed.empty() ? "" : ", ") + "Shaders.BloodFluid.Status.Enabled true -> false";
+			}
+		}
 	}
 	if (!changed.empty())
 		Logger::Log("UNOFFICIAL settings: old defaults saved by an earlier build moved to the new defaults: %s. "

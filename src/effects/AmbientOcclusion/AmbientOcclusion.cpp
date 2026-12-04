@@ -243,7 +243,7 @@ namespace {
 
 	// The constants from the same registered memory the D3D9 path uploads (SetCT); null when not registered.
 	const D3DXVECTOR4* RegisteredConstant(const char* name) {
-		auto found = TheShaderManager->ConstantsTable.find(name);
+		auto found = TheShaderManager->FindConstant(name);
 		return found == TheShaderManager->ConstantsTable.end() ? nullptr : found->second;
 	}
 

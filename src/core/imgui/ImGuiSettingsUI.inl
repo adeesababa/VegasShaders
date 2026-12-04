@@ -540,9 +540,54 @@ static const char* InactiveReason(const char* section, const char* key) {
 	if (sec == "Shaders.ShadowsInteriors.Forward" && is({ "ShadowContrast" }))
 		return "Not used while the deferred renderer is active (deferred lighting computes physical lamp shadows directly).";
 
-	// PBR SmithCorrelated is not read by DeferredRenderer mode 2
-	if (sec == "Shaders.PBR.Main" && is({ "SmithCorrelated" }))
-		return "Not used in DeferredRenderer mode 2 (the deferred pass uses its own specular term).";
+	// PBR rules (legacy fallbacks, PBR v2 overrides, feature-gate children, outdoors-only interior keys)
+	if (sec.rfind("Shaders.PBR.", 0) == 0) {
+		const bool pbrV2 = NumericSetting("Shaders.PBR.Main", "PbrV2") != 0.0f;
+		const bool rmaosLive = NumericSetting("Shaders.PBR.Rmaos", "Enabled") != 0.0f && NumericSetting("Shaders.PBR.Rmaos", "On") != 0.0f;
+		const bool matRules = NumericSetting("Shaders.PBR.MaterialRules", "Enabled") != 0.0f;
+		if (sec == "Shaders.PBR.Main" && is({ "SmithCorrelated" }))
+			return "Not used in PBR v2 or DeferredRenderer mode 2 (the deferred pass uses its own specular term).";
+		if ((sec == "Shaders.PBR.Main" || sec == "Shaders.PBR.Rain" || sec == "Shaders.PBR.Night" || sec == "Shaders.PBR.NightRain" || sec == "Shaders.PBR.Interiors")) {
+			if (is({ "Roughness" }) && (pbrV2 || rmaosLive || matRules))
+				return "Legacy fallback roughness: bypassed by PBR v2, MaterialRules, and _rmaos maps. Use RoughnessScale instead.";
+			if (is({ "SkylightingDirectionality" }) && NumericSetting("Shaders.PBR.Main", "SkylightingMode") == 0.0f)
+				return "Only used in SkylightingMode 1 (non-SH directional sky mode).";
+		}
+		if (sec == "Shaders.PBR.Main") {
+			if (is({ "VanillaBridgeAmount", "VanillaBridgeOverMaps" }) && NumericSetting(section, "VanillaBridge") == 0.0f)
+				return "Only used while VanillaBridge is enabled.";
+			if (is({ "GlowScale" }) && NumericSetting(section, "DecoupleGlowMaps") == 0.0f)
+				return "Only used while DecoupleGlowMaps is enabled.";
+		}
+		if (sec == "Shaders.PBR.Interiors" && is({ "SkylightingScale", "SkylightingSaturation", "SkylightingDirectionality" }))
+			return "Skylighting applies outdoors only (interiors have no sky).";
+		if (sec == "Shaders.PBR.Linear" && is({ "Gamma", "NightGamma" }) && pbrV2)
+			return "Locked to 2.2 while PBR v2 is on (standard sRGB linear pipeline).";
+		if (sec == "Shaders.PBR.Metal") {
+			if (!is({ "MetalOn" }) && NumericSetting(section, "MetalOn") == 0.0f)
+				return "Only used while MetalOn is enabled.";
+			if (is({ "SharpSky" }) && pbrV2)
+				return "Replaced by PBR v2's roughness-filtered environment cube IBL.";
+			if (is({ "Roughness" }) && rmaosLive && NumericSetting("Shaders.PBR.Rmaos", "MetalFromMap") != 0.0f)
+				return "Fallback roughness for non-_rmaos metal only; _rmaos metal uses RoughnessScale.";
+		}
+		if (sec == "Shaders.PBR.ShadowDetail") {
+			if (!is({ "Enabled" }) && NumericSetting(section, "Enabled") == 0.0f)
+				return "Only used while ShadowDetail is enabled.";
+			if (is({ "SkySheen" }) && pbrV2)
+				return "Replaced by PBR v2's physical dielectric IBL while PBR v2 is on.";
+		}
+		if (sec == "Shaders.PBR.LampFalloff" && is({ "Falloff", "Brightness" }) &&
+			NumericSetting(section, "Exterior") == 0.0f && NumericSetting(section, "Interior") == 0.0f)
+			return "Only used when Exterior or Interior lamp falloff is enabled.";
+		if ((sec == "Shaders.PBR.Dust" || sec == "Shaders.PBR.MicroShadow" || sec == "Shaders.PBR.MaterialRules") &&
+			!is({ "Enabled" }) && NumericSetting(section, "Enabled") == 0.0f)
+			return "Only used while this feature is enabled.";
+		if (sec == "Shaders.PBR.Rmaos" && !is({ "Enabled", "On" }) && !rmaosLive)
+			return "Only used while Rmaos maps are enabled and switched On.";
+		if (sec == "Shaders.PBR.EnvMaps" && is({ "FromGameDataNoMask", "FromGameDataAmount" }) && NumericSetting(section, "FromGameData") == 0.0f)
+			return "Only used while FromGameData is enabled.";
+	}
 
 	// Exposure Mode 0 vs Mode 1 (Eye adaptation)
 	if (sec == "Shaders.Exposure.Main" || sec == "Shaders.Exposure.Interiors" || sec == "Shaders.Exposure.Night") {
@@ -1317,10 +1362,13 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.Specular.Rain", "SkyReflections", "Sky reflection strength", nullptr, "The same, while it rains." },
 	{ "Shaders.Specular.Rain", "DistanceFade", "Highlight distance", nullptr, "The same, while it rains." },
 	// PBR (Main)
+	{ "Shaders.PBR.Main", "PbrV2", "PBR v2 (unified lighting)", nullptr, "Uses the unified physically-based BRDF, roughness-filtered environment cube IBL, and multi-scatter across sun, lamps, and flashlight." },
 	{ "Shaders.PBR.Main", "ReflectivityExterior", "Shininess outdoors", nullptr, "How shiny and reflective surfaces look outdoors." },
 	{ "Shaders.PBR.Main", "ReflectivityInterior", "Shininess indoors", nullptr, "How shiny surfaces look indoors. Lower it if floors look too glossy." },
 	{ "Shaders.PBR.Main", "HairHighlight", "Hair shine", nullptr, "How bright the shine on hair is. 0 removes it." },
-	{ "Shaders.PBR.Main", "Roughness", "Surface roughness (non-RMAOS, day)", nullptr, "Scales roughness on non-_rmaos objects outdoors by day. _rmaos maps use RoughnessScale instead." },
+	{ "Shaders.PBR.Main", "RoughnessScale", "Surface roughness scale", nullptr, "Universal roughness multiplier across all surfaces (with or without _rmaos maps): <1 smoother, >1 rougher." },
+	{ "Shaders.PBR.Main", "MetalnessScale", "Metalness scale", nullptr, "Universal metalness multiplier across all surfaces (with or without _rmaos maps, including first-person weapons)." },
+	{ "Shaders.PBR.Main", "AOScale", "Crevice AO scale", nullptr, "Universal crevice ambient occlusion and micro-cavity multiplier across all surfaces." },
 	{ "Shaders.PBR.Main", "AmbientScale", "Ambient light strength", nullptr, "How bright the general ambient light is on objects." },
 	{ "Shaders.PBR.Main", "LightingScale", "Sun and lamp light strength", nullptr, "How strong the sun and lamp light is on objects." },
 	{ "Shaders.PBR.Main", "Saturation", "Colour saturation", nullptr, "How vivid the colours of lit objects are." },
@@ -1329,28 +1377,36 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.PBR.Main", "DecoupleGlowMaps", "Decouple glow maps from lighting", nullptr, "Prevents sun and ambient scales from washing out emissive glow maps like weapon sights." },
 	{ "Shaders.PBR.Main", "GlowScale", "Glow map brightness", nullptr, "Adjusts brightness of self-illuminated glow maps when decoupled from lighting." },
 	// PBR (Rain)
-	{ "Shaders.PBR.Rain", "Roughness", "Surface roughness", nullptr, "Lower gives small bright highlights and clear reflections; higher gives a broad faint sheen." },
+	{ "Shaders.PBR.Rain", "RoughnessScale", "Surface roughness scale", nullptr, "Universal roughness multiplier outdoors in rain: <1 smoother, >1 rougher." },
+	{ "Shaders.PBR.Rain", "MetalnessScale", "Metalness scale", nullptr, "Universal metalness multiplier outdoors in rain." },
+	{ "Shaders.PBR.Rain", "AOScale", "Crevice AO scale", nullptr, "Universal crevice ambient occlusion multiplier outdoors in rain." },
 	{ "Shaders.PBR.Rain", "AmbientScale", "Ambient light strength", nullptr, "How bright the general ambient light is on objects." },
 	{ "Shaders.PBR.Rain", "LightingScale", "Sun and lamp light strength", nullptr, "How strong the sun and lamp light is on objects." },
 	{ "Shaders.PBR.Rain", "Saturation", "Colour saturation", nullptr, "How vivid the colours of lit objects are." },
 	{ "Shaders.PBR.Rain", "SkylightingScale", "Sky colour in shade", nullptr, "Adds the colour of the sky to shaded areas. 0 turns it off." },
 	{ "Shaders.PBR.Rain", "SkylightingSaturation", "Sky colour strength in shade", nullptr, "How vivid the sky colour in shaded areas is. 0 is grey, 1 matches the sky." },
 	// PBR (Night)
-	{ "Shaders.PBR.Night", "Roughness", "Surface roughness", nullptr, "Lower gives small bright highlights and clear reflections; higher gives a broad faint sheen." },
+	{ "Shaders.PBR.Night", "RoughnessScale", "Surface roughness scale", nullptr, "Universal roughness multiplier outdoors at night: <1 smoother, >1 rougher." },
+	{ "Shaders.PBR.Night", "MetalnessScale", "Metalness scale", nullptr, "Universal metalness multiplier outdoors at night." },
+	{ "Shaders.PBR.Night", "AOScale", "Crevice AO scale", nullptr, "Universal crevice ambient occlusion multiplier outdoors at night." },
 	{ "Shaders.PBR.Night", "AmbientScale", "Ambient light strength", nullptr, "How bright the general ambient light is on objects." },
 	{ "Shaders.PBR.Night", "LightingScale", "Sun and lamp light strength", nullptr, "How strong the sun and lamp light is on objects." },
 	{ "Shaders.PBR.Night", "Saturation", "Colour saturation", nullptr, "How vivid the colours of lit objects are." },
 	{ "Shaders.PBR.Night", "SkylightingScale", "Sky colour in shade", nullptr, "Adds the colour of the sky to shaded areas. 0 turns it off." },
 	{ "Shaders.PBR.Night", "SkylightingSaturation", "Sky colour strength in shade", nullptr, "How vivid the sky colour in shaded areas is. 0 is grey, 1 matches the sky." },
 	// PBR (NightRain)
-	{ "Shaders.PBR.NightRain", "Roughness", "Surface roughness", nullptr, "Lower gives small bright highlights and clear reflections; higher gives a broad faint sheen." },
+	{ "Shaders.PBR.NightRain", "RoughnessScale", "Surface roughness scale", nullptr, "Universal roughness multiplier in night rain: <1 smoother, >1 rougher." },
+	{ "Shaders.PBR.NightRain", "MetalnessScale", "Metalness scale", nullptr, "Universal metalness multiplier in night rain." },
+	{ "Shaders.PBR.NightRain", "AOScale", "Crevice AO scale", nullptr, "Universal crevice ambient occlusion multiplier in night rain." },
 	{ "Shaders.PBR.NightRain", "AmbientScale", "Ambient light strength", nullptr, "How bright the general ambient light is on objects." },
 	{ "Shaders.PBR.NightRain", "LightingScale", "Sun and lamp light strength", nullptr, "How strong the sun and lamp light is on objects." },
 	{ "Shaders.PBR.NightRain", "Saturation", "Colour saturation", nullptr, "How vivid the colours of lit objects are." },
 	{ "Shaders.PBR.NightRain", "SkylightingScale", "Sky colour in shade", nullptr, "Adds the colour of the sky to shaded areas. 0 turns it off." },
 	{ "Shaders.PBR.NightRain", "SkylightingSaturation", "Sky colour strength in shade", nullptr, "How vivid the sky colour in shaded areas is. 0 is grey, 1 matches the sky." },
 	// PBR (Interiors)
-	{ "Shaders.PBR.Interiors", "Roughness", "Surface roughness (non-RMAOS, indoors)", nullptr, "Scales roughness on non-_rmaos objects indoors. _rmaos maps use RoughnessScale instead." },
+	{ "Shaders.PBR.Interiors", "RoughnessScale", "Surface roughness scale", nullptr, "Universal roughness multiplier indoors across all surfaces (with or without _rmaos maps)." },
+	{ "Shaders.PBR.Interiors", "MetalnessScale", "Metalness scale", nullptr, "Universal metalness multiplier indoors across all surfaces (with or without _rmaos maps)." },
+	{ "Shaders.PBR.Interiors", "AOScale", "Crevice AO scale", nullptr, "Universal crevice ambient occlusion and micro-cavity multiplier indoors." },
 	{ "Shaders.PBR.Interiors", "AmbientScale", "Ambient light strength", nullptr, "How bright the general ambient light is on objects." },
 	{ "Shaders.PBR.Interiors", "LightingScale", "Sun and lamp light strength", nullptr, "How strong the sun and lamp light is on objects." },
 	{ "Shaders.PBR.Interiors", "Saturation", "Colour saturation", nullptr, "How vivid the colours of lit objects are." },
@@ -1361,6 +1417,8 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.PBR.Metal", "Roughness", "Fallback metal finish (non-RMAOS)", nullptr, "Finish of bare metal on objects without an _rmaos map (low = mirror, high = rough cast). Bypassed by _rmaos maps." },
 	{ "Shaders.PBR.Metal", "Reflections", "Metal reflection strength", nullptr, "How strongly metal reflects the sky and its surroundings." },
 	{ "Shaders.PBR.Metal", "CubeReflections", "Metal reflects its surroundings", nullptr, "Reflects what is really around it, such as the street, neon and lamps. Needs Reflections on." },
+	{ "Shaders.PBR.Metal", "Clearcoat", "Lacquer clearcoat on metal", nullptr, "Adds a crisp glossy clearcoat layer over metallic surfaces." },
+	{ "Shaders.PBR.Metal", "Pearlescence", "Iridescent metal sheen", nullptr, "Adds a viewing-angle anodized/iridescent hue shift on metallic surfaces." },
 	// PBR (EnvMaps)
 	{ "Shaders.PBR.EnvMaps", "Lighting", "Chrome reflections follow the light", nullptr, "Makes chrome shine follow the light around it, so it is dull in a dark cave and bright at noon." },
 	{ "Shaders.PBR.EnvMaps", "Strength", "Chrome reflection brightness", nullptr, "How bright chrome and glass reflections are in the light." },
@@ -1369,9 +1427,16 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.PBR.MaterialRules", "Enabled", "Material types by texture", nullptr, "Sorts surfaces by texture (guns, glass, wood, rock) so only the right ones look metal or polished." },
 	// PBR (Rmaos)
 	{ "Shaders.PBR.Rmaos", "Enabled", "Material maps", nullptr, "Uses material maps for roughness, metal and shading where a texture has one." },
+	{ "Shaders.PBR.Rmaos", "On", "Use material maps (live)", nullptr, "Toggles _rmaos material maps live for A/B comparison." },
 	{ "Shaders.PBR.Rmaos", "Occlusion", "Material map shading strength", nullptr, "How much the material maps darken the ambient light in crevices." },
 	{ "Shaders.PBR.Rmaos", "MetalFromMap", "Metal from material maps", nullptr, "Takes metal from the material maps instead of guessing from the texture." },
 	{ "Shaders.PBR.Rmaos", "SpecularFromMap", "Shine from material maps", nullptr, "Takes how much surfaces reflect from the material maps." },
+	// PBR (ShadowDetail)
+	{ "Shaders.PBR.ShadowDetail", "Enabled", "Shadow surface detail", nullptr, "Restores normal-map relief, warm bounce, and micro-cavity depth in shaded areas outdoors and indoors." },
+	{ "Shaders.PBR.ShadowDetail", "BumpedSkylight", "Bumped skylight relief", nullptr, "Applies directional sky relief in shadows from normal maps." },
+	{ "Shaders.PBR.ShadowDetail", "WarmBounce", "Warm indirect bounce", nullptr, "Adds warm bounce light from sunlit ground and opposing surfaces." },
+	{ "Shaders.PBR.ShadowDetail", "MicroCavity", "Micro-cavity depth", nullptr, "Darkens recessed cracks and lifts ridges using normal-map convergence." },
+	{ "Shaders.PBR.ShadowDetail", "SkySheen", "Legacy dielectric sky sheen", nullptr, "Pre-PBR-v2 sky sheen on non-metals in shadow (replaced by PBR v2 IBL)." },
 	// PBR (Dust)
 	{ "Shaders.PBR.Dust", "Enabled", "Dust on top surfaces", nullptr, "A thin sandy coat on upward-facing surfaces such as rock tops, car roofs and ledges." },
 	{ "Shaders.PBR.Dust", "Amount", "Dust amount", nullptr, "How thick the dust coat is." },

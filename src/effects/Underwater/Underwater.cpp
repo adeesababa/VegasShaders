@@ -10,7 +10,7 @@ namespace {
 	// UNOFFICIAL 2026-10-25 (NVR DXVK): the constants are read from the same registered memory the D3D9 path uploads
 	// (ConstantsTable, as Snow.cpp reads them), so the passes see the values the technique sees.
 	const D3DXVECTOR4* RegisteredConstant(const char* name) {
-		auto found = TheShaderManager->ConstantsTable.find(name);
+		auto found = TheShaderManager->FindConstant(name);
 		return found == TheShaderManager->ConstantsTable.end() ? nullptr : found->second;
 	}
 

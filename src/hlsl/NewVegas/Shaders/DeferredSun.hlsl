@@ -102,30 +102,66 @@ sampler2D TESR_ScreenSpaceShadows : register(s13) = sampler_state { ADDRESSU = C
 float4 DS_Fog      : register(c13);	// (2026-11-14) rgb the fog colour the records lerped with (stored curve), w 1 = the game's fog is drawn: the exact stored-curve add (FDAddFogged) from the frame's copy on s0
 #define DD TESR_DeferredDepthFrame
 
-float3 EvalSunSheen(float3 N, float3 V, float3 L, float3 albedo, float3 sunColor, float r, float metal, float isSpecular, float strength, float rSheen) {
+// UNOFFICIAL 2026-12-01 pbr-sunsheen: EON (Energy-Preserving Oren-Nayar, 2024) rough diffuse + Charlie/Neubelt grazing sheen
+// (Compute/DeferredSun.comp ApplySunSheen, keep in step). Strictly energy-conserving, preserves black levels, scales with real roughness.
+float EonG(float mu) {
+    return (1.0f - mu) * (0.286945f + (-0.018752f - 0.198366f * mu) * mu);
+}
+float3 EvalEONDiffuse(float3 albedo, float NdotV, float NdotL, float LdotV, float r) {
+    [branch] if (r <= 1.0e-4f) return albedo;
+    const float AF = 1.0f / (1.0f + 0.2877934f * r);
+    const float s = LdotV - NdotL * NdotV;
+    const float t = s > 0.0f ? max(max(NdotL, NdotV), 1.0e-4f) : 1.0f;
+    const float3 f_ss = albedo * (AF * (1.0f + r * (s / t)));
+    const float Eo = AF * (1.0f + r * EonG(NdotV));
+    const float Ei = AF * (1.0f + r * EonG(NdotL));
+    const float Eavg = AF * (1.0f + 0.072488f * r);
+    const float3 rho_ms = (albedo * albedo * Eavg) / max(1.0f - albedo * (1.0f - Eavg), 1.0e-4f);
+    const float3 f_ms = rho_ms * (max(1.0f - Eo, 0.0f) * max(1.0f - Ei, 0.0f) / max(1.0f - Eavg, 1.0e-4f));
+    return f_ss + f_ms;
+}
+float CharlieAlbedo(float NdotV, float alpha) {
+    return saturate(lerp(0.65f, 0.54f, alpha) * pow(max(1.0f - NdotV, 1.0e-5f), lerp(2.2f, 1.15f, alpha)) + lerp(0.02f, 0.14f, alpha));
+}
+void ApplySunSheen(inout float3 light, float3 N, float3 V, float3 L, float3 albedo, float3 sunColor, float r, float metal, float model, float strength, float rSheen, float dryKeep) {
     const float dry = saturate(1.0f - metal);
-    if (strength <= 0.0001f || dry <= 0.001f) return float3(0.0f, 0.0f, 0.0f);
     const float NdotL = saturate(dot(N, L));
-    if (NdotL <= 1.0e-4f) return float3(0.0f, 0.0f, 0.0f);
+    [branch] if (strength <= 0.0001f || dry <= 0.001f || NdotL <= 1.0e-4f) return;
     const float NdotV = saturate(dot(N, V));
-    const float3 H = normalize(V + L);
+    const float LdotV = clamp(dot(L, V), -1.0f, 1.0f);
+    const float3 hSum = V + L;
+    const float hLen2 = dot(hSum, hSum);
+    const float3 H = hLen2 > 1.0e-6f ? hSum * rsqrt(hLen2) : N;
     const float NdotH = saturate(dot(N, H));
-    const float roughW = isSpecular > 0.5f ? smoothstep(0.18f, 0.50f, r) : 1.0f;
-    const float a = rSheen * rSheen;
-    const float a2 = a * a;
-    const float dDenom = NdotH * NdotH * (a2 - 1.0f) + 1.0f;
-    const float broadD = a2 / max(3.14159265f * dDenom * dDenom, 1.0e-4f);
-    const float fGraz = pow(1.0f - NdotV, 3.0f);
-    const float fSheen = 0.04f + 0.14f * fGraz;
-    const float3 glaze = sunColor * (broadD * fSheen * NdotL * 0.65f);
-    const float litGate = smoothstep(0.0f, 0.22f, NdotL);
-    const float graze = pow(1.0f - NdotV, 2.5f);
-    const float retro = 0.5f + 0.5f * saturate(dot(V, L));
-    const float orenLift = (0.28f * NdotL + 0.38f * graze * litGate) * (0.75f + 0.45f * retro);
+    const float LdotH = saturate(dot(L, H));
+
+    // 1. EON rough diffuse delta over Lambertian (clamped at rEon <= r so white furnace <= 1.0 at all strengths)
+    const float rEon = saturate(r * min(strength, 1.0f));
+    const float3 eonDiff = EvalEONDiffuse(albedo, NdotV, NdotL, LdotV, rEon);
+    const float f0Approx = 0.04f + 0.96f * pow(max(1.0f - LdotH, 1.0e-5f), 5.0f) * (1.0f - r * dry);
+    light = max(light + (eonDiff - albedo) * ((1.0f - f0Approx) * dry * NdotL) * sunColor, 0.0f);
+
+    // 2. Charlie NDF + Neubelt visibility grazing sheen (material-classed, energy-conserving base scale, wet-gated)
+    [branch] if (dryKeep <= 0.001f) return;
+    const bool isCloth = abs(model - 3.0f) < 0.5f;
+    const float clothMask = isCloth ? smoothstep(0.20f, 0.55f, r) : 0.0f;
+    const float dustMask = !isCloth ? (r * r * smoothstep(0.35f, 0.75f, r)) : 0.0f;
+    const float sheenWeight = dry * strength * dryKeep * (isCloth ? 0.42f * clothMask : 0.20f * dustMask);
+    [branch] if (sheenWeight <= 1.0e-4f) return;
+
     const float albLuma = dot(albedo, float3(0.2126f, 0.7152f, 0.0722f));
-    const float3 sheenTint = lerp(albedo, (albLuma * 0.70f + 0.30f).xxx, 0.40f);
-    const float3 dustSheen = sunColor * sheenTint * orenLift;
-    return (glaze + dustSheen) * (strength * dry * roughW);
+    const float3 sheenTint = lerp(albedo, albLuma.xxx, 0.35f);
+    const float3 sheenColor = min(sheenTint * sheenWeight, 0.85f);
+
+    const float alpha = clamp(rSheen * rSheen, 0.08f, 1.0f);
+    const float invA = 1.0f / alpha;
+    const float sin2H = clamp(1.0f - NdotH * NdotH, 1.0e-4f, 1.0f);
+    const float D = (2.0f + invA) * pow(sin2H, 0.5f * invA) * 0.5f;
+    const float Vis = 0.25f / max(NdotL + NdotV - NdotL * NdotV, 1.0e-4f);
+    const float eSheen = max(CharlieAlbedo(NdotV, alpha), CharlieAlbedo(NdotL, alpha));
+    const float maxSheen = max(sheenColor.r, max(sheenColor.g, sheenColor.b));
+    const float baseScale = 1.0f - saturate(maxSheen * eSheen) * 0.65f;
+    light = max(light * baseScale + sheenColor * (D * Vis * NdotL) * sunColor, 0.0f);
 }
 
 // The G-buffer (one line each: ShaderTextureValue reads the sampler states to the end of the line).
@@ -339,7 +375,7 @@ float4 main(PS_IN IN, out float depth : DEPTH DS_SKIN_SPEC_OUT) : COLOR0 {
         light = LandSun(Lland, sunLand, V, N, albedo.rgb, r);
         #if !(SUN_CROSSFADE && SUN_CROSSFADE_PASS)
         [branch] if (DS_Sheen.x > 0.0001f) {
-            light += EvalSunSheen(N, V, Lland, albedo.rgb, sunLand * (TESR_TerrainExtraData.x != 0.0f ? LinScale(TESR_TerrainData.z) : 1.0f), r, saturate(TESR_TerrainData.x), 0.0f, DS_Sheen.x, DS_Sheen.y);
+            ApplySunSheen(light, N, V, Lland, albedo.rgb, sunLand * (TESR_TerrainExtraData.x != 0.0f ? LinScale(TESR_TerrainData.z) : 1.0f), r, saturate(TESR_TerrainData.x), 4.0f, DS_Sheen.x, DS_Sheen.y, 1.0f);
         }
         #endif
     }
@@ -351,7 +387,7 @@ float4 main(PS_IN IN, out float depth : DEPTH DS_SKIN_SPEC_OUT) : COLOR0 {
         light = getSunLightingModel(isSpec, L, sunLin, V, N, albedo.rgb, r, metal);
         #if !(SUN_CROSSFADE && SUN_CROSSFADE_PASS)
         [branch] if (DS_Sheen.x > 0.0001f) {
-            light += EvalSunSheen(N, V, L, albedo.rgb, sunLin * LIN_SCALE_LIGHT, r, metal, isSpec, DS_Sheen.x, DS_Sheen.y);
+            ApplySunSheen(light, N, V, L, albedo.rgb, sunLin * LIN_SCALE_LIGHT, r, metal, model, DS_Sheen.x, DS_Sheen.y, 1.0f);
         }
         #endif
     }
@@ -363,8 +399,9 @@ float4 main(PS_IN IN, out float depth : DEPTH DS_SKIN_SPEC_OUT) : COLOR0 {
 #else
         const bool sssFol = false, sssGrass = false;
 #endif
-        if (!sssFol && !sssGrass && metal < 0.25f && r > 0.42f) {
-            const float nmr = (1.0f - metal) * smoothstep(0.42f, 0.88f, r);
+        const float sssSheenKeep = 1.0f - saturate(DS_Sheen.x);
+        if (!sssFol && !sssGrass && metal < 0.25f && r > 0.42f && sssSheenKeep > 0.001f) {
+            const float nmr = (1.0f - metal) * smoothstep(0.42f, 0.88f, r) * sssSheenKeep;
             light += albedo.rgb * (land ? sunLand : sunLin) * (r * r * 0.20f * (0.35f + 0.65f * (1.0f - saturate(dot(N, V)))) * max(dot(N, land ? Lland : L), 0.0f) * nmr);
         }
         if (DS_SSS.y > 0.5f && L.z > 0.02f && metal < 0.35f) {
@@ -373,8 +410,8 @@ float4 main(PS_IN IN, out float depth : DEPTH DS_SKIN_SPEC_OUT) : COLOR0 {
             light += albedo.rgb * float3(0.36f, 0.25f, 0.14f) * (bs * 0.70f);
             sssAmbScalar = bs * 0.30f * (sssFol ? 1.0f : sunVis);
         }
-        if (abs(model - 3.0f) < 0.5f) {
-            light += lerp(float3(1.0f, 1.0f, 1.0f), albedo.rgb, 0.55f) * sunLin * (0.12f * pow(1.0f - saturate(dot(N, V)), 3.2f) * saturate(dot(Nw, L) * 0.65f + 0.35f));
+        if (abs(model - 3.0f) < 0.5f && sssSheenKeep > 0.001f) {
+            light += lerp(float3(1.0f, 1.0f, 1.0f), albedo.rgb, 0.55f) * sunLin * (0.12f * sssSheenKeep * pow(max(1.0f - saturate(dot(N, V)), 1.0e-5f), 3.2f) * saturate(dot(Nw, L) * 0.65f + 0.35f));
         }
         const bool isPlant = (sssFol && !sssGrass) || abs(model - 5.0f) < 0.5f;
         const bool isGrass = sssGrass || abs(model - 7.0f) < 0.5f;

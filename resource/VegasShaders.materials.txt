@@ -29,7 +29,7 @@ class vehicle       metal=guess strength=0.65  rough=0.36-0.82 reflections=0.75 
 class building      metal=off                  rough=0.72-0.96 reflections=0.35 tint=0.6,0.6,0.6
 class interior      metal=off                  rough=0.62-0.92 reflections=0.45 tint=0.5,0.5,0.45
 class interiormetal metal=guess strength=0.60  rough=0.32-0.82 reflections=0.75 tint=0.2,0.6,1
-class ground        metal=off                  rough=0.75-1.00 reflections=0.30 tint=0.55,0.4,0.2  authored=replace
+class ground        metal=off                  rough=0.82-1.00 reflections=0.15 tint=0.55,0.4,0.2  authored=replace
 class plant         metal=off                  rough=0.68-1.00 reflections=0.30 tint=0.1,0.8,0.1   authored=replace sss=foliage
 class clothing      metal=off                  rough=0.72-0.98 reflections=0.25 tint=0.8,0.2,0.8   sss=cloth
 class armourmetal   metal=guess strength=0.80  rough=0.26-0.72 reflections=0.95 tint=0.5,0.2,1
@@ -49,8 +49,8 @@ class ceramic       metal=off                  rough=0.12-0.34 reflections=1.15 
 class linoleum      metal=off                  rough=0.26-0.54 reflections=0.90 tint=0.8,0.85,0.7
 class polishedwood  metal=off                  rough=0.26-0.56 reflections=0.80 tint=0.75,0.45,0.15
 class wood          metal=off                  rough=0.62-0.94 reflections=0.35 tint=0.6,0.35,0.1  authored=replace
-class masonry       metal=off                  rough=0.80-0.99 reflections=0.25 tint=0.75,0.7,0.65 authored=replace
-class rock          metal=off                  rough=0.80-0.99 reflections=0.25 tint=0.45,0.45,0.4 authored=replace
+class masonry       metal=off                  rough=0.82-0.99 reflections=0.15 tint=0.75,0.7,0.65 authored=replace
+class rock          metal=off                  rough=0.85-0.99 reflections=0.10 tint=0.45,0.45,0.4 authored=replace
 class soft          metal=off                  rough=0.86-1.00 reflections=0.18 tint=1,0.6,0.8     authored=replace sss=cloth
 class leather       metal=off                  rough=0.40-0.76 reflections=0.55 tint=0.5,0.25,0.1
 class rubber        metal=off                  rough=0.58-0.88 reflections=0.35 tint=0.15,0.15,0.15
@@ -234,7 +234,8 @@ keyword china      ceramic
 keyword linoleum   linoleum
 keyword vinyl      linoleum
 keyword marble     stonepolished
-keyword granite    stonepolished
+keyword granitetile    stonepolished
+keyword granitecounter stonepolished
 keyword terrazzo   stonepolished
 keyword tile       stonepolished not=projectile,tiler,rooftile
 keyword parquet    polishedwood
@@ -271,6 +272,15 @@ keyword terracotta masonry
 keyword cobblestone masonry
 keyword adobe      masonry
 keyword stone      masonry       not=stonepolished,tombstone,keystone,limestone,sandstone,cobblestone
+keyword granite    rock          not=counter,tile,polished,floor
+keyword mesa       rock
+keyword outcrop    rock
+keyword ledge      rock
+keyword slate      rock
+keyword shale      rock
+keyword scree      rock
+keyword talus      rock
+keyword pebble     rock
 keyword sandstone  rock
 keyword limestone  rock
 keyword basalt     rock

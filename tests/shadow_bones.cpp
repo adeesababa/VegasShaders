@@ -5,6 +5,8 @@
 #include <random>
 #include <cmath>
 #include <limits>
+#include <utility>
+#include <vector>
 #include <windows.h>
 #include <d3d9.h>
 #define NVR_GPU_PROFILER_TEST
@@ -72,6 +74,67 @@ unsigned int Check(const unsigned short* map, unsigned int count) {
     return batched.calls;
 }
 
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, shadow-bones-one-upload): UploadShadowBonesLean against UploadShadowBones. The same 256
+// registers after both (untouched ones included), one call for 1-82 bones with a map, and call for call the old function past 82 bones.
+struct CallSink {	// no register limit: the calls themselves, compared one by one
+    std::vector<std::pair<unsigned int, std::vector<float>>> calls;
+    void SetVertexShaderConstantF(unsigned int first, const float* data, unsigned int count) {
+        calls.push_back({ first, std::vector<float>(data, data + count * 4) });
+    }
+};
+
+unsigned int CheckLean(const unsigned short* map, unsigned int count, const float* matrices) {
+    if (count > 82) {
+        CallSink reference, lean;
+        UploadShadowBones(&reference, matrices, map, count);
+        const unsigned int runs = UploadShadowBonesLean(&lean, matrices, map, count);
+        assert(runs == 0);
+        assert(reference.calls == lean.calls);
+        return static_cast<unsigned int>(lean.calls.size());
+    }
+    DeviceSink reference, lean;
+    UploadShadowBones(&reference, matrices, map, count);
+    const unsigned int runs = UploadShadowBonesLean(&lean, matrices, map, count);
+    assert(reference.registers == lean.registers);
+    assert(lean.calls == (count ? 1u : 0u));
+    if (map && count) assert(runs == reference.calls);	// the F10 count: today's calls for this partition
+    else assert(runs == 0);
+    return lean.calls;
+}
+
+void CheckLeanBones() {
+    std::vector<float> matrices(65536 * 12);
+    for (unsigned int i = 0; i < matrices.size(); ++i) matrices[i] = static_cast<float>(i) * 0.5f - 7.0f;
+    const unsigned short identity[] = {0, 1, 2, 3, 4};
+    const unsigned short runs[] = {3, 4, 5, 0, 1, 9, 10};
+    const unsigned short repeats[] = {3, 3, 3, 3};
+    const unsigned short reverse[] = {9, 8, 7, 6};
+    const unsigned short top[] = {65534, 65535, 0, 65535, 65535};
+    assert(CheckLean(nullptr, 0, matrices.data()) == 0);
+    assert(CheckLean(nullptr, 18, matrices.data()) == 1);
+    assert(CheckLean(identity, 0, matrices.data()) == 0);
+    assert(CheckLean(identity, 5, matrices.data()) == 1);
+    assert(CheckLean(runs, 7, matrices.data()) == 1);
+    assert(CheckLean(repeats, 4, matrices.data()) == 1);
+    assert(CheckLean(reverse, 4, matrices.data()) == 1);
+    assert(CheckLean(top, 5, matrices.data()) == 1);
+    std::mt19937 random(20261130);
+    unsigned short map[120];
+    for (unsigned int trial = 0; trial < 20000; ++trial) {
+        const unsigned int count = random() % 121;	// 0-120: past 40 bones (c129, the cube shader's light position) and past 82 (c255)
+        const unsigned int style = random() % 4;
+        unsigned int next = random() % 256;
+        for (unsigned int i = 0; i < count; ++i) {
+            if (style == 0) map[i] = static_cast<unsigned short>(random() % 256);	// scattered
+            else if (style == 1) map[i] = static_cast<unsigned short>(next++ % 256);	// one run (two where it wraps)
+            else if (style == 2) { if (random() % 4 == 0) next = random() % 256; map[i] = static_cast<unsigned short>(next++ % 256); }	// a few runs
+            else map[i] = static_cast<unsigned short>(65535 - random() % 3);	// the top of the range, repeats
+        }
+        CheckLean(map, count, matrices.data());
+    }
+    std::puts("PASS: UploadShadowBonesLean: 20,000 random palettes (0-120 bones) and edge cases leave UploadShadowBones' registers, in one call up to 82 bones; past 82, its calls one for one.");
+}
+
 void CheckGpuProfiler();
 void CheckCompositeMath();
 int main() {
@@ -105,4 +168,5 @@ int main() {
     }
     std::puts("PASS: 10,000 randomized palettes and edge cases match original registers exactly.");
     std::puts("API calls: 18 contiguous bones: 18 -> 1; seven bones in three runs: 7 -> 3.");
+    CheckLeanBones();	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x)
 }

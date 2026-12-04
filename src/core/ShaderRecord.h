@@ -3,6 +3,8 @@
 #include "ShaderTemplate.h"
 #include <mutex>
 #include <unordered_set>
+#include <atomic>	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): ShaderOwnership::Gen
+#include "LeanHooks.h"	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): ShaderOwnership::OursLean
 
 // How LoadShader treats the compiled-shader cache.
 enum ShaderCompileType { AlwaysOff, AlwaysOn, RecompileChanged, RecompileInMenu, RecompileAbsent };
@@ -108,6 +110,7 @@ public:
 	const char*				Name;
 	bool					HasRenderedBuffer, HasDepthBuffer;
 	bool					HasTerrainBlendDepth = false;	// UNOFFICIAL: the land shaders with terrain blending compiled in (Terrain.h)
+	bool					IsLand = false;			// 2026-11-12 compiled from TerrainTemplate (Puddles ObjectPuddles off, TerrainBlend compute gate)
 	bool					HasDisplaceDepth = false;		// UNOFFICIAL 2026-10-27: land pixel shaders with displacement ObjectBlend's s6 (Terrain.h)
 	bool					ClearSamplers;
 	bool					PointShadowForward = false;	// UNOFFICIAL: compiled with INTERIOR_SHADOWS (PointShadowForward.h)
@@ -137,7 +140,6 @@ public:
 
 	IDirect3DPixelShader9*	ShaderHandle;
 	int						PuddleDataReg = -2;		// -2 not looked up yet
-	bool					IsLand = false;			// 2026-11-12 compiled from TerrainTemplate (Puddles ObjectPuddles off: only these get standing water)
 
 	static ShaderRecordPixel* Current;	// 2026-11-12 the record NiD3DPixelShaderEx::SetupShader put on the device last (null: the game's shader)
 };
@@ -177,12 +179,32 @@ inline bool Menu3DGuardInstalled = false;
 namespace ShaderOwnership {
 	inline std::unordered_set<const void*> Prepared;
 	inline std::mutex Lock;
-	inline void Mark(const void* shader) { std::lock_guard<std::mutex> hold(Lock); Prepared.insert(shader); }
-	inline void Forget(const void* shader) { std::lock_guard<std::mutex> hold(Lock); Prepared.erase(shader); }
+	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, bind-name-flags-and-handle-sets (c), its ShaderOwnership part): Prepared's generation,
+	// moved under Lock by every change of Prepared (whatever LeanHooks is: a new atomic only), so a slot of OursLean taken at generation g
+	// holds Prepared's answer for as long as the generation is g.
+	inline std::atomic<unsigned> Gen{ 1 };
+	inline void Mark(const void* shader) { std::lock_guard<std::mutex> hold(Lock); Prepared.insert(shader); Gen.fetch_add(1, std::memory_order_release); }
+	inline void Forget(const void* shader) { std::lock_guard<std::mutex> hold(Lock); Prepared.erase(shader); Gen.fetch_add(1, std::memory_order_release); }
 	inline bool Ours(const void* shader) { std::lock_guard<std::mutex> hold(Lock); return Prepared.count(shader) != 0; }
+	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): Ours through a direct-mapped table of the frame thread's (keyed by the shader OBJECT,
+	// tagged with Gen as read under Lock with the answer): a slot whose shader and generation match answers without the lock and the set;
+	// a miss asks under Lock as Ours does. Only the frame thread reads or writes the table (MaySetUp below); the Free hooks keep Ours.
+	struct OursSlot { const void* shader; unsigned gen; bool ours; };
+	inline OursSlot OursSlots[4096] = {};
+	inline bool OursLean(const void* shader) {
+		OursSlot& slot = OursSlots[((unsigned)(((uintptr_t)shader >> 4) * 2654435761u)) >> 20];
+		if (slot.shader == shader && slot.gen == Gen.load(std::memory_order_acquire)) {
+			if (LeanHooks::Sample(LeanHooks::CheckOwner)) LeanHooks::Count(LeanHooks::CheckOwner, slot.ours == Ours(shader));
+			return slot.ours;
+		}
+		bool ours; unsigned gen;
+		{ std::lock_guard<std::mutex> hold(Lock); ours = Prepared.count(shader) != 0; gen = Gen.load(std::memory_order_relaxed); }
+		slot.shader = shader; slot.gen = gen; slot.ours = ours;
+		return ours;
+	}
 	// true when NVR may set this shader up; false (named in the log the first time) for another plugin's
 	inline bool MaySetUp(const void* shader, const char* kind) {
-		if (Ours(shader)) return true;
+		if (LeanHooks::On && LeanHooks::OnFrameThread() ? OursLean(shader) : Ours(shader)) return true;	// (2026-11-30 LeanHooks: OursLean = Ours)
 		static std::unordered_set<const void*> named;
 		if (named.size() < 64 && named.insert(shader).second)
 			Logger::Log("UNOFFICIAL shaders: a %s shader Vegas Shaders did not make is in a game pass (another plugin's, e.g. Real Time Reflections): left as its owner set it", kind);

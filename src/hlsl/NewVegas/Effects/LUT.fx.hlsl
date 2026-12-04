@@ -40,30 +40,36 @@ float3 LutStrip(sampler2D table, float cells, float3 c)
 	const float2 inCell = float2(c.r * (cells - 1.0f), c.g * (cells - 1.0f));
 	const float2 uvLo = float2((cellLo * cells + 0.5f + inCell.x) / (cells * cells), (0.5f + inCell.y) / cells);
 	const float2 uvHi = float2((cellHi * cells + 0.5f + inCell.x) / (cells * cells), (0.5f + inCell.y) / cells);
-	return lerp(tex2D(table, uvLo).rgb, tex2D(table, uvHi).rgb, blendB);
+	return lerp(tex2Dlod(table, float4(uvLo, 0.0f, 0.0f)).rgb, tex2Dlod(table, float4(uvHi, 0.0f, 0.0f)).rgb, blendB);
 }
 
 // A table with fewer than two cells is not usable: its colour is the input (the pass passes it through for that table).
 float3 GradeWith(sampler2D table, float cells, float3 c)
 {
-	return (cells >= 2.0f) ? LutStrip(table, cells, saturate(c)) : c;
+	[branch] if (cells < 2.0f) return c;
+	return LutStrip(table, cells, saturate(c));
 }
 
 float4 LUT(VSOUT IN) : COLOR0
 {
 	const float3 original = tex2D(TESR_RenderedBuffer, IN.UVCoord).rgb;
+	[branch] if (TESR_LUTData.y <= 0.0f) return float4(original, 1.0f);
 
 	// HDR compatibility: a picture above 1 is scaled into the table's range for the lookup and scaled back after it.
 	const bool hdr = TESR_LUTBlend.z > 0.5f;
 	const float scale = hdr ? max(1.0f, max(original.r, max(original.g, original.b))) : 1.0f;
 	const float3 lookup = original / scale;
 
-	const float3 day      = GradeWith(TESR_LUTDayBuffer, TESR_LUTData.x, lookup);
-	const float3 night    = GradeWith(TESR_LUTNightBuffer, TESR_LUTData.z, lookup);
-	const float3 interior = GradeWith(TESR_LUTInteriorBuffer, TESR_LUTData.w, lookup);
+	// Skip zero-weight LUT slot reads cleanly.
+	float3 exterior = lookup;
+	[branch] if (TESR_LUTBlend.y < 1.0f) {
+		const float3 day   = (TESR_LUTBlend.x > 0.0f) ? GradeWith(TESR_LUTDayBuffer, TESR_LUTData.x, lookup) : lookup;
+		const float3 night = (TESR_LUTBlend.x < 1.0f) ? GradeWith(TESR_LUTNightBuffer, TESR_LUTData.z, lookup) : lookup;
+		exterior = lerp(night, day, TESR_LUTBlend.x);
+	}
+	const float3 interior = (TESR_LUTBlend.y > 0.0f) ? GradeWith(TESR_LUTInteriorBuffer, TESR_LUTData.w, lookup) : lookup;
 
 	// Exteriors blend day and night by the time of day; interiors use their own table. Blend.y picks between the two.
-	const float3 exterior = lerp(night, day, TESR_LUTBlend.x);
 	const float3 graded = lerp(exterior, interior, TESR_LUTBlend.y) * scale;
 
 	return float4(lerp(original, graded, TESR_LUTData.y), 1.0f);

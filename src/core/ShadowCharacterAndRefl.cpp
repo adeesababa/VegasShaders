@@ -328,6 +328,7 @@ bool ShadowManager::RenderViewModelShadowMap(NiCamera* FirstPersonCamera) {
 		D3DRS_STENCILFUNC, D3DRS_COLORWRITEENABLE, D3DRS_SCISSORTESTENABLE, D3DRS_CLIPPLANEENABLE, D3DRS_NORMALIZENORMALS, D3DRS_POINTSIZE };
 	DWORD saved[_countof(kStates)];
 	for (int i = 0; i < _countof(kStates); i++) Device->GetRenderState(kStates[i], &saved[i]);
+	const DWORD savedRsZFunc = RenderState->GetRenderState(D3DRS_ZFUNC);
 	// The rest of the device state the draws below change, as the flashlight's MaterialPass keeps it (in the middle of the game's own
 	// draws): shaders, vertex layout, buffers, textures and their sampling, and every shader constant (the skinned pass writes bones
 	// from c9, the game sets some of its constants once per pass).
@@ -463,7 +464,7 @@ bool ShadowManager::RenderViewModelShadowMap(NiCamera* FirstPersonCamera) {
 	RenderPass::FirstPerson = false;
 
 	for (int i = 0; i < _countof(kStates); i++) {
-		RenderState->SetRenderState(kStates[i], saved[i], RenderStateArgs);
+		RenderState->SetRenderState(kStates[i], kStates[i] == D3DRS_ZFUNC ? savedRsZFunc : saved[i], RenderStateArgs);
 		Device->SetRenderState(kStates[i], saved[i]);	// (the cache may already hold it and skip the device)
 	}
 	*PosAdjust = savedPosAdjust;
@@ -567,6 +568,17 @@ void ShadowManager::RenderReflectionCubeFace(ShadowSceneLight** castLamps, NiPoi
 			if (nearLamps[i]) tryLamp(nearLamps[i], 1.0f);
 	}
 
+	const bool exterior = TheShaderManager->GameState.isExterior;
+	D3DXVECTOR4 cellAmb = sc.sunAmbient;
+	if (!exterior && Player && Player->parentCell && Player->parentCell->IsInterior() && Player->parentCell->lighting) {
+		TESObjectCELL* cell = Player->parentCell;
+		cellAmb = cell->lighting->ambient.toD3DXVECTOR4();
+		if (cell->lightingTemplate && (cell->unk0DC & 1)) {
+			TESObjectCELL::LightingData* tmpl = (TESObjectCELL::LightingData*)((char*)cell->lightingTemplate + sizeof(TESForm));
+			cellAmb = tmpl->ambient.toD3DXVECTOR4();
+		}
+	}
+
 	D3DXVECTOR3 sunDir(sc.SunDir.x, sc.SunDir.y, sc.SunDir.z);
 	if (D3DXVec3LengthSq(&sunDir) > 1.0e-4f) D3DXVec3Normalize(&sunDir, &sunDir);
 	else sunDir = D3DXVECTOR3(0.0f, 0.0f, 1.0f);
@@ -574,7 +586,7 @@ void ShadowManager::RenderReflectionCubeFace(ShadowSceneLight** castLamps, NiPoi
 	{
 		auto lum = [](const D3DXVECTOR4& c) { return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; };
 		lightNow.sunDir = sunDir;
-		lightNow.lum[0] = lum(sc.sunColor); lightNow.lum[1] = lum(sc.sunAmbient);
+		lightNow.lum[0] = lum(sc.sunColor); lightNow.lum[1] = lum(cellAmb);
 		lightNow.lum[2] = lum(sc.skyColor); lightNow.lum[3] = lum(sc.fogColor);
 		UInt32 set = 0;	// the lamps' addresses, each mixed, summed: the same set in any order (their order is by distance)
 		for (int i = 0; i < lampCount; i++) {
@@ -636,7 +648,7 @@ void ShadowManager::RenderReflectionCubeFace(ShadowSceneLight** castLamps, NiPoi
 		IDirect3DDevice9* dev;
 		NiDX9RenderState* rs;
 		DWORD colorWrite = 0xF, alphaBlend = FALSE, alphaTest = FALSE, zEnable = D3DZB_TRUE, zWrite = TRUE;
-		DWORD zFunc = D3DCMP_LESSEQUAL, cullMode = D3DCULL_CCW, stencilEnable = FALSE, scissorEnable = FALSE;
+		DWORD zFunc = D3DCMP_LESSEQUAL, rsZFunc = D3DCMP_LESSEQUAL, cullMode = D3DCULL_CCW, stencilEnable = FALSE, scissorEnable = FALSE;
 		StateGuard(IDirect3DDevice9* d, NiDX9RenderState* r) : dev(d), rs(r) {
 			dev->GetRenderState(D3DRS_COLORWRITEENABLE, &colorWrite);
 			dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &alphaBlend);
@@ -644,6 +656,7 @@ void ShadowManager::RenderReflectionCubeFace(ShadowSceneLight** castLamps, NiPoi
 			dev->GetRenderState(D3DRS_ZENABLE, &zEnable);
 			dev->GetRenderState(D3DRS_ZWRITEENABLE, &zWrite);
 			dev->GetRenderState(D3DRS_ZFUNC, &zFunc);
+			rsZFunc = rs->GetRenderState(D3DRS_ZFUNC);
 			dev->GetRenderState(D3DRS_CULLMODE, &cullMode);
 			dev->GetRenderState(D3DRS_STENCILENABLE, &stencilEnable);
 			dev->GetRenderState(D3DRS_SCISSORTESTENABLE, &scissorEnable);
@@ -658,7 +671,8 @@ void ShadowManager::RenderReflectionCubeFace(ShadowSceneLight** castLamps, NiPoi
 			both(D3DRS_ALPHATESTENABLE, alphaTest);
 			both(D3DRS_ZENABLE, zEnable);
 			both(D3DRS_ZWRITEENABLE, zWrite);
-			both(D3DRS_ZFUNC, zFunc);
+			rs->SetRenderState(D3DRS_ZFUNC, rsZFunc, RenderStateArgs);
+			dev->SetRenderState(D3DRS_ZFUNC, zFunc);
 			rs->SetRenderState(D3DRS_CULLMODE, cullMode, RenderStateArgs);
 			both(D3DRS_STENCILENABLE, stencilEnable);
 			rs->SetRenderState(D3DRS_SCISSORTESTENABLE, scissorEnable, RenderStateArgs);
@@ -695,7 +709,6 @@ void ShadowManager::RenderReflectionCubeFace(ShadowSceneLight** castLamps, NiPoi
 	stateGuard.both(D3DRS_STENCILENABLE, FALSE);
 	rs->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE, RenderStateArgs);
 
-	const bool exterior = TheShaderManager->GameState.isExterior;
 	const PBRShaders* pbr = TheShaderManager->Shaders.PBR;
 	const float G = (pbr && pbr->Constants.Linear.x > 1.0f) ? pbr->Constants.Linear.x : 2.2f;
 	const float linLight = pbr ? pbr->Constants.LinearScales.x : 1.0f;
@@ -715,7 +728,7 @@ void ShadowManager::RenderReflectionCubeFace(ShadowSceneLight** castLamps, NiPoi
 	psConsts[1] = exterior
 		? D3DXVECTOR4(decodeLin(sc.sunColor.x) * linLight, decodeLin(sc.sunColor.y) * linLight, decodeLin(sc.sunColor.z) * linLight, fogStart)
 		: D3DXVECTOR4(0.0f, 0.0f, 0.0f, fogStart);
-	psConsts[2] = D3DXVECTOR4(decodeLin(sc.sunAmbient.x) * linAmb, decodeLin(sc.sunAmbient.y) * linAmb, decodeLin(sc.sunAmbient.z) * linAmb, invFogRange);
+	psConsts[2] = D3DXVECTOR4(decodeLin(cellAmb.x) * linAmb, decodeLin(cellAmb.y) * linAmb, decodeLin(cellAmb.z) * linAmb, invFogRange);
 	psConsts[3] = exterior
 		? D3DXVECTOR4(decodeLin(sc.skyColor.x) * linSky, decodeLin(sc.skyColor.y) * linSky, decodeLin(sc.skyColor.z) * linSky, 1.0f)
 		: D3DXVECTOR4(0.0f, 0.0f, 0.0f, 0.0f);

@@ -25,7 +25,7 @@ VtxVaryings main(VtxAttrs va) {
     vr.f_position = mul(ModelViewProj, va.f_position).xyww;
 
     #ifdef REVERSED_DEPTH
-        vr.f_position.z *= 0.000100017f;
+        vr.f_position.z = 0.0f;
     #else
         vr.f_position.z *= 0.999899983f;
     #endif

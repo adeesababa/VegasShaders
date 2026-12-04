@@ -926,7 +926,7 @@ namespace DistantLandTerrain {
 
 	inline const D3DXVECTOR4* FindConstant(const char* name) {
 		if (!TheShaderManager) return nullptr;
-		const auto it = TheShaderManager->ConstantsTable.find(name);
+		const auto it = TheShaderManager->FindConstant(name);
 		return (it != TheShaderManager->ConstantsTable.end()) ? it->second : nullptr;
 	}
 

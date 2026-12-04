@@ -433,8 +433,8 @@ static const MenuGroup kMenuGroups[] = {
 		FogType::None, true, "How much the sky's colour lights objects from above and around.", nullptr },
 	{ "Shaders.PBR.Main", "Hair shine", "HairHighlight, HairHighlightGameLook",
 		FogType::None, true, "The hair has its own shader: Reflectivity and Roughness do not reach it. These set its shine.", nullptr },
-	{ "Shaders.PBR.Main", "Material maps", "MetalnessScale, AOScale, RoughnessScale",
-		FogType::None, false, "For materials with an _rmaos map: how much of their metal, occlusion and roughness applies.", nullptr },
+	{ "Shaders.PBR.Main", "Surface scales", "RoughnessScale, MetalnessScale, AOScale",
+		FogType::None, true, "Universal multipliers across all surfaces (with or without _rmaos maps): roughness, metalness, and crevice AO.", nullptr },
 	{ "Shaders.PBR.Main", "Highlights",
 		"SmithCorrelated, SmithCorrelatedTest, EnergySplit, SpecularDistance, SpecularFade, FoldHighlights, HighlightSums",
 		FogType::None, false, "How the shiny highlights on objects are worked out and how far they reach.", nullptr },
@@ -808,6 +808,10 @@ static bool s_inCategoryPage = false;
 static void RenderSimpleList(SettingManager::Configuration::SettingList& settings, bool isShader) {
 	int shown = 0, rows = 0;
 	for (const auto& s : settings) if (!ShouldHideKey(s.Key) && !IsTestSetting(s)) rows++;
+	const bool groupInactive = (gMenu.page.rfind("Shaders.PBR.", 0) == 0);
+	struct InactiveSimple { size_t i; size_t g; size_t b; std::string prefix; const char* label; bool triple; };
+	std::vector<InactiveSimple> inactiveSimple;
+	bool inactiveUnsaved = false;
 	for (const SimpleRow& r : kSimpleRows) {
 		if (gMenu.page != r.Section) continue;
 		if (!r.Key) {
@@ -820,11 +824,26 @@ static void RenderSimpleList(SettingManager::Configuration::SettingList& setting
 			// A colour (its R key listed): the page's colour wheel for R, G and B, under the plain name
 			const std::string key(r.Key), prefix = key.substr(0, key.size() - 1);
 			SettingManager::Configuration::ConfigNode *g = nullptr, *b = nullptr;
+			size_t gIdx = 0, bIdx = 0;
 			if (isShader && key.size() > 1 && key.back() == 'R')
-				for (auto& other : settings) {
-					if (prefix + "G" == other.Key) g = &other;
-					if (prefix + "B" == other.Key) b = &other;
+				for (size_t j = 0; j < settings.size(); j++) {
+					if (prefix + "G" == settings[j].Key) { g = &settings[j]; gIdx = j; }
+					if (prefix + "B" == settings[j].Key) { b = &settings[j]; bIdx = j; }
 				}
+			const bool inactive = groupInactive && (IsInertSetting(settings[i].Section, settings[i].Key) || InactiveReason(settings[i].Section, settings[i].Key) != nullptr);
+			if (inactive) {
+				if (g && b) {
+					inactiveSimple.push_back({ i, gIdx, bIdx, prefix, r.Label, true });
+					inactiveUnsaved = inactiveUnsaved || UnsavedSettings::Key(settings[i].Section, settings[i].Key) ||
+						UnsavedSettings::Key(g->Section, g->Key) || UnsavedSettings::Key(b->Section, b->Key);
+					shown += 3;
+				} else {
+					inactiveSimple.push_back({ i, 0, 0, std::string(), r.Label, false });
+					inactiveUnsaved = inactiveUnsaved || UnsavedSettings::Key(settings[i].Section, settings[i].Key);
+					shown++;
+				}
+				continue;
+			}
 			if (g && b) {
 				RenderColorTriple(settings[i], *g, *b, prefix, r.Label);
 				shown += 3;
@@ -832,6 +851,17 @@ static void RenderSimpleList(SettingManager::Configuration::SettingList& setting
 			else {
 				RenderSetting(settings[i], isShader);
 				shown++;
+			}
+		}
+	}
+	if (!inactiveSimple.empty()) {
+		const std::string secTag = settings.empty() ? gMenu.page : std::string(settings[0].Section);
+		const std::string hdr = "Inactive / legacy settings (" + std::to_string(inactiveSimple.size()) + ")###pbr_simple_inactive_" + secTag;
+		if (MenuWidgets::SubHeader(hdr.c_str(), false, inactiveUnsaved)) {
+			ImGui::TextDisabled("Greyed out because another setting overrides or disables them. Hover any row for details.");
+			for (const InactiveSimple& it : inactiveSimple) {
+				if (it.triple) RenderColorTriple(settings[it.i], settings[it.g], settings[it.b], it.prefix, it.label);
+				else RenderSetting(settings[it.i], isShader);
 			}
 		}
 	}
@@ -855,6 +885,13 @@ static void RenderSettingsList(SettingManager::Configuration::SettingList& setti
 	// Where each key is in the list, to find the R/G/B siblings of a colour triple
 	std::unordered_map<std::string, size_t> position;
 	for (size_t i = 0; i < settings.size(); i++) position[settings[i].Key] = i;
+
+	const bool groupInactive = (gMenu.page.rfind("Shaders.PBR.", 0) == 0);
+	auto isInactiveRow = [&](size_t i) -> bool {
+		if (!groupInactive) return false;
+		const auto& s = settings[i];
+		return IsInertSetting(s.Section, s.Key) || InactiveReason(s.Section, s.Key) != nullptr;
+	};
 
 	std::unordered_set<std::string> handled;
 	int testHidden = 0, shown = 0;	// UNOFFICIAL 2026-10-19 menu honesty
@@ -890,18 +927,24 @@ static void RenderSettingsList(SettingManager::Configuration::SettingList& setti
 		RenderSetting(s, isShader);
 	};
 
-	for (size_t i = 0; i < settings.size(); i++)
-		if (!facts[i].group) drawOne(i);
+	std::vector<size_t> inactiveIdx;
+	for (size_t i = 0; i < settings.size(); i++) {
+		if (!facts[i].group && !isInactiveRow(i)) drawOne(i);
+		if (isInactiveRow(i) && !facts[i].hidden && !IsGroupSwitchKey(gMenu.page, settings[i].Key)) {
+			if (!devShown && facts[i].test) testHidden++;
+			else inactiveIdx.push_back(i);
+		}
+	}
 
 	for (const MenuGroup& g : kMenuGroups) {
 		if (gMenu.page != g.Section) continue;
-		// A group with nothing to show (all its keys developer-only) is left out, unless it carries a fog switch.
+		// A group with nothing to show (all its keys developer-only or moved to Inactive) is left out, unless it carries a fog switch.
 		bool any = !s_keySubset && (g.Fog != FogType::None || g.Switch);
 		for (size_t i = 0; i < settings.size(); i++)
-			if (!any && facts[i].group == &g && !facts[i].hidden && (devShown || !facts[i].test)) any = true;
+			if (!any && facts[i].group == &g && !facts[i].hidden && !isInactiveRow(i) && (devShown || !facts[i].test)) any = true;
 		if (!any) {
 			for (size_t i = 0; i < settings.size(); i++)
-				if (facts[i].group == &g && !facts[i].hidden) testHidden++;
+				if (facts[i].group == &g && !facts[i].hidden && !isInactiveRow(i) && !devShown && facts[i].test) testHidden++;
 			continue;
 		}
 		const bool active = (g.Fog != FogType::None && ActiveFog() == g.Fog) || (g.Switch && g.Switch->Get());
@@ -909,10 +952,10 @@ static void RenderSettingsList(SettingManager::Configuration::SettingList& setti
 		// 2026-11-25 (unsaved marks): one of the group's rows, or its switch, is unsaved
 		bool unsaved = (g.Switch && ScopeMarked(GroupSwitchScope(*g.Switch))) || (g.Fog != FogType::None && !s_keySubset && FogTypeMarked(g.Fog));
 		for (size_t i = 0; i < settings.size() && !unsaved; i++)
-			unsaved = facts[i].group == &g && !facts[i].hidden && UnsavedSettings::Key(settings[i].Section, settings[i].Key);
+			unsaved = facts[i].group == &g && !facts[i].hidden && !isInactiveRow(i) && UnsavedSettings::Key(settings[i].Section, settings[i].Key);
 		if (!MenuWidgets::SubHeader(header.c_str(), g.Open || active, unsaved)) {
 			for (size_t i = 0; i < settings.size(); i++)
-				if (facts[i].group == &g && !facts[i].hidden && !devShown && facts[i].test) testHidden++;
+				if (facts[i].group == &g && !facts[i].hidden && !isInactiveRow(i) && !devShown && facts[i].test) testHidden++;
 			continue;
 		}
 		ImGui::PushID(g.Header);
@@ -923,8 +966,34 @@ static void RenderSettingsList(SettingManager::Configuration::SettingList& setti
 		if (g.Status) g.Status();
 		ImGui::PopTextWrapPos();
 		for (size_t i = 0; i < settings.size(); i++)
-			if (facts[i].group == &g) drawOne(i);
+			if (facts[i].group == &g && !isInactiveRow(i)) drawOne(i);
 		ImGui::PopID();
+	}
+
+	if (!inactiveIdx.empty()) {
+		int inactiveCount = 0;
+		bool inactiveUnsaved = false;
+		std::unordered_set<std::string> seenTriples;
+		for (size_t idx : inactiveIdx) {
+			const auto& s = settings[idx];
+			inactiveUnsaved = inactiveUnsaved || UnsavedSettings::Key(s.Section, s.Key);
+			const std::string key(s.Key);
+			const char last = key.empty() ? '\0' : key.back();
+			if (isShader && key.size() > 1 && (last == 'R' || last == 'G' || last == 'B')) {
+				const std::string prefix = key.substr(0, key.size() - 1);
+				if (position.count(prefix + "R") && position.count(prefix + "G") && position.count(prefix + "B")) {
+					if (seenTriples.insert(prefix).second) inactiveCount++;
+					continue;
+				}
+			}
+			inactiveCount++;
+		}
+		const std::string secTag = settings.empty() ? gMenu.page : std::string(settings[0].Section);
+		const std::string hdr = "Inactive / legacy settings (" + std::to_string(inactiveCount) + ")###pbr_inactive_" + secTag;
+		if (MenuWidgets::SubHeader(hdr.c_str(), false, inactiveUnsaved)) {
+			ImGui::TextDisabled("Greyed out because another setting (such as PBR v2) overrides or disables them. Hover any row for details.");
+			for (size_t idx : inactiveIdx) drawOne(idx);
+		}
 	}
 
 	if (!testHidden) return;
@@ -2504,8 +2573,8 @@ static void RenderUnderDevelopmentPage() {
 		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "RealSunPath", false, "Physical sun arc");
 		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunNoonElevation", false, "Solar noon elevation (deg)");
 		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunAzimuthOffset", false, "Compass azimuth offset (deg)");
-		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunSheen", false, "Sunlight micro-rough sheen");
-		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunSheenRoughness", false, "Sun sheen lobe width");
+		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunSheen", false, "Rough diffuse & sheen (EON + Charlie)");
+		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunSheenRoughness", false, "Sheen micro-fiber width");
 	}
 }
 

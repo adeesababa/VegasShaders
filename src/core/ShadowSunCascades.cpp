@@ -20,6 +20,7 @@
 #include "NpcCharacterMaps.h"	// UNOFFICIAL 2026-11-08 CharacterShadowMapNpcs
 #include "ViewModelLight.h"	// UNOFFICIAL 2026-11-15 DeferredFirstPerson: the view model map's light transform for the first-person deferred sun pass
 #include "GpuProfiler.h"
+#include "Occlusion.h"	// UNOFFICIAL 2026-11-29 occluded shadow casters
 #include "ShadowManagerInternal.h"
 using namespace ShadowManagerInternal;
 
@@ -66,6 +67,19 @@ unsigned ShadowManager::SunCastMask(const NiBound* Bound, unsigned mask) {
 		if (out) mask &= ~(1u << c);
 	}
 	return mask;
+}
+
+// UNOFFICIAL 2026-11-29 Occlusion (core/Occlusion.h): a caster whose bound, swept the way the light travels (as far as SunCastMask's
+// sweep), lies wholly behind what the main view sees can only shadow hidden ground: it is left out of the cascades drawn fresh this
+// frame. Tested at the object level (WalkSunCell) and for land squares, not per shape.
+unsigned ShadowManager::SunOcclusionMask(NiAVObject* Node, const NiBound* Bound, unsigned mask) {
+	const unsigned fresh = mask & SunCastFresh;
+	if (!fresh || !Bound || Bound->Radius <= 0.0f) return mask;
+	const float r = Bound->Radius;
+	const float length = (std::min)((2.0f * r + TheShaderManager->Effects.ShadowsExteriors->Settings.ShadowMaps.CasterDrop) * SunCastPerHeight, 200000.0f);
+	const float centre[3] = { Bound->Center.x, Bound->Center.y, Bound->Center.z };
+	const float dir[3] = { SunCastDir.x, SunCastDir.y, SunCastDir.z };
+	return Occlusion::SweptCovered(Node, centre, r, dir, length) ? mask & ~fresh : mask;
 }
 
 void ShadowManager::WalkSunCascades(unsigned mask) {
@@ -119,6 +133,8 @@ void ShadowManager::WalkSunCell(TESObjectCELL* Cell, unsigned mask) {
 		}
 		if (inMask && refNode) inMask = SunCastMask(refNode->GetWorldBound(), inMask);	// UNOFFICIAL 2026-11-04 CasterCulling
 		if (!inMask || IsRefracting(entry->item)) continue;
+		if (refNode) inMask = SunOcclusionMask(refNode, refNode->GetWorldBound(), inMask);	// UNOFFICIAL 2026-11-29 Occlusion
+		if (!inMask) continue;
 #if NVR_TEST_TOOLS
 		OrthoProbe::CurrentRef = entry->item;
 #endif
@@ -201,6 +217,7 @@ void ShadowManager::WalkSunChildren(NiAVObject* Root, unsigned mask, bool isLand
 			}
 			if (!cm) continue;
 			if (!isLOD) cm = SunCastMask(child->GetWorldBound(), cm);	// UNOFFICIAL 2026-11-04 CasterCulling: skip LOD chunks (distant ridges taller than CasterDrop cast into Near/Middle at low sun)
+			if (cm && isLand && !isLOD) cm = SunOcclusionMask(child, child->GetWorldBound(), cm);	// UNOFFICIAL 2026-11-29 Occlusion: land squares
 			if (!cm) continue;
 
 			if (!WalkSunIsTree && child->IsFadeNode() && static_cast<BSFadeNode*>(child)->FadeAlpha < TheShaderManager->Effects.ShadowsExteriors->Settings.ShadowMaps.CasterFadeMin) { FrameJournal::FadeDrops++; continue; } // stop rendering fadenodes below a certain opacity (UNOFFICIAL 2026-10-28: CasterFadeMin)

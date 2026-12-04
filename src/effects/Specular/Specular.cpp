@@ -233,7 +233,7 @@ bool SpecularEffect::FillUniforms(SpecularUniforms& u) {
 	copy("TESR_ShadowLodCenter", u.shadowLodCenter, sizeof(u.shadowLodCenter));
 	auto copyOptional = [&](const char* name, void* dst, size_t bytes) -> bool {
 		if (const void* value = ConstantValue(name)) { memcpy(dst, value, bytes); return true; }
-		auto tbl = TheShaderManager->ConstantsTable.find(name);
+		auto tbl = TheShaderManager->FindConstant(name);
 		if (tbl != TheShaderManager->ConstantsTable.end() && tbl->second) { memcpy(dst, tbl->second, bytes); return true; }
 		return false;
 	};

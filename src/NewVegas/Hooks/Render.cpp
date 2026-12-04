@@ -23,6 +23,7 @@
 #include "../../core/IOWorker2.h"	// UNOFFICIAL 2026-10-20: second loading thread (its once-a-minute log line)
 #include "../../core/CpuSplit.h"	// UNOFFICIAL 2026-10-21: game update split (F10 profiling only)
 #include "../../core/DeepProbe.h"	// UNOFFICIAL 2026-11-21: Help > Performance probe... (full DLL/script/draw census)
+#include "../../core/LeanHooks.h"	// UNOFFICIAL 2026-11-30 engine-cpu-2x: the LeanHooks master switch
 #include "../../core/ConstantFilter.h"
 #include "../../core/BoneMatrixBatch.h"	// UNOFFICIAL 2026-11-24 batched bone-matrix uploads
 #include "../../core/ConstantMapSort.h"	// UNOFFICIAL 2026-11-24 refcount-free constant-map partition
@@ -44,14 +45,17 @@
 #include "../../core/GBufferCensus.h"	// UNOFFICIAL 2026-11-14 GBufferCensus (test only): every draw of one frame by place, shader, blend and G-buffer write
 #include "../../core/PassSort.h"	// UNOFFICIAL 2026-11-14 PassSort (test only): pass 0xFC sorted by mesh before the main list (FD-BATCH-DESIGN.md iv)
 #include "../../core/MergeCopies.h"	// UNOFFICIAL 2026-11-14 MergeCopies (test only): pass 0xFC copies as one instanced draw (FD-MERGE-RESULTS.md)
+#include "../../core/GpuDrivenWorld.h"	// UNOFFICIAL 2026-12-03 GpuDrivenWorld: hybrid Vulkan bindless + vkCmdDrawIndexedIndirectCount static world renderer
 #include "../../core/DeferredLamps.h"	// UNOFFICIAL 2026-10-31 DeferredLamps: the lamps of the deferred pixels in one pass
 #include "../../core/DeferredRenderer.h"	// UNOFFICIAL 2026-11-14 full deferred renderer phase 2 ([Main.Main.Quality] DeferredRenderer)
 #include "../../core/DeferredSkin.h"	// UNOFFICIAL 2026-11-15 phase 4 skin (DeferredSkinBlur's fill after the light passes)
 #include "../../core/DeferredFirstPerson.h"	// UNOFFICIAL 2026-11-15 the first-person view model through the deferred renderer (+ GearWeather)
 #include "../../core/WorldSurface.h"	// UNOFFICIAL 2026-11-24 world-space detail & weathering over deferred world surfaces
 #include "../../core/BloodFluid.h"	// UNOFFICIAL 2026-11-28 FP32 Vulkan compute viscous blood fluid sim + deferred G-buffer injection
+#include "../../core/DeferredTerrainBlend.h"	// UNOFFICIAL decoupled compute Terrain Blending (Compute\TerrainBlend.spv)
 #include "../../core/DeferredTransparents.h"	// UNOFFICIAL 2026-11-15 forward+ for the blended list ([Main.Main.Quality] DeferredTransparents)
 #include "../../core/DeferredDepth.h"	// UNOFFICIAL 2026-11-14 DeferredDepth: the world depth for the deferred passes
+#include "../../core/Occlusion.h"	// UNOFFICIAL 2026-11-29 Occlusion: the occluder grid after the depth copy
 #include "../../core/ScreenSpaceShadows.h"	// UNOFFICIAL 2026-11-26 Screen-Space Shadows (Bottled Shaders port): the march at the deferred span's end
 #include "../../core/DeferredSun.h"	// UNOFFICIAL 2026-11-14 DeferredSun: the lighting-free records' sun in one pass
 #include "../../core/DeferredDistant.h"	// UNOFFICIAL 2026-11-14 DeferredDistant: the far world (geometry group 0) drawn in the G-buffer span
@@ -65,6 +69,7 @@
 #include "../../core/FoldFog.h"	// UNOFFICIAL 2026-10-27 FoldFog: env-mapped objects fog in their lit pass, no fog pass
 #include "../../core/NewGrass.h"	// UNOFFICIAL 2026-10-18 NewGrass: blade geometry in place of the early grass card draws (GrassFirst)
 #include "../../core/GrassShadows.h"	// UNOFFICIAL 2026-10-27 grass sun shadows: the early grass drawn again into the near sun shadow map (GrassFirst)
+#include "../../core/DisplaceShadows.h"	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe): LeanImGuiHooksQuiet reads Capturing
 #include "../../core/RtCore.h"	// UNOFFICIAL 2026-10-30 RT grass: each grass pass's tufts into the ray tracing scene (GrassFirst::NoteRtGrass)
 #include "../../core/RtPathTrace.h"	// UNOFFICIAL 2026-11-10 PT early kick (SubmitBeforeWorld)
 #include "../../effects/Grass/GpuGrass.h"	// UNOFFICIAL 2026-10-27 GPU grass (NVR DXVK 1.7-grass): strands placed and culled on the GPU from the early grass draws
@@ -814,7 +819,8 @@ static void PrepareSceneCameras() {
 
 using RenderMethod = void(__thiscall*)(Main*, BSRenderedTexture*, int, int);
 RenderMethod Render = reinterpret_cast<RenderMethod>(Hooks::Render);
-static bool MaterialWFor(const void* Pass, float& w, bool inSpan);	// UNOFFICIAL 2026-11-15 (below, MaterialForPass): c211.w for MergeCopies' key
+static bool MaterialWFor(const void* Pass, float& w, bool inSpan, int ruleHint = -1);	// UNOFFICIAL 2026-11-15 (below, MaterialForPass): c211.w for MergeCopies' key (2026-11-30 LeanHooks: ruleHint, MergeCopies' -1)
+static bool GpuWorldSkipMaterial(NiGeometry* geometry, const NiSourceTexture* diffuse);
 
 // UNOFFICIAL 2026-11-28 (deepprobe-live): the test build's own stack samplers run until the game exits; the Performance probe must not
 // start a second sampler beside them (DeepProbe.h, StartCapture).
@@ -826,7 +832,38 @@ static const char* OtherStackSampler() {
 	return nullptr;
 }
 
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x drawchain): the draw chain's self-check counts (LeanHooks.h), every 240 frames while F10
+// and LeanHooks are on; a log line only.
+static void LeanDrawchainLog() {
+	static unsigned frames = 0;
+	if (!LeanHooks::F10) { frames = 0; return; }
+	if (++frames < 240) return;
+	frames = 0;
+	using namespace LeanHooks;
+	Logger::Log("LEAN HOOKS drawchain: self-checks differed / checked: flashlight .spv %u/%u | material rule %u/%u | Bip01 name %u/%u | pass name %u/%u | texture path tag %u/%u (reuse events %u)%s%s%s%s%s | noted %u/%u | shader owner %u/%u",
+		CheckMisses[CheckSpirv], Checks[CheckSpirv], CheckMisses[CheckRule], Checks[CheckRule], CheckMisses[CheckBip01], Checks[CheckBip01],
+		CheckMisses[CheckAdt], Checks[CheckAdt], CheckMisses[CheckTex], Checks[CheckTex], TexReused,
+		TexMissStored[0] ? ", first: '" : "", TexMissStored, TexMissStored[0] ? "' then '" : "", TexMissStored[0] ? TexMissNow : "", TexMissStored[0] ? "'" : "",
+		CheckMisses[CheckNoted], Checks[CheckNoted], CheckMisses[CheckOwner], Checks[CheckOwner]);
+	for (int k = 0; k < CheckKinds; k++) Checks[k] = CheckMisses[k] = 0;
+	TexReused = 0;
+}
+
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe): CapturedNormals' lean ZWRITEENABLE answer (StateNowLean), every 240 frames while
+// F10 and LeanHooks are on; a log line only. (The settings menu's skipped round trips: a line of their own in test builds, ImGuiManager.cpp.)
+static void LeanPerframeLog() {
+	static unsigned frames = 0;
+	if (!LeanHooks::F10) { frames = 0; return; }
+	if (++frames < 240) return;
+	frames = 0;
+	using namespace CapturedNormals;
+	Logger::Log("LEAN HOOKS perframe: ZWRITEENABLE from the tracked state %u times, asked the device %u times (a state block or reset since the span's read) | self-check differed / checked %u/%u",
+		LeanZAnswers, LeanZAsked, LeanZMisses, LeanZChecks);
+	LeanZAnswers = LeanZAsked = LeanZChecks = LeanZMisses = 0;
+}
+
 void __fastcall RenderHook(Main* This, UInt32 edx, BSRenderedTexture* RenderedTexture, int Arg2, int Arg3) {
+	LeanHooks::RenderScope leanRender;	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x drawchain): the texture-path tags' epoch (LeanHooks.h TexSame)
 	SessionLog::StageScope stage("game frame");	// 2026-11-04: the CRASH lines' stage (SessionLog.h)
 	// UNOFFICIAL 2026-11-16 fast-restart (core/LateInteriors.h): the lamp-shadow records left out of the start, before anything of this frame
 	// draws: as soon as their compiles are done, and at the latest when a game is loaded (waiting for them then)
@@ -854,6 +891,8 @@ void __fastcall RenderHook(Main* This, UInt32 edx, BSRenderedTexture* RenderedTe
 #else
 	ShaderWarmUp2::FrameTick(-1);	// UNOFFICIAL ShaderWarmUp2: frame times + new setups
 #endif
+	Occlusion::OnFrameEnd();	// UNOFFICIAL 2026-11-29 Occlusion: the OCCLUSION log block (F10 profiling)
+	GpuDrivenWorld::OnFrameEnd();	// UNOFFICIAL 2026-12-03 GpuDrivenWorld: poll async stats & F10 log line
 	IOWorker2::Tick();	// UNOFFICIAL IOWorker2 (off by default): what the second loading thread did, once a minute
 	// UNOFFICIAL 2026-10-26 (GpuDebug.h): [Main.Develop.Main] RenderDocCaptureKey asks an already-loaded RenderDoc for a capture
 	// of the next frame(s); Tick logs the file it wrote. 0 (the default) = no key, nothing runs.
@@ -882,6 +921,10 @@ void __fastcall RenderHook(Main* This, UInt32 edx, BSRenderedTexture* RenderedTe
 	FrameWorldCalls = FrameFirstPersonCalls = FrameImageSpaceCalls = 0;
 	TerrainProbe::NewFrame();	// UNOFFICIAL 2026-10-17 terrain study, diagnostic
 	FrameWorldArgsKnown = false;
+	LeanHooks::Latch(TheSettingManager->SettingsMain.Main.LeanHooks);	// UNOFFICIAL 2026-11-30 engine-cpu-2x: once a frame, before every reader
+	LeanHooks::F10 = GpuTimer::Enabled;	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x drawchain): the self-checks' gate
+	if (LeanHooks::On) LeanDrawchainLog();
+	if (LeanHooks::On) LeanPerframeLog();	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe)
 	ConstantFilter::BeginFrame(TheRenderManager->device);	// UNOFFICIAL: SkipRedundantConstants
 	BoneMatrixBatch::Enabled = TheSettingManager->SettingsMain.Main.BatchBoneUploads;
 	ConstantMapSort::Enabled = TheSettingManager->SettingsMain.Main.FastConstantMapSort;
@@ -937,6 +980,9 @@ void __fastcall RenderHook(Main* This, UInt32 edx, BSRenderedTexture* RenderedTe
 		if (!MergeCopies::DeferredPS) MergeCopies::DeferredPS = [](IDirect3DPixelShader9* ps) -> bool { return ps && DeferredRenderer::Handles.count(ps) != 0; };
 		if (!MergeCopies::MaterialWOf) MergeCopies::MaterialWOf = [](const void* pass, float& w) -> bool { return MaterialWFor(pass, w, true); };	// (batch 3: c211.w a key part)
 		if (MergeCopies::BeginFrame(TheRenderManager->device)) CapturedNormals::Hook(TheRenderManager->device);
+		if (!GpuDrivenWorld::SpecFadeOf) GpuDrivenWorld::SpecFadeOf = [](const void* geometry) -> float {
+			return PbrPop::SpecFade::Compiled && PbrPop::SpecFade::On ? PbrPop::GameSpecularFade(PbrPop::LitProperty((const NiGeometry*)geometry)) : 1.0f; };
+		if (!GpuDrivenWorld::SkipMaterialOf) GpuDrivenWorld::SkipMaterialOf = &GpuWorldSkipMaterial;
 	}
 	ObjectMotion::BeginFrame();	// UNOFFICIAL 2026-10-29 ObjectMotion
 	ViewModelMotion::BeginFrame();	// UNOFFICIAL 2026-11-21 ViewModelMotion
@@ -1678,9 +1724,13 @@ namespace MaterialRulesDraw {
 		Logger::Log("MaterialRules: %d classes read from %s.", Table.Count() - 1, path);
 	}
 
-	static int MeshKeywordRule(const char* name) {
+	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): lean = the key looked up through MeshNameProbe, a string kept for it (assign
+	// reuses its buffer), instead of a temporary std::string made from the name: the same key text, the same map, so the same entry; no
+	// allocation for names past 15 characters. The insert below is today's.
+	static std::string MeshNameProbe;
+	static int MeshKeywordRule(const char* name, bool lean = false) {
 		if (!name || !name[0]) return 0;
-		auto it = ByMeshName.find(name);
+		auto it = lean ? ByMeshName.find(MeshNameProbe.assign(name)) : ByMeshName.find(name);
 		if (it != ByMeshName.end()) return it->second;
 		if (ByMeshName.size() >= 2048) ByMeshName.clear();
 		const int rule = Table.MatchKeywordText(name);
@@ -1716,6 +1766,9 @@ namespace MaterialRulesDraw {
 		}
 
 		const UInt32 flags = property->ulFlags[0];
+		// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the mesh-name probe string and the class-name flags (MeshKeywordRule,
+		// MaterialRules::Table::RefineWithMesh), the same answers; frame thread only (MeshNameProbe is one string).
+		const bool lean = LeanHooks::On && LeanHooks::OnFrameThread();
 		MaterialRules::MeshSignals sig;
 		sig.IsFaceGen = (flags & (1u << BSSP_FACEGEN)) != 0;
 		sig.IsHair = (flags & (1u << BSSP_HAIR)) != 0;
@@ -1738,11 +1791,11 @@ namespace MaterialRulesDraw {
 				sig.IsEmissive = emitLuma > 0.25f;
 			}
 			sig.MeshName = geometry->m_pcName;
-			cachedMeshRule = MeshKeywordRule(sig.MeshName);
+			cachedMeshRule = MeshKeywordRule(sig.MeshName, lean);
 		}
 
 		const char* reason = nullptr;
-		const int resolved = Table.RefineWithMesh(pathMatch, sig, &reason, cachedMeshRule);
+		const int resolved = Table.RefineWithMesh(pathMatch, sig, &reason, cachedMeshRule, lean);
 		if (log && resolved) {
 			const std::string& className = Table.Get(resolved).Name;
 			std::string logKey(diffuse->ddsPath1);
@@ -1759,15 +1812,26 @@ namespace MaterialRulesDraw {
 		return resolved;
 	}
 
-	static int SssModelFor(NiGeometry* geometry) {
+	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, material-rule-once-per-pass): ruleHint = the rule ForObject's RuleFor gave for this
+	// geometry in this pass (passed down the pass hook's own call chain, ForwardShadowsForPass -> MaterialForPass -> MaterialWFor; -1 when it
+	// did not ask). Used while LeanHooks is on instead of asking again: no code between the two calls writes anything RuleFor reads (the shade
+	// and material properties, their flags and textures, the name, Table), and a second RuleFor only finds what the first stored, so the
+	// answer and the caches are the same. F10: 1 in 64 asked again and compared.
+	static int SssModelFor(NiGeometry* geometry, int ruleHint = -1) {
 		if (!geometry) return 0;
 		if (!Loaded) Load();
-		const int rule = RuleFor(geometry, false);
+		int rule;
+		if (LeanHooks::On && ruleHint >= 0) {
+			rule = ruleHint;
+			if (LeanHooks::Sample(LeanHooks::CheckRule)) LeanHooks::Count(LeanHooks::CheckRule, rule == RuleFor(geometry, false));
+		}
+		else rule = RuleFor(geometry, false);
 		return rule ? MaterialRules::SssModelId(Table.Get(rule).Sss) : 0;
 	}
 
-	// One object about to be drawn (RenderPassStandard/Skinned hooks).
-	static void ForObject(const PointShadowForward::RenderPassView* pass) {
+	// One object about to be drawn (RenderPassStandard/Skinned hooks). UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): returns the rule its
+	// RuleFor gave for pass->geometry, -1 when it asked none (SssModelFor's ruleHint).
+	static int ForObject(const PointShadowForward::RenderPassView* pass) {
 		PBRShaders* pbr = TheShaderManager->Shaders.PBR;
 		if (!pbr || !pbr->MaterialRulesSettings.Enabled) {
 			if (Active && pbr) {	// switched off: the "no rule" values back for the object shader still bound
@@ -1775,10 +1839,11 @@ namespace MaterialRulesDraw {
 				TheRenderManager->device->SetPixelShaderConstantF(198, (const float*)&pbr->MaterialRough, 1);
 			}
 			Active = false;
-			return;
+			return -1;
 		}
 		if (!Loaded) Load();
 		const int index = pass && pass->geometry ? RuleFor(pass->geometry, pbr->MaterialRulesSettings.LogMatches) : 0;
+		const int hint = pass && pass->geometry ? index : -1;
 		float values[12] = {
 			0.0f, 0.0f, 0.0f, 1.0f,
 			-1.0f, -1.0f, pbr->MaterialRough.z, 0.0f,
@@ -1797,10 +1862,11 @@ namespace MaterialRulesDraw {
 			values[9] = rule.Tint[1];
 			values[10] = rule.Tint[2];
 		}
-		if (Active && !memcmp(values, Current, sizeof(values))) return;
+		if (Active && !memcmp(values, Current, sizeof(values))) return hint;
 		memcpy(Current, values, sizeof(values));
 		Active = true;
 		TheRenderManager->device->SetPixelShaderConstantF(197, Current, 3);
+		return hint;
 	}
 
 	// After an object shader's bind uploaded the registered "no rule" values.
@@ -1851,7 +1917,7 @@ namespace RmaosDraw {
 		float ReflRough = -1.0f; unsigned ReflGeneration = 0;	// UNOFFICIAL 2026-10-21 RoughnessOverrides (core/ReflMaterial.h), cached per map
 		unsigned long long Bytes = 0; double LastDrawMs = 0.0, LastSeenMs = 0.0; };
 	static std::unordered_map<std::string, Map> ByPath;			// normalised diffuse path -> its map
-	struct Entry { std::string Path; Map* Found; };
+	struct Entry { std::string Path; Map* Found; unsigned Tag = 0; };	// Tag: UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x), LeanHooks::TexSame
 	static std::unordered_map<const NiSourceTexture*, Entry> ByTexture;
 	static size_t ByTextureCap = 4096;	// UNOFFICIAL 2026-11-12: ByTexture is bounded (CapTextureLookup above; Forget)
 	static unsigned ByTextureCleared = ~0u;
@@ -2296,7 +2362,8 @@ namespace RmaosDraw {
 			const NiSourceTexture* diffuse = lighting->ppTextures[0] ? lighting->ppTextures[0][0] : nullptr;
 			if (diffuse && diffuse->ddsPath1 && diffuse->ddsPath1[0]) {
 				auto known = ByTexture.find(diffuse);
-				if (known != ByTexture.end() && known->second.Path == diffuse->ddsPath1) map = known->second.Found;
+				// (UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): on, the path compared once per texture per RenderHook call, LeanHooks.h TexSame)
+				if (known != ByTexture.end() && (LeanHooks::On ? LeanHooks::TexSame(known->second.Tag, known->second.Path, diffuse->ddsPath1) : known->second.Path == diffuse->ddsPath1)) map = known->second.Found;
 				else {
 					Forget();	// UNOFFICIAL 2026-11-12: ByTexture was insert-only; bounded now (known is not used past here)
 					map = Find(MaterialRules::Normalize(diffuse->ddsPath1), pbr && pbr->RmaosSettings.LogMatches);
@@ -2867,7 +2934,7 @@ namespace GrassFirst {
 		const UInt8* a = (const UInt8*)accumulator;
 		if (*(const UInt32*)(a + 0x19C) != 0 || a[0x164] || a[0x165]) return false;
 		TerrainShaders* terrain = TheShaderManager->Shaders.Terrain;
-		if (terrain && terrain->BlendingSettings.Enabled) {
+		if (terrain && terrain->BlendingSettings.Enabled && !DeferredTerrainBlend::UseComputePath()) {
 			static bool told = false;
 			if (!told) { told = true; Logger::Log("UNOFFICIAL GrassFirst: off while terrain blending is on (its depth copy would contain the grass); the grass still casts its sun shadows (drawn into the shadow map only, before the land)"); }
 			return false;
@@ -2885,7 +2952,7 @@ namespace GrassFirst {
 		const UInt8* a = (const UInt8*)accumulator;
 		if (*(const UInt32*)(a + 0x19C) != 0 || a[0x164] || a[0x165]) return false;
 		TerrainShaders* terrain = TheShaderManager->Shaders.Terrain;
-		return terrain && terrain->BlendingSettings.Enabled;
+		return terrain && terrain->BlendingSettings.Enabled && !DeferredTerrainBlend::UseComputePath();
 	}
 
 	// UNOFFICIAL 2026-10-26 LampsDepthFirst (core/OnePassDepth.h): the main list's one many-lamp (OPT) passes first, depth only, then
@@ -3117,6 +3184,7 @@ namespace GrassFirst {
 		// UNOFFICIAL 2026-11-14 MergeCopies ([Main.Main.Performance] MergeCopies, test only; core/MergeCopies.h): the groups planned on the
 		// sorted lists, before anything draws; not with LampsDepthFirst (it draws the OPT passes twice, the second time with z EQUAL) or
 		// HiddenObjectCulling (it queries first passes) on.
+		GpuDrivenWorld::ListScope gpuWorld(TheRenderManager->device, accumulator, first, last, group, ShaderSplit::CurrentContext == ShaderSplit::World);
 		MergeCopies::ListScope mergeCopies(accumulator, first, last, group, ShaderSplit::CurrentContext == ShaderSplit::World,
 			OnePassDepth::Mode != 0 || HiddenObjectCulling::Enabled);
 		// UNOFFICIAL 2026-10-30 ReactiveMask (core/ReactiveMask.h): the colour as the main opaque list leaves it. Declared first so it runs
@@ -3142,8 +3210,9 @@ namespace GrassFirst {
 				if (!on) return;
 				IDirect3DDevice9* dev = TheRenderManager->device;
 				ShaderSplit::MarkStage("DISTANT LAND"); DistantLandTerrain::Render(dev);
-				ShaderSplit::MarkStage("DFR DEPTH"); DeferredDepth::AtSpanEnd(dev); ShaderSplit::MarkStage("DFR SSS"); ScreenSpaceShadows::Produce(dev); DeferredRenderer::AtSpanEnd(dev);
+				ShaderSplit::MarkStage("DFR DEPTH"); DeferredDepth::AtSpanEnd(dev); Occlusion::AtDepth(dev); ShaderSplit::MarkStage("DFR SSS"); ScreenSpaceShadows::Produce(dev); DeferredRenderer::AtSpanEnd(dev);
 				ShaderSplit::MarkStage("DFR SKIN PRE"); DeferredSkin::BeforePasses(dev);
+				ShaderSplit::MarkStage("TERRAIN BLEND"); DeferredTerrainBlend::Apply(dev);
 				ShaderSplit::MarkStage("WORLD SURF"); WorldSurface::Apply(dev);
 				ShaderSplit::MarkStage("BLOOD FLUID"); BloodFluid::Apply(dev);
 				ShaderSplit::MarkStage("DFR SUN"); DeferredSun::Apply(dev);
@@ -3170,7 +3239,9 @@ namespace GrassFirst {
 			// fixes-b #29: no grass pass queued in this accumulator (interiors, bare land): nothing to draw first, so no device
 			// work at all (the state save / restore reads back ~500 constants and ~250 states) -- the game's own calls run as is.
 			if (ok && !AnyGrass(lists, count)) {
-				GBufferCensus::SpanScope census(GBufferCensus::SpanMain); CaptureSpan capture; ThisCall(kRenderBatches, accumulator, first, last, arg3, group);
+				GBufferCensus::SpanScope census(GBufferCensus::SpanMain); CaptureSpan capture;
+				if (GpuDrivenWorld::Active) { ShaderSplit::MarkStage("GPU WORLD"); GpuDrivenWorld::RenderWorld(TheRenderManager->device); }
+				ThisCall(kRenderBatches, accumulator, first, last, arg3, group);
 				if (ShaderSplit::CurrentContext == ShaderSplit::World) DeferredDistant::DrawEarly(accumulator, TheRenderManager->device);	// UNOFFICIAL 2026-11-14 (as below)
 				return;
 			}
@@ -3233,6 +3304,7 @@ namespace GrassFirst {
 		else if (first == 1 && last == 0x25B && group < 0 && ShadowOnlyAllowed(accumulator)) ShadowOnlyEarly(accumulator, arg3, group);	// UNOFFICIAL 2026-10-28
 		GBufferCensus::SpanScope census(GBufferCensus::SpanMain);	// UNOFFICIAL 2026-11-14 (ends before DeferredSpan's passes: declared after it)
 		CaptureSpan capture;
+		if (GpuDrivenWorld::Active) { ShaderSplit::MarkStage("GPU WORLD"); GpuDrivenWorld::RenderWorld(TheRenderManager->device); }
 		ThisCall(kRenderBatches, accumulator, first, last, arg3, group);
 		// UNOFFICIAL 2026-11-14 DeferredDistant ([Main.Main.Quality] DeferredDistant, test only; core/DeferredDistant.h): the game's geometry group 0
 		// (the far land, far objects and distant trees, which the game draws right after this call) drawn here, still inside the G-buffer and
@@ -3345,6 +3417,7 @@ namespace GrassFirst {
 	// BSBatchRenderer::RenderPassImmediately: while the early grass call runs, each grass pass is recorded, and drawn now (near
 	// tufts) only if its vertex shader is NVR's.
 	static void __cdecl RenderPassImmediatelyHook(void* pass, UInt32 passId, UInt32 a3, UInt32 a4, UInt32 a5) {
+		if (GpuDrivenWorld::ShouldSkipPass(pass)) return;
 		// UNOFFICIAL 2026-10-28 (native D3D9): the runtime puts its own device-table entries back; the main list's draw hooks are put in
 		// again at every pass (in the order they were first put in: LinearScene, then CapturedNormals).
 		// (UNOFFICIAL 2026-11-14 GBufferCensus: in a census frame at every pass, in the list or not, so that no draw of the frame is lost)
@@ -3732,9 +3805,14 @@ void __fastcall SetShadersHook(BSShader* This, UInt32 edx, UInt32 PassIndex) {
 	}
 
 	// 2026-11-03: only shaders NVR made are set up (ShaderRecord.h ShaderOwnership: Real Time Reflections' own env shaders stay its own)
+	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the two answers kept for GameShaderPairs::BeforeBind below, which asked them again
+	// (MaySetUp's answer is Ours'; ShaderOwnership changes only when a shader object is made or freed, never for a pass's own bound pair
+	// between here and there).
+	bool vertexOurs = false, pixelOurs = false;
 	if (VertexShader) {
 		// (UNOFFICIAL 2026-11-12 ForceVertexConstants: as ForcePixelConstants below, round an extra camera's scene)
-		if (ShaderOwnership::MaySetUp(VertexShader, "vertex")) VertexShader->SetupShader(ForceVertexConstants ? nullptr : VertexShader2);
+		vertexOurs = ShaderOwnership::MaySetUp(VertexShader, "vertex");
+		if (vertexOurs) VertexShader->SetupShader(ForceVertexConstants ? nullptr : VertexShader2);
 		ForceVertexConstants = false;
 	}
 	else
@@ -3752,7 +3830,8 @@ void __fastcall SetShadersHook(BSShader* This, UInt32 edx, UInt32 PassIndex) {
 		CapturedNormals::GrassBind(TheRenderManager->device, GrassShaders::DrawPart);
 	ShaderRecordPixel::Current = nullptr;
 	if (PixelShader) {
-		if (ShaderOwnership::MaySetUp(PixelShader, "pixel")) PixelShader->SetupShader(ForcePixelConstants ? nullptr : PixelShader2);
+		pixelOurs = ShaderOwnership::MaySetUp(PixelShader, "pixel");
+		if (pixelOurs) PixelShader->SetupShader(ForcePixelConstants ? nullptr : PixelShader2);
 		ForcePixelConstants = false;
 		NpcCharacterMaps::ForDraw(TheRenderManager->device, (const NiAVObject*)(ClothWind::PassGeometry ? ClothWind::PassGeometry : Geometry), ShaderSplit::CurrentContext == ShaderSplit::World, true);	// UNOFFICIAL 2026-11-08 CharacterShadowMapNpcs
 	} else
@@ -3828,6 +3907,8 @@ void __fastcall SetShadersHook(BSShader* This, UInt32 edx, UInt32 PassIndex) {
 		return name && (!strncmp(name, "IS", 2) || !strncmp(name, "SKY", 3) ||
 			!strncmp(name, "WATER", 5) || !strncmp(name, "GRASS", 5));
 	};
+	bool menuSwap;
+	if (!LeanHooks::On) {
 	const bool menu3DOpen = (TheShaderManager && (TheShaderManager->GameState.FaceMenuIsOn || TheShaderManager->GameState.OverlayIsOn)) ||
 		(InterfaceManager && (InterfaceManager->IsOpen(Menu::kMenuType_LockPick) ||
 		 InterfaceManager->IsOpen(Menu::kMenuType_Computers) ||
@@ -3837,7 +3918,23 @@ void __fastcall SetShadersHook(BSShader* This, UInt32 edx, UInt32 PassIndex) {
 		 (!InterfaceManager || !InterfaceManager->IsPipBoyOpen())));
 	const bool nonMenuShader = isNonMenuShader(PixelShader ? PixelShader->Name : nullptr) ||
 		isNonMenuShader(VertexShader ? VertexShader->Name : nullptr);
-	if (GameShadersInMenus && inMenu3D && !nonMenuShader) {
+	menuSwap = GameShadersInMenus && inMenu3D && !nonMenuShader;
+	}
+	else {
+		// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, bind-name-flags-and-handle-sets (a)): the same test, each part asked only when the
+		// ones before leave it open (every part is a plain read: the menu stack, the game state, the shaders' names), so a world bind no
+		// longer scans the menu stack three times and the names eight times.
+		auto menu3DOpen = [&]() {
+			return (TheShaderManager && (TheShaderManager->GameState.FaceMenuIsOn || TheShaderManager->GameState.OverlayIsOn)) ||
+				(InterfaceManager && (InterfaceManager->IsOpen(Menu::kMenuType_LockPick) ||
+				 InterfaceManager->IsOpen(Menu::kMenuType_Computers) ||
+				 InterfaceManager->IsOpen(Menu::kMenuType_Hacking)));
+		};
+		menuSwap = GameShadersInMenus && gInImageSpaceDepth == 0 && (gMenu3DDepth > 0 ||
+			(ShaderSplit::CurrentContext == ShaderSplit::Outside && menu3DOpen() && (!InterfaceManager || !InterfaceManager->IsPipBoyOpen()))) &&
+			!(isNonMenuShader(PixelShader ? PixelShader->Name : nullptr) || isNonMenuShader(VertexShader ? VertexShader->Name : nullptr));
+	}
+	if (menuSwap) {
 		const bool nvrPixel = PixelShader && PixelShader->ShaderHandleBackup && PixelShader->ShaderHandle != PixelShader->ShaderHandleBackup;
 		const bool nvrVertex = VertexShader && VertexShader->ShaderHandleBackup && VertexShader->ShaderHandle != VertexShader->ShaderHandleBackup;
 		if (nvrPixel) PixelShader->ShaderHandle = (IDirect3DPixelShader9*)PixelShader->ShaderHandleBackup;
@@ -3927,7 +4024,7 @@ void __fastcall SetShadersHook(BSShader* This, UInt32 edx, UInt32 PassIndex) {
 	// UNOFFICIAL 2026-11-13 [Main.Main.Misc] GameShaderPairCheck / GameShaderPairRepair (core/GameShaderPairs.h): a pair with a half that is
 	// not this mod's, whose pixel shader reads coordinates its vertex shader does not write (loose shader files of two other mods), is named
 	// once in the log; with the repair on it is bound as a pair that fits, for the length of the game's bind.
-	GameShaderPairs::BeforeBind(VertexShader, PixelShader);
+	GameShaderPairs::BeforeBind(VertexShader, PixelShader, LeanHooks::On ? (vertexOurs && pixelOurs ? 1 : 0) : -1);	// (2026-11-30 LeanHooks: the answers above)
 	DeferredTransparents::BeforeBind(ShaderSplit::CurrentContext == ShaderSplit::World);	// UNOFFICIAL 2026-11-15 DeferredTransparents: the bind's context, for SetupShader
 	if (DeepProbe::CensusActive()) DeepProbe::NoteShaderBind();
 	SetShaders(This, PassIndex);
@@ -4252,7 +4349,9 @@ namespace ScopeScene {
 			ScopeCamera::Shadows = false;
 			ScopeCamera::OurSkin = false;
 			ShaderSplit::BeginContext(ShaderSplit::ExtraCamera);
+			LeanHooks::TexEpochBump();	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): no texture-path tag crosses an extra camera's scene (LeanHooks.h TexSame)
 			RenderSceneNext(camera, accumulator, flag);
+			LeanHooks::TexEpochBump();
 			ShaderSplit::EndContext();
 			ScopeSunShadows::Reset();
 			ScopeCamera::InScene = ScopeCamera::NonScope = ScopeCamera::GameShaders = ScopeCamera::GameWater = false;
@@ -4284,7 +4383,9 @@ namespace ScopeScene {
 			// The constants reach a shader only when its handle changes: the scene's first bind uploads whatever was bound before.
 			ForcePixelConstants = ForceVertexConstants = true;
 			ShaderSplit::BeginContext(ShaderSplit::ExtraCamera);
+			LeanHooks::TexEpochBump();	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): as the non-scope camera's above
 			RenderSceneNext(camera, accumulator, flag);
+			LeanHooks::TexEpochBump();
 			ShaderSplit::EndContext();
 			ScopeSunShadows::Reset();
 			// The picture's fog, while its target, depth buffer and camera are still current.
@@ -4488,7 +4589,9 @@ static bool PlantPass(NiGeometry* geometry) {
 	auto plant = PlantWind::ByTexture.find(diffuse);
 	// UNOFFICIAL 2026-11-09 (sweep): the verdict is kept by the texture's address; a texture freed on a cell change and another made at the
 	// same address took the old one's (a wall written as a plant). The stored path is compared, as PlantWind's own readers do.
-	if (plant != PlantWind::ByTexture.end() && diffuse->ddsPath1 && plant->second.first != diffuse->ddsPath1) { PlantWind::ByTexture.erase(plant); plant = PlantWind::ByTexture.end(); }
+	// (2026-11-30 LeanHooks (engine-cpu-2x): on, the path compared once per texture per RenderHook call, LeanHooks.h TexSame)
+	if (plant != PlantWind::ByTexture.end() && diffuse->ddsPath1 && (LeanHooks::On ? !LeanHooks::TexSame(plant->second.Tag, plant->second.first, diffuse->ddsPath1) :
+		plant->second.first != diffuse->ddsPath1)) { PlantWind::ByTexture.erase(plant); plant = PlantWind::ByTexture.end(); }
 	if (plant == PlantWind::ByTexture.end()) {
 		if (!diffuse->ddsPath1) return false;
 		if (PlantWind::ByTexture.size() >= 4096) PlantWind::ByTexture.clear();
@@ -4498,14 +4601,36 @@ static bool PlantPass(NiGeometry* geometry) {
 }
 
 // UNOFFICIAL 2026-11-24: static tree/bush foliage meshes (pine needles, branches, fronds) get plant class 5 for SnowAccumulation exclusion.
-static bool TreeFoliagePass(const NiSourceTexture* diffuse) {
+// (2026-11-30 LeanHooks (engine-cpu-2x): today's verdict from the path, moved as it was out of TreeFoliagePassToday into its own function)
+static bool TreeFoliageOfPath(const char* ddsPath1);
+static bool TreeFoliagePassToday(const NiSourceTexture* diffuse) {
 	if (!diffuse || !diffuse->ddsPath1) return false;
 	static std::unordered_map<const void*, std::pair<std::string, bool>> byTexture;
 	auto it = byTexture.find(diffuse);
 	if (it != byTexture.end() && it->second.first != diffuse->ddsPath1) { byTexture.erase(it); it = byTexture.end(); }
 	if (it != byTexture.end()) return it->second.second;
 	if (byTexture.size() >= 4096) byTexture.clear();
-	const std::string p = ClothWind::Norm(diffuse->ddsPath1);
+	const bool isFoliage = TreeFoliageOfPath(diffuse->ddsPath1);
+	byTexture.emplace(diffuse, std::make_pair(std::string(diffuse->ddsPath1), isFoliage));
+	return isFoliage;
+}
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, pointer-map-front-caches and texture-path-compare-once-per-frame): the same memo of the
+// same pure verdict of the path (fixed word lists), at namespace scope (no thread-safe-static guard at each call, half of this function's
+// sampled time) and with the path compared once per texture per RenderHook call (LeanHooks.h TexSame). Its own map: the verdicts agree.
+static std::unordered_map<const void*, ClothWind::TexVerdict> TreeFoliageByTexture;
+static bool TreeFoliagePass(const NiSourceTexture* diffuse) {
+	if (!LeanHooks::On) return TreeFoliagePassToday(diffuse);
+	if (!diffuse || !diffuse->ddsPath1) return false;
+	auto it = TreeFoliageByTexture.find(diffuse);
+	if (it != TreeFoliageByTexture.end() && !LeanHooks::TexSame(it->second.Tag, it->second.first, diffuse->ddsPath1)) { TreeFoliageByTexture.erase(it); it = TreeFoliageByTexture.end(); }
+	if (it != TreeFoliageByTexture.end()) return it->second.second;
+	if (TreeFoliageByTexture.size() >= 4096) TreeFoliageByTexture.clear();
+	const bool isFoliage = TreeFoliageOfPath(diffuse->ddsPath1);
+	TreeFoliageByTexture.emplace(diffuse, std::make_pair(std::string(diffuse->ddsPath1), isFoliage));
+	return isFoliage;
+}
+static bool TreeFoliageOfPath(const char* ddsPath1) {
+	const std::string p = ClothWind::Norm(ddsPath1);
 	bool isFoliage = false;
 	static const char* const kExcludes[] = {
 		"stump", "log", "fallen", "deadwood", "bark", "trunk", "plank", "board", "crate", "sign",
@@ -4524,27 +4649,101 @@ static bool TreeFoliagePass(const NiSourceTexture* diffuse) {
 		};
 		for (const char* inc : kIncludes) if (p.find(inc) != std::string::npos) { isFoliage = true; break; }
 	}
-	byTexture.emplace(diffuse, std::make_pair(std::string(diffuse->ddsPath1), isFoliage));
 	return isFoliage;
 }
 
 // UNOFFICIAL 2026-11-15 (MergeCopies batch 3: c211.w differed between merged copies) the value MaterialForPass sends, in one place: false when
 // it sends nothing for this pass (then c211.w keeps what the last pass left).
 // MergeCopies plans before the G-buffer span opens (its world draws are all inside it): it asks with inSpan = true.
-static void MaterialForPass(void* Pass) {
+static void MaterialForPass(void* Pass, int ruleHint) {	// (2026-11-30 LeanHooks: ruleHint, MaterialRulesDraw::SssModelFor)
 	float w = 0.0f;
-	if (MaterialWFor(Pass, w, CapturedNormals::InSpan)) PbrPop::SpecFade::SendMaterial(TheRenderManager->device, w);	// c211.w (c217 is the RT lamp shadows')
+	if (MaterialWFor(Pass, w, CapturedNormals::InSpan, ruleHint)) PbrPop::SpecFade::SendMaterial(TheRenderManager->device, w);	// c211.w (c217 is the RT lamp shadows')
 }
 // UNOFFICIAL 2026-11-27 equip-weather: an unskinned mesh under a skeleton bone (the same name test as IsSeeThroughPass's
 // CharactersKeepDepth walk). No cache: the answer must follow a weapon that is dropped or picked up, and MergeCopies asks at plan
 // time and again per draw (the same answer both times); every unskinned world pass walks its chain to the root (cost not measured; expected small, NpcCharacterMaps::TileOf walks the same chain).
-static bool HangsOnSkeleton(const NiGeometry* geometry) {
+static bool HangsOnSkeletonToday(const NiGeometry* geometry) {
 	const NiNode* node = geometry->m_parent;
 	for (int depth = 0; node && depth < 32; ++depth, node = node->m_parent)
 		if (node->m_pcName && !_strnicmp(node->m_pcName, "Bip01", 5)) return true;
 	return false;
 }
-static bool MaterialWFor(const void* Pass, float& w, bool inSpan) {
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, hangs-on-skeleton-walk part 1): _strnicmp(name, "Bip01", 5) == 0 tested inline: a byte
+// at a time, ASCII letters folded, stopping at the first mismatch (a NUL never matches), so no CRT call per node and no read past the name.
+// A byte of 0x80 or more among the five asks the CRT itself. Exact in the CRT's C locale (Vegas Shaders never sets one) and in every
+// locale whose case map folds ASCII as ASCII (all Windows code pages tested by the review); F10: 1 walk in 64 compared with today's.
+static __forceinline bool IsBip01Lean(const char* name) {
+	const unsigned char c0 = (unsigned char)name[0];	// (each byte read only once the one before it matched: never past the NUL)
+	if (c0 >= 0x80) return !_strnicmp(name, "Bip01", 5);
+	if ((c0 | 0x20) != 'b') return false;	// 'B' or 'b' only
+	const unsigned char c1 = (unsigned char)name[1];
+	if (c1 >= 0x80) return !_strnicmp(name, "Bip01", 5);
+	if ((c1 | 0x20) != 'i') return false;
+	const unsigned char c2 = (unsigned char)name[2];
+	if (c2 >= 0x80) return !_strnicmp(name, "Bip01", 5);
+	if ((c2 | 0x20) != 'p') return false;
+	const unsigned char c3 = (unsigned char)name[3];
+	if (c3 >= 0x80) return !_strnicmp(name, "Bip01", 5);
+	if (c3 != '0') return false;
+	const unsigned char c4 = (unsigned char)name[4];
+	if (c4 >= 0x80) return !_strnicmp(name, "Bip01", 5);
+	return c4 == '1';
+}
+static bool HangsOnSkeleton(const NiGeometry* geometry) {
+	if (!LeanHooks::On) return HangsOnSkeletonToday(geometry);
+	bool hangs = false;
+	const NiNode* node = geometry->m_parent;
+	for (int depth = 0; node && depth < 32; ++depth, node = node->m_parent)
+		if (node->m_pcName && IsBip01Lean(node->m_pcName)) { hangs = true; break; }
+	if (LeanHooks::Sample(LeanHooks::CheckBip01)) LeanHooks::Count(LeanHooks::CheckBip01, hangs == HangsOnSkeletonToday(geometry));
+	return hangs;
+}
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): MaterialWForToday below, with (1) ruleHint for SssModelFor (material-rule-once-per-pass),
+// (2) the skeleton walk only where the class it decides is the answer (cloth 3, plant 5 and an SSS model replace it whatever it says; the
+// walk is pure, the side-effecting cloth / plant / rule lookups run in the same cases and order), (3) floorf(radius) as (float)(int)radius
+// for radius >= 0 (it is clamped to [0, 1e6]: below 2^24, so exact; NaN still goes to floorf; -0 gives +0, and class + 16 * (+-0) is the
+// same float, the class being > 0). The same w for every pass.
+static bool MaterialWForLean(const void* Pass, float& w, bool inSpan, int ruleHint) {
+	if (!inSpan || !CapturedNormals::MaterialCompiled || !CapturedNormals::MaterialTexture) return false;
+	NiGeometry* geometry = ((const PointShadowForward::RenderPassView*)Pass)->geometry;
+	if (!geometry) return false;
+	float materialClass = 0.0f;	// 0: neither cloth nor plant yet (today's 1 or 2, decided below)
+	BSShaderProperty* property = (BSShaderProperty*)geometry->GetProperty(NiProperty::PropertyType::kType_Shade);
+	if (property && property->IsLightingProperty()) {
+		NiSourceTexture** textures = ((BSShaderPPLightingProperty*)property)->ppTextures[0];
+		const NiSourceTexture* diffuse = textures ? *textures : nullptr;
+		if (diffuse) {
+			auto cloth = ClothWind::ByTexture.find(diffuse);
+			if (cloth != ClothWind::ByTexture.end() && cloth->second.second) materialClass = 3.0f;
+			else if (!geometry->skinInstance && (PlantPass(geometry) || TreeFoliagePass(diffuse))) materialClass = 5.0f;
+		}
+	}
+	if (materialClass == 0.0f) {
+		const int sssModel = MaterialRulesDraw::SssModelFor(geometry, ruleHint);
+		materialClass = sssModel > 0 ? (float)sssModel : (geometry->skinInstance || HangsOnSkeleton(geometry)) ? 2.0f : 1.0f;
+	}
+	const float radius = geometry->m_kWorldBound ? std::clamp(geometry->m_kWorldBound->Radius, 0.0f, 1.0e6f) : 0.0f;
+	constexpr UInt32 kEnvMapped = (1u << BSSP_ENVIRONMENT_MAPPING) | (1u << BSSP_EYE_ENVIRONMENT_MAPPING) | (1u << BSSP_WINDOW_ENVIRONMENT_MAPPING);
+	const bool noHighlight = CapturedNormals::NoHighlightFlag && CapturedNormals::PtCodesCompiled && property && property->IsLightingProperty() &&
+		!(property->ulFlags[0] & (BSShaderProperty::Specular | kEnvMapped));
+	w = (noHighlight ? -1.0f : 1.0f) * (materialClass + 16.0f * (radius >= 0.0f ? (float)(int)radius : floorf(radius)));
+	return true;
+}
+static bool MaterialWForToday(const void* Pass, float& w, bool inSpan);
+static bool MaterialWFor(const void* Pass, float& w, bool inSpan, int ruleHint) {
+	if (LeanHooks::On) return MaterialWForLean(Pass, w, inSpan, ruleHint);	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x)
+	return MaterialWForToday(Pass, w, inSpan);
+}
+static bool GpuWorldSkipMaterial(NiGeometry* geometry, const NiSourceTexture* diffuse) {
+	if (diffuse) {
+		auto cloth = ClothWind::ByTexture.find(diffuse);
+		if (cloth != ClothWind::ByTexture.end() && cloth->second.second) return true;
+		if (TreeFoliagePass(diffuse)) return true;
+	}
+	if (PlantPass(geometry)) return true;
+	return MaterialRulesDraw::SssModelFor(geometry, -1) > 0;
+}
+static bool MaterialWForToday(const void* Pass, float& w, bool inSpan) {
 	if (!inSpan || !CapturedNormals::MaterialCompiled || !CapturedNormals::MaterialTexture) return false;
 	NiGeometry* geometry = ((const PointShadowForward::RenderPassView*)Pass)->geometry;
 	if (!geometry) return false;
@@ -4552,7 +4751,7 @@ static bool MaterialWFor(const void* Pass, float& w, bool inSpan) {
 	// hung on a skeleton's bones (a holstered or held weapon, a hat, rigid armour parts; the player's and NPCs') is worn gear (2) like
 	// the skinned meshes, not a world object (1). As class 1 it took WorldSurface's dust, rust and moss, whose pattern is fixed in the
 	// world, so it slid over the mesh as the actor moved; WetWorld's puddle class and SnowAccumulation now treat it as worn gear too (no wet look or puddles, no snow), as the skinned parts beside it.
-	float materialClass = (geometry->skinInstance || HangsOnSkeleton(geometry)) ? 2.0f : 1.0f;
+	float materialClass = (geometry->skinInstance || HangsOnSkeletonToday(geometry)) ? 2.0f : 1.0f;
 	BSShaderProperty* property = (BSShaderProperty*)geometry->GetProperty(NiProperty::PropertyType::kType_Shade);
 	if (property && property->IsLightingProperty()) {
 		NiSourceTexture** textures = ((BSShaderPPLightingProperty*)property)->ppTextures[0];
@@ -4581,15 +4780,15 @@ static bool MaterialWFor(const void* Pass, float& w, bool inSpan) {
 	return true;
 }
 
-static void ForwardShadowsForPass(void* Pass) {
+static void ForwardShadowsForPass(void* Pass, int ruleHint) {	// (2026-11-30 LeanHooks: ruleHint, MaterialRulesDraw::ForObject's for this pass)
 	// UNOFFICIAL 2026-11-04 the flashlight's game lamp for this draw (core/FlashlightLamp.h), first: everything below reads the lamps' dimmers
 	FlashlightLamp::ForPass(Pass, ShaderSplit::CurrentContext == ShaderSplit::World && CapturedNormals::InSpan);
 	EnvLightFade::ForPass(Pass, ShaderSplit::CurrentContext == ShaderSplit::FirstPerson, ShaderSplit::CurrentContext == ShaderSplit::World);	// UNOFFICIAL 2026-11-04/20 (1st-person kLightingOffset + multi-lamp crossblend)
 	if (ShaderSplit::CurrentContext == ShaderSplit::FirstPerson) ShadowManager::ViewModelLogDraw(((const PointShadowForward::RenderPassView*)Pass)->geometry);	// UNOFFICIAL 2026-11-04 CharacterShadowMapLog
-	if (ShaderSplit::CurrentContext == ShaderSplit::World) MaterialForPass(Pass);	// UNOFFICIAL 2026-10-29 MaterialBuffer
+	if (ShaderSplit::CurrentContext == ShaderSplit::World) MaterialForPass(Pass, ruleHint);	// UNOFFICIAL 2026-10-29 MaterialBuffer
 	// UNOFFICIAL 2026-11-12/20: always send the 1st-person viewmodel's own material class whenever VmSpan is open so G-buffer v2 records
 	// never inherit the last world draw's class (e.g. land or plant) and Reflections / ShadingNormals read accurate weapon materials.
-	else if (ShaderSplit::CurrentContext == ShaderSplit::FirstPerson && CapturedNormals::VmSpan) MaterialForPass(Pass);
+	else if (ShaderSplit::CurrentContext == ShaderSplit::FirstPerson && CapturedNormals::VmSpan) MaterialForPass(Pass, ruleHint);
 	// UNOFFICIAL 2026-11-04 ForwardCloudShadows: this draw's strength (0 for plants with PlantShadows off; 2026-11-16 fast-restart: always sent,
 	// 0 while off, since every outdoor record has the lookup; the plant test only while on)
 	ForwardCloudShadows::ForPass(TheRenderManager->device, ForwardCloudShadows::Active && !ForwardCloudShadows::PlantShadows && PlantPass(((const PointShadowForward::RenderPassView*)Pass)->geometry),
@@ -4767,7 +4966,7 @@ void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32
 	if (HiddenObjectCulling::Before(Pass, ShaderSplit::CurrentContext == ShaderSplit::World)) { ClothWind::AfterDraw(TheRenderManager->device); return; }	// UNOFFICIAL HiddenObjectCulling
 	if (ShaderSplit::CurrentContext == ShaderSplit::World) { BeatSeries::Add(BeatSeries::WorldPasses); if (HiddenObjectCulling::BoundLamp) BeatSeries::Add(BeatSeries::LampPasses); }	// UNOFFICIAL 2026-11-11 BeatSeries (the pass is drawn)
 	ReflectionProbe::OnObject(Pass, false);
-	MaterialRulesDraw::ForObject((const PointShadowForward::RenderPassView*)Pass);	// UNOFFICIAL material rules
+	const int ruleHint = MaterialRulesDraw::ForObject((const PointShadowForward::RenderPassView*)Pass);	// UNOFFICIAL material rules (2026-11-30 LeanHooks: its rule, for ForwardShadowsForPass)
 	if (ShaderSplit::CurrentContext == ShaderSplit::FirstPerson) {
 		if (PBRShaders* pbr = TheShaderManager->Shaders.PBR)
 			pbr->SetFirstPersonWeapon(TheRenderManager->device, IsFirstPersonWeaponGeometry(((const PointShadowForward::RenderPassView*)Pass)->geometry));
@@ -4783,7 +4982,7 @@ void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32
 	NpcCharacterMaps::ForDraw(TheRenderManager->device, (const NiAVObject*)((const PointShadowForward::RenderPassView*)Pass)->geometry, ShaderSplit::CurrentContext == ShaderSplit::World, false);	// UNOFFICIAL 2026-11-08
 	// (2026-11-27 equip-weather: not a rigid mesh on a skeleton's bones: the dust's patches are fixed in the world too and slid over a carried weapon)
 	DustDraw::ForDraw(TheRenderManager->device, DustDraw::Compiled && ShaderSplit::CurrentContext == ShaderSplit::World && !(((const PointShadowForward::RenderPassView*)Pass)->geometry && HangsOnSkeleton(((const PointShadowForward::RenderPassView*)Pass)->geometry)));	// 2026-11-04: a static mesh in the world scene takes dust
-	ForwardShadowsForPass(Pass);
+	ForwardShadowsForPass(Pass, ruleHint);
 	if (LampScissor::Before((const PointShadowForward::RenderPassView*)Pass, ShaderSplit::CurrentContext == ShaderSplit::World, false) == LampScissor::Skip) {
 		HiddenObjectCulling::Abandon();	// (a lamp-only pass is never an object's first pass in practice; if it was, its query is not used)
 		ClothWind::AfterDraw(TheRenderManager->device);
@@ -4871,7 +5070,7 @@ void __cdecl RenderPassSkinnedHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32 
 	if (HiddenObjectCulling::Before(Pass, ShaderSplit::CurrentContext == ShaderSplit::World)) { PipboyFit::AfterDraw(); ClothWind::AfterDraw(TheRenderManager->device); return; }	// UNOFFICIAL HiddenObjectCulling
 	if (ShaderSplit::CurrentContext == ShaderSplit::World) { BeatSeries::Add(BeatSeries::WorldPasses); if (HiddenObjectCulling::BoundLamp) BeatSeries::Add(BeatSeries::LampPasses); }	// UNOFFICIAL 2026-11-11 BeatSeries (the pass is drawn)
 	ReflectionProbe::OnObject(Pass, true);
-	MaterialRulesDraw::ForObject((const PointShadowForward::RenderPassView*)Pass);	// UNOFFICIAL material rules
+	const int ruleHint = MaterialRulesDraw::ForObject((const PointShadowForward::RenderPassView*)Pass);	// UNOFFICIAL material rules (2026-11-30 LeanHooks: its rule, for ForwardShadowsForPass)
 	if (ShaderSplit::CurrentContext == ShaderSplit::FirstPerson) {
 		if (PBRShaders* pbr = TheShaderManager->Shaders.PBR)
 			pbr->SetFirstPersonWeapon(TheRenderManager->device, IsFirstPersonWeaponGeometry(((const PointShadowForward::RenderPassView*)Pass)->geometry));
@@ -4886,7 +5085,7 @@ void __cdecl RenderPassSkinnedHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32 
 	CharacterObjectReach::ForDraw(TheRenderManager->device, ((const PointShadowForward::RenderPassView*)Pass)->geometry, ShaderSplit::CurrentContext == ShaderSplit::World);	// UNOFFICIAL 2026-10-23
 	NpcCharacterMaps::ForDraw(TheRenderManager->device, (const NiAVObject*)((const PointShadowForward::RenderPassView*)Pass)->geometry, ShaderSplit::CurrentContext == ShaderSplit::World, false);	// UNOFFICIAL 2026-11-08
 	DustDraw::ForDraw(TheRenderManager->device, false);	// 2026-11-04: skinned (people, creatures, armour, arms): no dust
-	ForwardShadowsForPass(Pass);
+	ForwardShadowsForPass(Pass, ruleHint);
 	ClothWind::PassGeometry = ((const PointShadowForward::RenderPassView*)Pass)->geometry;	// UNOFFICIAL 2026-10-19 cloth: SetShadersHook notes this object
 #if NVR_TEST_TOOLS
 	CasterView::BeforeDraw(TheRenderManager->device, Pass, ShaderSplit::CurrentContext == ShaderSplit::World);	// UNOFFICIAL 2026-10-28, diagnostic
@@ -5203,6 +5402,11 @@ void __fastcall RenderBlendedHook(void* This, UInt32 edx, UInt32 Arg) {
 	DeferredTransparents::ListScope forwardPlus;	// UNOFFICIAL 2026-11-15 DeferredTransparents: the table finished and checked for this list (off: nothing)
 	if (SandstormGlass::InWorldScene) ParticleShaders::CaptureWorldDepthBeforeBlended();	// UNOFFICIAL 2026-11-23: capture opaque depth before blended overlays/glass run
 	BlendedLayerFix::Scope layerFix(This, Arg, SandstormGlass::InWorldScene);	// UNOFFICIAL 2026-11-23: draw surface-hugging AO/decals before smoke/particles and keep their z-write off across RenderBlended
+	if (SandstormGlass::InWorldScene && ShaderSplit::CurrentContext == ShaderSplit::World && Arg == 0 &&
+		TheSettingManager->SettingsMain.Main.RenderEffects) {
+		if (VolumetricCloudsEffect* clouds = TheShaderManager->Effects.VolumetricClouds)
+			clouds->CompositeIntoWorldSky(TheRenderManager->device);
+	}
 	using namespace SandstormGlass;
 	bool hide = false, glass = false;
 	if (InWorldScene && (WorldDepth || GlassDepth)) {
@@ -5607,6 +5811,10 @@ void __fastcall RenderWorldSceneGraphHook(Main* This, UInt32 edx, Sun* SkySun, U
 	TAAEffect* TAA = TheShaderManager->Effects.TAA;
 	// UNOFFICIAL 2026-10-27 RenderScale ([Shaders.TAA.FSR], TAAUpscale.cpp): also sets the world camera's viewport to the lower internal
 	// resolution when that is on (the frame's first world scene only). A no-op otherwise.
+	if (FrameWorldCalls == 1 && TheSettingManager->SettingsMain.Main.RenderEffects) {
+		if (VolumetricCloudsEffect* clouds = TheShaderManager->Effects.VolumetricClouds)
+			clouds->RenderBuffersForWorld(TheRenderManager->device);
+	}
 	if (TAA) TAA->BeginJitter(FrameWorldCalls == 1);
 	// UNOFFICIAL terrain blending (off by default): the world's depth is copied as the first land shader of this scene binds.
 	TerrainShaders::BeginWorldScene();
@@ -5815,6 +6023,14 @@ void __fastcall RenderFirstPersonHook(Main* This, UInt32 edx, NiDX9Renderer* Ren
 		if (PipboyFit::S.CompiledIn) PipboyFit::Off(TheRenderManager->device);
 	}
 	RenderFirstPerson(This, Renderer, Geo, SkySun, RenderedTexture);
+	if (!ViewModelMotion::VmTanCapturedThisPass && This && This->camera && TheFrameRateManager) {
+		const NiFrustum& f = This->camera->Frustum;
+		const float width = f.Right - f.Left;
+		if (!f.Ortho && width > 1.0e-6f && f.Near > 0.0f && f.Far > f.Near) {
+			CapturedNormals::SetViewModelTanX(width * 0.5f, TheFrameRateManager->FrameNumber);
+			ViewModelMotion::VmTanCapturedThisPass = true;
+		}
+	}
 	PipboyFit::AfterDraw();
 	if (swappedFpInvProj) {
 		TheRenderManager->InvProjMatrix = savedInvProj;
@@ -5828,7 +6044,7 @@ void __fastcall RenderFirstPersonHook(Main* This, UInt32 edx, NiDX9Renderer* Ren
 	}
 	ViewModelMotion::EndCapture();
 	ReflMaterial::EndFirstPerson(TheRenderManager->renderState, TheRenderManager->device, IsEnvTemplatePixelShaderBound());
-	CapturedNormals::EndViewModelSpan(TheRenderManager->device, TheFrameRateManager->FrameNumber);
+	CapturedNormals::EndViewModelSpan(TheRenderManager->device, TheFrameRateManager->FrameNumber, NiDX9Renderer::GetSingleton()->m_fZClear < 1.0f);
 	if (fpLinear) LinearScene::EndSpan(TheRenderManager->device);
 	DeferredFirstPerson::End(TheRenderManager->device);	// UNOFFICIAL 2026-11-15: the gear's weather and the light passes on the view model (before its sun map's constants go back)
 	PbrPop::ActorPasses::FirstPersonNow = 0;
@@ -6222,6 +6438,23 @@ static void RenderMainMenuMovie() {
 		bink->Close();
 
 }
+
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe, imgui-empty-drawdata-skip): ImGuiManager::Render skips the settings menu backend's
+// empty round trip only while no Vegas Shaders hook on its calls would act: nothing armed on the draw hooks its 0-primitive
+// DrawIndexedPrimitive passes through (CapturedNormals' span, late and own grass, coverage and blended-alpha restores; LinearScene's span
+// and one-draw watch; MergeCopies; DisplaceHeight; GrassShadows; DisplaceShadows; the census), and nothing that the Apply's per-register
+// restore (DXVK: through ConstantFilter's hooks) would add: ManyLamps' / LandLamps' block put back after a pixel-constant write, a
+// LinearPreDecode refresh at the pixel shader's restore. Then today's call ends with the device as it was, and so does the skip.
+bool LeanImGuiHooksQuiet() {
+	return !CapturedNormals::InSpan && !CapturedNormals::GrassArmed && !CapturedNormals::GrassLateBound && !CapturedNormals::GrassPass &&
+		!CapturedNormals::CoverageActive && !CapturedNormals::BlendedAlphaActive && !LinearScene::InSpan && LinearScene::DrawWatch == nullptr &&
+		!MergeCopies::DrawAction && !(DisplaceHeight::On && DisplaceHeight::Geometry) && !GrassShadows::Active && !DisplaceShadows::Capturing &&
+		!GBufferCensus::Active && !ManyLamps::Bound && !LandLamps::Bound && !LinearPreDecode::Active &&
+		!(ShaderWarmUp2::Installed && ShaderWarmUp2::Mode > 0);	// (cross-review: ShaderWarmUp2's draw hook records the 0-primitive draw's setup)
+}
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe review): at the skip, where the round trip would have applied its block, what
+// ConstantFilter's Apply hook does there (ConstantFilter::LeanApplySkipped), so no tracked copy is carried past the menu unlike today.
+void LeanImGuiApplySkipped() { ConstantFilter::LeanApplySkipped(); }
 
 CallDetour kRenderInterfaceDetour;
 static bool gSuppressHudTiles = false;

@@ -26,7 +26,7 @@ struct PointShadows2Push { UInt32 samplerIndex; UInt32 pointSamplerIndex; };
 namespace {
 	// The registered constant the D3D9 path uploads from (the same memory). Null if absent.
 	const D3DXVECTOR4* Registered(const char* name) {
-		auto found = TheShaderManager->ConstantsTable.find(name);
+		auto found = TheShaderManager->FindConstant(name);
 		return found == TheShaderManager->ConstantsTable.end() ? nullptr : found->second;
 	}
 

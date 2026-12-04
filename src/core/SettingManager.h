@@ -47,6 +47,7 @@ struct SettingsMainStruct
         bool    SkipRedundantConstants; // [Main.Main.Performance] SkipRedundantConstants (ConstantFilter.h), live
         bool    BatchBoneUploads; // [Main.Main.Performance] BatchBoneUploads (BoneMatrixBatch.h), live
         bool    FastConstantMapSort; // [Main.Main.Performance] FastConstantMapSort (ConstantMapSort.h), live
+        bool    LeanHooks; // [Main.Main.Performance] LeanHooks (LeanHooks.h: exact cheaper paths in VS's own per-draw / per-frame CPU work; false = the code before 2026-11-30), live
         bool    SkinnedShadowFaceTest; // [Main.Main.Performance] SkinnedShadowFaceTest (ShadowManager.cpp: skeleton bounds for animated casters in lamp cube maps), live
         bool    HiddenObjectCulling; // [Main.Main.Performance] HiddenObjectCulling (HiddenObjectCulling.h: skip the extra passes of objects hidden a few frames ago), live
         bool    PreDecodeCache; // [Main.Main.Performance] PreDecodeCache (LinearPreDecode.h: powf results kept, decoded copies sent per call; same bits), live
@@ -257,6 +258,16 @@ using SettingsWeatherMap	= std::map<std::string, SettingsWeatherStruct>;		// by 
 using StringList			= std::vector<std::string>;
 using tomlValue				= toml::basic_value<toml::preserve_comments, std::map, std::vector>;	// a toml tree that keeps comments, tables sorted
 
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x settings): F10 counters of the lean settings reads (FillNode's memo and GetSettingI/F's
+// front cache, SettingManager.cpp) and of ShaderManager::FindConstant's memo (ShaderManager.cpp), counted only while the GPU profile runs;
+// LeanSettingsLog prints them in ConstantFilter's F10 block while LeanHooks is on, and zeroes them.
+namespace LeanSettingsStats {
+	inline unsigned NodeHits = 0, NodeMisses = 0, NodeBypassed = 0, NodeChecks = 0, NodeMismatches = 0;
+	inline unsigned FrontHits = 0, FrontMisses = 0, FrontBypassed = 0, FrontChecks = 0, FrontMismatches = 0;
+	inline unsigned ConstHits = 0, ConstMisses = 0, ConstBypassed = 0, ConstChecks = 0, ConstMismatches = 0, ConstKept = 0;
+}
+void LeanSettingsLog(double perFrame);
+
 class SettingManager : public SettingManagerBase
 {
 public:
@@ -299,6 +310,10 @@ public:
 
 		void			Init();	// (re)reads the files
 		bool			FillNode(ConfigNode* node, const char* section, const char* key);	// false: not a setting
+		bool			FillNodeToday(ConfigNode* node, const char* section, const char* key);	// UNOFFICIAL 2026-11-30 LeanHooks: FillNode's body before 2026-11-30, unchanged
+		// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x settings): held round every write of the setting trees (SetValueIn, Init,
+		// UpdateOldDefaults, PeekSavedEnd), whatever LeanHooks is: FillNode's memo is then bypassed, and emptied after it (SettingManager.cpp).
+		struct LeanWriteScope { LeanWriteScope(); ~LeanWriteScope(); };
 		bool			GetSettingRange(const char* section, const char* key, float& outMin, float& outMax);	// authoritative [min, max] from explicit sliders or defaults comment
 		static bool		ParseDocumentedRange(const std::string& description, float& outMin, float& outMax);
 		void			FillSections(StringList* names, const char* parent);	// parent NULL: the top level
@@ -312,7 +327,7 @@ public:
 		tomlValue*		UserSection(const char* section);	// the user's own table for a section, or NULL
 		static void		StorageKeys(const char* section, StringList* steps);
 		void			UpdateOldDefaults();	// one-time moves of saved old defaults ([_Unofficial] SettingsVersion)
-		static constexpr int UnofficialSettingsVersion = 104;	// user config [_Unofficial] SettingsVersion this build brings it up to
+		static constexpr int UnofficialSettingsVersion = 106;	// user config [_Unofficial] SettingsVersion this build brings it up to
 
 		tomlValue		TomlConfig;		// the user's settings
 		tomlValue		DefaultConfig;	// the defaults (with their comments)

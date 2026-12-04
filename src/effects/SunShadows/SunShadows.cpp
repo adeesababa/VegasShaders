@@ -163,7 +163,7 @@ namespace {
 
 	// The constant registered under a name: the memory the D3D9 path uploads (SetCT reads it at each draw). Null if absent.
 	const D3DXVECTOR4* SunConstant(const char* name) {
-		auto found = TheShaderManager->ConstantsTable.find(name);
+		auto found = TheShaderManager->FindConstant(name);
 		return found == TheShaderManager->ConstantsTable.end() ? nullptr : found->second;
 	}
 	// The texture registered under a sampler name (InitTexture / RegisterTexture). Null if absent.

@@ -54,6 +54,7 @@ namespace ViewModelMotion {
 	inline D3DXMATRIX SavedWorldInvProj;
 	inline bool InvViewSwapped = false;
 	inline D3DXMATRIX SavedWorldInvView;
+	inline bool VmTanCapturedThisPass = false;
 
 	inline bool Ready() {
 		return !Failed && Data.x > 0.0f && Texture && TheFrameRateManager && ReadyFrame == TheFrameRateManager->FrameNumber;
@@ -62,8 +63,15 @@ namespace ViewModelMotion {
 		return TheFrameRateManager && JitteredFrame == TheFrameRateManager->FrameNumber;
 	}
 	inline bool WantedAtStartup() {
-		SettingManager::Configuration::ConfigNode node;
-		return !TheSettingManager->Config.FillNode(&node, "Shaders.TAA.Main", "WeaponAA") || node.BoolValue;
+		static UInt32 sRev = 0xFFFFFFFFu;
+		static bool sWanted = true;
+		const UInt32 rev = TheSettingManager->SettingsRevision;
+		if (sRev != rev) {
+			SettingManager::Configuration::ConfigNode node;
+			sWanted = !TheSettingManager->Config.FillNode(&node, "Shaders.TAA.Main", "WeaponAA") || node.BoolValue;
+			sRev = rev;
+		}
+		return sWanted;
 	}
 
 	struct CamRecord {
@@ -156,9 +164,16 @@ namespace ViewModelMotion {
 		}
 		OriginalDoSetCameraData(This, kWorldLoc, kWorldDir, kWorldUp, kWorldRight, &f, usePort);
 
-		const float p11 = fabsf(This->projMatrix._11);
-		if (p11 > 1.0e-5f && TheFrameRateManager)
-			CapturedNormals::SetViewModelTanX(1.0f / p11, TheFrameRateManager->FrameNumber);
+		// Only record the first camera setup of Main::RenderFirstPerson (the actual 1st-person viewmodel camera);
+		// subsequent Do_SetCameraData calls in the same pass (e.g. world camera restore / sun glare) must not
+		// overwrite VmTanX with the world frustum tangent.
+		if (!VmTanCapturedThisPass) {
+			const float p11 = fabsf(This->projMatrix._11);
+			if (p11 > 1.0e-5f && TheFrameRateManager) {
+				CapturedNormals::SetViewModelTanX(1.0f / p11, TheFrameRateManager->FrameNumber);
+				VmTanCapturedThisPass = true;
+			}
+		}
 		D3DXMATRIX fpInvProj;
 		if (TheRenderManager && D3DXMatrixInverse(&fpInvProj, nullptr, &This->projMatrix)) {
 			TheRenderManager->InvProjMatrix = fpInvProj;
@@ -255,6 +270,7 @@ namespace ViewModelMotion {
 		InvViewSwapped = false;
 		NativeLayer = false;
 		ProjW = ProjH = 0;
+		VmTanCapturedThisPass = false;
 		if (SceneTarget) { SceneTarget->Release(); SceneTarget = nullptr; }
 		if (ProjTarget) { ProjTarget->Release(); ProjTarget = nullptr; }
 		if (Failed || !TheFrameRateManager) return;
@@ -292,6 +308,7 @@ namespace ViewModelMotion {
 		InvViewSwapped = false;
 		NativeLayer = false;
 		ProjW = ProjH = 0;
+		VmTanCapturedThisPass = false;
 		if (SceneTarget) { SceneTarget->Release(); SceneTarget = nullptr; }
 		if (ProjTarget) { ProjTarget->Release(); ProjTarget = nullptr; }
 

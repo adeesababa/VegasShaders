@@ -483,7 +483,7 @@ bool BodycamEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* Rende
 	static_assert(sizeof(BodycamUniforms) == 272, "Bodycam.frag UBO size");
 	BodycamUniforms uniforms = {};
 	uniforms.reciprocal = TheShaderManager->ShaderConst.ReciprocalResolution;
-	auto camIt = TheShaderManager->ConstantsTable.find("TESR_CameraData");
+	auto camIt = TheShaderManager->FindConstant("TESR_CameraData");
 	uniforms.cameraData = (camIt != TheShaderManager->ConstantsTable.end() && camIt->second)
 		? *camIt->second
 		: D3DXVECTOR4(1.0f, 283840.0f, 0.0f, 0.0f);

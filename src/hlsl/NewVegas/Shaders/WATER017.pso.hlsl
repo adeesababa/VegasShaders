@@ -60,11 +60,6 @@ PS_OUTPUT main(PS_INPUT pa) {
     // calculate fog coeffs
     float4 screen_pos = getScreenpos(pa);                // point coordinates in screen space for water surface
 
-    float2 water_depth = tex2Dproj(DepthMap, screen_pos).xy;  // x= shallowfog, y = deepfog?
-    float depth_fog = saturate(invlerp(DepthFalloff.x, DepthFalloff.y, water_depth.y));
-    
-    float2 faded_depth = saturate(lerp(water_depth, 1, invlerp(0, 4096, flat_dist)));
-
     float lodfade = saturate(smoothstep(4096,4096 * 2, flat_dist));
     float3 surface_normal = getWaveTexture(pa, flat_dist, TESR_WaveParams).xyz;
     // UNOFFICIAL LOD seam: past the fade the surface must shade exactly like the LOD water (WATER033), which has no rain
@@ -79,21 +74,36 @@ PS_OUTPUT main(PS_INPUT pa) {
     float exterior_depth_modifier = 1;			// reduce depth value for fog because of the way interior depth is encoded
 
     float lod_refraction_coeff = (saturate(flat_dist * 0.002) * (-4 + VarAmounts.w)) + 4;
-    float refraction_coeff = lerp((water_depth.y * depth_fog) * lod_refraction_coeff, lod_refraction_coeff, lodfade);
+    float water_depth_x = 1.0f;
+    float refraction_coeff = lod_refraction_coeff;
+    [branch] if (lodfade < 1.0f) {
+        float2 water_depth = tex2Dlod(DepthMap, float4(screen_pos.xy / screen_pos.w, 0.0f, 0.0f)).xy;  // x= shallowfog, y = deepfog?
+        float depth_fog = saturate(invlerp(DepthFalloff.x, DepthFalloff.y, water_depth.y));
+        refraction_coeff = lerp((water_depth.y * depth_fog) * lod_refraction_coeff, lod_refraction_coeff, lodfade);
+        water_depth_x = water_depth.x;
+    }
     float4 reflection_pos = getReflectionSamplePosition(pa, surface_normal, refraction_coeff * exterior_refraction_modifier);
     float4 refl_c = getRTWaterReflection(pa, surface_normal, refraction_coeff * exterior_refraction_modifier, linearize(tex2Dproj(ReflectionMap, reflection_pos)), lin_horizon_color);
-    float4 refraction_pos = reflection_pos;
-    refraction_pos.y = refraction_pos.w - reflection_pos.y;
-    float3 refracted_depth = tex2Dproj(DepthMap, refraction_pos).rgb;
 
-    float4 pix = linearize(tex2Dproj(RefractionMap, refractionLookup(refraction_pos, TESR_RenderScale, TESR_ReciprocalResolution)));
-    pix = getLightTravel(refracted_depth, lin_shallow_color, lin_deep_color, sun_luma, TESR_WaterSettings, pix);
-    pix = lerp(getTurbidityFog(refracted_depth, lin_shallow_color, TESR_WaterVolume, sun_luma, pix), linearize(TESR_WaterLODColor) * sun_luma, lodfade); // fade to full fog to hide LOD seam
+    float4 pix = linearize(TESR_WaterLODColor) * sun_luma;
+    float fresnel_w = 1.0f;
+    [branch] if (lodfade < 1.0f) {
+        float4 refraction_pos = reflection_pos;
+        refraction_pos.y = refraction_pos.w - reflection_pos.y;
+        float3 refracted_depth = tex2Dlod(DepthMap, float4(refraction_pos.xy / refraction_pos.w, 0.0f, 0.0f)).rgb;
+        float4 ref_proj = refractionLookup(refraction_pos, TESR_RenderScale, TESR_ReciprocalResolution);
+        pix = linearize(tex2Dlod(RefractionMap, float4(ref_proj.xy / ref_proj.w, 0.0f, 0.0f)));
+        pix = getLightTravel(refracted_depth, lin_shallow_color, lin_deep_color, sun_luma, TESR_WaterSettings, pix);
+        pix = lerp(getTurbidityFog(refracted_depth, lin_shallow_color, TESR_WaterVolume, sun_luma, pix), linearize(TESR_WaterLODColor) * sun_luma, lodfade); // fade to full fog to hide LOD seam
+        fresnel_w = lerp(smoothstep(0, 0.2, refracted_depth.x), 1, lodfade);
+    }
     // color = getTurbidityFog(refractedDepth, linShallowColor, TESR_WaterVolume, sunLuma, color); // fade to full fog to hide LOD seam
     // color = lerp(getDiffuse(surfaceNormal, TESR_SunDirection.xyz, eyeDirection, distance, linHorizonColor, color), linShallowColor,LODfade);
-    pix = lerp(pix, getFresnel(surface_normal, eye_direction, refl_c, TESR_WaveParams.w, pix), lerp(smoothstep(0, 0.2, refracted_depth.x), 1, lodfade)); // reduce fresnel in low depths (not past the LOD fade)
+    pix = lerp(pix, getFresnel(surface_normal, eye_direction, refl_c, TESR_WaveParams.w, pix), fresnel_w); // reduce fresnel in low depths (not past the LOD fade)
     pix = getSpecular(surface_normal, TESR_SunDirection.xyz, eye_direction, lin_sun_color.rgb, pix);
-    pix = lerp(getShoreFade(pa, water_depth.x, TESR_WaterShorelineParams.x, TESR_WaterVolume.y, pix), pix, lodfade);
+    [branch] if (lodfade < 1.0f) {
+        pix = lerp(getShoreFade(pa, water_depth_x, TESR_WaterShorelineParams.x, TESR_WaterVolume.y, pix), pix, lodfade);
+    }
 
     pix = delinearize(pix); //delinearise
     

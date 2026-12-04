@@ -78,7 +78,7 @@ vec3 GetSkyColor(float verticality, float atmosphere, float sunHeight, float sun
     float isDayTime = smoothstep(0.0, 0.5, cb.sunAmount.x);
     vec3 rgbAcc = mix(skyLowColor, skyColor, verticality);
     rgbAcc = mix(rgbAcc, horizonColor, saturate(atmosphere * (0.5 + sunInfluence * 0.5)));
-    rgbAcc += mix(vec3(0.0), sunColor * sunInfluence * (1.0 - sunHeight) * (((1.0 - verticality) + atmosphere) * 0.5) * sunStrength, isDayTime);
+    rgbAcc += mix(vec3(0.0), sunColor * sunInfluence * (1.0 - sunHeight) * atmosphere * sunStrength, isDayTime);
     return rgbAcc;
 }
 

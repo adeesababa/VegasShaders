@@ -403,8 +403,8 @@ static void LogReflShaderFiles() {
 	// (2026-11-24) written by tools\nvr-dxvk\refl-hashes.py, which compile-compute.sh runs after every build: by hand it went stale (1.1.3 and
 	// 1.1.4 shipped 10 of these 11 old, so every log called the build's own files OLD and Install check showed 1 to fix). Edit the names only.
 	static const Want wants[] = {
-		{ "ReflectionsComposite", 0x5A26EFF5u }, { "ReflectionsRTResolve", 0x61A55DFAu }, { "ReflectionsRayGen", 0xD4DA7F17u }, { "ReflectionsTemporal", 0xDC8254B6u },
-		{ "ReflectionsCapture", 0x1548A0C3u }, { "ReflectionsFilter", 0x891F85DAu },
+		{ "ReflectionsComposite", 0xC77156B6u }, { "ReflectionsRTResolve", 0x61A55DFAu }, { "ReflectionsRayGen", 0xD4DA7F17u }, { "ReflectionsTemporal", 0x1FA89EFDu },
+		{ "ReflectionsCapture", 0x1548A0C3u }, { "ReflectionsFilter", 0x0837F375u },
 		{ "RtReflDenoiseOursReproject", 0x68822988u }, { "Rt\\ReflectionsRT", 0x5DB278C7u },
 		{ "Rt\\ReflectionsRTAlpha", 0xDE40151Fu }, { "Rt\\ReflectionsRTTex", 0x5B941841u }, { "Rt\\ReflectionsRTTexGlow", 0xCADF2215u },
 		{ "Rt\\ReflectionsRTAlphaTex", 0xC3195738u }, { "Rt\\ReflectionsRTAlphaTexGlow", 0x77E8EF1Bu },
@@ -1358,7 +1358,7 @@ void ReflectionsEffect::MarkWorldCubeFaceRendered(int face) {
 }
 
 bool ReflectionsEffect::CubeReady() const {
-	return cubeValid && TheFrameRateManager->FrameNumber - cubeFrame <= 1;
+	return cubeValid && TheFrameRateManager->FrameNumber - cubeStepFrame <= 1;
 }
 
 void ReflectionsEffect::RenderCubeOnly(IDirect3DDevice9* Device) {
@@ -1542,7 +1542,7 @@ namespace {
 	}
 	// The constants from the same registered memory the effect's SetCT uploads.
 	const D3DXVECTOR4* Registered(const char* name) {
-		auto found = TheShaderManager->ConstantsTable.find(name);
+		auto found = TheShaderManager->FindConstant(name);
 		return found == TheShaderManager->ConstantsTable.end() ? nullptr : found->second;
 	}
 }
@@ -1711,14 +1711,14 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 		materialBuffer = TheTextureManager->GetTextureSlotByName(name);
 		Logger::Log("UNOFFICIAL Reflections MaterialBufferRoughness: %s", materialBuffer ? "TESR_MaterialBuffer found" : "no TESR_MaterialBuffer in this build: off");
 	}
-	IDirect3DBaseTexture9* matbuf = wantMatBuf && materialBuffer ? *materialBuffer : nullptr;
+	IDirect3DBaseTexture9* matbuf = (wantMatBuf && materialBuffer && CapturedNormals::MaterialData.x > 0.5f) ? *materialBuffer : nullptr;
 	// UNOFFICIAL 2026-10-30 CloudSky: the cloud sky probe (VolumetricClouds RenderSkyProbe), outdoors, while it is fresh.
 	VolumetricCloudsEffect* clouds = TheShaderManager->Effects.VolumetricClouds;
 	IDirect3DTexture9* cloudSky = Settings.CloudSky && clouds && clouds->Enabled && clouds->SkyProbeReady() && TheShaderManager->GameState.isExterior ?
 		clouds->Textures.SkyProbeTexture : nullptr;
 	float cloudBrightness = 1.0f;
 	{
-		auto found = TheShaderManager->ConstantsTable.find("TESR_CloudsLayout");
+		auto found = TheShaderManager->FindConstant("TESR_CloudsLayout");
 		if (found != TheShaderManager->ConstantsTable.end() && found->second) cloudBrightness = found->second->w;
 	}
 	// x: bit 1 the roughness the shaders lit with (MaterialBufferRoughness / WetFx / GBufferV2), bit 2 the puddle mask (2026-11-12),
@@ -1762,7 +1762,7 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 		if (D3DXVec3Length(&toSun) > 1.0e-4f) D3DXVec3Normalize(&toSun, &toSun);
 		const float clearcoat = (TheShaderManager && TheShaderManager->Shaders.PBR) ? TheShaderManager->Shaders.PBR->MetalSettings.Clearcoat : 0.0f;
 		const float pearlescence = (TheShaderManager && TheShaderManager->Shaders.PBR) ? TheShaderManager->Shaders.PBR->MetalSettings.Pearlescence : 0.0f;
-		uniforms.mirrorLamp = D3DXVECTOR4(1.0f - Settings.MirrorLampHighlight, 12.0f, RtSunAmount() > 0.0f ? 1.0f : 0.0f, clearcoat);
+		uniforms.mirrorLamp = D3DXVECTOR4(rtResolved ? (1.0f - Settings.MirrorLampHighlight) : 0.0f, 12.0f, RtSunAmount() > 0.0f ? 1.0f : 0.0f, clearcoat);
 		uniforms.sunDirection = D3DXVECTOR4(toSun.x, toSun.y, toSun.z, pearlescence);
 	}
 	// 2026-11-08 Puddles: the puddles' field, so the SSR and RT reflections mirror them (zero: off).
@@ -1864,7 +1864,7 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 	}
 	ReflPush push = {};
 	push.cube = Constants.Cube;
-	push.pass = techniqueIndex == 4 ? 1 : (techniqueIndex == 0 && Cubes.EnvSlot) ? 1 : 0;	// Blur Y; the composite: the cube is bound
+	push.pass = techniqueIndex == 4 ? 1 : (techniqueIndex == 0) ? ((Cubes.EnvSlot ? 1u : 0u) | (!rtResolved ? 2u : 0u)) : 0;	// Blur Y; Composite: bit 0 = cube bound, bit 1 = non-RT full-res weapon reflections
 	if (techniqueIndex == 2 || techniqueIndex == 4) {
 		// UNOFFICIAL 2026-10-29 RT reflections: the hit-distance share (Resolve drew it this frame) and the narrowest radius share.
 		const bool spread = rtResolved && Rt.Spread && Settings.RtContactSharpness < 1.0f;
@@ -1873,7 +1873,7 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 		resourceCount++;
 		push.cube.w = spread ? Settings.RtContactSharpness : 0.0f;
 	}
-	if (techniqueIndex == 3 && ObjectMotion::Ready()) push.pass = 2;	// UNOFFICIAL 2026-10-29 ObjectMotion: Temporal reads its buffer on t_ortho
+	if (techniqueIndex == 3) push.pass = (ObjectMotion::Ready() ? 2u : 0u) | (!rtResolved ? 4u : 0u);	// bit 1 = ObjectMotion on t_ortho, bit 2 = non-RT deterministic weapon skips history
 	if (techniqueIndex == 10) push.pass = cloudSky ? 1 : 0;	// UNOFFICIAL 2026-10-31 SkyPanorama: the cloud probe is bound for the estimate
 
 	if (techniqueIndex == 0)

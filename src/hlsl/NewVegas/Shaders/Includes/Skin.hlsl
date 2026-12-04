@@ -51,13 +51,13 @@ float4 TESR_SkinDebug    : register(c195);
 #endif
 
 #define SKIN_F0 0.028f
-#define SKIN_LOBE0 0.75f            // the sharp lobe's roughness, x Roughness
-#define SKIN_LOBE1 1.3f             // the broad lobe's
-#define SKIN_LOBE_MIX 0.15f         // the broad lobe's share
-#define SKIN_TRANSMIT_TINT float3(1.0f, 0.28f, 0.12f)   // LINEAR colour of light through flesh
+#define SKIN_LOBE0 0.55f            // the sharp oily lobe's roughness, x Roughness
+#define SKIN_LOBE1 1.35f            // the broad pore lobe's
+#define SKIN_LOBE_MIX 0.22f         // the broad lobe's share
+#define SKIN_TRANSMIT_TINT float3(1.0f, 0.16f, 0.14f)   // LINEAR rosy-crimson light through flesh
 #define SKIN_TRANSMIT_DISTORTION 0.3f
 #define SKIN_TRANSMIT_POWER 4.0f
-#define SKIN_PENUMBRA_TINT float3(0.3f, 0.06f, 0.04f)   // light bled into a shadow edge
+#define SKIN_PENUMBRA_TINT float3(0.58f, 0.14f, 0.12f)  // rosy-crimson bleed into shadow edges
 #define SKIN_SUN_RADIUS 0.00918043  // the sun's disc, angular radius in radians (PB NVR's PBR.hlsl SUN_RADIUS)
 // Curvature in 1/mm (one game unit is 1/70 m), capped at 1 (a 1 mm radius), where the diffusion fit was made. Scattering 1
 // widens d'Eon's profile 2x, which reads right at game viewing distances (the measured width barely shows on a head).
@@ -88,12 +88,15 @@ void SkinSetup(float3 normalTS, float3 worldNormal, float3 worldPos, float mask,
     skinRoughness = clamp(SpecularAA(normalTS, roughness), 0.08f, 1.0f);
     skinSpecScale = mask * 2.0f * TESR_SkinMaterial.x * (1.0f + wet);   // SpecularStrength 1 reads a 50% mask as real skin at F0 0.028
 
-    // How fast the normal turns per millimetre of surface (Penner).
-    const float dN = length(fwidth(worldNormal));
-    const float dP = length(fwidth(worldPos)) * SKIN_MM_PER_UNIT;
-    const float curvature = dN / max(dP, 1e-4f);
+    // How fast the normal turns per millimetre (signed convex curvature: avoids concave eye-socket/crease blotches).
+    const float3 dNx = ddx(worldNormal);
+    const float3 dNy = ddy(worldNormal);
+    const float3 dPx = ddx(worldPos);
+    const float3 dPy = ddy(worldPos);
+    const float curvature = max(0.5f * (dot(dNx, dPx) / max(dot(dPx, dPx), 1e-8f) + dot(dNy, dPy) / max(dot(dPy, dPy), 1e-8f)), 0.0f) / SKIN_MM_PER_UNIT;
     skinThinness = saturate(curvature * SKIN_SCATTER_BASE);
-    skinCurvature = blurTakes > 0.0f ? 0.0f : saturate(curvature * SKIN_SCATTER_BASE * TESR_SkinMaterial.z);
+    const float baseCurv = saturate(curvature * SKIN_SCATTER_BASE * TESR_SkinMaterial.z);
+    skinCurvature = blurTakes > 0.0f ? baseCurv * 0.55f : baseCurv;
 }
 
 // VanillaMatchedHighlights: vanilla lit a face's specular mask with its own Blinn-Phong pass, peaking at mask x the light. The two
@@ -138,7 +141,7 @@ float3 SkinDiffusion(float3 N, float3 Nsoft, float3 L) {
     // Flat skin, or skin the screen-space blur takes (skinCurvature 0): the lobes are plain saturate(N.L) there, so skipped.
     [branch] if (skinCurvature > 0.002f) {
         const float c = skinCurvature;
-        const float3 lambda = float3(2.4f * pow(c, -1.5f), 28.0f / (c * c), 71.0f / (c * c));
+        const float3 lambda = float3(2.0f * pow(c, -1.4f), 34.0f / (c * c), 82.0f / (c * c));
         return SkinSGIrradiance(NdotL, lambda);
     }
     return saturate(NdotL);
@@ -199,10 +202,10 @@ float3 SkinSpecular(float3 N, float3 V, float3 L, float3 light, bool sun) {
 float3 SkinLight(float3 albedo, float3 N, float3 Nsoft, float geometricNdotL, float3 V, float3 L, float3 light, float shadow, bool sun, out float3 specular) {
     L = normalize(L);
 
-    // Diffusion, split into plain N.L and the light scattering carries beyond it.
+    // Diffusion, split into plain N.L and the light scattering carries beyond it (rosy hemoglobin shift).
     const float3 scattered = SkinDiffusion(N, Nsoft, L);
     const float3 direct = min(scattered, saturate(dot(N, L)));
-    const float3 wrapped = scattered - direct;
+    const float3 wrapped = (scattered - direct) * float3(1.12f, 0.72f, 0.62f);
 
     // The shadow map also marks the surface's own far side as shadowed, which would cut the scattered wrap off at the
     // geometric terminator. On that far side only (geometric N.L 0.05 to -0.1), the WRAPPED part escapes the shadow map;
@@ -218,7 +221,7 @@ float3 SkinLight(float3 albedo, float3 N, float3 Nsoft, float geometricNdotL, fl
     const float farSide = saturate(0.3f - geometricNdotL);
     const float3 transmitDir = normalize(L + Nsoft * SKIN_TRANSMIT_DISTORTION);
     const float back = pow(saturate(dot(V, -transmitDir)), SKIN_TRANSMIT_POWER);
-    const float3 transmitted = albedo * SkinLinearColor(SKIN_TRANSMIT_TINT) * (back * thin * farSide * TESR_SkinMaterial.w * shadow);
+    const float3 transmitted = albedo * SkinLinearColor(SKIN_TRANSMIT_TINT) * (back * thin * farSide * TESR_SkinMaterial.w * lerp(0.35f, 1.0f, shadow));
 
     specular = SkinSpecular(N, V, L, light, sun) * shadow;
     return (diffuse + transmitted) * light;
@@ -268,7 +271,10 @@ float3 SkinAmbient(float3 ambient, float3 albedo, float3 N, float3 Nsoft) {
     const float3 sharp = SkyAmbient(N, 1.0f);
     const float3 soft = SkyAmbient(Nsoft, 1.0f);
     const float3 sky = float3(soft.r, lerp(sharp.g, soft.g, 0.6f), lerp(sharp.b, soft.b, 0.3f));
-    return (flat + sky * (1.0f - skinSkyWeight)) * albedo;
+    const float skyLum = dot(sky, float3(0.2126f, 0.7152f, 0.0722f));
+    const float groundW = saturate(0.55f - 0.55f * Nsoft.z);
+    const float3 warmGround = float3(1.05f, 0.78f, 0.58f) * (skyLum * groundW * 0.55f);
+    return (flat + (sky + warmGround) * (1.0f - skinSkyWeight)) * albedo;
 }
 
 #endif

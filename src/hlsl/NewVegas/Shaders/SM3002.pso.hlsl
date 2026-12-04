@@ -123,6 +123,8 @@ VtxVaryings main(VtxAttrs pa) {
     float sun_shadow = 1.0f;
 #endif
 
+    int num_lights = (int)min(ToggleNumLights.x + ToggleNumLights.y, 4.0f);
+
 #if INTERIOR_SHADOWS && !HAIR_FP
     // UNOFFICIAL forward point-light shadows (Includes/PointShadowForward.hlsl). Light i of the draw is LightData pair i;
     // the DLL leaves a directional light 0 without a shadow. Attenuation as in the loop below.
@@ -132,15 +134,13 @@ VtxVaryings main(VtxAttrs pa) {
     #define SM3_POINT_ATT(i) saturate(1.0f - sqr(saturate(length(LightData[(i) * 2 + 1].xyz - pa.f_obj_pos.xyz) / max(LightData[(i) * 2 + 1].w, 0.0001f))))
     float3 ptShadow[4] = { (float3)1.0f, (float3)1.0f, (float3)1.0f, (float3)1.0f };
     [branch] if (NVR_PointShadowParams.x > 0.0f) {
-        ptShadow[0] = POINT_SHADOW_LOOKUP(0, SM3_POINT_ATT(0));
-        ptShadow[1] = POINT_SHADOW_LOOKUP(1, SM3_POINT_ATT(1));
-        ptShadow[2] = POINT_SHADOW_LOOKUP(2, SM3_POINT_ATT(2));
-        ptShadow[3] = POINT_SHADOW_LOOKUP(3, SM3_POINT_ATT(3));
+        if (num_lights > 0) ptShadow[0] = POINT_SHADOW_LOOKUP(0, SM3_POINT_ATT(0));
+        if (num_lights > 1) ptShadow[1] = POINT_SHADOW_LOOKUP(1, SM3_POINT_ATT(1));
+        if (num_lights > 2) ptShadow[2] = POINT_SHADOW_LOOKUP(2, SM3_POINT_ATT(2));
+        if (num_lights > 3) ptShadow[3] = POINT_SHADOW_LOOKUP(3, SM3_POINT_ATT(3));
     }
     #undef SM3_POINT_ATT
 #endif
-
-    int num_lights = (int)min(ToggleNumLights.x + ToggleNumLights.y, 4.0f);
 
     float3 lambert = 0.0f;
 
@@ -152,8 +152,9 @@ VtxVaryings main(VtxAttrs pa) {
     const bool beam_on = FLASH_BEAM_ON && SHADOW_VS_PRESENT(pa.f_shadow_world_pos.w);
     const float3 beam_obj = pa.f_beam_obj.xyz * rsqrt(max(dot(pa.f_beam_obj.xyz, pa.f_beam_obj.xyz), 1.0e-12f));
 
-    [unroll]
+    [loop]
     for (int i = 0; i < HAIR_GAME_LIGHTS; i++) {
+        [branch] if (i >= num_lights) break;
         float3 light_color = PBRLight(LightData[i * 2].rgb);
 #if INTERIOR_SHADOWS && !HAIR_FP
         light_color *= ptShadow[i];   // all of this light's terms

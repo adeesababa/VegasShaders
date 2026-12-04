@@ -62,6 +62,7 @@ vec4 Composite() {
     if (MsaaEdgeFixOn()) {
         float share = MsaaSkyCoverage(ruv);
         if (share > MsaaNoSky && share < MsaaAllSky) {
+            if (pc.skipSky != 0u) return color;
             vec4 clouds = CloudsHere(cloudUV);
             vec3 behind = MsaaSkyBehind(ruv, color.rgb);
             // UNOFFICIAL 2026-11-06: as the .fx's MsaaCloudsOverShare (the resolve averaged stored values: swap the share there, no black bands).
@@ -93,8 +94,15 @@ vec4 Composite() {
         }
         return color;
     }
+    if (pc.skipSky != 0u) return color;
     vec4 clouds = CloudsHere(cloudUV);
-    vec3 lin = linearize(max(color.rgb, vec3(0.0))) * clouds.a + clouds.rgb * cb.cloudLayout.w;
+    vec3 bgLin = linearize(max(color.rgb, vec3(0.0)));
+    float bgLuma = dot(bgLin, vec3(0.2126, 0.7152, 0.0722));
+    float baseScale = bgLuma > 1.5 ? (1.5 / bgLuma) : 1.0;
+    vec3 baseBg = bgLin * baseScale;
+    vec3 excessBg = bgLin - baseBg;
+    float discTrans = clouds.a * smoothstep(0.02, 0.20, clouds.a);
+    vec3 lin = baseBg * clouds.a + excessBg * discTrans + clouds.rgb * cb.cloudLayout.w;
     return vec4(delinearize(max(lin, vec3(0.0))), color.a);
 }
 

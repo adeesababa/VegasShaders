@@ -235,6 +235,14 @@ void ShaderManager::PreStep_SceneInProbes(ChainContext& ctx) {
 }
 
 void ShaderManager::PreStep_DepthAndNormals(ChainContext& ctx) {
+	// A frame already upscaled to full screen before effects (RenderScale v1 or early flush) left the world
+	// G-buffer targets at internal resolution, so clear all three validity flags before depth/normals or
+	// Reflections material capture read them at full-screen UVs.
+	if (TAAEffect::UpscaledBeforeEffects()) {
+		CapturedNormals::Data.x = 0.0f;
+		CapturedNormals::MaterialData.x = 0.0f;
+		CapturedNormals::AlbedoData.x = 0.0f;
+	}
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
 	// render post process normals for use by shaders
 	RenderDepthAndNormals(RenderTarget);
@@ -757,10 +765,12 @@ void ShaderManager::PreStep_SnowAccumulation(ChainContext& ctx) {
 	IDirect3DSurface9* SourceSurface = ctx.SourceSurface;
 	{
 		GpuProfileScope gpu(snowAccumulationTimer, Device);
-		// UNOFFICIAL 2026-10-28 CapturedNormals: a frame already upscaled to the screen before the effects (RenderScale with LowResEffects
-		// off) no longer matches the normals drawn at the internal resolution: the readers keep the depth-rebuilt normal then. (With
-		// LowResEffects on the effects run in the drawn rect before the upscale, as the normals were drawn: they match.)
-		if (TAAEffect::UpscaledBeforeEffects()) CapturedNormals::Data.x = 0.0f;
+		// UNOFFICIAL 2026-10-28 CapturedNormals: cleared in PreStep_DepthAndNormals alongside MaterialData and AlbedoData.
+		if (TAAEffect::UpscaledBeforeEffects()) {
+			CapturedNormals::Data.x = 0.0f;
+			CapturedNormals::MaterialData.x = 0.0f;
+			CapturedNormals::AlbedoData.x = 0.0f;
+		}
 		// UNOFFICIAL 2026-10-28: the frame's jitter in an FSR / DLSS LowResEffects frame (0 otherwise): snow builds its world positions along
 		// the jittered pixel's own ray (SnowAccumulation.fx.hlsl SnowRay), as the clouds' composite reads at it.
 		{
@@ -1168,6 +1178,17 @@ void ShaderManager::PreStep_RayReconstruction(ChainContext& ctx) {
 	}
 }
 
+void ShaderManager::PreStep_BloodJets(ChainContext& ctx) {
+	IDirect3DDevice9* Device = ctx.Device;
+	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
+	IDirect3DSurface9* image = (Chain.IsActive() && !Chain.FinalIsWritten() && TheTextureManager->RenderedSurface)
+		? TheTextureManager->RenderedSurface
+		: RenderTarget;
+	IDirect3DBaseTexture9* depthTex = Effects.CombineDepth ? Effects.CombineDepth->Textures.CombinedDepthTexture : nullptr;
+	BloodFluid::ApplyJets(Device, image, depthTex, false);
+	Device->SetRenderTarget(0, RenderTarget);
+}
+
 void ShaderManager::PreStep_LumaExposureBloom(ChainContext& ctx) {
 	static GpuTimer hdrTimer("Luma + exposure + bloom");
 	static GpuTimer avgLumaTimer("  Average luma");
@@ -1441,8 +1462,15 @@ void ShaderManager::PostStep_SMAA(ChainContext& ctx) {
 	// UNOFFICIAL 2026-11-12 [Shaders.SMAA.Main] WithTAA (off): TAA is on by default now (FSR 3.1 at native size under the DXVK build, its own
 	// resolve on plain Direct3D 9). SMAA stays enabled as the fallback and stands aside while TAA runs: one anti-aliasing at a time.
 	if (Effects.TAA && Effects.TAA->Enabled) {
-		SettingManager::Configuration::ConfigNode node;
-		if (!(TheSettingManager->Config.FillNode(&node, "Shaders.SMAA.Main", "WithTAA") && node.BoolValue)) return;
+		static UInt32 sWithTaaRev = 0xFFFFFFFFu;
+		static bool sWithTaa = false;
+		const UInt32 rev = TheSettingManager->SettingsRevision;
+		if (sWithTaaRev != rev) {
+			SettingManager::Configuration::ConfigNode node;
+			sWithTaa = TheSettingManager->Config.FillNode(&node, "Shaders.SMAA.Main", "WithTAA") && node.BoolValue;
+			sWithTaaRev = rev;
+		}
+		if (!sWithTaa) return;
 	}
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
@@ -1455,6 +1483,8 @@ void ShaderManager::PostStep_SMAA(ChainContext& ctx) {
 
 void ShaderManager::PostStep_FXAA(ChainContext& ctx) {
 	static GpuTimer fxaaTimer("FXAA");
+	// One anti-aliasing at a time: stand aside while TAA runs, matching PostStep_SMAA.
+	if (Effects.TAA && Effects.TAA->Enabled) return;
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
 	IDirect3DSurface9* SourceSurface = ctx.SourceSurface;
@@ -1623,6 +1653,7 @@ static const EffectChain::Step PreTonemapSteps[] = {
 #endif
 	{ "Sandstorm", EffectChain::PreTonemap, &ShaderManager::PreStep_Sandstorm },
 	{ "GunFX", EffectChain::PreTonemap, &ShaderManager::PreStep_GunFX },
+	{ "BloodJets", EffectChain::PreTonemap, &ShaderManager::PreStep_BloodJets },
 	{ "GodRays", EffectChain::PreTonemap, &ShaderManager::PreStep_GodRays },
 	{ "SunGlare", EffectChain::PreTonemap, &ShaderManager::PreStep_SunGlare },
 	{ "RayReconstruction", EffectChain::PreTonemap, &ShaderManager::PreStep_RayReconstruction },

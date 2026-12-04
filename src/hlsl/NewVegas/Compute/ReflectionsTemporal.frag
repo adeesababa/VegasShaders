@@ -35,8 +35,8 @@ void main() {
     }
 
     vec3 world = toWorld(uv) * depth;
-    // UNOFFICIAL 2026-10-29 ObjectMotion (the HLSL's): pass 2 = t_ortho holds TESR_ObjectMotionBuffer (Reflections.cpp ExtRender, technique 3)
-    if (pc.pass == 2u) world -= textureLod(sampler2D(t_ortho, POINT_S), uv - 0.5 * (LowTexel - cb.reciprocalResolution.xy), 0.0).xyz;
+    // UNOFFICIAL 2026-10-29 ObjectMotion (the HLSL's): pass bit 1 = t_ortho holds TESR_ObjectMotionBuffer (Reflections.cpp ExtRender, technique 3)
+    if ((pc.pass & 2u) != 0u) world -= textureLod(sampler2D(t_ortho, POINT_S), uv - 0.5 * (LowTexel - cb.reciprocalResolution.xy), 0.0).xyz;
     vec4 clip = cb.reproject * vec4(world, 1.0);
     float w = max(clip.w, 0.001);
     // (2026-11-24) the history is in the RenderScale rect too: read and edge-tested there, as the HLSL's TemporalPS (screenToRect, the
@@ -63,6 +63,7 @@ void main() {
     // Rough surfaces keep it all (their rays scatter). Vulkan pass only.
     float roughness;
     float amount = Reflectivity(pixelUV, depth, ViewNormal(pixelUV), roughness);
-    float keep = amount > 0.0 && roughness < 0.03 ? 0.0 : 1.0;
+    // Deterministic non-RT weapon cubemap reflections (pass bit 2) and mirrors take no temporal history so they never smear or lag during weapon sway.
+    float keep = ((amount > 0.0 && roughness < 0.03) || (centerWeapon && (pc.pass & 4u) != 0u)) ? 0.0 : 1.0;
     o_color = mix(current, history, HistoryWeight * inside * keep);
 }

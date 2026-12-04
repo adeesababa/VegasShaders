@@ -43,6 +43,7 @@ layout(set = 2, binding = 0, std140) uniform Constants {
     vec4  linearLighting;      // 20: TESR_LinearLighting
     vec4  lampFalloff;         // 21: TESR_LampFalloff
     vec4  pbrMath;             // 22: TESR_PBRMath
+    vec4  pbrDfg[1024];        // PBR v2 table (src/core/PbrDfgLut.h; PbrCore.glsl PBR_DFG)
 } cb;
 
 const uint kFlagGBufferV2       = 1u << 0u;
@@ -56,6 +57,7 @@ const uint kFlagSmithCorrTest   = 1u << 7u;
 const uint kFlagDiffuseKeep     = 1u << 8u;
 const uint kFlagViewModel       = 1u << 9u;
 const uint kFlagSceneIsLinear   = 1u << 10u;
+const uint kFlagPbrV2           = 1u << 11u;   // [Shaders.PBR.Main] PbrV2: the PbrCore.glsl BRDF
 
 bool HasFlag(uint bit) { return (pc.flags & bit) != 0u; }
 
@@ -179,9 +181,15 @@ void main() {
         cookie = mix(1.0, textureLod(sampler2D(t_cookie, NVR_SAMPLER(pc.linearSampler)), cookieUV, 0.0).r * 2.0, saturate(cb.flLook.x));
     }
 
-    float roughness = GBufferRoughness(m.b);
-    float metal = saturate((m.r - floor(m.r)) / 0.49);
-    float diffKeep = DiffuseEnergyKeep(max(shades(N, -ray), 0.00001), roughness);
+    float model = FDModel(m.r);
+    bool isSkin = v2 && abs(model - 6.0) < 0.5;
+    const float rawRough = GBufferRoughness(m.b);
+    const bool objScale = !isSkin && abs(model - 4.0) >= 0.5 && !foliage;
+    const float roughScale = objScale ? max(1.0 + cb.pbrMath.w, 0.05) : 1.0;
+    const float metalScale = objScale ? max(1.0 + cb.pbrMath.z, 0.0) : 1.0;
+    float roughness = (objScale && rawRough >= 0.0) ? clamp(rawRough * roughScale, 0.04, 1.0) : rawRough;
+    float metal = clamp(saturate((m.r - floor(m.r)) / 0.49) * metalScale, 0.0, 1.0);
+    float diffKeep = HasFlag(kFlagPbrV2) ? 1.0 : DiffuseEnergyKeep(max(shades(N, -ray), 0.00001), roughness);
     vec3 albedo = albedo4.rgb;
     vec3 graded = mix(vec3(luma(albedo)), albedo, cb.pbrExtraData.x);
 
@@ -189,8 +197,6 @@ void main() {
     vec3 scaledRad = cb.flColor.rgb * linScaleLight;
     float shaped = LampAtt(att);
 
-    float model = FDModel(m.r);
-    bool isSkin = v2 && abs(model - 6.0) < 0.5;
     float specF0Scalar = v2 ? (isSkin ? 0.028 : (abs(model - 4.0) < 0.5 ? 0.04 : FDSpecF0Decode(stored.a))) : 0.04;
 
     vec3 lit;
@@ -200,7 +206,15 @@ void main() {
         float folScale = grassF ? 0.45 : 0.72;
         lit = shaped * graded * scaledRad * (wrap * folScale);
     } else {
-        if (v2 && cb.flModel.x > 0.5 && floor(m.r + 0.01) < 15.5) {
+        if (HasFlag(kFlagPbrV2)) {
+            // PBR v2: the torch's lens is a small disc (2 units, about 3 cm). Non-SPECULAR meshes use rough-dielectric PBR.
+            const bool matte = v2 && cb.flModel.x > 0.5 && floor(m.r + 0.01) < 15.5;
+            const float v2Rough = clamp((matte ? PbrV2MatteRough(rawRough) : rawRough) * roughScale, 0.04, 1.0);
+            const float v2F0 = matte ? kPbrV2MatteF0 : specF0Scalar;
+            const PbrV2Pixel p = PbrV2Setup(graded, metal, v2Rough, v2F0, N, -ray,
+                matte ? 0.0 : clamp(cb.flModel.y, 0.0, 1.0), matte ? 0.0 : clamp(cb.flModel.z, 0.0, 1.0));
+            lit = shaped * (PbrV2Lamp(p, N, -ray, toLight, max(dist, 1.0e-3), 2.0) * scaledRad);
+        } else if (v2 && cb.flModel.x > 0.5 && floor(m.r + 0.01) < 15.5) {
             lit = shaped * ((1.0 - metal) * graded * (shades(N, lightDir) * scaledRad));
         } else {
             vec3 V = -ray;

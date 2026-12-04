@@ -233,18 +233,21 @@ float4 main(PS_INPUT pin) : COLOR0 {
             lastUV = clamp(lastUV, TESR_ReflReplaceTexel.zw, TESR_ReflReplace.zw);
         }
         float cov = saturate(tex2Dlod(TESR_ReflectionsBuffer, float4(lastUV, 0.0f, 0.0f)).a);
-        [branch] if (isWorld && inside > 0.5f && cov < 0.99f) {
-            const float2 uvMin = TESR_ReflReplaceTexel.zw, uvMax = TESR_ReflReplace.zw;
+        [branch] if (inside > 0.5f && cov < 0.99f) {
+            const float2 uvMin = TESR_ReflReplaceTexel.zw;
+            const float2 uvMax = isWorld ? TESR_ReflReplace.zw : (1.0f - TESR_ReflReplaceTexel.zw);
             const float2 step2 = TESR_ReflReplaceTexel.xy * 2.0f;
-            const float2 step6 = TESR_ReflReplaceTexel.xy * 6.0f;
             cov = max(cov, saturate(tex2Dlod(TESR_ReflectionsBuffer, float4(clamp(lastUV + float2( step2.x,  0.0f), uvMin, uvMax), 0.0f, 0.0f)).a));
             cov = max(cov, saturate(tex2Dlod(TESR_ReflectionsBuffer, float4(clamp(lastUV + float2(-step2.x,  0.0f), uvMin, uvMax), 0.0f, 0.0f)).a));
             cov = max(cov, saturate(tex2Dlod(TESR_ReflectionsBuffer, float4(clamp(lastUV + float2( 0.0f,  step2.y), uvMin, uvMax), 0.0f, 0.0f)).a));
             cov = max(cov, saturate(tex2Dlod(TESR_ReflectionsBuffer, float4(clamp(lastUV + float2( 0.0f, -step2.y), uvMin, uvMax), 0.0f, 0.0f)).a));
-            cov = max(cov, saturate(tex2Dlod(TESR_ReflectionsBuffer, float4(clamp(lastUV + float2( step6.x,  step6.y), uvMin, uvMax), 0.0f, 0.0f)).a));
-            cov = max(cov, saturate(tex2Dlod(TESR_ReflectionsBuffer, float4(clamp(lastUV + float2(-step6.x,  step6.y), uvMin, uvMax), 0.0f, 0.0f)).a));
-            cov = max(cov, saturate(tex2Dlod(TESR_ReflectionsBuffer, float4(clamp(lastUV + float2( step6.x, -step6.y), uvMin, uvMax), 0.0f, 0.0f)).a));
-            cov = max(cov, saturate(tex2Dlod(TESR_ReflectionsBuffer, float4(clamp(lastUV + float2(-step6.x, -step6.y), uvMin, uvMax), 0.0f, 0.0f)).a));
+            [branch] if (isWorld) {
+                const float2 step6 = TESR_ReflReplaceTexel.xy * 6.0f;
+                cov = max(cov, saturate(tex2Dlod(TESR_ReflectionsBuffer, float4(clamp(lastUV + float2( step6.x,  step6.y), uvMin, uvMax), 0.0f, 0.0f)).a));
+                cov = max(cov, saturate(tex2Dlod(TESR_ReflectionsBuffer, float4(clamp(lastUV + float2(-step6.x,  step6.y), uvMin, uvMax), 0.0f, 0.0f)).a));
+                cov = max(cov, saturate(tex2Dlod(TESR_ReflectionsBuffer, float4(clamp(lastUV + float2( step6.x, -step6.y), uvMin, uvMax), 0.0f, 0.0f)).a));
+                cov = max(cov, saturate(tex2Dlod(TESR_ReflectionsBuffer, float4(clamp(lastUV + float2(-step6.x, -step6.y), uvMin, uvMax), 0.0f, 0.0f)).a));
+            }
         }
         refl *= 1.0f - TESR_ReflReplace.x * inside * cov;
     }

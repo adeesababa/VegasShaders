@@ -331,7 +331,7 @@ PS_OUTPUT main(PS_INPUT IN) {
             // (2026-11-16 fd-directlight) with the vertex normal (SmoothObjectNormals): a triangle seen from behind records its front's normal,
             // as this shader lights it (Includes/CapturedNormals.hlsl CapturedDerivNormalFront); with the flat face normal, as before.
             #ifdef OBJ_VERTEX_NORMAL
-                #ifdef HAIR
+                #if defined(HAIR) || defined(STBB)
                     #define OBJ_ALLOW_BACK true
                 #else
                     #define OBJ_ALLOW_BACK (NVR_MATERIAL_CLASS > 2.5f || AmbientColor.a < 0.99f)
@@ -431,9 +431,17 @@ PS_OUTPUT main(PS_INPUT IN) {
             float foldNdotV = saturate(dot(normal.xyz, foldView));
             float foldDielKS = 0.0f;
             #if defined(RMAOS) && !defined(NVR_SLOT_TIGHT)
-                [branch] if (RMAOS_ACTIVE) foldDielKS = getDielectricEnvBRDF(foldRough, foldNdotV);
+                [branch] if (RMAOS_ACTIVE
+                #ifdef NVR_LIGHT_DEFERRED
+                    && TESR_SharpSky.w <= 0.5f
+                #endif
+                ) foldDielKS = getDielectricEnvBRDF(foldRough, foldNdotV);
             #endif
             lighting += getAmbientLighting(AmbientColor.rgb, foldAlbedo * (1.0f - foldMetal) * (1.0f - foldDielKS), faceNormal, foldValid);
+            #ifdef NVR_LIGHT_DEFERRED
+            [branch] if (TESR_SharpSky.w <= 0.5f)
+            #endif
+            {
             #if defined(RMAOS) && !defined(NVR_SLOT_TIGHT)
             [branch] if (foldMetal > 0.0f || RMAOS_ACTIVE)
             #else
@@ -443,6 +451,7 @@ PS_OUTPUT main(PS_INPUT IN) {
                 lighting += getSurfaceIBL(AmbientColor.rgb, foldAlbedo, foldRough, foldNdotV,
                                           0.0f, 0.0f, IN.shadowWorldPos.xyz, faceNormal, faceNormal, saturate(foldView.z),
                                           foldMetal, foldDielKS);
+            }
             }
             float foldReach = 1.0f;
         #else
@@ -551,9 +560,17 @@ PS_OUTPUT main(PS_INPUT IN) {
         float metalNdotV = saturate(dot(normal.xyz, metalView));
         float dielKS = 0.0f;
         #if defined(RMAOS) && !defined(NVR_SLOT_TIGHT)
-            [branch] if (RMAOS_ACTIVE) dielKS = getDielectricEnvBRDF(metalRoughness, metalNdotV);
+            [branch] if (RMAOS_ACTIVE
+            #ifdef NVR_LIGHT_DEFERRED
+                && TESR_SharpSky.w <= 0.5f
+            #endif
+            ) dielKS = getDielectricEnvBRDF(metalRoughness, metalNdotV);
         #endif
         lighting += getAmbientLighting(AmbientColor.rgb, surface.rgb * (1.0f - metallic) * (1.0f - dielKS), faceNormal, skyValid);
+        #ifdef NVR_LIGHT_DEFERRED
+        [branch] if (TESR_SharpSky.w <= 0.5f)
+        #endif
+        {
         #if defined(RMAOS) && !defined(NVR_SLOT_TIGHT)
         [branch] if (metallic > 0.0f || RMAOS_ACTIVE)
         #else
@@ -580,6 +597,7 @@ PS_OUTPUT main(PS_INPUT IN) {
                                       upReflect, upKnown ? 1.0f : 0.0f,
                                       IN.shadowWorldPos.xyz, metalWorldNormal, faceNormal, saturate(metalView.z),
                                       metallic, dielKS);
+        }
         }
         #ifdef OBJ_LAMP2
             LAMP_IF(att2)   // UNOFFICIAL LampReachSkip

@@ -10,6 +10,8 @@
 #include "../../core/FlashlightDeferred.h"	// UNOFFICIAL 2026-11-04 the deferred flashlight on the grass (UpdateLights)
 #include "../../core/FlashlightLamp.h"		// UNOFFICIAL 2026-11-20 skip the flashlight's game lamp when walking ShadowSceneNode::lights
 #include "../../core/CapturedNormals.h"	// UNOFFICIAL 2026-11-12 grass records (SetForDraw: GrassBind)
+#include "../../core/DeferredRenderer.h"
+#include "../../core/DeferredLamps.h"
 
 void GrassShaders::RegisterConstants() {
 	TheShaderManager->RegisterConstant("TESR_GrassScale", &Constants.Scale);
@@ -119,7 +121,8 @@ void GrassShaders::UpdateSettings() {
 // LightPosition with colours after them). A light's sphere edge counts, not its centre: a big lamp farther off can light more of the
 // grass in view.
 void GrassShaders::UpdateLights() {
-	Constants.LightData = D3DXVECTOR4(0.0f, Lights.Strength, 0.0f, 0.0f);
+	const bool deferredGrassLamps = DeferredRenderer::Live && DeferredLamps::ComputePossible() && CapturedNormals::V2CompiledIn();
+	Constants.LightData = D3DXVECTOR4(0.0f, Lights.Strength, deferredGrassLamps ? 1.0f : 0.0f, 0.0f);
 	// UNOFFICIAL 2026-11-04 the deferred flashlight: the G-buffer holds no grass, so the grass shaders light it by the same beam themselves
 	// (its shadow below), whether or not the lamps are on. At 0.375 of the beam's light, fixed (user 2026-11-04: 1 looked twice as bright as
 	// the ground, 0.5 still too bright; then "hardcode the brightness on grass to the light": no setting)

@@ -128,6 +128,13 @@ PS_OUT main(PS_IN IN) {
     const float specular = model > 15.5f ? 16.0f : 0.0f;
     model -= specular;
     clip(model < 8.5f ? 1.0f : -1.0f);	// not eyes (9), not unlit (10)
+    // Early-out when no cover level/flake/sand accumulation or debug view is active: avoids GWField / 16-bone loop cleanly.
+    [branch] if (GW_Look.z < 0.5f && dot(GW_Level, 1.0f) <= 1.0e-4f && GW_Anim.y <= 1.0e-4f && GW_Anim.z <= 1.0e-4f) {
+        PS_OUT o;
+        o.albedo = albedo;
+        o.material = m;
+        return o;
+    }
     float metal = saturate((m.r - floor(m.r + 0.004f)) / 0.49f);
     const bool hasN = abs(m.g) <= 1.001f;
     const float3 Ns = GWDecode(normals.rg);

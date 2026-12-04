@@ -468,7 +468,7 @@ bool CoverMapEffect::FillExtUniforms(bool needUpdate) {
 	} u = {};
 
 	auto copyOpt = [&](const char* name, void* dst, size_t bytes) -> bool {
-		auto it = TheShaderManager->ConstantsTable.find(name);
+		auto it = TheShaderManager->FindConstant(name);
 		if (it != TheShaderManager->ConstantsTable.end() && it->second) { memcpy(dst, it->second, bytes); return true; }
 		return false;
 	};

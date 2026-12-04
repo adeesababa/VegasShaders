@@ -59,12 +59,14 @@ VSOUT FrameVS(VSIN IN)
 //   OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
 //   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 //   CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-// CAS: a 3x3 neighbourhood; the soft minimum and maximum of the cross (b d e f h) and of the full 3x3 give how much headroom the pixel
-// has before it would clip ("amp"); the four cross neighbours get a negative weight w = amp * peak, so low-contrast detail is sharpened
-// more and strong edges are left nearly alone (no halos). One weight for all three channels (green's, as AMD's default path).
+// CAS: a 3x3 neighbourhood in approximate gamma-2.0 linear light (c*c in, sqrt out, matching AMD ffx_cas.h CasInput); the soft
+// minimum and maximum of the cross (b d e f h) and of the full 3x3 give per-channel headroom before clipping ("amp"); the four cross
+// neighbours get a negative per-channel weight w = amp * peak, so low-contrast detail (including pure red/blue neon) is sharpened
+// while strong edges stay clean without halos or ringing.
 float3 CasTap(float2 uv, float2 offset)
 {
-    return tex2Dlod(TESR_RenderedBuffer, float4(uv + offset * TESR_ReciprocalResolution.xy, 0.0, 0.0)).rgb;
+    float3 c = saturate(tex2Dlod(TESR_RenderedBuffer, float4(uv + offset * TESR_ReciprocalResolution.xy, 0.0, 0.0)).rgb);
+    return c * c;
 }
 
 float4 CasSharpen(float2 uv)
@@ -78,7 +80,8 @@ float4 CasSharpen(float2 uv)
     const float3 b = CasTap(uv, float2( 0.0, -1.0));
     const float3 c = CasTap(uv, float2( 1.0, -1.0));
     const float3 d = CasTap(uv, float2(-1.0,  0.0));
-    const float3 e = color.rgb;
+    const float3 eRaw = saturate(color.rgb);
+    const float3 e = eRaw * eRaw;
     const float3 f = CasTap(uv, float2( 1.0,  0.0));
     const float3 g = CasTap(uv, float2(-1.0,  1.0));
     const float3 h = CasTap(uv, float2( 0.0,  1.0));
@@ -87,10 +90,10 @@ float4 CasSharpen(float2 uv)
     float3 mx = max(max(max(d, e), max(f, b)), h);
     mn += min(min(min(mn, a), min(c, g)), i);
     mx += max(max(max(mx, a), max(c, g)), i);
-    const float amp = sqrt(saturate(min(mn.g, 2.0 - mx.g) / max(mx.g, 1.0e-5)));
+    const float3 amp = sqrt(saturate(min(mn, 2.0 - mx) / max(mx, 1.0e-5)));
     const float peak = -1.0 / lerp(8.0, 5.0, saturate(TESR_SharpeningData.x));
-    const float w = amp * peak;
-    const float3 sharpened = saturate(((b + d + f + h) * w + e) / (1.0 + 4.0 * w));
+    const float3 w = amp * peak;
+    const float3 sharpened = sqrt(saturate(((b + d + f + h) * w + e) / (1.0 + 4.0 * w)));
     color.rgb = lerp(color.rgb, sharpened, falloff);
     return color;
 }

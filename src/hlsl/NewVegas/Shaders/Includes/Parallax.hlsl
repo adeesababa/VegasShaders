@@ -331,16 +331,9 @@ float2 getParallaxCoords(float viewDist, float2 uv0, float2 gx, float2 gy, float
         }
 
         float shift = (1.0 - depthT) * -fullDepth + halfDepth;
-        #ifdef TERRAIN
-        // UNOFFICIAL, liteMode: the same ease-out at the cut-off as the objects' liteMode path (see objectLiteParallax).
-        [branch] if (liteMode) {
-            const float strength = (1.0 - farness * farness) * (1.0 - smoothstep(0.75, 1.0, farness));
-            return lerp(uv0, eyeTS.xy * shift + uv0.xy, strength);
-        }
-        #endif
-
-        farness *= farness;
-        return lerp(eyeTS.xy * shift + uv0.xy, uv0, farness);
+        // UNOFFICIAL: ease out over the last quarter of fadeEnd across all modes so no hard cutoff ring appears at MaxDistance.
+        const float strength = (1.0 - farness * farness) * (1.0 - smoothstep(0.75, 1.0, farness));
+        return lerp(uv0, eyeTS.xy * shift + uv0.xy, strength);
     }
 
     #ifdef TERRAIN
@@ -387,14 +380,20 @@ float getParallaxShadowMultipler(float viewDist, float2 uv0, float2 gx, float2 g
             }
             return 1.0 - saturate(dot(max(0, hRay - h0), 1.0) * shadowGain) * nearness * smoothstep(0.0, 0.25, nearness);
         }
-        if (nearness > 0.25)
-            hRay.y = landHeightBlendPre(uv0 + rayUV * stepFrac.y, gx, gy, lhbExpo, lhbInvExpo, layerN, maps, baseW, hasH, blendOut);
-        if (nearness > 0.5)
-            hRay.z = landHeightBlendPre(uv0 + rayUV * stepFrac.z, gx, gy, lhbExpo, lhbInvExpo, layerN, maps, baseW, hasH, blendOut);
-        if (nearness > 0.75)
-            hRay.w = landHeightBlendPre(uv0 + rayUV * stepFrac.w, gx, gy, lhbExpo, lhbInvExpo, layerN, maps, baseW, hasH, blendOut);
+        if (nearness > 0.25) {
+            const float h2 = landHeightBlendPre(uv0 + rayUV * stepFrac.y, gx, gy, lhbExpo, lhbInvExpo, layerN, maps, baseW, hasH, blendOut);
+            hRay.y = lerp(hRay.x, h2, saturate((nearness - 0.25) * 5.0));
+        }
+        if (nearness > 0.5) {
+            const float h3 = landHeightBlendPre(uv0 + rayUV * stepFrac.z, gx, gy, lhbExpo, lhbInvExpo, layerN, maps, baseW, hasH, blendOut);
+            hRay.z = lerp(hRay.y, h3, saturate((nearness - 0.5) * 5.0));
+        }
+        if (nearness > 0.75) {
+            const float h4 = landHeightBlendPre(uv0 + rayUV * stepFrac.w, gx, gy, lhbExpo, lhbInvExpo, layerN, maps, baseW, hasH, blendOut);
+            hRay.w = lerp(hRay.z, h4, saturate((nearness - 0.75) * 5.0));
+        }
 
-        return 1.0 - saturate(dot(max(0, hRay - h0), 1.0) * shadowGain) * nearness;
+        return 1.0 - saturate(dot(max(0, hRay - h0), 1.0) * shadowGain) * nearness * smoothstep(0.0, 0.25, nearness);
     }
 
     return 1.0;
@@ -417,13 +416,13 @@ float getParallaxShadowMultipler(float viewDist, float2 uv0, float2 gx, float2 g
         // more than it saved.)
         float4 hRay = tex2Dgrad(hmap, uv0 + rayUV * stepFrac.x, gx, gy).r;
         if (nearness > 0.25)
-            hRay.y = tex2Dgrad(hmap, uv0 + rayUV * stepFrac.y, gx, gy).r;
+            hRay.y = lerp(hRay.x, tex2Dgrad(hmap, uv0 + rayUV * stepFrac.y, gx, gy).r, saturate((nearness - 0.25) * 5.0));
         if (nearness > 0.5)
-            hRay.z = tex2Dgrad(hmap, uv0 + rayUV * stepFrac.z, gx, gy).r;
+            hRay.z = lerp(hRay.y, tex2Dgrad(hmap, uv0 + rayUV * stepFrac.z, gx, gy).r, saturate((nearness - 0.5) * 5.0));
         if (nearness > 0.75)
-            hRay.w = tex2Dgrad(hmap, uv0 + rayUV * stepFrac.w, gx, gy).r;
+            hRay.w = lerp(hRay.z, tex2Dgrad(hmap, uv0 + rayUV * stepFrac.w, gx, gy).r, saturate((nearness - 0.75) * 5.0));
 
-        return 1.0 - saturate(dot(max(0, hRay - h0), 1.0) * shadowGain) * nearness;
+        return 1.0 - saturate(dot(max(0, hRay - h0), 1.0) * shadowGain) * nearness * smoothstep(0.0, 0.25, nearness);
     }
 
     return 1.0;

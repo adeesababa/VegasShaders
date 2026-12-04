@@ -41,6 +41,8 @@ layout(set = 0, binding = 1, std140) uniform Pass {
 	                    // (2026-11-07) z MovingCasterHistory: frames of history kept where people cast the shadow (0 = no limit), w the
 	                    // people's cull mask (0x60: actors 0x20, the player's parts 0x40; 0 = never tested)
 	vec4 slack;         // (2026-11-07 rtgap-tess; core/RtTessContact.h) the tessellated bumps: x Strength, y FadeStart, z FadeEnd (0: none)
+	vec4 contact;       // (2026-11-07 1b) ContactShadows: x Range, y Steps, z Thickness, w Strength (0: off)
+	vec4 contactGate;   // x FadeStart, y FadeEnd, z StartBias, w TexelStep
 } p;
 layout(set = 0, binding = 2, r32f) uniform readonly image2D depthImage;
 layout(set = 0, binding = 3, rgba16f) uniform readonly image2D normalImage;
@@ -169,6 +171,9 @@ void main() {
 		offset = p.params.y + p.mask.w * viewZ + rtTessSlack(p.slack, viewZ);   // (2026-11-07 rtgap-tess 1a: + the bumps' Strength)
 		origin = position + normal * offset;
 	}
+	const float contactNoise = fract(hash12(vec2(pixel) + 7.0) + p.params.w);
+#define LAMP_CONTACT(lampPos) rtContactShadow(position, normal, normalize((lampPos) - position), length((lampPos) - position), viewZ, \
+		p.forward, p.right.xyz, p.up.xyz, p.origin.xyz, p.jitter.xy, p.size.xy, p.contact, p.contactGate, contactNoise)
 
 	// One pass over the table: the two strongest lamps, and weighted reservoirs over all the others (a lamp is offered to the
 	// reservoirs when it fails to enter the top two or is pushed out of it; the final two never are). Reservoirs are plain
@@ -304,8 +309,12 @@ void main() {
 		imageStore(resultImage, pixel, vec4(none + 4096.0 * none, none, 0.0, 0.0));   // depth code 0 never matches
 		return;
 	}
-	float entry0 = best0 >= 0 ? float(best0) + 256.0 * floor(15.0 * float(lit0) / float(rays) + 0.5) : none;
-	float entry1 = best1 >= 0 ? float(best1) + 256.0 * floor(15.0 * float(lit1) / float(rays) + 0.5) : none;
+	float steps0 = best0 >= 0 ? floor(15.0 * float(lit0) / float(rays) + 0.5) : 15.0;
+	if (best0 >= 0 && steps0 > 0.0 && p.contact.w > 0.0) steps0 = floor(steps0 * LAMP_CONTACT(lampA[best0].xyz) + 0.5);
+	float steps1 = best1 >= 0 ? floor(15.0 * float(lit1) / float(rays) + 0.5) : 15.0;
+	if (best1 >= 0 && steps1 > 0.0 && p.contact.w > 0.0) steps1 = floor(steps1 * LAMP_CONTACT(lampA[best1].xyz) + 0.5);
+	float entry0 = best0 >= 0 ? float(best0) + 256.0 * steps0 : none;
+	float entry1 = best1 >= 0 ? float(best1) + 256.0 * steps1 : none;
 	float restCode = hasRest ? clamp(floor(restMean * 4095.0 + 0.5), 0.0, 4095.0) : 4095.0;
 	float depthCode = clamp(floor(log2(viewZ) * p.origin.w + 0.5), 1.0, 4095.0);
 	imageStore(resultImage, pixel, vec4(entry0 + 4096.0 * entry1, restCode + 4096.0 * depthCode, 0.0, 0.0));

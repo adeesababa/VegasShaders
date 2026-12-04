@@ -41,14 +41,14 @@ TerrainSaturation = 1.0             # Control terrain saturation.
 
 [_Shaders.Terrain.Parallax]
 Enabled = true                      # Turn on parallax occlusion mapping for terrain.
-Shadows = false						# Turn on height based self shadowing.
+Shadows = true 						# Turn on height based self shadowing.
 ShadowsAtNight = false              # UNOFFICIAL: keep the self shadowing at night too. Off (default): skipped while the sun is down, where the moon is too dim for it to show (measured: no changed pixels at a night test spot, about 1 ms faster there at 1440p).
 HeightBlend = true                  # Turn on height based texture blending.
-HighQuality = false                 # Turn on high quality. Double the number of steps, higher performance impact.
-MaxDistance = 512                   # Controls the maximum distance for the parallax and shadow effects.
+HighQuality = true                  # Turn on high quality. Double the number of steps, higher performance impact.
+MaxDistance = 9392                  # Controls the maximum distance for the parallax and shadow effects.
 Height = 0.1						# Controls the height. Changing can break the visuals, especially with low max steps.
 ShadowsIntensity = 2.0              # Intensity of self shadowing.
-ShadowBounce = 0.3                  # UNOFFICIAL (2026-11-12) [0.0-1.0], applies immediately: light inside the ground's small shadows. The ground's relief took all of the sun out of its cracks and off the shaded sides of its bumps, so under a strong sun they went pure black. A hollow is lit by the sunlit ground beside it: with this, this share of the sun the relief took comes back, in the ground's own colour. Not inside a cast shadow. 0 = as before (black); 0.6 = a strong fill (the relief looks flatter).
+ShadowBounce = 0.0                  # UNOFFICIAL (2026-11-12) [0.0-1.0], applies immediately: light inside the ground's small shadows. The ground's relief took all of the sun out of its cracks and off the shaded sides of its bumps, so under a strong sun they went pure black. A hollow is lit by the sunlit ground beside it: with this, this share of the sun the relief took comes back, in the ground's own colour. Not inside a cast shadow. 0 = as before (black); 0.6 = a strong fill (the relief looks flatter).
 IsoHeightTaps = true                # UNOFFICIAL: the parallax height lookups take one plain filtered sample each (at the same detail level) instead of the anisotropic filtering the game's iMaxAnisotropy puts on the land maps; colour and normals keep it. Measured at noon: ground 4.0 -> 2.4 ms, a change below the frame-to-frame flicker. Off = the old lookups.
 SkipEmptyLayers = true              # UNOFFICIAL: skip the colour and normal lookups of ground layers that have no weight at a pixel (they add exactly nothing). Same picture (largest difference 3e-7); measured at noon: ground -0.36 ms on top of IsoHeightTaps.
 

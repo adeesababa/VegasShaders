@@ -23,6 +23,8 @@
 #include "RtAmbient.h"
 #include "RtFogVisibility.h"	// UNOFFICIAL 2026-11-13: the Ray tracing page's "Light shafts" status line
 #include "PtApplies.h"	// UNOFFICIAL 2026-11-12: what each effect does while the path traced picture replaces the scene (the notes)
+#include "DeferredTerrainBlend.h"
+#include "GpuDrivenWorld.h"
 #include "../effects/Reflections/Reflections.h"
 #include "../effects/AmbientOcclusion/AmbientOcclusion.h"
 #include "../effects/AmbientLight/AmbientLight.h"
@@ -41,7 +43,9 @@
 #include "DistantLandProto.h"	// UNOFFICIAL 2026-11-25 device reset release
 #include "DistantLandTerrain.h"	// UNOFFICIAL 2026-11-25 device reset release
 #include "MaterialSSSProto.h"	// UNOFFICIAL 2026-11-25 device reset release
+#include "Occlusion.h"
 #include "DxvkLoader.h"
+#include "LeanHooks.h"	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe): Render's empty-draw skip
 
 // The settings overlay (ImGui on the game's D3D9 device). Layout, top to bottom: a menu bar (File / View / Tools and the
 // global switches), the sidebar of sections next to the page of the selected section, and a one-line status bar. Input
@@ -368,6 +372,9 @@ void ImGuiManager::Initialize() {
 }
 
 void ImGuiManager::Shutdown() {
+	Occlusion::ReleaseResources();
+	GpuDrivenWorld::ReleaseResources();
+	if (TheShaderManager && TheShaderManager->Effects.VolumetricClouds) TheShaderManager->Effects.VolumetricClouds->OnDeviceLost();
 	CompileProgress::Finish();
 	if (!gOverlay.ready) return;
 	SetOverlayVisible(false);
@@ -600,6 +607,10 @@ static bool FollowDeviceState() {
 			DistantLandTerrain::OnDeviceLost();
 			DistantLandProto::ReleaseDefaultPool();
 			MaterialSSSProto::ReleaseDefaultPool();
+			Occlusion::ReleaseResources();
+			GpuDrivenWorld::ReleaseResources();
+			DeferredTerrainBlend::ReleaseResources();
+			if (TheShaderManager && TheShaderManager->Effects.VolumetricClouds) TheShaderManager->Effects.VolumetricClouds->OnDeviceLost();
 		}
 		gOverlay.deviceLost = true;
 		return false;
@@ -638,12 +649,49 @@ void ImGuiManager::NewFrame() {
 
 static void DrawMenuFrame();
 
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe, imgui-empty-drawdata-skip): nothing to draw (no draw list: a list holding only a
+// callback still counts as one) and no font texture to create, update or free: the backend's round trip is skipped (a D3DSBT_ALL state
+// block made and captured, three transforms read, the buffers locked, ~45 state calls, a 0-primitive DrawIndexedPrimitive, the transforms
+// put back, the block applied and released). Exact: that round trip ends with the device as it found it (no constant, render target or
+// texture is set; the block puts back everything ImGui set), and LeanImGuiHooksQuiet (Render.cpp) admits it only while none of Vegas
+// Shaders' hooks on those calls would do anything beyond its own bookkeeping; the Apply hook's bookkeeping is then done by LeanImGuiSkip
+// below. The texture test is the backend's own.
+bool LeanImGuiHooksQuiet();
+void LeanImGuiApplySkipped();
+static bool LeanImGuiNothingToDo(ImDrawData* drawData) {
+	bool nothing = drawData && drawData->CmdLists.Size == 0;
+	if (nothing && drawData->Textures)
+		for (ImTextureData* tex : *drawData->Textures)
+			if (tex->Status != ImTextureStatus_OK) { nothing = false; break; }
+	if (nothing) nothing = LeanImGuiHooksQuiet();
+#if NVR_TEST_TOOLS
+	{	// test builds: proof that the skip runs, on a line of its own (with F10 on, the PROF badge is drawn: the list is never empty)
+		static unsigned frames = 0, skipped = 0;
+		frames++;
+		if (nothing) skipped++;
+		if (frames >= 1800) {
+			Logger::Log("LEAN HOOKS perframe (test build): the settings menu's empty backend round trip skipped in %u of the last %u frames", skipped, frames);
+			frames = skipped = 0;
+		}
+	}
+#endif
+	return nothing;
+}
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe review): the skip, with ConstantFilter's Apply-hook bookkeeping (copies wiped,
+// predecode re-read deferred) done where the round trip would have applied its block: exact, today's state there, minus the device calls.
+static bool LeanImGuiSkip(ImDrawData* drawData) {
+	if (!LeanImGuiNothingToDo(drawData)) return false;
+	if (drawData->DisplaySize.x > 0.0f && drawData->DisplaySize.y > 0.0f) LeanImGuiApplySkipped();	// (minimized: the backend returns first)
+	return true;
+}
+
 void ImGuiManager::Render() {
 	SessionLog::StageScope stage("the settings menu (drawing)");	// 2026-11-04 (CRASH lines)
 	if (!gOverlay.ready || gOverlay.deviceLost) return;
 	DrawMenuFrame();
 	ImGui::EndFrame();
 	ImGui::Render();
+	if (LeanHooks::On && LeanImGuiSkip(ImGui::GetDrawData())) return;	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe): see above
 	ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
 }
 
@@ -1020,6 +1068,42 @@ static void DrawTwoPanels() {
 
 // ---- Every frame -------------------------------------------------------------------------------------------------------------
 
+static void RenderOcclusionDebug() {
+	if (!Occlusion::DebugOverlay) return;
+	ImDrawList* dl = ImGui::GetForegroundDrawList();
+	if (!dl) return;
+	const ImVec2 disp = ImGui::GetIO().DisplaySize;
+	const auto& boxes = Occlusion::DebugBoxes[Occlusion::DebugReadIdx];
+	int objCnt = 0, falseCnt = 0, lampCnt = 0;
+	for (const auto& b : boxes) {
+		const ImU32 col = b.kind == 1 ? IM_COL32(255, 50, 50, 230) : b.kind == 2 ? IM_COL32(255, 220, 60, 190) : IM_COL32(60, 230, 120, 180);
+		if (b.kind == 1) falseCnt++;
+		else if (b.kind == 2) lampCnt++;
+		else objCnt++;
+		dl->AddRect(ImVec2(b.x0 * disp.x, b.y0 * disp.y), ImVec2(b.x1 * disp.x, b.y1 * disp.y), col, 0.0f, 0, b.kind == 1 ? 2.5f : 1.5f);
+	}
+	char label[128];
+	sprintf_s(label, "Occlusion Debug (mode %d%s) | hidden obj: %d  lamps: %d  false: %d",
+		Occlusion::Mode, Occlusion::UseWorker ? " worker" : "", objCnt, lampCnt, falseCnt);
+	dl->AddRectFilled(ImVec2(14.0f, 44.0f), ImVec2(14.0f + ImGui::CalcTextSize(label).x + 14.0f, 66.0f), IM_COL32(12, 14, 18, 190), 3.0f);
+	dl->AddText(ImVec2(21.0f, 48.0f), falseCnt > 0 ? IM_COL32(255, 90, 90, 255) : IM_COL32(160, 240, 180, 255), label);
+}
+
+static void RenderGpuWorldDebug() {
+	if (GpuDrivenWorld::DebugMode <= 0) return;
+	ImDrawList* dl = ImGui::GetForegroundDrawList();
+	if (!dl) return;
+	const auto& st = GpuDrivenWorld::GetStats();
+	char label[256];
+	sprintf_s(label, "GpuDrivenWorld [%s | %s] claimed:%u p1:%u+%u p2:%u+%u frustum:%u hiz:%u meshes:%u tex:%u fb:%u",
+		st.available ? "vk" : "unavail", st.active ? "ON" : "idle",
+		st.claimed, st.pass1Back, st.pass1TwoSided, st.pass2Back, st.pass2TwoSided,
+		st.frustumCulled, st.hizOccluded, st.cachedMeshes, st.textureSlots, st.fallbackPasses);
+	const float y = Occlusion::DebugOverlay ? 72.0f : 44.0f;
+	dl->AddRectFilled(ImVec2(14.0f, y), ImVec2(14.0f + ImGui::CalcTextSize(label).x + 14.0f, y + 22.0f), IM_COL32(12, 14, 18, 190), 3.0f);
+	dl->AddText(ImVec2(21.0f, y + 4.0f), st.active ? IM_COL32(100, 230, 255, 255) : IM_COL32(255, 190, 90, 255), label);
+}
+
 static void DrawMenuFrame() {
 	if (InterfaceManager->IsActive(Menu::MenuType::kMenuType_Main)) {	// the game's main menu: only the hint
 		RenderMainMenuToast();
@@ -1028,6 +1112,8 @@ static void DrawMenuFrame() {
 		return;
 	}
 	RenderProfilerIndicator();
+	RenderOcclusionDebug();
+	RenderGpuWorldDebug();
 	RenderTwinDllWarning(false);
 	RenderInstallNotice(false);
 	bool reopenProbe = false;

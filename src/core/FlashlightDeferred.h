@@ -7,6 +7,7 @@
 // light. Needs the G-buffer ([Main.Main.Quality] CapturedNormals, MaterialBuffer, AlbedoBuffer). 2026-11-04: the flashlight's only light
 // on the world's surfaces (the old screen-space one is gone, effects/Flashlight/Flashlight.h); without the G-buffer, or if the pass did not
 // load, nothing but the grass's beam and the game lamp (core/FlashlightLamp.h) light with it.
+#include "PbrDfgLut.h"
 #include "CapturedNormals.h"
 #include "LinearScene.h"
 #include "ShaderRecord.h"
@@ -22,9 +23,26 @@ namespace FlashlightDeferred {
 	inline unsigned DrewFrame = ~0u;	// TheFrameRateManager->FrameNumber of the last frame the pass drew
 	inline unsigned long long StatPasses = 0, StatSkipped = 0;
 
+	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): Compute\FlashlightDeferred.spv's existence (a file-system call, GetFileAttributesA)
+	// asked once per game-loop frame (FrameNumber, advanced at RenderHook's UpdatePerformance) instead of at each of the 6-12 calls a frame:
+	// the same answer unless another program adds or deletes that file between two of them; every other term of ComputeCanRun stays live.
+	// Off, no frame manager or another thread: asked at every call, as before. Per frame only (a per-second memo would not be exact).
+	inline unsigned SpirvFrame = 0;
+	inline bool SpirvValid = false, SpirvHas = false;
+	inline bool SpirvPresent() {
+		if (!LeanHooks::On || !TheFrameRateManager || !LeanHooks::OnFrameThread()) return DxvkCompute::HasSpirv("FlashlightDeferred");
+		const unsigned frame = (unsigned)TheFrameRateManager->FrameNumber;
+		if (!SpirvValid || frame != SpirvFrame) {
+			SpirvHas = DxvkCompute::HasSpirv("FlashlightDeferred");	// (the answer before the frame it belongs to)
+			SpirvFrame = frame;
+			SpirvValid = true;
+		}
+		else if (LeanHooks::Sample(LeanHooks::CheckSpirv)) LeanHooks::Count(LeanHooks::CheckSpirv, SpirvHas == DxvkCompute::HasSpirv("FlashlightDeferred"));
+		return SpirvHas;
+	}
 	inline bool ComputeCanRun() {
 		return !ComputeFailed && DxvkCompute::PassesOnRect() && !DxvkCompute::KeptOnD3D9("FlashlightDeferred") &&
-			DxvkCompute::HasSpirv("FlashlightDeferred");
+			SpirvPresent();	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): was DxvkCompute::HasSpirv("FlashlightDeferred"), which SpirvPresent calls while off
 	}
 	// Set up to draw: the effect and its deferred mode on, the G-buffer compiled in, and the compute pass ready.
 	inline bool Usable() {
@@ -263,7 +281,9 @@ namespace FlashlightDeferred {
 		float flLightViewProj[4][4];
 		float flModel[4];
 		float pbrData[4], pbrExtraData[4], linearScales[4], linearLighting[4], lampFalloff[4], pbrMath[4];
+		float pbrDfg[1024][4];	// PBR v2 table (PbrDfgLut.h; Compute/PbrCore.glsl)
 	};
+	static_assert(sizeof(ComputeConstants) == (23 + 1024) * 16, "FlashlightDeferred ComputeConstants layout mismatch");
 	struct ComputePush { UInt32 linearSampler, pointSampler, flags, pad; };
 
 	inline bool TryApplyCompute(IDirect3DDevice9* d, IDirect3DSurface9* target, const D3DSURFACE_DESC& t, const FrameState& fs) {
@@ -365,7 +385,7 @@ namespace FlashlightDeferred {
 			cb.flModel[2] = TheShaderManager->Shaders.PBR->MetalSettings.Pearlescence;
 		}
 		auto copyBytes = [](void* dst, const char* name, size_t bytes) {
-			auto found = TheShaderManager->ConstantsTable.find(name);
+			auto found = TheShaderManager->FindConstant(name);
 			if (found != TheShaderManager->ConstantsTable.end() && found->second) memcpy(dst, found->second, bytes);
 		};
 		copyBytes(cb.pbrData, "TESR_PBRData", 16);
@@ -389,6 +409,9 @@ namespace FlashlightDeferred {
 		else flags |= 1u << 8u;
 		if (Vm.on) flags |= 1u << 9u;
 		if (sceneIsLinear) flags |= 1u << 10u;
+		// UNOFFICIAL 2026-12-01 PBR v2 ([Shaders.PBR.Main] PbrV2, live): kFlagPbrV2 and the table PbrCore.glsl reads.
+		if (TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0) flags |= 1u << 11u;
+		memcpy(cb.pbrDfg, kPbrDfgLut, sizeof(cb.pbrDfg));
 
 		ID3D9NvrExt* ext = DxvkCompute::Extension();
 		if (FAILED(ext->UpdateBuffer(ComputeUbo, 0, sizeof(cb), &cb))) return false;

@@ -120,7 +120,7 @@ namespace MaterialRules {
 	class Table {
 	public:
 		// Rule 0 is "no rule": Match returns 0 for anything the table does not cover.
-		Table() { Rules.push_back(Rule()); Rules[0].Name = "default"; }
+		Table() { Rules.push_back(Rule()); Rules[0].Name = "default"; BuildNameFlags(); }
 
 		// Returns false and fills Errors (one line each) for lines it could not read; good lines are kept.
 		bool Load(const std::string& text, std::string& errors) {
@@ -155,6 +155,7 @@ namespace MaterialRules {
 			ClassMatte = FindClass("matte");
 			ClassGlossy = FindClass("glossy");
 			ClassLeather = FindClass("leather");
+			BuildNameFlags();	// UNOFFICIAL 2026-11-30 (engine-cpu-2x): the class names are final here
 			return ok;
 		}
 
@@ -182,7 +183,10 @@ namespace MaterialRules {
 			return MatchWordList(low.c_str(), Keywords);
 		}
 
-		int RefineWithMesh(MatchResult base, const MeshSignals& sig, const char** reasonOut = nullptr, int precomputedMeshRule = -1) const {
+		// UNOFFICIAL 2026-11-30 (engine-cpu-2x, the game's LeanHooks switch passed in as lean; this header reads no NVR globals): lean = the
+		// class-name tests below from NameFlags, made from the same names when the table was built (they never change after Load), instead
+		// of up to five string compares a call. The same answers; lean false (the default, the offline test) compares as before.
+		int RefineWithMesh(MatchResult base, const MeshSignals& sig, const char** reasonOut = nullptr, int precomputedMeshRule = -1, bool lean = false) const {
 			auto ret = [&](int rule, const char* reason) {
 				if (reasonOut) *reasonOut = reason;
 				return rule;
@@ -207,16 +211,18 @@ namespace MaterialRules {
 				return ret(ClassSign, "emissive");
 
 			const std::string& bn = Get(base.Rule).Name;
-			const bool genericBucket = (base.Rule == 0 || bn == "building" || bn == "interior" || bn == "clutter" || bn == "furniture");
+			const unsigned char nameFlags = lean ? NameFlagsOf(base.Rule) : 0;	// UNOFFICIAL 2026-11-30 (engine-cpu-2x): see above
+			const bool genericBucket = lean ? (base.Rule == 0 || (nameFlags & kNameGeneric) != 0) :
+				(base.Rule == 0 || bn == "building" || bn == "interior" || bn == "clutter" || bn == "furniture");
 			if (genericBucket) {
 				if ((!sig.HasSpecular || (sig.HasMaterial && sig.SpecularLuma < 0.04f)) && ClassMatte > 0)
 					return ret(ClassMatte, "no-spec");
 				if (sig.HasMaterial && sig.HasSpecular && sig.SpecularLuma >= 0.15f && sig.Glossiness >= 65.0f && ClassGlossy > 0)
 					return ret(ClassGlossy, "high-gloss");
 				if (sig.HasMaterial && sig.Glossiness > 0.0f && sig.Glossiness <= 14.0f &&
-					(base.Rule == 0 || bn == "building" || bn == "interior") && ClassMatte > 0)
+					(lean ? (base.Rule == 0 || (nameFlags & kNameBuildingInterior) != 0) : (base.Rule == 0 || bn == "building" || bn == "interior")) && ClassMatte > 0)
 					return ret(ClassMatte, "low-gloss");
-			} else if (bn == "clothing" && sig.HasMaterial && sig.HasSpecular && sig.SpecularLuma >= 0.12f) {
+			} else if ((lean ? (nameFlags & kNameClothing) != 0 : bn == "clothing") && sig.HasMaterial && sig.HasSpecular && sig.SpecularLuma >= 0.12f) {
 				if (sig.Glossiness >= 65.0f && ClassGlossy > 0)
 					return ret(ClassGlossy, "clothing-gloss");
 				if (sig.Glossiness >= 28.0f && ClassLeather > 0)
@@ -244,6 +250,21 @@ namespace MaterialRules {
 		std::vector<Word>						PathWords;
 		std::vector<std::string>				Strips;
 		int ClassGlass = 0, ClassEnvMetal = 0, ClassPaintedMetal = 0, ClassSign = 0, ClassMatte = 0, ClassGlossy = 0, ClassLeather = 0;
+
+		// UNOFFICIAL 2026-11-30 (engine-cpu-2x): RefineWithMesh's class-name tests per rule, made by the constructor and at the end of Load
+		// (Load starts from a fresh Table, whose copy is rebuilt here once its class lines are read). Indexed as Get indexes Rules.
+		enum : unsigned char { kNameGeneric = 1, kNameBuildingInterior = 2, kNameClothing = 4 };
+		std::vector<unsigned char>				NameFlags;
+		void BuildNameFlags() {
+			NameFlags.assign(Rules.size(), 0);
+			for (size_t i = 0; i < Rules.size(); ++i) {
+				const std::string& n = Rules[i].Name;
+				if (n == "building" || n == "interior" || n == "clutter" || n == "furniture") NameFlags[i] |= kNameGeneric;
+				if (n == "building" || n == "interior") NameFlags[i] |= kNameBuildingInterior;
+				if (n == "clothing") NameFlags[i] |= kNameClothing;
+			}
+		}
+		unsigned char NameFlagsOf(int index) const { return NameFlags[index >= 0 && index < (int)NameFlags.size() ? index : 0]; }
 
 		static int MatchWordList(const char* text, const std::vector<Word>& words) {
 			for (const Word& k : words) {

@@ -37,6 +37,18 @@ public:
 	// pass's first uploads only the shader constants whose values changed (SetCTLean), and the cloth / plant wind calls are left
 	// out for a caster they would leave as it is (WindLeavesStill). The same draws with the same values: see RenderPass.cpp.
 	static inline bool Lean = false;
+	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, lean-cube-caster-draws): set by ShadowManager::RenderShadowCubeMap round a lamp cube
+	// map's face loop while LeanHooks is on (else false: as before). Its passes' constants go through SetCTLean as Lean's do (each caster
+	// after a pass's first uploads only the constants that changed), except in LeanExclude (the SpeedTree pass: its leaf data at c83-c130
+	// covers the cube shader's c129) and in a pass whose shaders have a constant where a draw writes registers itself (RenderPass.cpp
+	// CubeLeanPass). The wind calls stay as they are (Lean's wind shortcut is not used there). The same values at every draw: RenderPass.cpp.
+	static inline bool LeanCube = false;
+	static inline RenderPass* LeanExclude = nullptr;
+	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): F10 counts for ShadowManager's "POINT SHADOWS LeanHooks" line (zeroed there): lean cube
+	// draws and their self-check (RenderPass.cpp LeanCubeCheck); in lamp cube faces, skinned partitions, those of several bone runs sent in one
+	// call, and the calls that saved.
+	static inline unsigned LeanCubeDraws = 0, LeanCubeChecks = 0, LeanCubeMisses = 0, LeanCubeUnchecked = 0;
+	static inline unsigned LeanBoneParts = 0, LeanBoneGathered = 0, LeanBoneCallsSaved = 0;
 	static inline std::unordered_set<NiGeometry*> LandSet;	// this map's land geometry (filled while its cells' land is accumulated)
 	// UNOFFICIAL 2026-10-31 SunLayers ([Main.Main.ReducedQuality], ShadowManager.cpp): set by ShadowManager round a middle / far sun
 	// cascade's static layer (1) or its per-frame overlay (2), 0 elsewhere. In 1 a caster that moves by itself (skinned, a SpeedTree when

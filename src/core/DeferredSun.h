@@ -10,6 +10,7 @@
 // (LightFreeRecords at startup): off, nothing is compiled, hooked or drawn.
 // Order: the sun before the lamps. Both add (ONE / ONE) into the linear frame, so the order does not change the sum; the sun goes first so
 // that DeferredLamps' "deferred record still bound" restore and its F10 lines stay the span's last, as before.
+#include "PbrDfgLut.h"
 #include "CapturedNormals.h"
 #include "DeferredDepth.h"
 #include "DeferredLamps.h"
@@ -26,6 +27,8 @@
 #include "ForwardCloudShadows.h"	// UNOFFICIAL 2026-11-16 fd-batchB: c169 for this pass (item 22)
 #include "MaterialSSSProto.h"	// UNOFFICIAL 2026-11-25 MaterialSSS Phase 2
 #include "ScreenSpaceShadows.h"	// UNOFFICIAL 2026-11-26 Bottled Shaders Screen-Space Shadows (GPL-3.0 + Bend Apache-2.0)
+#include "TerrainShadowBridge.h"	// UNOFFICIAL 2026-11-28 mountain shadows on the sunlight (compute: kFlagTerrainShadow, rows 109-111)
+#include "RainState.h"
 #include <unordered_set>
 
 namespace DeferredSun {
@@ -49,9 +52,11 @@ namespace DeferredSun {
 		return t * t * (3.0f - 2.0f * t);
 	}
 	inline void FillSheenConst(bool isVm, float out[4]) {
-		const float sheenOn = (!isVm && TheShaderManager && TheShaderManager->GameState.isExterior &&
-			TheShaderManager->GameState.dayLight > 0.35f && SunSheen > 0.0f)
-			? SunSheen * SmoothStep01(0.35f, 0.65f, TheShaderManager->GameState.dayLight) : 0.0f;
+		(void)isVm;	// (2026-12-01 pbr-sunsheen) 1st-person gear also gets EON rough diffuse + cloth/dust Charlie sheen
+		const ShaderManager* const sm = TheShaderManager;
+		float sheenOn = (sm && sm->GameState.isExterior && sm->GameState.dayLight > 0.02f && SunSheen > 0.0f)
+			? SunSheen * SmoothStep01(0.02f, 0.15f, sm->GameState.dayLight) : 0.0f;
+		if (sheenOn > 0.0f) sheenOn *= 1.0f - RainState::Factor();
 		const float sheenRough = SunSheenRoughness < 0.45f ? 0.45f : (SunSheenRoughness > 0.95f ? 0.95f : SunSheenRoughness);
 		const float clearcoat = (TheShaderManager && TheShaderManager->Shaders.PBR) ? TheShaderManager->Shaders.PBR->MetalSettings.Clearcoat : 0.0f;
 		const float pearlescence = (TheShaderManager && TheShaderManager->Shaders.PBR) ? TheShaderManager->Shaders.PBR->MetalSettings.Pearlescence : 0.0f;
@@ -186,6 +191,9 @@ namespace DeferredSun {
 	inline ID3D9NvrExtBuffer* ComputeUbo = nullptr;
 	inline IDirect3DTexture9* ComputeRt0DummyTex = nullptr;
 	inline IDirect3DSurface9* ComputeRt0DummySurf = nullptr;
+	inline IDirect3DTexture9* TerrainMarkTex = nullptr;	// (review 2026-11-28) i_terrainMark: TerrainShadowBridge::Mark, the target's size
+	inline IDirect3DSurface9* TerrainMarkSurf = nullptr;
+	inline UINT TerrainMarkW = 0, TerrainMarkH = 0, TerrainMarkClearedFrame = ~0u;
 	inline IDirect3DTexture9* ComputeSpecDummyTex = nullptr;
 	inline IDirect3DSurface9* ComputeSpecDummySurf = nullptr;
 	inline bool ComputeTried = false, ComputeFailed = false;
@@ -503,7 +511,7 @@ namespace DeferredSun {
 			UINT linearSampler;
 			UINT pointSampler;
 			UINT flags;
-			UINT pad;
+			UINT mipSampler;
 		};
 		struct ComputeConstants {
 			int   viewport[4];               // 0
@@ -564,11 +572,18 @@ namespace DeferredSun {
 			float skyIrradianceTerrain[9][4]; // 95..103: TESR_SkyIrradianceTerrain[0..8]
 			float terrainSkyData[4];          // 104: TESR_TerrainSkyData
 			float dsShadowDetail[4];          // 105: (BumpedSkylight, WarmBounce, SkySheen, MicroCavity)
+			float pbrIbl[4];                  // 106: PBR v2 IBL (cubeWeight, maxMip, metalReflScale, invCubeStrength)
+			float pbrAmb[4];                  // 107: PBR v2 linear cell ambient.rgb + dielReflScale
+			float pbrReflHandoff[4];          // 108: (worldReflWeight, maxRough, 0, 0) for Reflections <-> PBR v2 IBL handoff
+			float terrainRel[4];              // 109 (2026-11-28) TESR_TerrainShadowData, edges camera-relative (xy), z 1 / width, w strength
+			float terrainRange[4];            // 110 TESR_TerrainShadowRange
+			float terrainParams[4];           // 111 x 1 / height, y camera z, z unused, w Contrast
+			float pbrDfg[1024][4];            // 112..1135: PBR v2 table (PbrDfgLut.h; Compute/PbrCore.glsl)
 		};
-		static_assert(sizeof(ComputeConstants) == 106 * 16, "DeferredSun ComputeConstants layout mismatch");
+		static_assert(sizeof(ComputeConstants) == (112 + 1024) * 16, "DeferredSun ComputeConstants layout mismatch");
 
 		auto copyBytes = [](void* dst, const char* name, size_t bytes) {
-			auto found = TheShaderManager->ConstantsTable.find(name);
+			auto found = TheShaderManager->FindConstant(name);
 			if (found != TheShaderManager->ConstantsTable.end() && found->second) memcpy(dst, found->second, bytes);
 		};
 		auto namedTex = [](const char* name) -> IDirect3DBaseTexture9* {
@@ -580,22 +595,27 @@ namespace DeferredSun {
 			if (ComputeTried) return false;
 			ComputeTried = true;
 			static const NVR_EXT_BINDING_DESC kBindings[] = {
-				{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE,  0, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_albedo
-				{ 1, 1, NVR_EXT_BIND_SAMPLED_IMAGE,  1, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_material
-				{ 1, 2, NVR_EXT_BIND_SAMPLED_IMAGE,  2, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_normals
-				{ 1, 3, NVR_EXT_BIND_SAMPLED_IMAGE,  3, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_depth
-				{ 1, 4, NVR_EXT_BIND_SAMPLED_IMAGE,  4, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_shadowAtlas
-				{ 1, 5, NVR_EXT_BIND_SAMPLED_IMAGE,  5, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_charShadowMap
-				{ 1, 6, NVR_EXT_BIND_SAMPLED_IMAGE,  6, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_cloudShadow
-				{ 1, 7, NVR_EXT_BIND_SAMPLED_IMAGE,  7, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_rtSunForward
-				{ 1, 8, NVR_EXT_BIND_STORAGE_IMAGE,  8, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_scene
-				{ 1, 9, NVR_EXT_BIND_STORAGE_IMAGE,  9, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_skinSpec
-				{ 1, 10, NVR_EXT_BIND_SAMPLED_IMAGE, 10, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_sssMask
-				{ 1, 11, NVR_EXT_BIND_SAMPLED_IMAGE, 11, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_shadowAtlasOld
-				{ 1, 12, NVR_EXT_BIND_SAMPLED_IMAGE, 12, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_shadowDynamic
-				{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 }, // Constants
-				{ 0, 0, NVR_EXT_BIND_SAMPLER,        0, NVR_EXT_VIEW_2D, FALSE, 0 }, // linearSampler
-				{ 0, 0, NVR_EXT_BIND_SAMPLER,        1, NVR_EXT_VIEW_2D, FALSE, 4 }, // pointSampler
+				{ 1, 0,  NVR_EXT_BIND_SAMPLED_IMAGE,  0,  NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_albedo
+				{ 1, 1,  NVR_EXT_BIND_SAMPLED_IMAGE,  1,  NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_material
+				{ 1, 2,  NVR_EXT_BIND_SAMPLED_IMAGE,  2,  NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_normals
+				{ 1, 3,  NVR_EXT_BIND_SAMPLED_IMAGE,  3,  NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_depth
+				{ 1, 4,  NVR_EXT_BIND_SAMPLED_IMAGE,  4,  NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_shadowAtlas
+				{ 1, 5,  NVR_EXT_BIND_SAMPLED_IMAGE,  5,  NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_charShadowMap
+				{ 1, 6,  NVR_EXT_BIND_SAMPLED_IMAGE,  6,  NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_cloudShadow
+				{ 1, 7,  NVR_EXT_BIND_SAMPLED_IMAGE,  7,  NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_rtSunForward
+				{ 1, 8,  NVR_EXT_BIND_STORAGE_IMAGE,  8,  NVR_EXT_VIEW_2D,   TRUE,  0 }, // i_scene
+				{ 1, 9,  NVR_EXT_BIND_STORAGE_IMAGE,  9,  NVR_EXT_VIEW_2D,   TRUE,  0 }, // i_skinSpec
+				{ 1, 10, NVR_EXT_BIND_SAMPLED_IMAGE,  10, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_sssMask
+				{ 1, 11, NVR_EXT_BIND_SAMPLED_IMAGE,  11, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_shadowAtlasOld
+				{ 1, 12, NVR_EXT_BIND_SAMPLED_IMAGE,  12, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_shadowDynamic
+				{ 1, 13, NVR_EXT_BIND_SAMPLED_IMAGE,  13, NVR_EXT_VIEW_CUBE, FALSE, 0 }, // t_envCube
+				{ 1, 14, NVR_EXT_BIND_SAMPLED_IMAGE,  14, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_terrainShadow (2026-11-28)
+				{ 1, 15, NVR_EXT_BIND_SAMPLED_IMAGE,  15, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_terrainGround
+				{ 1, 16, NVR_EXT_BIND_STORAGE_IMAGE,  16, NVR_EXT_VIEW_2D,   TRUE,  0 }, // i_terrainMark (review 2026-11-28)
+				{ 2, 0,  NVR_EXT_BIND_UNIFORM_BUFFER, 0,  NVR_EXT_VIEW_2D,   FALSE, 0 }, // Constants
+				{ 0, 0,  NVR_EXT_BIND_SAMPLER,        0,  NVR_EXT_VIEW_2D,   FALSE, 0 }, // linearSampler
+				{ 0, 0,  NVR_EXT_BIND_SAMPLER,        1,  NVR_EXT_VIEW_2D,   FALSE, 4 }, // pointSampler
+				{ 0, 0,  NVR_EXT_BIND_SAMPLER,        2,  NVR_EXT_VIEW_2D,   FALSE, 12 }, // mipSampler
 			};
 			ComputePipeline = DxvkCompute::CreatePipeline("DeferredSun", kBindings, _countof(kBindings), sizeof(ComputePush), true);
 			if (ComputePipeline) ComputeUbo = DxvkCompute::CreateBuffer(sizeof(ComputeConstants), NVR_EXT_BUFFER_UNIFORM | NVR_EXT_BUFFER_TRANSFER_DST, "DeferredSun UBO");
@@ -637,6 +657,7 @@ namespace DeferredSun {
 		copyBytes(cb.terrainExtraData, "TESR_TerrainExtraData", 16);
 		copyBytes(cb.terrainParallaxIso, "TESR_TerrainParallaxIso", 16);
 		copyBytes(cb.pbrData, "TESR_PBRData", 16);
+		cb.pbrData[0] = (TheShaderManager && TheShaderManager->Shaders.PBR) ? TheShaderManager->Shaders.PBR->RmaosSettings.AOScaleNow : 1.0f;
 		copyBytes(cb.pbrExtraData, "TESR_PBRExtraData", 16);
 		copyBytes(cb.linearLighting, "TESR_LinearLighting", 16);
 		copyBytes(cb.pbrMath, "TESR_PBRMath", 16);
@@ -790,13 +811,71 @@ namespace DeferredSun {
 			if (sssOn) flags |= 1u << 22u; // UNOFFICIAL 2026-11-26 Bottled Shaders Screen-Space Shadows
 			if (crossFadeActive) flags |= 1u << 23u; // UNOFFICIAL 2026-11-27 SunFadeDeferred in compute
 			if (Vm.on) flags |= 1u << 24u;
+			// UNOFFICIAL 2026-12-01 PBR v2 ([Shaders.PBR.Main] PbrV2, live): kFlagPbrV2.
+			if (TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0) flags |= 1u << 25u;
+		}
+		// UNOFFICIAL 2026-11-28 mountain shadows on the sunlight (core/TerrainShadowBridge.h): outdoors, the map live and published this frame,
+		// and SunFar's Vulkan pass running (only it can leave the land's part out on the pixels lit here). The first person too: its
+		// position is near the camera, and SunFar leaves out the pixels the world's G-buffer marks deferred under it.
+		const UInt32 terrainFrame = (UInt32)TheFrameRateManager->FrameNumber;
+		bool terrainOn = TheShaderManager && TheShaderManager->GameState.isExterior && TerrainShadowBridge::Usable(terrainFrame);
+		if (terrainOn && (!TerrainMarkTex || TerrainMarkW != t.Width || TerrainMarkH != t.Height) && TerrainMarkClearedFrame != terrainFrame) {
+			if (TerrainMarkSurf) { TerrainMarkSurf->Release(); TerrainMarkSurf = nullptr; }
+			if (TerrainMarkTex) { TerrainMarkTex->Release(); TerrainMarkTex = nullptr; }
+			TerrainShadowBridge::Mark = nullptr;
+			if (SUCCEEDED(d->CreateTexture(t.Width, t.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &TerrainMarkTex, NULL)) &&
+				SUCCEEDED(TerrainMarkTex->GetSurfaceLevel(0, &TerrainMarkSurf))) {
+				TerrainMarkW = t.Width; TerrainMarkH = t.Height;
+				TerrainShadowBridge::Mark = TerrainMarkTex;
+			}
+			else if (TerrainMarkTex) { TerrainMarkTex->Release(); TerrainMarkTex = nullptr; }
+		}
+		if (terrainOn && (!TerrainMarkSurf || TerrainMarkW != t.Width || TerrainMarkH != t.Height)) terrainOn = false;
+		if (terrainOn && TerrainMarkClearedFrame != terrainFrame) {
+			TerrainMarkClearedFrame = terrainFrame;
+			if (FAILED(d->ColorFill(TerrainMarkSurf, NULL, D3DCOLOR_ARGB(0, 0, 0, 0)))) terrainOn = false;
+		}
+		if (terrainOn) {
+			const D3DXVECTOR4& cam = TheRenderManager->CameraPosition;
+			cb.terrainRel[0] = TerrainShadowBridge::Data[0] - cam.x;
+			cb.terrainRel[1] = TerrainShadowBridge::Data[1] - cam.y;
+			cb.terrainRel[2] = TerrainShadowBridge::Data[2];
+			cb.terrainRel[3] = TerrainShadowBridge::Data[3];
+			memcpy(cb.terrainRange, TerrainShadowBridge::Range, sizeof(cb.terrainRange));
+			cb.terrainParams[0] = TerrainShadowBridge::Params[0];
+			cb.terrainParams[1] = cam.z;
+			cb.terrainParams[2] = 0.0f;
+			cb.terrainParams[3] = TerrainShadowBridge::Params[3];
+			flags |= 1u << 26u;	// kFlagTerrainShadow
 		}
 
 		ID3D9NvrExt* ext = DxvkCompute::Extension();
+		memcpy(cb.pbrIbl, &PBRShaders::IblParams, sizeof(cb.pbrIbl));
+		memcpy(cb.pbrAmb, &PBRShaders::IblAmbient, sizeof(cb.pbrAmb));
+		memset(cb.pbrReflHandoff, 0, sizeof(cb.pbrReflHandoff));
+		const ReflectionsEffect* refl = TheShaderManager ? TheShaderManager->Effects.Reflections : nullptr;
+		if (Vm.on) {
+			if (refl && refl->WeaponReflectionsActive()) {
+				const float handoff = 1.0f - std::clamp(refl->Settings.RtWeapon * 0.7f, 0.0f, 0.85f);
+				cb.pbrIbl[2] *= handoff;
+				cb.pbrAmb[3] *= handoff;
+			}
+		} else if (refl && refl->Enabled && refl->Settings.MaterialAware == 1 && refl->Settings.MaterialReflect > 0.0f) {
+			const bool isExt = TheShaderManager && TheShaderManager->GameState.isExterior;
+			const float reflScale = (TheShaderManager && TheShaderManager->Shaders.PBR)
+				? (isExt ? TheShaderManager->Shaders.PBR->ReflectivitySettings.Exterior : TheShaderManager->Shaders.PBR->ReflectivitySettings.Interior)
+				: 1.0f;
+			cb.pbrReflHandoff[0] = std::clamp(refl->Settings.MaterialReflect * reflScale, 0.0f, 1.0f);
+			cb.pbrReflHandoff[1] = std::clamp(refl->Settings.MaterialMaxRoughness, 0.05f, 1.0f);
+		}
+		memcpy(cb.pbrDfg, kPbrDfgLut, sizeof(cb.pbrDfg));	// PBR v2 table (read only when kFlagPbrV2 is set)
 		if (FAILED(ext->UpdateBuffer(ComputeUbo, 0, sizeof(cb), &cb))) return false;
 
 		IDirect3DSurface9* skinSpecTarget = (DeferredLamps::SkinCompiledIn() && DeferredLamps::SkinSpecSurface)
 			? DeferredLamps::SkinSpecSurface : ComputeSpecDummySurf;
+		IDirect3DBaseTexture9* envCube = PBRShaders::IblEnvCube ? PBRShaders::IblEnvCube : DeferredLamps::EnsureDummyCube(d);
+		if (!envCube) return false;
+		ID3D9NvrExtSampler* mipSampler = DxvkCompute::MipSampler(false, NVR_EXT_ADDRESS_CLAMP);
 		NVR_EXT_RESOURCE_BINDING bindings[] = {
 			{ 0, NVR_EXT_BIND_SAMPLED_IMAGE,  CapturedNormals::AlbedoTexture,   0, 0, 0, FALSE },
 			{ 1, NVR_EXT_BIND_SAMPLED_IMAGE,  CapturedNormals::MaterialTexture, 0, 0, 0, FALSE },
@@ -811,9 +890,14 @@ namespace DeferredSun {
 			{ 10, NVR_EXT_BIND_SAMPLED_IMAGE, (sssOn && ScreenSpaceShadows::Texture) ? static_cast<IDirect3DBaseTexture9*>(ScreenSpaceShadows::Texture) : depthTex, 0, 0, 0, FALSE },
 			{ 11, NVR_EXT_BIND_SAMPLED_IMAGE, crossFadeActive ? oldAtlasTex : depthTex, 0, 0, 0, FALSE },
 			{ 12, NVR_EXT_BIND_SAMPLED_IMAGE, (crossFadeActive && dynTex) ? dynTex : depthTex, 0, 0, 0, FALSE },
+			{ 13, NVR_EXT_BIND_SAMPLED_IMAGE, envCube,                          0, 0, 0, FALSE },
+			{ 14, NVR_EXT_BIND_SAMPLED_IMAGE, terrainOn ? static_cast<IDirect3DBaseTexture9*>(TerrainShadowBridge::Heights) : depthTex, 0, 0, 0, FALSE },
+			{ 15, NVR_EXT_BIND_SAMPLED_IMAGE, terrainOn ? static_cast<IDirect3DBaseTexture9*>(TerrainShadowBridge::Ground) : depthTex, 0, 0, 0, FALSE },
+			{ 16, NVR_EXT_BIND_STORAGE_IMAGE, terrainOn ? TerrainMarkSurf : ComputeSpecDummySurf, 0, 0, 0, FALSE },
 			{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, ComputeUbo,                       0, 0, sizeof(cb), FALSE },
 			{ 0, NVR_EXT_BIND_SAMPLER,        DxvkCompute::LinearClamp(),       0, 0, 0, FALSE },
 			{ 1, NVR_EXT_BIND_SAMPLER,        DxvkCompute::PointClamp(),        0, 0, 0, FALSE },
+			{ 2, NVR_EXT_BIND_SAMPLER,        mipSampler ? mipSampler : DxvkCompute::LinearClamp(), 0, 0, 0, FALSE },
 		};
 		ComputePush push = { 0, 0, flags, 0 };
 		NVR_EXT_DISPATCH_DESC dispatch = {};
@@ -839,6 +923,7 @@ namespace DeferredSun {
 			return false;
 		}
 		if (sssOn) ScreenSpaceShadows::MarkUsed();
+		if (terrainOn) TerrainShadowBridge::AppliedFrame = terrainFrame;	// (2026-11-28) SunFar leaves the land's part out where the mark says
 		StatPasses++;
 		StatCompute++;
 		if (fogExact) StatFogExact++;
@@ -909,7 +994,7 @@ namespace DeferredSun {
 			id.vis[3] = fade ? 1.0f / (end - start) : 0.0f;
 			memset(id.skyIrradiance, 0, sizeof(id.skyIrradiance));
 			if (DeferredLamps::SkinCompiledIn()) {
-				auto found = TheShaderManager->ConstantsTable.find("TESR_SkyIrradianceObjects");
+				auto found = TheShaderManager->FindConstant("TESR_SkyIrradianceObjects");
 				if (found != TheShaderManager->ConstantsTable.end() && found->second)
 					memcpy(id.skyIrradiance, found->second, sizeof(id.skyIrradiance));
 			}

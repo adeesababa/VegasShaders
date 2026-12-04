@@ -291,7 +291,7 @@ void TAAEffect::ForceRenderScaleV1(const char* reason) {
 	Logger::Log("[WARN] UNOFFICIAL RenderScaleGuard: switching RenderScale from v2 (effects before upscale) to v1 (upscale right after world scene) for this session: %s", why);
 	InstallCheck::Replace(InstallCheck::Level::Warning, "renderscale",
 		std::string("RenderScale switched to compatibility mode (v1): ") + why,
-		"RenderScale v2 conflicted with another plugin or effect; Vegas Shaders switched to v1 automatically so the picture stays full-screen. Remove conflicting post-process plugins (such as DoF-Fix.dll or VanillaPlusAO.dll) to restore v2.");
+		"RenderScale v2 conflicted with another plugin or effect; Vegas Shaders switched to v1 automatically so the picture stays full-screen. Uninstall conflicting post-process mods (such as Depth of Field Fix / DoF-Fix.dll, including its Data\\Shaders\\Loose\\ISDOF.pso and ISDOF.vso, or VanillaPlusAO.dll) to restore v2.");
 }
 
 void TAAEffect::ForceRenderScaleNative(const char* reason) {

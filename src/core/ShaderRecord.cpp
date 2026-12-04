@@ -1,4 +1,5 @@
 #include "ShaderRecord.h"	// (also reached through Framework.h; kept for the IDE)
+#include "DeferredTerrainBlend.h"
 #include "../effects/Puddles/PuddleMap.h"	// 2026-11-12 Puddles map mode
 #include "FrameWorker.h"	// UNOFFICIAL 2026-11-03 SkyOnWorker (SetCT joins the sky's projection)
 #include "LinearSceneShaders.h"	// UNOFFICIAL 2026-10-28 LinearScene
@@ -764,10 +765,10 @@ void ShaderRecord::BuildDefines(ShaderTemplate& Template, const D3DXMACRO* Overr
 	// shader is exactly what it was.
 	if (PBRShaders::ShadowContrastCompiledIn()) AppendDefine("SHADOW_CONTRAST_ON", "1");
 
-	// UNOFFICIAL terrain blending (TerrainTemplate.hlsl, from Physically-Based-Reloaded): compiled in only when on at startup,
-	// like LIVE_CUBE, so that otherwise the land shaders are exactly what they were. TextureManager makes its depth copy
-	// under the same condition.
-	AppendDefine("TERRAIN_BLEND", TheSettingManager->GetSettingI("Shaders.Terrain.Blending", "Enabled") &&
+	// UNOFFICIAL terrain blending: decoupled to Compute\TerrainBlend.spv when the Vulkan compute path is active,
+	// freeing TerrainTemplate.hlsl from s15 sampler & register pressure. Falls back to in-shader D3D9 blending otherwise.
+	AppendDefine("TERRAIN_BLEND", !DeferredTerrainBlend::UseComputePath() &&
+		TheSettingManager->GetSettingI("Shaders.Terrain.Blending", "Enabled") &&
 		!ShaderFallback::Dropped(ShaderFallback::TerrainBlend, fallbackFamily) ? "1" : "0");	// (2026-11-12 ShaderFallback)
 	// UNOFFICIAL 2026-10-19 Terrain Variation (Includes/TerrainVariation.hlsl): compiled in only when on at startup, and only for the
 	// first Layers blend layers (after Conor's port, 66653eea + d07ff4b9: it changes the shape of the land's sampling, not a value).
@@ -1336,7 +1337,7 @@ void ShaderRecord::CreateCT(ID3DXBuffer* ShaderSource, ID3DXConstantTable* Const
 
 // extract info about texture from the shader source code
 void ShaderTextureValue::GetSamplerStateString(ID3DXBuffer* Source, UINT32 SamplerIndex) {
-	const std::string source((const char*)Source->GetBufferPointer());
+	const std::string source((const char*)Source->GetBufferPointer(), Source->GetBufferSize());
 
 	// The sampler's declaration: "register ( s<SamplerIndex> )" and the rest of its line.
 	const size_t declAt = source.find("register ( s" + std::to_string(SamplerIndex) + " )");
@@ -1446,8 +1447,8 @@ void ShaderRecord::SetCT() {
 		if (SharedDrawState::WatchingDepth) SharedDrawState::DepthWrittenSinceCopy = true;
 	}
 	// UNOFFICIAL terrain blending: before the constants below are uploaded (it sets whether this draw blends), and the
-	// first land bind of the world scene copies the depth drawn so far.
-	if (HasTerrainBlendDepth && TheShaderManager->Shaders.Terrain) TheShaderManager->Shaders.Terrain->PrepareBlending();
+	// first land bind of the world scene copies the depth (and pre-land G-buffer snapshot on Vulkan compute).
+	if ((HasTerrainBlendDepth || IsLand) && TheShaderManager->Shaders.Terrain) TheShaderManager->Shaders.Terrain->PrepareBlending();
 	// UNOFFICIAL 2026-10-28 (object displacement): the fork has one tessellation state for every family, so a land or parallax-object shader
 	// registered for it sends its family's state when the other's was the last sent (core/DxvkCompute.cpp DisplaceBind). The land and the
 	// objects never share a pixel shader, and SetCT runs whenever the pixel shader changes.

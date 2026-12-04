@@ -19,8 +19,8 @@ float4 ApplyInteriorShadowDepth(float2 uv, float4 color, float shadowSample, flo
 	Shadow = saturate(lerp(darkness, 1, Shadow)); // shadow darkness to apply in the scene - 0 is full shadow 1 is full light
 	float shadowPower = 1 - Shadow; // 1 is full shadow, useful for scaling effect
 
-	// apply shadows to darkest values (< 1)
-	float4 finalColor = saturate(Shadow * (pow(saturate(color), 1 - shadowPower * 0.2))); // boost the gamma of the base image
+	// apply linear interior darkening without gamma-lifting dark detail into flat grey
+	float4 finalColor = saturate(Shadow * saturate(color));
 	finalColor = lerp(luma(finalColor), finalColor, 1 + shadowPower * 0.3); // add some saturation back to the darker parts of the image
 
 	// readd values above 1

@@ -41,7 +41,7 @@ namespace {
 
 // The memory of a constant registered under a name (ShaderManager::RegisterConstant): what the D3D9 path uploads. False if absent.
 bool CopyConstant(void* to, const char* name, UINT vectors) {
-	auto found = TheShaderManager->ConstantsTable.find(name);
+	auto found = TheShaderManager->FindConstant(name);
 	if (found == TheShaderManager->ConstantsTable.end() || !found->second) return false;
 	memcpy(to, found->second, vectors * sizeof(D3DXVECTOR4));
 	return true;

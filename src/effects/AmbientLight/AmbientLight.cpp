@@ -1387,18 +1387,20 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 		// lit = lin - A + (1 - q) A ao = lin - ((1 - ao) + ao q) A, A = InteriorBalance's ambient share min(lin, albedo x the cell's light).
 		const bool replaceRoom = interiorMode && ambientReplaceInterior > 0.0f && rtGI != nullptr;
 		const float roomTake = replaceRoom ? ambientReplaceInterior * (1.0f - ambientFloorInterior) : 0.0f;
-		if (replaceRoom || roomShareSet) {
-			float roomShare = 1.0f;
+		{
 			const PBRShaders* pbrRoom = TheShaderManager->Shaders.PBR;
 			const bool realAlbedoRoom = albedoBuffer && CapturedNormals::AlbedoData.x > 0.5f && CapturedNormals::AlbedoTexture != nullptr;
-			if (replaceRoom && realAlbedoRoom && pbrRoom && pbrRoom->Constants.LinearScales.y > 0.0f) roomShare = (std::min)(pbrRoom->Constants.LinearScales.y, 4.0f);
+			const float roomShare = (interiorMode && realAlbedoRoom && pbrRoom && pbrRoom->Constants.LinearScales.y > 0.0f)
+				? (std::min)(pbrRoom->Constants.LinearScales.y, 4.0f) : 1.0f;
 			roomShareScaleOffset = 1.0f - roomShare;
 			if (D3DXHANDLE roomHandle = ParameterHandle(paramRoom, "NVR_ALRoom")) { D3DXVECTOR4 room(roomShareScaleOffset, 0.0f, 0.0f, 0.0f); Effect->SetVector(roomHandle, &room); }
-			static int roomLines = 0;	// (a start or a stop; at most 40 lines a session)
-			if (replaceRoom != roomShareSet && roomLines < 40 && ++roomLines) Logger::Log(replaceRoom ? "UNOFFICIAL AmbientLight: AmbientReplaceInterior running: %.2f of the room's ambient share is taken out (floor %.2f), "
-				"the occlusion darkens what stays, the RT bounce puts light back (ambient scale %.3f, %s)." : "UNOFFICIAL AmbientLight: AmbientReplaceInterior stopped "
-				"(outdoors, the key 0, InteriorBalance off or no RT bounce this frame).", ambientReplaceInterior, ambientFloorInterior, roomShare, realAlbedoRoom ? "albedo buffer" : "guessed surface colour");
-			roomShareSet = replaceRoom;
+			if (replaceRoom || roomShareSet) {
+				static int roomLines = 0;	// (a start or a stop; at most 40 lines a session)
+				if (replaceRoom != roomShareSet && roomLines < 40 && ++roomLines) Logger::Log(replaceRoom ? "UNOFFICIAL AmbientLight: AmbientReplaceInterior running: %.2f of the room's ambient share is taken out (floor %.2f), "
+					"the occlusion darkens what stays, the RT bounce puts light back (ambient scale %.3f, %s)." : "UNOFFICIAL AmbientLight: AmbientReplaceInterior stopped "
+					"(outdoors, the key 0, InteriorBalance off or no RT bounce this frame).", ambientReplaceInterior, ambientFloorInterior, roomShare, realAlbedoRoom ? "albedo buffer" : "guessed surface colour");
+				roomShareSet = replaceRoom;
+			}
 		}
 		// UNOFFICIAL 2026-11-11 (sungi p2): outdoors .y = AmbientReplace and .z = AmbientFloor (the interior balance's meanings are not read outdoors); 0 = off
 		D3DXVECTOR4 data(interiorMode ? 1.0f + roomTake : 0.0f, interiorMode ? (balanceValid ? 1.0f : 0.0f) : (replace ? AmbientReplaceNow() : 0.0f),
@@ -1432,7 +1434,7 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 	// UNOFFICIAL 2026-11-15 DeferredALAlbedo (core/FdIndirect.h): made here, before any pass begins; depth-validated against TESR_DepthBuffer.
 	IDirect3DBaseTexture9* const albedoTexture = albedoOn ? FdIndirect::ALAlbedo(Device, ExtFileTexture("TESR_DepthBuffer")) : nullptr;
 	IDirect3DBaseTexture9* const rawNormals = ExtFileTexture("TESR_NormalsBuffer");
-	IDirect3DBaseTexture9* const shadingNormals = (gridOn && ExtOn() && FdIndirect::BumpedNormalsOn())
+	IDirect3DBaseTexture9* const shadingNormals = ((gridOn || giOn || rtGI != nullptr) && ExtOn() && FdIndirect::BumpedNormalsOn())
 		? FdIndirect::ShadingNormals(Device, rawNormals, ExtFileTexture("TESR_DepthBuffer"))
 		: nullptr;
 	const bool bumpedGrid = shadingNormals && shadingNormals != rawNormals;

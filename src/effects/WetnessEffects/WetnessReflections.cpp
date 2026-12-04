@@ -117,12 +117,12 @@ bool WetnessReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurf
 	} u = {};
 
 	auto copyReq = [&](const char* name, void* dst, size_t bytes) -> bool {
-		auto it = TheShaderManager->ConstantsTable.find(name);
+		auto it = TheShaderManager->FindConstant(name);
 		if (it != TheShaderManager->ConstantsTable.end() && it->second) { memcpy(dst, it->second, bytes); return true; }
 		return false;
 	};
 	auto copyOpt = [&](const char* name, void* dst, size_t bytes) {
-		auto it = TheShaderManager->ConstantsTable.find(name);
+		auto it = TheShaderManager->FindConstant(name);
 		if (it != TheShaderManager->ConstantsTable.end() && it->second) memcpy(dst, it->second, bytes);
 	};
 
@@ -133,7 +133,7 @@ bool WetnessReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurf
 		!copyReq("TESR_DepthConstants", u.depthConstants, sizeof(u.depthConstants)) ||
 		!copyReq("TESR_CameraData", u.cameraData, sizeof(u.cameraData))) return false;
 	copyOpt("TESR_ShadowCameraToLightTransformOrtho", u.shadowOrtho, sizeof(u.shadowOrtho));
-	auto rsIt = TheShaderManager->ConstantsTable.find("TESR_RenderScale");
+	auto rsIt = TheShaderManager->FindConstant("TESR_RenderScale");
 	if (rsIt != TheShaderManager->ConstantsTable.end() && rsIt->second) memcpy(u.renderScale, rsIt->second, sizeof(u.renderScale));
 	else { u.renderScale[0] = u.renderScale[1] = u.renderScale[2] = u.renderScale[3] = 1.0f; }
 	copyOpt("TESR_LinearLighting", u.linearLighting, sizeof(u.linearLighting));

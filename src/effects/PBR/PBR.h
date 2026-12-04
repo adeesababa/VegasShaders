@@ -199,6 +199,7 @@ public:
 		bool On = false;
 		float Occlusion = 1.0f;	// share of the map's occlusion applied to the ambient light
 		float OcclusionNow = 1.0f;	// UNOFFICIAL 2026-10-18: Occlusion x the weather's AOScale, this frame (PBRShaders::UpdateConstants; RmaosDraw sends it in c220.y)
+		float AOScaleNow = 1.0f;	// UNOFFICIAL 2026-12-01: universal weather AOScale [0, 2] for deferred cavity/IBL AO
 		int DebugView = 0;		// 1 roughness, 2 metal, 3 occlusion, 4 which objects have a map
 		bool LogMatches = false;
 		bool MetalFromMap = false;	// UNOFFICIAL 2026-10-28 [Shaders.PBR.Rmaos] MetalFromMap: the map's metal (green) instead of the Metal sliders' look
@@ -269,6 +270,10 @@ public:
 		static const bool on = TheSettingManager->GetSettingF("Shaders.ShadowsInteriors.Forward", "ShadowContrast") > 0.0f;
 		return on;
 	}
+
+	static inline IDirect3DBaseTexture9* IblEnvCube = nullptr;
+	static inline D3DXVECTOR4 IblParams = D3DXVECTOR4(0.0f, 7.0f, 1.0f, 1.0f);
+	static inline D3DXVECTOR4 IblAmbient = D3DXVECTOR4(0.02f, 0.02f, 0.02f, 1.0f);
 
 	void	UpdateConstants(), RegisterConstants(), UpdateSettings();
 };

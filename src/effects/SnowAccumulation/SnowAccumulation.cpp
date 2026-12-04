@@ -110,7 +110,7 @@ struct SnowAccumulationPush {
 
 // The constants as the D3D9 constant table holds them this frame: the registered memory SetCT uploads.
 static const D3DXVECTOR4* SnowAccumulationRegistered(const char* name) {
-	auto found = TheShaderManager->ConstantsTable.find(name);
+	auto found = TheShaderManager->FindConstant(name);
 	return found == TheShaderManager->ConstantsTable.end() ? nullptr : found->second;
 }
 

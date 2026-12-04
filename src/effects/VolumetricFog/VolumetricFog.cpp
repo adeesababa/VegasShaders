@@ -87,9 +87,11 @@ void VolumetricFogEffect::UpdateConstants() {
 
 	Constants.Weather.x = Constants.WeatherFilterAnimator.GetValue();
 	Constants.Weather.y = game.isExterior ? 1.0f : 0.0f;
-	// SkyAmbientRadiance's TESR_SkyIrradiance is only refreshed while Shaders.Sky is enabled;
-	// fall back to flat sky color in the shader when it's off rather than reading stale/zero data.
-	Constants.Weather.z = TheShaderManager->Shaders.Sky->Enabled ? 1.0f : 0.0f;
+	const TESObjectCELL* cell = Player ? Player->parentCell : nullptr;
+	const bool skyIndoors = !game.isExterior && cell && (cell->flags0 & TESObjectCELL::kFlags0_BehaveLikeExterior);
+	// SkyAmbientRadiance's TESR_SkyIrradiance is only refreshed while Shaders.Sky is enabled outdoors (or in sky-enabled interiors);
+	// fall back to flat fog/sky color in enclosed interiors rather than sampling outdoor blue sky SH.
+	Constants.Weather.z = ((game.isExterior || skyIndoors) && TheShaderManager->Shaders.Sky->Enabled) ? 1.0f : 0.0f;
 
 	// Moon-phase-driven night ambient ceiling, mirroring ShadowsExterior.cpp's own moon-phase
 	// shadow-fade formula (same day-count/phaseLength inputs, same cosine curve) so fog's night
@@ -135,8 +137,6 @@ void VolumetricFogEffect::UpdateConstants() {
 	// at 2000 units, so the cut showed as a flat wall. Indoors the shader fades into the cell's fog colour along the cell's own curve
 	// (ending at min(fog far, clip)) over the outer half of the way from its fog near to there, times this (no night scale indoors).
 	// Not in an interior that behaves like an exterior (a real sky drawn past its walls: the fade would paint that sky the fog colour).
-	const TESObjectCELL* cell = Player ? Player->parentCell : nullptr;
-	const bool skyIndoors = !TheShaderManager->GameState.isExterior && cell && (cell->flags0 & TESObjectCELL::kFlags0_BehaveLikeExterior);
 	if (gameFogFloor > 0.0f && !skyIndoors) {
 		float scale = gameFogFloor;
 		if (TheShaderManager->GameState.isExterior) {
@@ -1211,7 +1211,7 @@ namespace {
 	float FogLinear(float c) { return c <= 0.04045f ? c / 12.92f : powf(fabsf((c + 0.055f) / 1.055f), 2.4f); }
 
 	bool FogExtCopy(void* to, size_t bytes, const char* name) {
-		auto found = TheShaderManager->ConstantsTable.find(name);
+		auto found = TheShaderManager->FindConstant(name);
 		if (found == TheShaderManager->ConstantsTable.end() || !found->second) {
 			static bool logged = false;
 			if (!logged) {

@@ -351,7 +351,7 @@ namespace WorldSurface {
 		const float weights[4] = { detail, dust, rust, moss };
 		float waterRelZ = -100000.0f;
 		{
-			auto wIt = TheShaderManager->ConstantsTable.find("TESR_WaterSettings");
+			auto wIt = TheShaderManager->FindConstant("TESR_WaterSettings");
 			if (wIt != TheShaderManager->ConstantsTable.end() && wIt->second) {
 				const float wh = wIt->second->x;
 				if (_finite(wh) && fabsf(wh) < 50000.0f && _finite(camPos.z)) waterRelZ = wh - camPos.z;
@@ -368,7 +368,7 @@ namespace WorldSurface {
 			const D3DXVECTOR4& sa = TheShaderManager->ShaderConst.sunAmbient;
 			const D3DXVECTOR3 flat = RtLightUnits::DecodeColor(sa.x, sa.y, sa.z, RtLightUnits::AmbientScale());
 			amb = D3DXVECTOR4(flat.x, flat.y, flat.z, RtLightUnits::SkyScale());
-			auto found = TheShaderManager->ConstantsTable.find("TESR_SkyIrradianceObjects");
+			auto found = TheShaderManager->FindConstant("TESR_SkyIrradianceObjects");
 			if (found != TheShaderManager->ConstantsTable.end() && found->second) memcpy(sh, found->second, sizeof(sh));
 		}
 

@@ -526,11 +526,11 @@ float4 PackedCombine(VSOUT IN) : COLOR0
 // AO; Community Shaders' Skylighting (sky occlusion from the precipitation map) gave the idea of using the rain's map (method only).
 // Its output: (the factor for the sky's share, Includes/SkyShare.hlsl SkyFactor; depth), at the AO's resolution: the composites
 // upsample it with the AO's own weights.
-// (Outside the map the sampler's border (1 = the far plane) makes every probe open; a probe above the map's top is open too.)
-sampler2D NVR_OrthoMapBorder : register(s6) = sampler_state { ADDRESSU = BORDER; ADDRESSV = BORDER; BORDERCOLOR = 0xFFFFFFFF; MAGFILTER = LINEAR; MINFILTER = LINEAR; MIPFILTER = NONE; };
+// (Outside the map return 1.0 = far plane so every probe is open; uses NVR_OrthoMap on s6 directly without duplicate s6 sampler state.)
 float SkyOpenV2(float3 o, float softScale)
 {
-	float top = tex2Dlod(NVR_OrthoMapBorder, float4(o.x * 0.5f + 0.5f, o.y * -0.5f + 0.5f, 0.0f, 0.0f)).r;
+	const float2 uv = float2(o.x * 0.5f + 0.5f, o.y * -0.5f + 0.5f);
+	float top = (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) ? 1.0f : tex2Dlod(NVR_OrthoMap, float4(uv, 0.0f, 0.0f)).r;
 	return saturate((top - o.z) * softScale + 0.5f);	// the map's depth beyond the probe's = its surface is below the probe
 }
 

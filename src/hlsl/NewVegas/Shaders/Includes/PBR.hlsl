@@ -12,8 +12,13 @@
 // noise the material never meant to show. In ObjectTemplate.hlsl the same noise drives the HAIR (ONLY_SPECULAR)
 // pass's alpha-blend weight, which appears as a blotchy alpha pattern rather than a shimmer in the highlight.
 float SpecularAAKernel(float3 n) {
+#ifdef HAIR
     const float invTwoPi = 0.15915494;
     const float widenCap = 0.18;
+#else
+    const float invTwoPi = 0.08;
+    const float widenCap = 0.045;
+#endif
     float3 gradU = ddx(n);
     float3 gradV = ddy(n);
     float spread = invTwoPi * (dot(gradU, gradU) + dot(gradV, gradV));
@@ -397,6 +402,12 @@ float3 PBR(float metal, float r, float3 baseColor, float3 N, float3 V, float3 L,
 
 #define SUN_RADIUS 0.00918043
 
+float SunDiscAreaNorm(float r) {
+    const float alpha = max(r * r, 0.002f);
+    const float ratio = alpha / saturate(alpha + 0.5f * SUN_RADIUS);
+    return ratio * ratio;
+}
+
 // Specular for the sun, which is a disc: the light direction is moved to the closest point on the disc.
 float3 PBRSunSpecular(float metal, float r, float3 baseColor, float3 N, float3 V, float3 L, float3 radiance) {
     const float3 f0Base = ReflectivityF0Rough(lerp(PBR_DIELECTRIC_F0, baseColor, metal), r);
@@ -428,6 +439,9 @@ float3 PBRSunSpecular(float metal, float r, float3 baseColor, float3 N, float3 V
     const float3 fres = Fresnel(f0Base, PBR_F90_FOR(f0Base, r, metal), LdotH);
 
     float3 specOut = BRDFPi(r, PBR_SPEC_FRESNEL(fres, baseColor, r, metal, LdotH), NdotV, NdotS, NdotH);
+#if PBR_SMITH_CORRELATED
+    specOut *= SunDiscAreaNorm(r);
+#endif
 #if PBR_MULTI_SCATTER
     specOut *= MultiScatterMetalBoost(f0Base, r, NdotV, metal);
 #endif
@@ -492,6 +506,9 @@ float3 PBRSun(float metal, float r, float3 baseColor, float3 N, float3 V, float3
     const float3 fresSpec = fres;
 #endif
     float3 specOut = BRDFPi(r, fresSpec, NdotV, NdotS, NdotH);
+#if PBR_SMITH_CORRELATED
+    specOut *= SunDiscAreaNorm(r);
+#endif
 #if PBR_MULTI_SCATTER
     specOut *= MultiScatterMetalBoost(f0Base, r, NdotV, metal);
 #endif
@@ -515,7 +532,11 @@ float3 PBRSun(float metal, float r, float3 baseColor, float3 N, float3 V, float3
         const float omc = 1.0f - LdotH;
         const float omc2 = omc * omc;
         const float Fc = 0.04f + 0.96f * (omc2 * omc2 * omc);
-        const float coatSpec = BRDFPi(0.06f, Fc.xxx, NdotV, NdotS, NdotH).x * rawNdotS;
+        const float coatSpec = BRDFPi(0.06f, Fc.xxx, NdotV, NdotS, NdotH).x * rawNdotS
+#if PBR_SMITH_CORRELATED
+            * SunDiscAreaNorm(0.06f)
+#endif
+            ;
         total = total * (1.0f - 0.25f * coatW * Fc) + radiance * (coatSpec * coatW);
     }
 #endif

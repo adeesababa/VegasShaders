@@ -142,27 +142,27 @@ float4 ColorPass(VSOUT IN) : COLOR0
 // N below 2 means the slot has no usable LUT (missing file or not a strip): the colour passes through.
 float3 SampleLUT(sampler2D lut, float3 color, float slotN)
 {
-	float N      = max(slotN, 2.0); // keeps the unused path finite; the result is discarded below
-	float b      = color.b * (N - 1.0);
+	[branch] if (slotN < 2.0) return color;
+	float b      = color.b * (slotN - 1.0);
 	float bCell  = floor(b);
 	float bFrac  = frac(b);
 
-	float invW = 1.0 / (N * N); // 1 / textureWidth
-	float invH = 1.0 / N;       // 1 / textureHeight
+	float invW = 1.0 / (slotN * slotN); // 1 / textureWidth
+	float invH = 1.0 / slotN;           // 1 / textureHeight
 
 	float2 uv1, uv2;
-	uv1.x = (bCell       * N + color.r * (N - 1.0) + 0.5) * invW;
-	uv1.y = (                  color.g * (N - 1.0) + 0.5) * invH;
-	uv2.x = ((bCell + 1.0) * N + color.r * (N - 1.0) + 0.5) * invW;
+	uv1.x = (bCell       * slotN + color.r * (slotN - 1.0) + 0.5) * invW;
+	uv1.y = (                      color.g * (slotN - 1.0) + 0.5) * invH;
+	uv2.x = ((bCell + 1.0) * slotN + color.r * (slotN - 1.0) + 0.5) * invW;
 	uv2.y = uv1.y;
 
-	float3 graded = lerp(tex2D(lut, uv1).rgb, tex2D(lut, uv2).rgb, bFrac);
-	return slotN >= 2.0 ? graded : color;
+	return lerp(tex2Dlod(lut, float4(uv1, 0.0, 0.0)).rgb, tex2Dlod(lut, float4(uv2, 0.0, 0.0)).rgb, bFrac);
 }
 
 float4 LUTGrade(float3 color)
 {
 	float  strength  = TESR_LUTData.y;
+	[branch] if (strength <= 0.0) return float4(color, 1.0f);
 	float  hdrCompat = TESR_LUTBlend.z; // 0=off, 1=max-channel normalization for SDR LUTs on HDR input
 
 	// HDR compat: normalize so the brightest channel = 1.0 before sampling the LUT,
@@ -170,11 +170,13 @@ float4 LUTGrade(float3 color)
 	float  scale    = max(max(color.r, color.g), max(color.b, 1.0));
 	float3 lutInput = color / lerp(1.0, scale, hdrCompat);
 
-	float3 dayColor      = SampleLUT(TESR_LUTDayBuffer,      lutInput, TESR_LUTData.x);
-	float3 nightColor    = SampleLUT(TESR_LUTNightBuffer,    lutInput, TESR_LUTData.z);
-	float3 interiorColor = SampleLUT(TESR_LUTInteriorBuffer, lutInput, TESR_LUTData.w);
-
-	float3 exteriorColor = lerp(nightColor, dayColor, TESR_LUTBlend.x);
+	float3 exteriorColor = lutInput;
+	[branch] if (TESR_LUTBlend.y < 1.0) {
+		float3 dayColor   = (TESR_LUTBlend.x > 0.0) ? SampleLUT(TESR_LUTDayBuffer, lutInput, TESR_LUTData.x) : lutInput;
+		float3 nightColor = (TESR_LUTBlend.x < 1.0) ? SampleLUT(TESR_LUTNightBuffer, lutInput, TESR_LUTData.z) : lutInput;
+		exteriorColor = lerp(nightColor, dayColor, TESR_LUTBlend.x);
+	}
+	float3 interiorColor = (TESR_LUTBlend.y > 0.0) ? SampleLUT(TESR_LUTInteriorBuffer, lutInput, TESR_LUTData.w) : lutInput;
 	float3 graded        = lerp(exteriorColor, interiorColor, TESR_LUTBlend.y);
 
 	graded *= lerp(1.0, scale, hdrCompat); // restore HDR luminance scale if hdrCompat active

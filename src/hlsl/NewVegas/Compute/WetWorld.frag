@@ -352,7 +352,7 @@ vec3 GetSkyColor(float verticality, float athmosphere, float sunHeight, float su
 
     vec3 color = mix(skyLowColor, skyColor, verticality);
     color = mix(color, horizonColor, saturate(athmosphere * (0.5 + sunInfluence * 0.5)));
-    color += mix(vec3(0.0), sunColor * sunInfluence * (1.0 - sunHeight) * (((1.0 - verticality) + athmosphere) / 2.0) * sunStrength, isDayTime);
+    color += mix(vec3(0.0), sunColor * sunInfluence * (1.0 - sunHeight) * athmosphere * sunStrength, isDayTime);
 
     return color;
 }

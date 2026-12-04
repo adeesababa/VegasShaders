@@ -7,6 +7,7 @@
 #include "BackDepth.h"	// UNOFFICIAL 2026-10-31 BackDepth
 #include "RenderRect.h"	// UNOFFICIAL 2026-11-12 (memleak) idle targets: ForgetSurface
 #include "DeferredDepth.h"	// UNOFFICIAL 2026-11-14 DeferredDepth
+#include "Occlusion.h"	// UNOFFICIAL 2026-11-29 Occlusion: the occluder grid and its copies
 #include "ScreenSpaceShadows.h"	// UNOFFICIAL 2026-11-26 Bottled Shaders Screen-Space Shadows (GPL-3.0 + Bend Apache-2.0)
 
 namespace {
@@ -93,6 +94,8 @@ void TextureManager::Initialize() {
 	}
 
 	// UNOFFICIAL 2026-11-26 Screen-Space Shadows mask (ScreenSpaceShadows.h): screen sized, after DeferredDepth
+	// UNOFFICIAL 2026-11-29 Occlusion (core/Occlusion.h): the occluder grid, made from the depth copy's view z
+	if (DeferredDepth::Texture && DeferredDepth::LinearSurface) Occlusion::MakeTextures(dev, screenW, screenH);
 	ScreenSpaceShadows::MakeTextures(mgr, screenW, screenH);
 
 	// UNOFFICIAL 2026-11-04 soft particles (Particles.h): with lit particles on at startup, as their vertices carry the size (ParticleSize.h).
@@ -473,6 +476,18 @@ void TextureManager::SetWaterReflectionMap(IDirect3DBaseTexture9* ReflectionMap)
 	if (ReflectionMap == WaterReflectionMapB) return;
 	WaterReflectionMapB = ReflectionMap;
 	Rebind(TheTextureManager->WaterReflectionMapTextures, ReflectionMap);
+}
+
+bool TextureManager::EnsureTerrainBlendDepth() {
+	if (TerrainBlendDepthTexture) return true;
+	if (!TheRenderManager || !TheRenderManager->device) return false;
+	IDirect3DTexture9* tex = nullptr;
+	if (FAILED(MakeReadableDepth(TheRenderManager->device, TheRenderManager->width, TheRenderManager->height, &tex)) || !tex) {
+		return false;
+	}
+	TerrainBlendDepthTexture = tex;
+	NvAPI_D3D9_RegisterResource(TerrainBlendDepthTexture);
+	return true;
 }
 
 

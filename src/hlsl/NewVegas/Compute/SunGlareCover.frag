@@ -4,13 +4,15 @@
 #extension GL_GOOGLE_include_directive : enable
 #include "SunGlareCommon.glsl"
 
-layout(set = 1, binding = 0) uniform texture2D t_rendered;   // TESR_RenderedBuffer (LINEAR, CLAMP)
-layout(set = 1, binding = 1) uniform texture2D t_depth;      // TESR_DepthBuffer (POINT, CLAMP)
+layout(set = 1, binding = 0) uniform texture2D t_rendered;     // TESR_RenderedBuffer (LINEAR, CLAMP)
+layout(set = 1, binding = 1) uniform texture2D t_depth;        // TESR_DepthBuffer (POINT, CLAMP)
+layout(set = 1, binding = 2) uniform texture2D t_cloudHistory; // TESR_CloudHistory (LINEAR, CLAMP)
 
 layout(push_constant) uniform Push {
     uint linearSampler;     // 0: LINEAR, CLAMP
     uint pointSampler;      // 4: POINT, CLAMP
-    uint pad[2];            // 8..15
+    uint cloudValid;        // 8: 1 when VolumetricClouds history is active
+    uint pad;               // 12
 } pc;
 
 layout(location = 0) in vec2 uv;
@@ -58,5 +60,9 @@ void main() {
     float onScreen = saturate(min(edge.x, edge.y) / 0.04 + 1.0);
     onScreen *= (cb.viewSpaceLightDir.z > 0.0) ? 1.0 : 0.0;
     vec2 cover = sgCover(sun);
+    if (pc.cloudValid != 0u) {
+        float cloudTrans = textureLod(sampler2D(t_cloudHistory, NVR_SAMPLER(pc.linearSampler)), clamp(sun, 0.0, 1.0), 0.0).a;
+        cover.y *= smoothstep(0.02, 0.25, cloudTrans);
+    }
     o_color = vec4(cover.x * cover.y * onScreen, cover.x, cover.y, cb.glareSun.w);
 }

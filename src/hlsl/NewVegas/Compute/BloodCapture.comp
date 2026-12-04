@@ -43,6 +43,8 @@ layout(set = 2, binding = 0, std140) uniform CaptureUBO {
     vec4  simDt;         // x = dt, y = poolVol, z = 0, w = 0
     PatchInfo  patches[64];
     GeyserInfo geysers[16];
+    vec4       patchColor[64];
+    vec4       geyserColor[16];
 } cb;
 
 shared vec4 s_hitPos[16]; // xyz = world collision pos, w = pooled deposit volume (dt * rate)
@@ -265,6 +267,8 @@ void main() {
         for (int i = 0; i < cb.counts.y; i++) {
             const vec4 hp = s_hitPos[i];
             if (hp.w <= 1.0e-5) continue;
+            const vec3 colDiff = abs(cb.patchColor[activeIdx].rgb - cb.geyserColor[i].rgb);
+            if ((colDiff.r + colDiff.g + colDiff.b) >= 0.25) continue;
             const vec4 hv = s_hitVel[i];
             const float d = length(vec2(wx, wy) - hp.xy);
             const float rad = max(hv.z, 1.0);

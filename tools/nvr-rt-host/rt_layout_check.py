@@ -20,10 +20,14 @@ import sys
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "..", ".."))
 RT = "src/hlsl/NewVegas/Compute/Rt/"
 
-# (C++ file, struct name) -> shader files whose `uniform Pass` block it fills
+# (C++ file, struct name) -> shader specs (`path` or `(path, variant_define)`) whose `uniform Pass` / `uniform Constants` block it fills
 PAIRS = [
-    (("src/core/RtLampShadows.h", "PassConstants"), [RT + "RtLampTrace.comp", RT + "RtLampTraceMany.comp", RT + "RtLampTraceRestir.comp"]),
+    (("src/core/RtLampShadows.h", "PassConstants"), [RT + "RtLampTrace.comp", RT + "RtLampTraceMany.comp", RT + "RtLampTraceRestir.comp", RT + "RtLampEye.comp"]),
     (("src/core/RtLampShadows.h", "PrimaryConstants"), [RT + "RtLampPrimary.comp"]),   # 2026-11-07 SameFrame
+    (("src/core/RtAmbient.h", "TraceConstants"), [(RT + "RtAOTrace.comp", None)]),
+    (("src/core/RtAmbient.h", "GIConstants"), [(RT + "RtAOTrace.comp", "RT_GI_PASS")]),
+    (("src/core/RtAmbient.h", "CacheConstants"), [(RT + "RtAOTrace.comp", "RT_CACHE_PASS")]),
+    (("src/core/RtFogLampGrid.h", "PassConstants"), [RT + "RtFogLamps.comp"]),
     (("src/core/RtPathTrace.cpp", "PassConstants"), [RT + "RtPathTrace.comp"]),
     (("src/core/RtPathTrace.cpp", "RestirConstants"), [RT + "RtRestirGI.comp"]),
     (("src/core/RtPathTrace.cpp", "EmissiveConstants"), [RT + "RtEmissiveBuild.comp"]),   # 2026-11-07 ptaaa-emissive
@@ -82,6 +86,10 @@ def body_after(text, start):
 
 def cpp_layout(path, name):
     text = strip_comments(open(os.path.join(ROOT, path), encoding="utf-8", errors="replace").read())
+    consts = {}
+    for cm in re.finditer(r"\b(?:constexpr|const)\s+(?:int|unsigned)\s+([^;]+);", text):
+        for kv in re.finditer(r"(\w+)\s*=\s*(\d+)", cm.group(1)):
+            consts[kv.group(1)] = int(kv.group(2))
     m = re.search(r"\bstruct\s+" + re.escape(name) + r"\s*\{", text)
     if not m:
         raise ValueError(f"{path}: no struct {name}")
@@ -90,7 +98,7 @@ def cpp_layout(path, name):
         decl = decl.strip()
         if not decl:
             continue
-        t = re.match(r"(float|D3DXVECTOR4|uint32_t|UInt32)\s+(.*)$", decl, re.S)
+        t = re.match(r"(float|D3DXVECTOR4|D3DXMATRIX|uint32_t|UInt32)\s+(.*)$", decl, re.S)
         if t and t.group(1) in ("uint32_t", "UInt32"):   # (2026-11-07) 4-byte scalars (a push block's sampler indices)
             for d in t.group(2).split(","):
                 members.append((d.strip(), offset, 4))
@@ -106,11 +114,16 @@ def cpp_layout(path, name):
             raise ValueError(f"{path} {name}: member '{decl}' is not float[4]-based (check it by hand)")
         for d in t.group(2).split(","):
             d = d.strip()
-            dm = re.match(r"(\w+)((?:\s*\[\s*\d+\s*\])*)$", d)
+            dm = re.match(r"(\w+)((?:\s*\[\s*\w+\s*\])*)$", d)
             if not dm:
                 raise ValueError(f"{path} {name}: cannot read '{d}'")
-            dims = [int(x) for x in re.findall(r"\d+", dm.group(2))]
-            if t.group(1) == "float" and len(dims) == 1 and dims[0] == 16:
+            raw_dims = re.findall(r"\[\s*(\w+)\s*\]", dm.group(2))
+            dims = [int(x) if x.isdigit() else consts[x] for x in raw_dims]
+            if t.group(1) == "D3DXMATRIX":
+                vec4s = 4
+                for x in dims:
+                    vec4s *= x
+            elif t.group(1) == "float" and len(dims) == 1 and dims[0] == 16:
                 vec4s = 4   # (2026-11-07) float[16]: a mat4 (the push block's reprojection)
             elif t.group(1) == "float":
                 if not dims or dims[-1] != 4:
@@ -127,8 +140,45 @@ def cpp_layout(path, name):
     return members, offset
 
 
-def glsl_layout(path):
-    text = strip_comments(open(os.path.join(ROOT, path), encoding="utf-8", errors="replace").read())
+def select_glsl_variant(text, define):
+    """Select active #ifdef/#elif/#else block inside RtAOTrace.comp-style multi-pass uniform headers."""
+    lines = text.splitlines(True)
+    out = []
+    # Track nesting only for top-level RT_GI_PASS / RT_CACHE_PASS block switches
+    state_stack = []
+    for line in lines:
+        s = line.strip()
+        m_if = re.match(r"#ifdef\s+(RT_GI_PASS|RT_CACHE_PASS)\b", s)
+        if m_if:
+            active = (define == m_if.group(1))
+            state_stack.append([active, active])
+            continue
+        if state_stack:
+            m_elif = re.match(r"#elif\s+defined\s*\(\s*(RT_GI_PASS|RT_CACHE_PASS)\s*\)", s)
+            if m_elif:
+                cur = state_stack[-1]
+                active = (not cur[1]) and (define == m_elif.group(1))
+                cur[0] = active
+                cur[1] = cur[1] or active
+                continue
+            if s.startswith("#else"):
+                cur = state_stack[-1]
+                cur[0] = not cur[1]
+                cur[1] = True
+                continue
+            if s.startswith("#endif"):
+                state_stack.pop()
+                continue
+            if not all(st[0] for st in state_stack):
+                continue
+        out.append(line)
+    return "".join(out)
+
+
+def glsl_layout(path, define=None):
+    text = open(os.path.join(ROOT, path), encoding="utf-8", errors="replace").read()
+    text = select_glsl_variant(text, define)
+    text = strip_comments(text)
     # (2026-11-15 rt-denoise-inputs) the test-only variants' extra members (variants.txt -D...): the plain pass is the one checked here
     text = re.sub(r"#ifdef\s+(?:NVR_CONFIDENCE|NVR_RR_MIRROR_MOTION).*?#endif", "", text, flags=re.S)
     blocks = list(re.finditer(r"std140\)\s*uniform\s+\w+\s*\{", text))
@@ -198,26 +248,28 @@ def main():
         except ValueError as e:
             print(f"SKIP {cpp} {name}: {e}")
             continue
-        for sh in shaders:
+        for spec in shaders:
+            sh, define = spec if isinstance(spec, tuple) else (spec, None)
+            tag = f"{os.path.basename(sh)}[{define}]" if define else os.path.basename(sh)
             try:
-                g = glsl_layout(sh)
+                g = glsl_layout(sh, define)
             except OSError as e:
-                print(f"FAIL {sh}: {e}")
+                print(f"FAIL {tag}: {e}")
                 failures += 1
                 continue
             except ValueError as e:
-                print(f"SKIP {sh}: {e}")
+                print(f"SKIP {tag}: {e}")
                 continue
-            errs = compare(f"{os.path.basename(cpp)} {name}", c, os.path.basename(sh), g)
+            errs = compare(f"{os.path.basename(cpp)} {name}", c, tag, g)
             checked += 1
             common = len({n for n, _, _ in c[0]} & {n for n, _, _ in g[0]})
             if errs:
                 failures += 1
-                print(f"FAIL {os.path.basename(sh)} <- {os.path.basename(cpp)} {name}")
+                print(f"FAIL {tag} <- {os.path.basename(cpp)} {name}")
                 for e in errs:
                     print("     " + e)
             else:
-                print(f"ok   {os.path.basename(sh)} <- {os.path.basename(cpp)} {name} ({c[1]} / {g[1]} bytes, {common} named members at the same offsets)")
+                print(f"ok   {tag} <- {os.path.basename(cpp)} {name} ({c[1]} / {g[1]} bytes, {common} named members at the same offsets)")
     for (mf, mn), (gf, gn) in MIRRORS:
         try:
             m, g = cpp_layout(mf, mn), cpp_layout(gf, gn)

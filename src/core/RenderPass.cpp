@@ -2,6 +2,7 @@
 #include "ClothWind.h"
 #include "PlantWind.h"	// UNOFFICIAL 2026-10-20 plant wind: a static plant's shadow moves with it
 #include "ShadowBoneUpload.h"
+#include "LeanHooks.h"	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the cube passes' lean constants and the one-call bone upload
 #include "OrthoProbe.h"	// UNOFFICIAL 2026-10-17 test tools: ortho map caster dump
 #include "SunShadowStats.h"	// UNOFFICIAL 2026-10-21 test tools: where the sun cascades' CPU time goes
 
@@ -72,6 +73,62 @@ void RenderPass::UpdateShadowWorld(NiGeometry* caster) {
 // game's draw calls (OnlyRender, DrawPartition) only draw. Records that bind textures or buffers in SetCT are not trimmed.
 struct ConstantRun { const ShaderRecord* record = nullptr; std::vector<D3DXVECTOR4> sent; bool valid = false; };
 static ConstantRun VertexRun, PixelRun;
+
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, lean-cube-caster-draws): the lamp cube faces' passes (RenderPass::LeanCube) take SetCTLean
+// as well. Exact on the same grounds as the sun's: between two casters of one pass only SetCT writes the registers of these shaders'
+// constants (cube vertex c0-c8 and c129, pixel c0), the bones excepted, which LeanBoneLimit guards. The other writers in a cube pass: the
+// SpeedTree pass's leaf data (c63-c130: LeanExclude, never lean), the terrain LOD pass (c140-c145), the cloth / plant wind and the Pip-Boy fit
+// (c182 up), ManyLamps' pixel restores (c37 up), the game's draw calls (draws only). CubeLeanPass keeps a pass on SetCT when one of its
+// shaders has a constant in those registers, so a later layout change falls back by itself instead of breaking the draw.
+static bool RecordClearOf(const ShaderRecord* record, UInt32 first, UInt32 end) {
+	if (!record) return true;
+	for (UInt32 c = 0; c < record->FloatShaderValuesCount; c++) {
+		const ShaderFloatValue& constant = record->FloatShaderValues[c];
+		if (constant.RegisterIndex < end && first < constant.RegisterIndex + constant.RegisterCount) return false;
+	}
+	return true;
+}
+static bool CubeLeanPass(const RenderPass* pass) {
+	return pass != RenderPass::LeanExclude && RecordClearOf(pass->VertexShader, 140, 146) && RecordClearOf(pass->VertexShader, 182, 256) &&
+		RecordClearOf(pass->PixelShader, 37, 256) && RecordClearOf(pass->AlphaPixelShader, 37, 256);
+}
+// The lowest vertex register at or above c9 that a constant of the record covers (256: none): a skinned partition's bones (c9 up, 3 per
+// bone) reach it from 9 + 3 x bones on (ShadowCubeMap.vso: c129 after 40 bones).
+static UInt32 BoneLimitOf(const ShaderRecord* record) {
+	UInt32 limit = 256;
+	for (UInt32 c = 0; record && c < record->FloatShaderValuesCount; c++) {
+		const ShaderFloatValue& constant = record->FloatShaderValues[c];
+		if (constant.RegisterIndex + constant.RegisterCount > 9) limit = (std::min)(limit, (std::max)(constant.RegisterIndex, (UInt32)9));
+	}
+	return limit;
+}
+// Set by RenderAccum for a lean cube pass (0 otherwise): a partition whose bones reach this register leaves the next caster a full SetCT
+// (VertexRun.valid false), as today's SetCT of every caster puts the overwritten constant back.
+static UInt32 LeanBoneLimit = 0;
+
+#if NVR_TEST_TOOLS
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): F10 self-check of a lean cube draw, 1 caster in 64: the device registers of both shaders'
+// constants, read back right before the draw, against the values SetCT would send now. A failed read (a pure native D3D9 device) counts as
+// unchecked, not as a difference. Reads only.
+static void LeanCubeCheck(const ShaderRecord* vertex, const ShaderRecord* pixel) {
+	static D3DXVECTOR4 readBack[256];
+	IDirect3DDevice9* device = TheRenderManager->device;
+	bool same = true;
+	for (int kind = 0; kind < 2; kind++) {
+		const ShaderRecord* record = kind ? pixel : vertex;
+		for (UInt32 c = 0; record && c < record->FloatShaderValuesCount; c++) {
+			const ShaderFloatValue& constant = record->FloatShaderValues[c];
+			if (!constant.Value || constant.RegisterIndex + constant.RegisterCount > 256) continue;
+			const HRESULT read = kind ? device->GetPixelShaderConstantF(constant.RegisterIndex, (float*)readBack, constant.RegisterCount)
+				: device->GetVertexShaderConstantF(constant.RegisterIndex, (float*)readBack, constant.RegisterCount);
+			if (FAILED(read)) { RenderPass::LeanCubeUnchecked++; return; }
+			if (memcmp(readBack, constant.Value, constant.RegisterCount * sizeof(D3DXVECTOR4))) same = false;
+		}
+	}
+	RenderPass::LeanCubeChecks++;
+	if (!same) RenderPass::LeanCubeMisses++;
+}
+#endif
 
 static void SetCTLean(ShaderRecord* record, ConstantRun& run) {
 	if (run.valid && run.record == record) {
@@ -182,7 +239,12 @@ void RenderPass::RenderAccum() {
 	ShaderRecordPixel* currentPS = PixelShader;
 	state->SetPixelShader(currentPS->ShaderHandle, false);
 	state->SetVertexShader(VertexShader->ShaderHandle, false);
-	const bool lean = Lean;
+	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, lean-cube-caster-draws): a lamp cube face's pass (LeanCube, only while LeanHooks is on)
+	// takes SetCTLean when CubeLeanPass allows it; exact, see CubeLeanPass. The wind shortcut stays Lean's (the sun's) alone. Off: lean = Lean.
+	const bool cubeLean = LeanCube && !Lean && CubeLeanPass(this);
+	const bool lean = Lean || cubeLean;
+	const bool leanWind = Lean;
+	LeanBoneLimit = cubeLean ? BoneLimitOf(VertexShader) : 0;
 	VertexRun.valid = PixelRun.valid = false;	// a new pass: its first caster does the full SetCT
 
 	for (;;) {
@@ -213,10 +275,10 @@ void RenderPass::RenderAccum() {
 #if NVR_TEST_TOOLS
 		if (stats) t2 = SunShadowStats::Now();
 #endif
-		if (!lean || !WindLeavesStill(caster)) {
+		if (!leanWind || !WindLeavesStill(caster)) {	// (2026-11-30 LeanHooks: leanWind, which is Lean: the cube passes keep both calls)
 			ClothWind::ForGeometry(TheRenderManager->device, caster, true, FirstPerson);	// UNOFFICIAL cloth wind: the cloth's shadow moves with it
 			PlantWind::ForGeometry(TheRenderManager->device, caster, true, FirstPerson);	// UNOFFICIAL 2026-10-20 plant wind: so does a static plant's
-			if (lean) LearnWindVerdict(caster);
+			if (leanWind) LearnWindVerdict(caster);
 		}
 		if (LayerMode == 1 && (caster->skinInstance || this == LayerTreePass || WindMoves(caster))) {	// UNOFFICIAL 2026-10-31 SunLayers
 			auto owner = LayerGeoRef.find(caster);
@@ -231,6 +293,13 @@ void RenderPass::RenderAccum() {
 		if (OrthoProbe::Recording) OrthoProbe::OnDraw(this, caster);	// UNOFFICIAL 2026-10-17: only while an ortho dump is recorded
 		if (stats) t3 = SunShadowStats::Now();
 #endif
+		if (cubeLean && LeanHooks::F10) {	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): F10 only (the count; in test builds LeanCubeCheck)
+			RenderPass::LeanCubeDraws++;
+#if NVR_TEST_TOOLS
+			static unsigned leanCubeTick = 0;
+			if ((++leanCubeTick & 63) == 0) LeanCubeCheck(VertexShader, wantedPS);
+#endif
+		}
 
 		RenderGeometry(caster);
 		ClothWind::AfterDraw(TheRenderManager->device);	// UNOFFICIAL 2026-10-19: no cloth values left behind for other draws
@@ -241,6 +310,7 @@ void RenderPass::RenderAccum() {
 		}
 #endif
 	}
+	LeanBoneLimit = 0;	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the guard belongs to this pass's draws only
 }
 
 
@@ -476,6 +546,22 @@ void SkinnedGeoShadowRenderPass::UpdateConstants(NiGeometry* caster) {
 }
 
 
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, shadow-bones-one-upload): a partition's bones. Off: UploadShadowBones, as before. On: the
+// same registers in one call (UploadShadowBonesLean, ShadowBoneUpload.h: exact, tests/shadow_bones.cpp), then the lean cube pass's guard: bones
+// that reach a constant of the bound vertex shader (c129 on the cube's) leave the next caster a full SetCT, which today's SetCT always is.
+static void UploadPartitionBones(NiSkinInstance* skin, NiSkinPartition::Partition* part) {
+	if (!LeanHooks::On) {
+		UploadShadowBones(TheRenderManager->device, (const float*)skin->BoneMatrixes, part->pBones, part->Bones);
+		return;
+	}
+	const unsigned int runs = UploadShadowBonesLean(TheRenderManager->device, (const float*)skin->BoneMatrixes, part->pBones, part->Bones);
+	if (LeanHooks::F10 && RenderPass::LeanCube) {	// in lamp cube faces (the POINT SHADOWS line's frames): how many partitions had several runs, the calls saved
+		RenderPass::LeanBoneParts++;
+		if (runs > 1) { RenderPass::LeanBoneGathered++; RenderPass::LeanBoneCallsSaved += runs - 1; }
+	}
+	if (LeanBoneLimit && 9 + 3 * (UInt32)part->Bones > LeanBoneLimit) VertexRun.valid = false;
+}
+
 void SkinnedGeoShadowRenderPass::RenderGeometry(NiGeometry* caster) {
 	NiGeometryData* data = caster->geomData;
 	NiGeometryBufferData* buffer = data->m_pkBuffData;
@@ -505,7 +591,7 @@ void SkinnedGeoShadowRenderPass::RenderGeometry(NiGeometry* caster) {
 
 		buffer = part->BuffData;
 		if (buffer) {
-			UploadShadowBones(TheRenderManager->device, (const float*)skin->BoneMatrixes, part->pBones, part->Bones);
+			UploadPartitionBones(skin, part);	// (2026-11-30 LeanHooks: UploadShadowBones there when off)
 
 			//TheRenderManager->PackSkinnedGeometryBuffer(buffers, ModelData, SkinInstance, Partition, ShaderDeclaration);
 			DrawSkinnedGeometryBuffer(caster, buffer, part);
@@ -523,7 +609,7 @@ void SkinnedGeoShadowRenderPass::RenderGeometry(NiGeometry* caster) {
 			if (dismember[p].Enabled) {
 				buffer = part->BuffData;
 				if (buffer) {
-					UploadShadowBones(TheRenderManager->device, (const float*)skin->BoneMatrixes, part->pBones, part->Bones);
+					UploadPartitionBones(skin, part);	// (2026-11-30 LeanHooks: UploadShadowBones there when off)
 
 
 					DrawSkinnedGeometryBuffer(caster, buffer, part);

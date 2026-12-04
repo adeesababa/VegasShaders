@@ -233,7 +233,7 @@ PixResult main(PixVaryings pa, float2 vpos_s : VPOS) {
             fdSpec = sunCol * (pa.f_amount.z * pow(saturate(dot(normal.xyz, fdH)), GrassMaterial.w) * saturate(dot(normal.xyz, fdL)) * GrassMaterial.z * normal.w);
         }
         float3 fdRest = (PBRAmbient(pa.f_ambient.xyz) * pa.f_amount.x + SkyAmbient(shadow_normal, sky_scale)) * TESR_GrassBrightness.y;
-        [branch] if (TESR_GrassLightData.x > 0.0f)
+        [branch] if (TESR_GrassLightData.x > 0.0f && TESR_GrassLightData.z < 0.5f)
             fdRest += GrassLamps(pa.f_shadow_world_pos.xyz, normal.xyz) * pa.f_amount.x;
         const float3 fdSun = sunCol * (sun_base * sunNightScale);
         const float3 fdBase = LinColor(base_rgb.rgb);
@@ -241,7 +241,10 @@ PixResult main(PixVaryings pa, float2 vpos_s : VPOS) {
         pr.f_color.rgb = lerp(LinEncode(fdRest * fdBase * TESR_GrassBrightness.x), pa.f_fog.rgb, 1.0f - fdKeep);
         const float3 fdSunBaseCol = PBRLight(pa.f_sun_colour);
         const float3 fdHue = FoliageHue(fdSunBaseCol);
-        const float3 fdAlbedo = saturate(fdBase * TESR_GrassBrightness.x * saturate(sunCol / max(fdSunBaseCol, 1.0e-6f)) * grass_shade);
+        const float3 fdTint = max(fdSunBaseCol.r, max(fdSunBaseCol.g, fdSunBaseCol.b)) > 1.0e-5f
+            ? saturate(sunCol / max(fdSunBaseCol, 1.0e-6f))
+            : 1.0f;
+        const float3 fdAlbedo = saturate(fdBase * TESR_GrassBrightness.x * fdTint * grass_shade);
         pr.capturedPad1 = float4(fdAlbedo, grass_written);
         pr.capturedPad2.b = FoliageSunCode(FoliageFit(fdSun * fdBase * TESR_GrassBrightness.x, fdAlbedo * fdHue));
         pr.capturedPad2.g = FDFoliageGrassCode(fdKeep, FoliageHighlightEnc(FoliageFit(fdSpec * (sunNightScale * TESR_GrassBrightness.x), fdHue)));

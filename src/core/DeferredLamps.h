@@ -7,6 +7,7 @@
 // main list's G-buffer is resolved and before LinearScene encodes the frame. Live (A/B): false binds the forward Interior records again.
 // Off: no record is loaded, nothing is hooked, the shaders are as before.
 #include "ManyLamps.h"
+#include "PbrDfgLut.h"
 #include "CapturedNormals.h"
 #include "LinearScene.h"
 #include "ShaderRecord.h"
@@ -94,6 +95,13 @@ namespace DeferredLamps {
 	inline IDirect3DSurface9* ComputeRt0DummySurf = nullptr;
 	inline IDirect3DTexture9* ComputeSpecDummyTex = nullptr;
 	inline IDirect3DSurface9* ComputeSpecDummySurf = nullptr;
+	inline IDirect3DCubeTexture9* ComputeDummyCubeTex = nullptr;
+	inline IDirect3DBaseTexture9* EnsureDummyCube(IDirect3DDevice9* d) {
+		if (!ComputeDummyCubeTex && d) {
+			d->CreateCubeTexture(1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &ComputeDummyCubeTex, NULL);
+		}
+		return ComputeDummyCubeTex;
+	}
 	inline bool ComputeTried = false;
 	inline bool ComputeFailed = false;
 	inline unsigned long long StatCompute = 0;
@@ -211,6 +219,7 @@ namespace DeferredLamps {
 	inline void BeginFrame() {
 		Frame++;
 		ShadowedThisFrame = false;	// (fd-batchA item 2)
+		AppliedKeepDarkeningThisFrame = false;
 		InteriorDir.active = false;
 		ForwardBinder[0] = 0; ForwardBindsFrame = 0;
 		if (!WantedAtStartup()) { Live = false; return; }
@@ -438,6 +447,7 @@ namespace DeferredLamps {
 		UINT pointSampler;
 		UINT flags;
 		UINT pad;
+		UINT mipSampler;
 	};
 	struct ComputeConstants {
 		int   viewport[4];         // 0
@@ -478,8 +488,12 @@ namespace DeferredLamps {
 		float intDirColor[4];      // 41: sunColor.rgb, 0
 		float intDirVis[4];        // 42: LandCrackShadow, AuthoredHighlight, specFadeStart, specFadeInvRange
 		float skyIrradiance[9][4]; // 43..51: TESR_SkyIrradianceObjects[0..8]
+		float pbrIbl[4];           // 52: PBR v2 IBL (cubeWeight, maxMip, metalReflScale, invCubeStrength)
+		float pbrAmb[4];           // 53: PBR v2 linear cell ambient.rgb + dielReflScale
+		float pbrReflHandoff[4];   // 54: (worldReflWeight, maxRough, 0, 0) for Reflections <-> PBR v2 IBL handoff
+		float pbrDfg[1024][4];     // 55..1078: PBR v2 table (PbrDfgLut.h; Compute/PbrCore.glsl)
 	};
-	static_assert(sizeof(ComputeConstants) == 52 * 16, "DeferredLamps ComputeConstants layout mismatch");
+	static_assert(sizeof(ComputeConstants) == (55 + 1024) * 16, "DeferredLamps ComputeConstants layout mismatch");
 
 	struct KeepDarkConstants {
 		int   viewport[4];         // 0
@@ -533,18 +547,20 @@ namespace DeferredLamps {
 			if (ComputeTried) return false;
 			ComputeTried = true;
 			static const NVR_EXT_BINDING_DESC kBindings[] = {
-				{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE,  0, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_albedo
-				{ 1, 1, NVR_EXT_BIND_SAMPLED_IMAGE,  1, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_material
-				{ 1, 2, NVR_EXT_BIND_SAMPLED_IMAGE,  2, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_normals
-				{ 1, 3, NVR_EXT_BIND_SAMPLED_IMAGE,  3, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_lampTable
-				{ 1, 4, NVR_EXT_BIND_SAMPLED_IMAGE,  4, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_shadowAtlas
-				{ 1, 5, NVR_EXT_BIND_SAMPLED_IMAGE,  5, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_rtLampVis
-				{ 1, 6, NVR_EXT_BIND_SAMPLED_IMAGE,  6, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_depth
-				{ 1, 7, NVR_EXT_BIND_STORAGE_IMAGE,  7, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_scene
-				{ 1, 8, NVR_EXT_BIND_STORAGE_IMAGE,  8, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_skinSpec
-				{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 }, // Constants
-				{ 0, 0, NVR_EXT_BIND_SAMPLER,        0, NVR_EXT_VIEW_2D, FALSE, 0 }, // linearSampler
-				{ 0, 0, NVR_EXT_BIND_SAMPLER,        1, NVR_EXT_VIEW_2D, FALSE, 4 }, // pointSampler
+				{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE,  0, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_albedo
+				{ 1, 1, NVR_EXT_BIND_SAMPLED_IMAGE,  1, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_material
+				{ 1, 2, NVR_EXT_BIND_SAMPLED_IMAGE,  2, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_normals
+				{ 1, 3, NVR_EXT_BIND_SAMPLED_IMAGE,  3, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_lampTable
+				{ 1, 4, NVR_EXT_BIND_SAMPLED_IMAGE,  4, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_shadowAtlas
+				{ 1, 5, NVR_EXT_BIND_SAMPLED_IMAGE,  5, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_rtLampVis
+				{ 1, 6, NVR_EXT_BIND_SAMPLED_IMAGE,  6, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_depth
+				{ 1, 7, NVR_EXT_BIND_STORAGE_IMAGE,  7, NVR_EXT_VIEW_2D,   TRUE,  0 }, // i_scene
+				{ 1, 8, NVR_EXT_BIND_STORAGE_IMAGE,  8, NVR_EXT_VIEW_2D,   TRUE,  0 }, // i_skinSpec
+				{ 1, 9, NVR_EXT_BIND_SAMPLED_IMAGE,  9, NVR_EXT_VIEW_CUBE, FALSE, 0 }, // t_envCube
+				{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D,   FALSE, 0 }, // Constants
+				{ 0, 0, NVR_EXT_BIND_SAMPLER,        0, NVR_EXT_VIEW_2D,   FALSE, 0 }, // linearSampler
+				{ 0, 0, NVR_EXT_BIND_SAMPLER,        1, NVR_EXT_VIEW_2D,   FALSE, 4 }, // pointSampler
+				{ 0, 0, NVR_EXT_BIND_SAMPLER,        2, NVR_EXT_VIEW_2D,   FALSE, 16 }, // mipSampler
 			};
 			ComputePipeline = DxvkCompute::CreatePipeline("DeferredLamps", kBindings, _countof(kBindings), sizeof(ComputePush), true);
 			if (ComputePipeline) ComputeUbo = DxvkCompute::CreateBuffer(sizeof(ComputeConstants), NVR_EXT_BUFFER_UNIFORM | NVR_EXT_BUFFER_TRANSFER_DST, "DeferredLamps UBO");
@@ -574,6 +590,18 @@ namespace DeferredLamps {
 			}
 		}
 		return true;
+	}
+
+	// UNOFFICIAL 2026-12-01 Indoor ShadowDetail weights ([Shaders.PBR.ShadowDetail], live):
+	// BumpedSkylight -> cb.spare[2], MicroCavity -> cb.spare[3] in DeferredLamps.comp.
+	inline bool ReadIntShadowDetail(float& bumpedSky, float& microCavity) {
+		bumpedSky = 0.0f;
+		microCavity = 0.0f;
+		if (!TheShaderManager || !TheShaderManager->Shaders.PBR || !TheShaderManager->Shaders.PBR->Enabled) return false;
+		if (!TheSettingManager || TheSettingManager->GetSettingI("Shaders.PBR.ShadowDetail", "Enabled") == 0) return false;
+		bumpedSky = std::clamp(TheSettingManager->GetSettingF("Shaders.PBR.ShadowDetail", "BumpedSkylight"), 0.0f, 2.0f);
+		microCavity = std::clamp(TheSettingManager->GetSettingF("Shaders.PBR.ShadowDetail", "MicroCavity"), 0.0f, 2.0f);
+		return bumpedSky > 0.001f || microCavity > 0.001f;
 	}
 
 	inline bool CanFoldInteriorDir(IDirect3DDevice9* d, const D3DSURFACE_DESC& t) {
@@ -607,15 +635,21 @@ namespace DeferredLamps {
 		if (vp.Width == 0 || vp.Height == 0) return false;
 
 		auto copyConst = [](float dst[4], const char* name) {
-			auto found = TheShaderManager->ConstantsTable.find(name);
+			auto found = TheShaderManager->FindConstant(name);
 			if (found != TheShaderManager->ConstantsTable.end() && found->second) memcpy(dst, found->second, 16);
 		};
 
 		ComputeConstants cb = {};
+		const bool exterior = TheShaderManager && TheShaderManager->GameState.isExterior;
+		const bool pbrV2On = TheSettingManager && TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0;
+		float intSdBumped = 0.0f, intSdCavity = 0.0f;
+		const bool intSdOn = !exterior && !Vm.on && DebugView == 0 && CapturedNormals::V2CompiledIn() &&
+			ReadIntShadowDetail(intSdBumped, intSdCavity);
+		const bool intFullScreen = !exterior && !Vm.on && DebugView == 0 && CapturedNormals::V2CompiledIn() && (pbrV2On || intSdOn);
 		const bool lists = ManyLamps::ListsFrame == ManyLamps::FrameId;
 		int tileMinX = 0, tileMinY = 0, tileMaxX = (int)vp.Width, tileMaxY = (int)vp.Height;
 		bool skipComputeDispatch = false;
-		if (!intDir.active && !Vm.on && DebugView == 0 && hasLampBinds && lists &&
+		if (!intDir.active && !intFullScreen && !Vm.on && DebugView == 0 && hasLampBinds && lists &&
 			ManyLamps::CountsFrame == ManyLamps::FrameId &&
 			ManyLamps::TilesX > 0 && ManyLamps::TilesY > 0 &&
 			(float)vp.Width == ManyLamps::BinWidth && (float)vp.Height == ManyLamps::BinHeight &&
@@ -689,7 +723,7 @@ namespace DeferredLamps {
 		bool landLive = false;
 		{
 			auto constant = [](const char* name) -> const float* {
-				auto found = TheShaderManager->ConstantsTable.find(name);
+				auto found = TheShaderManager->FindConstant(name);
 				return found != TheShaderManager->ConstantsTable.end() ? (const float*)found->second : nullptr;
 			};
 			const float* terrain = constant("TESR_TerrainData");
@@ -706,6 +740,7 @@ namespace DeferredLamps {
 		}
 
 		copyConst(cb.pbrData, "TESR_PBRData");
+		cb.pbrData[0] = (TheShaderManager && TheShaderManager->Shaders.PBR) ? TheShaderManager->Shaders.PBR->RmaosSettings.AOScaleNow : 1.0f;
 		copyConst(cb.pbrExtraData, "TESR_PBRExtraData");
 		copyConst(cb.pbrMetal, "TESR_PBRMetal");
 		copyConst(cb.pbrMetalLook, "TESR_PBRMetalLook");
@@ -778,18 +813,50 @@ namespace DeferredLamps {
 			if (sssMode >= 1 && sssMode <= 3) flags |= 1u << 21u;
 		}
 		if (Vm.on) flags |= 1u << 22u;
-		const bool tileAligned = !intDir.active && !Vm.on && DebugView == 0 && hasLampBinds && lists &&
+		const bool tileAligned = !intDir.active && !intFullScreen && !Vm.on && DebugView == 0 && hasLampBinds && lists &&
 			ManyLamps::TilesX > 0 && ManyLamps::TilesY > 0 &&
 			(float)vp.Width == ManyLamps::BinWidth && (float)vp.Height == ManyLamps::BinHeight &&
 			ManyLamps::TileSize >= 64 && (ManyLamps::TileSize % 8) == 0 &&
 			(tileMinX % ManyLamps::TileSize) == 0 && (tileMinY % ManyLamps::TileSize) == 0;
 		if (tileAligned) flags |= 1u << 23u;
+		// UNOFFICIAL 2026-12-01 PBR v2 ([Shaders.PBR.Main] PbrV2, live): kFlagPbrV2, IBL params and the table PbrCore.glsl reads.
+		if (pbrV2On) flags |= 1u << 24u;
+		if (!exterior) flags |= 1u << 25u;
+		memcpy(cb.pbrIbl, &PBRShaders::IblParams, sizeof(cb.pbrIbl));
+		memcpy(cb.pbrAmb, &PBRShaders::IblAmbient, sizeof(cb.pbrAmb));
+		memset(cb.pbrReflHandoff, 0, sizeof(cb.pbrReflHandoff));
+		const ReflectionsEffect* refl = TheShaderManager ? TheShaderManager->Effects.Reflections : nullptr;
+		if (Vm.on) {
+			if (refl && refl->WeaponReflectionsActive()) {
+				const float handoff = 1.0f - std::clamp(refl->Settings.RtWeapon * 0.7f, 0.0f, 0.85f);
+				cb.pbrIbl[2] *= handoff;
+				cb.pbrAmb[3] *= handoff;
+			}
+		} else if (refl && refl->Enabled && refl->Settings.MaterialAware == 1 && refl->Settings.MaterialReflect > 0.0f) {
+			const float reflScale = (TheShaderManager && TheShaderManager->Shaders.PBR)
+				? (exterior ? TheShaderManager->Shaders.PBR->ReflectivitySettings.Exterior : TheShaderManager->Shaders.PBR->ReflectivitySettings.Interior)
+				: 1.0f;
+			cb.pbrReflHandoff[0] = std::clamp(refl->Settings.MaterialReflect * reflScale, 0.0f, 1.0f);
+			cb.pbrReflHandoff[1] = std::clamp(refl->Settings.MaterialMaxRoughness, 0.05f, 1.0f);
+		}
+		if (!Vm.on && CapturedNormals::V2CompiledIn() && hasLampBinds &&
+			TheShaderManager && TheShaderManager->Shaders.Grass &&
+			TheShaderManager->Shaders.Grass->Enabled &&
+			TheShaderManager->Shaders.Grass->Lights.Enabled &&
+			TheShaderManager->Shaders.Grass->Lights.Strength > 0.0f) {
+			const float gStr = TheShaderManager->Shaders.Grass->Lights.Strength;
+			cb.pbrReflHandoff[2] = (linear && gamma > 1.0f) ? powf(gStr, gamma) : gStr;
+		}
+		memcpy(cb.pbrDfg, kPbrDfgLut, sizeof(cb.pbrDfg));
 		if (TheShaderManager && TheShaderManager->Shaders.PBR) {
 			cb.spare[0] = TheShaderManager->Shaders.PBR->MetalSettings.Clearcoat;
 			cb.spare[1] = TheShaderManager->Shaders.PBR->MetalSettings.Pearlescence;
 		}
-		const bool exterior = TheShaderManager && TheShaderManager->GameState.isExterior;
-		const bool keepDarkFold = !exterior && !Vm.on && DebugView == 0 && CapturedNormals::V2CompiledIn() &&
+		if (intSdOn) {
+			cb.spare[2] = intSdBumped;
+			cb.spare[3] = intSdCavity;
+		}
+		const bool keepDarkFold = !AppliedKeepDarkeningThisFrame && !exterior && !Vm.on && DebugView == 0 && CapturedNormals::V2CompiledIn() &&
 			PointShadowForward::Active && TheShaderManager && TheShaderManager->Shaders.PBR && TheShaderManager->Shaders.PBR->Enabled &&
 			TheShaderManager->Effects.ShadowsInteriors && TheShaderManager->Effects.ShadowsInteriors->Enabled &&
 			hasLampBinds &&
@@ -803,6 +870,9 @@ namespace DeferredLamps {
 		}
 
 		IDirect3DBaseTexture9* atlasTex = PointShadowForward::AtlasTexture ? (IDirect3DBaseTexture9*)PointShadowForward::AtlasTexture : (IDirect3DBaseTexture9*)ManyLamps::Table;
+		IDirect3DBaseTexture9* envCube = PBRShaders::IblEnvCube ? PBRShaders::IblEnvCube : EnsureDummyCube(d);
+		if (!envCube) return false;
+		ID3D9NvrExtSampler* mipSampler = DxvkCompute::MipSampler(false, NVR_EXT_ADDRESS_CLAMP);
 		NVR_EXT_RESOURCE_BINDING bindings[] = {
 			{ 0, NVR_EXT_BIND_SAMPLED_IMAGE,  CapturedNormals::AlbedoTexture,   0, 0, 0, FALSE },
 			{ 1, NVR_EXT_BIND_SAMPLED_IMAGE,  CapturedNormals::MaterialTexture, 0, 0, 0, FALSE },
@@ -813,9 +883,11 @@ namespace DeferredLamps {
 			{ 6, NVR_EXT_BIND_SAMPLED_IMAGE,  depthTex,                         0, 0, 0, FALSE },
 			{ 7, NVR_EXT_BIND_STORAGE_IMAGE,  target,                           0, 0, 0, FALSE },
 			{ 8, NVR_EXT_BIND_STORAGE_IMAGE,  SkinSpecSurface ? SkinSpecSurface : ComputeSpecDummySurf, 0, 0, 0, FALSE },
+			{ 9, NVR_EXT_BIND_SAMPLED_IMAGE,  envCube,                          0, 0, 0, FALSE },
 			{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, ComputeUbo,                       0, 0, sizeof(cb), FALSE },
 			{ 0, NVR_EXT_BIND_SAMPLER,        DxvkCompute::LinearClamp(),       0, 0, 0, FALSE },
 			{ 1, NVR_EXT_BIND_SAMPLER,        DxvkCompute::PointClamp(),        0, 0, 0, FALSE },
+			{ 2, NVR_EXT_BIND_SAMPLER,        mipSampler ? mipSampler : DxvkCompute::LinearClamp(), 0, 0, 0, FALSE },
 		};
 		const bool useFast = ComputeFastPipeline != nullptr &&
 			!RtLampShadows::CompiledIn && DebugView == 0 && !Vm.on &&
@@ -836,7 +908,7 @@ namespace DeferredLamps {
 					PointShadowForward::Quality, PointShadowForward::Soft[0], PointShadowForward::Soft[3], cb.spare[0], cb.spare[1]);
 			}
 		}
-		ComputePush push = { 0, 0, flags, ManyLamps::FrameId & 3u };
+		ComputePush push = { 0, 0, flags, ManyLamps::FrameId & 3u, 0 };
 		NVR_EXT_DISPATCH_DESC dispatch = {};
 		dispatch.pPipeline = useFast ? ComputeFastPipeline : ComputePipeline;
 		dispatch.BindingCount = _countof(bindings);
@@ -900,8 +972,8 @@ namespace DeferredLamps {
 				kdD.pBindings = kdB;
 				kdD.pPushData = kdPush;
 				kdD.PushDataSize = sizeof(kdPush);
-				kdD.GroupsX = (vp.Width + 15u) / 16u;
-				kdD.GroupsY = (vp.Height + 15u) / 16u;
+				kdD.GroupsX = (vp.Width + 7u) / 8u;
+				kdD.GroupsY = (vp.Height + 7u) / 8u;
 				kdD.GroupsZ = 1u;
 				static GpuTimer kdTimer("Keep darkening (compute)");
 				GpuProfileScope kdGpu(kdTimer, d);
@@ -929,12 +1001,15 @@ namespace DeferredLamps {
 
 	// The pass: after CapturedNormals::EndSpan (G-buffer unbound and resolved), before LinearScene::EndSpan (DeferredSpan, Render.cpp).
 	inline void Apply(IDirect3DDevice9* d) {
-		AppliedKeepDarkeningThisFrame = false;
 		const unsigned binds = DeferredBindsThisSpan;
 		DeferredBindsThisSpan = 0;
 		const InteriorDirData intDir = InteriorDir;
 		InteriorDir.active = false;
-		if (!binds && !intDir.active) return;
+		const bool exteriorCell = TheShaderManager && TheShaderManager->GameState.isExterior;
+		float applySdBumped = 0.0f, applySdCavity = 0.0f;
+		const bool intFullScreenApply = !exteriorCell && !Vm.on && DebugView == 0 && CapturedNormals::V2CompiledIn() && ComputePossible() &&
+			((TheSettingManager && TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0) || ReadIntShadowDetail(applySdBumped, applySdCavity));
+		if (!binds && !intDir.active && !(intFullScreenApply && CapturedNormals::Drawn)) return;
 		const bool skipDraw = DebugView == 6;	// the records' tangent-frame view ([Shaders.ShadowsInteriors.Forward] DebugView 6): no lamps over it
 		// any deferred handle still bound goes back to its forward one (draws after the list must light their lamps)
 		IDirect3DPixelShader9* bound = nullptr;
@@ -952,14 +1027,13 @@ namespace DeferredLamps {
 		// lamp pass (buildings, terrain, skin). Outdoors PutTiles writes no tiles (sTile.z == 0), so stage 8 is never sampled.
 		if (!CapturedNormals::Drawn || !CapturedNormals::AlbedoTexture || !CapturedNormals::MaterialTexture || !CapturedNormals::Texture ||
 			!ManyLamps::Table || skipDraw) { StatSkipped++; return; }
-		const bool exteriorCell = TheShaderManager && TheShaderManager->GameState.isExterior;
 		const bool keepDarkWanted = !exteriorCell && !Vm.on && DebugView == 0 && CapturedNormals::V2CompiledIn() &&
 			PointShadowForward::Active && TheShaderManager && TheShaderManager->Shaders.PBR && TheShaderManager->Shaders.PBR->Enabled &&
 			TheShaderManager->Effects.ShadowsInteriors && TheShaderManager->Effects.ShadowsInteriors->Enabled &&
 			TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "KeepDarkening") != 0 &&
 			TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "DarkeningBlur") == 0 &&
 			ComputePossible();
-		if (!intDir.active && !Vm.on && DebugView == 0 && !keepDarkWanted &&
+		if (!intDir.active && !intFullScreenApply && !Vm.on && DebugView == 0 && !keepDarkWanted &&
 			ManyLamps::TableFrame == ManyLamps::FrameId && ManyLamps::ListsFrame == ManyLamps::FrameId &&
 			(ManyLamps::ActiveLamps.empty() || ManyLamps::LastFroxelEntries == 0)) {
 			if (Shadows) ShadowedThisFrame = true;
@@ -1055,14 +1129,14 @@ namespace DeferredLamps {
 			{ "TESR_PBRMetalLook", 36 }, { "TESR_DebugVar", 135 }, { "TESR_LinearScales", 168 }, { "TESR_LinearLighting", 191 }, { "TESR_LampFalloff", 205 },
 			{ "TESR_PBRMath", 223 } };
 		for (const auto& g : kGlobals) {
-			auto found = TheShaderManager->ConstantsTable.find(g.name);
+			auto found = TheShaderManager->FindConstant(g.name);
 			if (found != TheShaderManager->ConstantsTable.end() && found->second) d->SetPixelShaderConstantF(g.reg, (const float*)found->second, 1);
 		}
 		// UNOFFICIAL 2026-11-15 DeferredSkin: the skin's material, look and blur flag for the skin pass (Includes/Skin.hlsl's registers)
 		if (SkinPass) {
 			static const struct { const char* name; UINT reg; } kSkin[] = { { "TESR_SkinMaterial", 192 }, { "TESR_SkinLook", 193 }, { "TESR_SkinDebug", 195 }, { "TESR_SkinSSS", 196 } };
 			for (const auto& g : kSkin) {
-				auto found = TheShaderManager->ConstantsTable.find(g.name);
+				auto found = TheShaderManager->FindConstant(g.name);
 				if (found != TheShaderManager->ConstantsTable.end() && found->second) d->SetPixelShaderConstantF(g.reg, (const float*)found->second, 1);
 			}
 		}
@@ -1120,7 +1194,7 @@ namespace DeferredLamps {
 		{
 			float land[2][4] = {};
 			auto constant = [](const char* name) -> const float* {
-				auto found = TheShaderManager->ConstantsTable.find(name);
+				auto found = TheShaderManager->FindConstant(name);
 				return found != TheShaderManager->ConstantsTable.end() ? (const float*)found->second : nullptr;
 			};
 			const float* terrain = constant("TESR_TerrainData");

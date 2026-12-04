@@ -5,6 +5,7 @@
 #include "../../core/GrassTiming.h"	// UNOFFICIAL 2026-11-09 grass-cache study (test builds, GrassTiming key)
 #include "../../core/DeferredDistant.h"	// UNOFFICIAL 2026-11-14 DeferredDistant: the RenderGeometryGroup detour
 #include "../../core/BoneMatrixBatch.h"	// UNOFFICIAL 2026-11-24 batched bone-matrix uploads
+#include "../../core/Occlusion.h"	// UNOFFICIAL 2026-11-29 occlusion culling of the main view
 #include "../../core/ConstantMapSort.h"	// UNOFFICIAL 2026-11-24 refcount-free constant-map partition
 #include "../../core/DistantLandTier2.h"	// UNOFFICIAL 2026-11-25 Phase 4 Distant Land Tier-2 load suppression
 #include "../../core/HookConflict.h"		// UNOFFICIAL 2026-11-28 dynamic runtime xNVSE plugin hook conflict detection
@@ -305,6 +306,7 @@ void AttachHooks() {
 	InstallDoFDepthGuardHooks();
 	BoneMatrixBatch::Enabled = settings->Main.BatchBoneUploads;
 	BoneMatrixBatch::Install();
+	Occlusion::Install();	// UNOFFICIAL 2026-11-29 (core/Occlusion.h): pass-through while [Main.Main.Performance] Occlusion is 0
 	ConstantMapSort::Enabled = settings->Main.FastConstantMapSort;
 	ConstantMapSort::Install();
 	PatchChecked({ Branch::Jump, Jumpers::Shadows::LeavesNodeNameHook, (UInt32)&LeavesNodeNameHook },

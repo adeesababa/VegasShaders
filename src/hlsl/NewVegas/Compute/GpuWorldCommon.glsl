@@ -1,0 +1,72 @@
+// Shared std430 layouts for GPU-driven static world rendering (1.9-gpuworld).
+// Must match structs in src/core/GpuDrivenWorld.cpp byte-for-byte.
+
+struct GpuWorldVertex {
+    vec4  pos_u;     // xyz = object-space pos, w = u
+    vec4  norm_v;    // xyz = object-space smooth normal, w = v
+    vec4  tan_sign;  // xyz = object-space tangent, w = hasTangent (1.0 or 0.0)
+    uvec4 extra;     // x = packed ABGR vertex color (D3DCOLOR -> R at bits 16..23, G 8..15, B 0..7, A 24..31), y/z/w = 0
+}; // 64 bytes
+
+struct GpuWorldInstance {
+    vec4  row0;       // cam-rel object->world affine row 0
+    vec4  row1;       // cam-rel object->world affine row 1
+    vec4  row2;       // cam-rel object->world affine row 2
+    vec4  bmin;       // xyz = object-space AABB min, w = alphaRef (0..1)
+    vec4  bmax;       // xyz = object-space AABB max, w = specFade
+    uvec4 geom;       // x = firstIndex, y = indexCount, z = vertexOffset, w = flags
+    uvec4 tex;        // x = diffuseSlot, y = normalSlot, z = extraSlot, w = unused
+    vec4  matParams;  // x = roughnessFloor (deferredSheen), y = metalness, z = emitR, w = emitG
+    vec4  matParams2; // x = emitB, y = f0Scale, z = specPower, w = unused
+}; // 144 bytes
+
+struct DrawIndexedIndirectCmd {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int  vertexOffset;
+    uint firstInstance;
+}; // 20 bytes
+
+struct GpuWorldFrame {
+    vec4  vpRows[4];       // columns of WorldViewProjMatrix (cam-rel world -> D3D9 clip)
+    vec4  frustumPlanes[6];// normalized frustum planes in cam-rel world space
+    vec4  hizOrigin;       // xyz = curCam - prevCam, w = prevHizValid (> 0.5)
+    vec4  hizSide;         // xyz = prevView.side * fu, w = Ou
+    vec4  hizUp;           // xyz = prevView.up * (-fv), w = Ow
+    vec4  hizFwd;          // xyz = prevView.fwd, w = prevView.n
+    vec4  hizDim;          // x = prevW0, y = prevH0, z = curW0, w = curH0
+    uvec4 prevHizLvl[6];   // x = off, y = w, z = h, w = 0
+    uvec4 curHizLvl[6];    // x = off, y = w, z = h, w = 0
+    vec4  ambientColor;    // rgb = cell ambient (linear), w = linearGamma
+    vec4  fogColor;        // rgb = fog color (stored), w = fogEnabled
+    vec4  fogParams;       // x = fogStart, y = invFogRange, z = fogPower, w = invLinearGamma
+    vec4  skySH[9];        // TESR_SkyIrradianceObjects[0..8]
+    vec4  sunDir;          // xyz = sunDir, w = linScaleSky
+    vec4  misc;            // x = instanceCount, y = debugMode, z = linearSceneOut, w = deferredSheen
+    vec4  misc2;           // x = linScaleAmbient, y = pbrRoughnessScale, z = twoPassEnabled, w = maxDrawCap
+    vec4  viewport;        // x = rectW, y = rectH, z = depthTexW, w = depthTexH
+};
+
+// geom.w flags:
+// bit 0: twoSided
+// bit 1: alphaTest
+// bit 2: specular
+// bit 3: hasSun
+// bit 4: clampU
+// bit 5: clampV
+// bit 6: hasTangent
+// bit 7: noHighlight
+// bits 8..11: materialClass (1..15)
+// bit 12: hasVColor
+// bit 13: vertexColorEmissive
+#define GW_FLAG_TWO_SIDED      0x0001u
+#define GW_FLAG_ALPHA_TEST     0x0002u
+#define GW_FLAG_SPECULAR       0x0004u
+#define GW_FLAG_HAS_SUN        0x0008u
+#define GW_FLAG_CLAMP_U        0x0010u
+#define GW_FLAG_CLAMP_V        0x0020u
+#define GW_FLAG_HAS_TANGENT    0x0040u
+#define GW_FLAG_NO_HIGHLIGHT   0x0080u
+#define GW_FLAG_HAS_VCOLOR     0x1000u
+#define GW_FLAG_IS_EXTERIOR    0x2000u

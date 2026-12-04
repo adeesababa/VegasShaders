@@ -156,7 +156,7 @@ struct WetWorldPush { UInt32 samplers[4]; UInt32 mode; UInt32 gbufferV2; UInt32 
 
 // The registered constant the D3D9 path uploads from (ShaderManager's table; the same memory).
 static const D3DXVECTOR4* WetRegisteredConstant(const char* name) {
-	auto found = TheShaderManager->ConstantsTable.find(name);
+	auto found = TheShaderManager->FindConstant(name);
 	return found == TheShaderManager->ConstantsTable.end() ? nullptr : found->second;
 }
 

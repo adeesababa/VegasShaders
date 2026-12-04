@@ -8,6 +8,7 @@
 #include "ShaderCollection.h"	// game-shader families
 #include "../effects/Effects.h"	// every effect class
 #include "RenderRect.h"	// UNOFFICIAL 2026-10-27 RenderScale v2
+#include "LeanHooks.h"	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x settings): FindConstant
 
 // Per-frame values the constants of NVR's shaders point at (filled by ShaderManager::UpdateConstants and the effects).
 struct ShaderConstants {
@@ -186,6 +187,7 @@ public:
 	void					PreStep_GodRays(ChainContext& ctx);
 	void					PreStep_SunGlare(ChainContext& ctx);
 	void					PreStep_RayReconstruction(ChainContext& ctx);
+	void					PreStep_BloodJets(ChainContext& ctx);
 	void					PreStep_LumaExposureBloom(ChainContext& ctx);
 	void					PreStep_LensAndPreTonemapLUT(ChainContext& ctx);
 	void					PostStep_FrameQuad(ChainContext& ctx);
@@ -306,7 +308,7 @@ public:
 	GameStateStruct			GameState;		// see GameStateStruct
 	ShaderConstants			ShaderConst;	// what the TESR_ constants read
 	CustomConstants			CustomConst;	// see ShaderFloatValue::GetValueFromConstantTable
-	std::map<std::string, D3DXVECTOR4*>	ConstantsTable;	// TESR_ name -> the value its constant reads
+	std::map<std::string, D3DXVECTOR4*>	ConstantsTable;	// TESR_ name -> the value its constant reads (2026-11-30: never erase or clear a name: FindConstant's memo keeps its nodes)
 	IDirect3DVertexBuffer9*	FrameVertex;	// the full-screen quad (CreateFrameVertex)
 	IDirect3DVertexBuffer9*	FrameVertexRect = nullptr;	// UNOFFICIAL 2026-10-27 RenderScale v2: uv 0..Scale (RenderRect::ApplyViewport)
 	float					FrameVertexRectScale[2] = { 0.0f, 0.0f };
@@ -331,5 +333,19 @@ public:
 	D3DXVECTOR4				BatchLightColor[ShadowCubeMapsMax];		// ... and colour (w dimmer); zero = none
 	void					RenderPointShadowBatches();
 	D3DXVECTOR4				ExtraLights[ExtraLightsMax];	// UNOFFICIAL: PointShadows.fx TESR_ExtraLights: position, w = radius x 8 + weight (0 ends the list)
+
+	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, settings: constants-table-name-lookup + constants-table-name-cache): ConstantsTable.find(name)
+	// for the per-frame readers, returning the same iterator (so each reader's own end() / null test stays as it was). Off: that find. On:
+	// FindConstantLean (ShaderManager.cpp), a memo of the found node per literal name pointer, on the frame thread.
+	using ConstantIt = std::map<std::string, D3DXVECTOR4*>::iterator;
+	ConstantIt				FindConstant(const char* name) {
+		if (!LeanHooks::On) return ConstantsTable.find(name);
+		return FindConstantLean(name);
+	}
+	ConstantIt				FindConstantLean(const char* name);
+	struct ConstantMemoSlot { const char* name; ConstantIt node; };
+	ConstantMemoSlot*		ConstantMemo = nullptr;	// FindConstantLean's open-addressing table (made on first use)
+	unsigned				ConstantMemoUsed = 0, ConstantMemoFlips = 0, ConstantMemoTick = 0;
+	bool					ConstantMemoBroken = false;
 };
 

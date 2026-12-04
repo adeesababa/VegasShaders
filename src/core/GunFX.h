@@ -1754,7 +1754,7 @@ namespace GunFX {
 			const D3DXVECTOR4& sa = TheShaderManager->ShaderConst.sunAmbient;
 			const D3DXVECTOR3 fl = RtLightUnits::DecodeColor(sa.x, sa.y, sa.z, RtLightUnits::AmbientScale());
 			cb.ambient[0] = fl.x; cb.ambient[1] = fl.y; cb.ambient[2] = fl.z; cb.ambient[3] = RtLightUnits::SkyScale();
-			auto found = TheShaderManager->ConstantsTable.find("TESR_SkyIrradianceObjects");
+			auto found = TheShaderManager->FindConstant("TESR_SkyIrradianceObjects");
 			if (found != TheShaderManager->ConstantsTable.end() && found->second) memcpy(cb.skySH, found->second, sizeof(cb.skySH));
 		} else {
 			cb.sunDir[0] = 0.0f; cb.sunDir[1] = 0.0f; cb.sunDir[2] = 1.0f;

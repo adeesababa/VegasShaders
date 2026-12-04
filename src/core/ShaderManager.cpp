@@ -18,6 +18,7 @@
 #include "PointShadowForward.h"
 #include "DeferredLamps.h"	// UNOFFICIAL 2026-10-31 DeferredLamps (the deferred records)
 #include "DeferredDepth.h"	// UNOFFICIAL 2026-11-14 DeferredDepth
+#include "Occlusion.h"	// UNOFFICIAL 2026-11-29 Occlusion: the grid pass
 #include "DeferredSun.h"	// UNOFFICIAL 2026-11-14 DeferredSun
 #include "LightFreeRecords.h"	// UNOFFICIAL 2026-11-14 full deferred renderer phase 0 (the lighting-free records)
 #include "DeferredRenderer.h"	// UNOFFICIAL 2026-11-14 full deferred renderer phase 2
@@ -452,6 +453,7 @@ void ShaderManager::Initialize() {
 	sm->RegisterConstant("TESR_DeferredDepthFrame", DeferredDepth::Frame);	// UNOFFICIAL 2026-11-14 DeferredDepth (Includes/DeferredDepth.hlsl)
 	sm->InitializeConstants();
 	DeferredDepth::LoadShaders();	// UNOFFICIAL 2026-11-14 DeferredDepth: its linear pass and the probe, at startup (nothing when off)
+	if (Occlusion::GridSurface[0]) Occlusion::LoadShaders();	// UNOFFICIAL 2026-11-29 Occlusion: the grid pass
 	DeferredSun::LoadShaders();	// UNOFFICIAL 2026-11-14 DeferredSun: the sun pass, at startup (only with the lighting-free records)
 	DeferredFirstPerson::Load();	// UNOFFICIAL 2026-11-15 DeferredFirstPerson / GearWeather: their passes, at startup (nothing when off)
 	WorldSurface::Load();	// UNOFFICIAL 2026-11-24 WorldSurface: world-space surface detail & weathering pass
@@ -741,6 +743,55 @@ void ShaderManager::ClearShaderSamplers(const char* textureName, size_t byteCoun
 
 // A TESR_ constant of that name reads the value at this address from now on (a later call for the name wins).
 void ShaderManager::RegisterConstant(const char* constantName, D3DXVECTOR4* value) { ConstantsTable[constantName] = value; }
+
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): FindConstant's lean path. A name pointer into this DLL's read-only .rdata (a string literal:
+// the same pointer is always the same text) that the table holds is kept with its map node, on the frame thread only. ConstantsTable never
+// loses a node (RegisterConstant and AmbientOcclusion's operator[] only add names or rewrite a value, which keeps the node), so the kept
+// iterator is the one find(name) returns, and its value is read live through it: no generation needed. Absent names are never kept, so a
+// name registered later is found then. Other pointers, other threads, a full table: find(name). Wiped when LeanHooks flips.
+__declspec(noinline) ShaderManager::ConstantIt ShaderManager::FindConstantLean(const char* name) {
+	constexpr unsigned kSlots = 4096, kMax = kSlots / 2;	// open addressing, never more than half full, no eviction
+	if (ConstantMemoBroken || !LeanHooks::OnFrameThread() || !LeanHooks::InRdata(name)) {
+		if (GpuTimer::Enabled) LeanSettingsStats::ConstBypassed++;
+		return ConstantsTable.find(name);
+	}
+	if (!ConstantMemo || ConstantMemoFlips != LeanHooks::Flips) {
+		if (!ConstantMemo) ConstantMemo = new ConstantMemoSlot[kSlots]();
+		else for (unsigned n = 0; n < kSlots; n++) ConstantMemo[n] = ConstantMemoSlot();
+		ConstantMemoUsed = 0;
+		ConstantMemoFlips = LeanHooks::Flips;
+	}
+	for (unsigned at = ((UInt32)(uintptr_t)name * 0x9E3779B1u) >> 20;; at = (at + 1) & (kSlots - 1)) {
+		ConstantMemoSlot& slot = ConstantMemo[at];
+		if (slot.name == name) {
+			if (GpuTimer::Enabled) {
+				LeanSettingsStats::ConstHits++;
+				if ((++ConstantMemoTick & 1023) == 0) {	// F10 self-check, 1 hit in 1024: the caller gets find's answer
+					LeanSettingsStats::ConstChecks++;
+					const ConstantIt found = ConstantsTable.find(name);
+					if (found != slot.node) {
+						LeanSettingsStats::ConstMismatches++;
+						ConstantMemoBroken = true;
+						Logger::Log("LEAN HOOKS settings: FindConstant self-check: %s differs from the table's find: the memo is off for the rest of the session", name);
+					}
+					return found;
+				}
+			}
+			return slot.node;
+		}
+		if (!slot.name) {
+			if (GpuTimer::Enabled) LeanSettingsStats::ConstMisses++;
+			const ConstantIt found = ConstantsTable.find(name);
+			if (found != ConstantsTable.end() && ConstantMemoUsed < kMax) {
+				slot.name = name;
+				slot.node = found;
+				ConstantMemoUsed++;
+				LeanSettingsStats::ConstKept = ConstantMemoUsed;
+			}
+			return found;
+		}
+	}
+}
 
 
 // UNOFFICIAL 2026-11-12 [Main.Main.Scope] OwnCamera (core/ScopeCamera.h; Render.cpp ScopeScene calls these round the scene).
@@ -2098,6 +2149,9 @@ void ShaderManager::GetNearbyLights(ShadowSceneLight* ShadowLightsList[], NiPoin
 				if (tier == 1) key += 1.0e5f;
 				else if (tier >= 2) key += 1.0e6f;
 			}
+			if (!GameState.isExterior && Occlusion::Mode == 1 && Occlusion::IsLampHidden(node->data, &lampAt.x, lampReach)) {
+				key += 2.0e6f;
+			}
 			rankedLamps.insert({ key, node->data });
 			note(node->data, 0, lampDistance, key, lamp);
 		}
@@ -2119,7 +2173,10 @@ void ShaderManager::GetNearbyLights(ShadowSceneLight* ShadowLightsList[], NiPoin
 		wants.reserve(rankedLamps.size());
 		for (const auto& e : rankedLamps) {
 			NiPointLight* L = e.second->sourceLight;
-			if (L) wants.push_back({ e.second, D3DXVECTOR3(L->m_worldTransform.pos.x, L->m_worldTransform.pos.y, L->m_worldTransform.pos.z), L->Spec.r * lampCfg->LightRadiusMult });
+			if (!L) continue;
+			const float reach = L->Spec.r * lampCfg->LightRadiusMult;
+			if (!GameState.isExterior && Occlusion::Mode == 1 && Occlusion::IsLampHidden(e.second, &L->m_worldTransform.pos.x, reach)) continue;
+			wants.push_back({ e.second, D3DXVECTOR3(L->m_worldTransform.pos.x, L->m_worldTransform.pos.y, L->m_worldTransform.pos.z), reach });
 		}
 		LampVisibility::Request(wants);
 	}

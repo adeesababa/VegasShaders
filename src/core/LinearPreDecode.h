@@ -17,12 +17,15 @@
 #include <cmath>
 #include <cstring>
 #include <unordered_set>
+#include "LeanHooks.h"	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): Decoded / Tracked below are kept only while it is on
 
 namespace LinearPreDecode {
 
 	enum { Last = 12, CopyBase = 63, CopyFirst = 64, CopyLast = 75 };
 	inline std::unordered_set<const void*> Shaders;	// pixel shaders compiled with LIN_PREDECODED
 	inline float Gamma = 1.0f;					// [Shaders.PBR.Linear] Gamma as the shaders use it (TESR_LinearLighting.x), live
+	inline bool SoftenAmbientChroma = false;	// UNOFFICIAL 2026-12-01 PBR v2 interiors: soften c1 cell ambient chroma from c^gamma toward c^1.23
+	inline bool CopySoftenAmbientChroma = false;
 	inline bool Active = false;					// a LIN_PREDECODED shader is bound
 	inline bool CopiesValid = false;			// c64-c75 hold the decoded copies of every known game value, made with CopyGamma
 	inline float CopyGamma = 1.0f;
@@ -31,8 +34,29 @@ namespace LinearPreDecode {
 	inline unsigned StatReadFailures = 0;
 	inline unsigned StatChecks = 0, StatMismatches = 0;	// F10 self-check (ConstantFilter.h PreDecodeCheck)
 	inline unsigned StatCopies = 0, StatRefreshes = 0;
+	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x), only kept while LeanHooks is on (ConstantFilter.h PreDecodeRestore): the copy made from
+	// Source[r] and the gamma it was decoded with, and Tracked = Source[] equals the device's c1, c3-c12 since the last successful refresh
+	// (cleared by any write to c0-c12 the hooks did not follow, a failed read-back, a state block / reset resync, a shader-set change).
+	inline float Decoded[Last + 1][4] = {};
+	inline float DecodedGamma[Last + 1] = {};
+	inline bool DecodedSoftenAmbientChroma[Last + 1] = {};
+	inline bool Tracked = false;
 
 	inline bool Decodes(UINT r) { return r == 1 || (r >= 3 && r <= Last); }
+
+	inline void SoftenChromaPreserveLuma(float* rgb, float power) {
+		const float r = rgb[0] > 0.0f ? rgb[0] : 0.0f;
+		const float g = rgb[1] > 0.0f ? rgb[1] : 0.0f;
+		const float b = rgb[2] > 0.0f ? rgb[2] : 0.0f;
+		const float lum = r * 0.2126f + g * 0.7152f + b * 0.0722f;
+		if (lum <= 1.0e-6f) { rgb[0] = r; rgb[1] = g; rgb[2] = b; return; }
+		const float sr = powf(r, power), sg = powf(g, power), sb = powf(b, power);
+		const float sLum = sr * 0.2126f + sg * 0.7152f + sb * 0.0722f;
+		const float scale = sLum > 1.0e-6f ? (lum / sLum) : 1.0f;
+		rgb[0] = sr * scale;
+		rgb[1] = sg * scale;
+		rgb[2] = sb * scale;
+	}
 
 	inline void Decode(float* out, const float* in, float gamma) {
 		for (int c = 0; c < 3; c++) out[c] = gamma > 1.0f ? powf(in[c] > 0.0f ? in[c] : 0.0f, gamma) : in[c];	// LinColor
@@ -74,7 +98,20 @@ namespace LinearPreDecode {
 		out[3] = in[3];
 	}
 
-	inline void Register(const void* shader) { if (shader) Shaders.insert(shader); }
-	inline void Unregister(const void* shader) { if (shader) Shaders.erase(shader); }
+	inline void DecodeReg(UINT r, float* out, const float* in, float gamma) {
+		Decode(out, in, gamma);
+		if (r == 1 && SoftenAmbientChroma && gamma > 1.0f) SoftenChromaPreserveLuma(out, 0.56f);
+	}
+
+	inline void DecodeRegFast(UINT r, float* out, const float* in, float gamma) {
+		DecodeFast(out, in, gamma);
+		if (r == 1 && SoftenAmbientChroma && gamma > 1.0f) SoftenChromaPreserveLuma(out, 0.56f);
+	}
+
+	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): KeepDecoded stores a copy just decoded with Gamma (ConstantFilter.h Add / PreDecodeCopy,
+	// lean only); a shader-set change ends Tracked (lean only: no write before the next refresh is trusted for the restore).
+	inline void KeepDecoded(UINT r, const float* d) { memcpy(Decoded[r], d, sizeof(float) * 4); DecodedGamma[r] = Gamma; DecodedSoftenAmbientChroma[r] = SoftenAmbientChroma; }
+	inline void Register(const void* shader) { if (shader) Shaders.insert(shader); if (LeanHooks::On) Tracked = false; }
+	inline void Unregister(const void* shader) { if (shader) Shaders.erase(shader); if (LeanHooks::On) Tracked = false; }
 	inline bool Is(const void* shader) { return shader && !Shaders.empty() && Shaders.count(shader) != 0; }
 }

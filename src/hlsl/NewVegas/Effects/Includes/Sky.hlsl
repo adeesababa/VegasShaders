@@ -18,7 +18,7 @@ float3 GetSkyColor(float verticality_v, float athmosphere_v, float sun_height, f
 
     float3 rgb_acc = lerp(sky_low_color.rgb, sky_color.rgb, verticality_v); // fade from low sky to high sky with height
     rgb_acc = lerp(rgb_acc, horizon_color.rgb, saturate(athmosphere_v * (0.5 + sun_influence * 0.5))); // fade from base rgb_acc to horizon rgb_acc in athmosphere (stronger on the sun side)
-    rgb_acc += lerp(0.0, sun_color * sun_influence * (1.0 - sun_height) * (((1.0 - verticality_v) + athmosphere_v)/2) * sun_strength, is_day_time);
+    rgb_acc += lerp(0.0, sun_color * sun_influence * (1.0 - sun_height) * athmosphere_v * sun_strength, is_day_time);
 
     return rgb_acc;
 }

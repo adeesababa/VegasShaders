@@ -253,7 +253,7 @@ namespace {
 	}
 	// The constants from the same registered memory the effect's SetCT uploads.
 	const D3DXVECTOR4* Registered(const char* name) {
-		auto found = TheShaderManager->ConstantsTable.find(name);
+		auto found = TheShaderManager->FindConstant(name);
 		return found == TheShaderManager->ConstantsTable.end() ? nullptr : found->second;
 	}
 }

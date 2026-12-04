@@ -1122,16 +1122,20 @@ float4 Apply(VSOUT IN, uniform bool sky) : COLOR0 {
 	// bounce still gives back at most what the occlusion alone took.
 	if (viewModel) {
 		lin = lin + gridBounce * albedo;
-	} else [branch] if (NVR_ALInterior.x > 0.5f) lin = lin - ((1.0f - ao) + ao * max(NVR_ALInterior.x - 1.0f, 0.0f)) * min(lin, albedo * NVR_ALScene.rgb * (1.0f - NVR_ALRoom.x)) + gridBounce * albedo;
-	else {
+	} else [branch] if (NVR_ALInterior.x > 0.5f) {
+		float3 ambEst = albedo * NVR_ALScene.rgb * (1.0f - NVR_ALRoom.x);
+		float ambFrac = saturate(luma(ambEst) / max(luma(lin), 1.0e-5f));
+		lin = lin * (1.0f - ((1.0f - ao) + ao * max(NVR_ALInterior.x - 1.0f, 0.0f)) * ambFrac) + gridBounce * albedo;
+	} else {
 		// UNOFFICIAL 2026-11-11 (sungi) ExteriorBalance (NVR_ALInterior.w > 0 outdoors = the ambient scale): the occlusion darkens only the
 		// ambient share of the pixel (as indoors), not the direct sun: lit = lin * ao took the sun's light out of every crease.
 		// UNOFFICIAL 2026-11-12 (sungi p2b) ExteriorBalance + AmbientReplace in ONE branch-free select (the p2 [branch] if on uniforms took ps_3_0's 16 bool
 		// registers: X4550, the whole effect failed): outdoors (.w > 0) A = the game's ambient share, k = 1 - r (1 - floor) (.y = r, .z = AmbientFloor):
-		// lit = lin - A + k A ao. With r = 0, k = 1 and this is ExteriorBalance's lin - (1 - ao) A exactly; .w = 0: lin * ao as before.
-		float3 ambShare = min(lin, albedo * NVR_ALScene.rgb * NVR_ALInterior.w);
+		// lit = lin * (1 - ambFrac + k * ambFrac * ao).
+		float3 ambEst = albedo * NVR_ALScene.rgb * NVR_ALInterior.w;
+		float ambFrac = saturate(luma(ambEst) / max(luma(lin), 1.0e-5f));
 		float keepShare = 1.0f - NVR_ALInterior.y * (1.0f - NVR_ALInterior.z);
-		float3 lit = NVR_ALInterior.w > 0.0f ? lin - ambShare + keepShare * ambShare * ao : lin * ao;
+		float3 lit = NVR_ALInterior.w > 0.0f ? lin * (1.0f - ambFrac + keepShare * ambFrac * ao) : lin * ao;
 		if (sky) lit = SkyTake(lit, max(skyFactor.x, DarkestAO), skyFactor.y, TESR_AmbientOcclusionSky5.x, TESR_AmbientOcclusionSky5.w);	// (UNOFFICIAL 2026-10-20 skyamb)
 		lin = lit + gridBounce * albedo;	// (the screen bounce removed 2026-10-14: the light grid is the bounce)
 	}

@@ -2,6 +2,7 @@
 #include "ClothWind.h"	// UNOFFICIAL 2026-11-21: sync c248 tracking across ViewModelShadowMap constant restore
 #include "SunFadeDeferred.h"	// UNOFFICIAL 2026-11-21: static/dynamic split during DeferredFade
 #include "ShadowFaceCull.h"
+#include "Occlusion.h"	// UNOFFICIAL 2026-11-29 Occlusion: the grid prepared before the shadow maps
 #include "PortalVisibility.h"	// UNOFFICIAL 2026-11-24: skip occluded-room refs in interior reflections and spot/fallback shadows
 #include "../effects/Puddles/PuddleMap.h"	// 2026-11-12 Puddles map mode
 #include "PointShadowSchedule.h"
@@ -19,6 +20,7 @@
 #include "NpcCharacterMaps.h"	// UNOFFICIAL 2026-11-08 CharacterShadowMapNpcs
 #include "ViewModelLight.h"	// UNOFFICIAL 2026-11-15 DeferredFirstPerson: the view model map's light transform for the first-person deferred sun pass
 #include "ShadowManagerInternal.h"
+#include "LeanHooks.h"	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the lamp shadows' lean caster check and cube draws
 using namespace ShadowManagerInternal;
 
 // UNOFFICIAL SkinnedShadowFaceTest ([Main.Main.Performance], default on, 2026-10-07). An animated (skinned) mesh's own
@@ -93,6 +95,19 @@ static bool TouchesShadowFace(NiAVObject* object, const NiPoint3* light,
 		direction.x, direction.y, direction.z);
 }
 
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, lamp-caster-check-compare-not-hash (d)): a skinned geometry's six face bits from the skeleton
+// bound its SkinnedWorldBound call just gave in RenderShadowCubeMap (null: it had none). TouchesShadowFace's skinned branch asked
+// SkinnedWorldBound again per face for this frame's entry (the same bound and answer: the entry is made once a frame) and ran this same
+// ShadowSphereTouchesFace on it, or said every face when there was none.
+static unsigned char SkinnedFacesLean(const NiBound* skinned, const NiPoint3* light, const D3DXVECTOR3* directions) {
+	if (!skinned) return 63;
+	unsigned char faces = 0;
+	for (int face = 0; face < 6; face++)
+		if (ShadowSphereTouchesFace(skinned->Center.x - light->x, skinned->Center.y - light->y, skinned->Center.z - light->z,
+			skinned->Radius, directions[face].x, directions[face].y, directions[face].z)) faces |= (unsigned char)(1 << face);
+	return faces;
+}
+
 // Hash exactly the scene state that can change an otherwise camera-independent point-shadow cubemap.
 // If the game's geometry list is unavailable the caller keeps the existing PointShadowInterval schedule.
 static UInt64 HashPointShadowBytes(UInt64 hash, const void* data, size_t size) {
@@ -132,9 +147,35 @@ static UInt64 HashCasterBytes(UInt64 hash, const void* data, size_t size) {
 // pushed -- counts as moving while its world transform keeps changing and for MovingSettleFrames after it last changed.
 // Without this, people's rigid parts were in the static layer and changed it every frame, so it was redrawn every frame.
 // Each geometry is looked at once per frame (SkinnedBoundFrame); first sight counts as still.
-struct CasterMotion { UInt32 seen = 0, changed = 0; UInt64 transform = 0; bool known = false; UInt32 hashFrame = 0; UInt64 casterHash = 0; bool hashKnown = false; };
+struct CasterMotion { UInt32 seen = 0, changed = 0; UInt64 transform = 0; bool known = false; UInt32 hashFrame = 0; UInt64 casterHash = 0; bool hashKnown = false;
+	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, lamp-caster-check-compare-not-hash): the bytes 'transform' (inWorld) and 'casterHash'
+	// (the rest) were made from, written only by the lean caster check (CasterLean) and trusted only while inGen == LeanGen. After the hot fields.
+	UInt32 inGen = 0; bool inHashOk = false; UInt8 inHas = 0; UInt32 inFlags = 0;
+	unsigned char inWorld[sizeof(NiTransform)] = {}, inBound[sizeof(NiBound)] = {};
+	unsigned char inShadeFlags[sizeof(NiShadeProperty::m_usFlags)] = {}, inShaderType[sizeof(NiShadeProperty::m_eShaderType)] = {}, inAlpha[sizeof(NiMaterialProperty::fAlpha)] = {};
+};
 static std::unordered_map<NiGeometry*, CasterMotion> CasterMotions;
 static const UInt32 MovingSettleFrames = 60;
+
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the lamp shadows' lean paths, latched once per RenderShadowMaps (LeanShadowFrame), before
+// any caster is looked at. ShadowLean: LeanHooks::On (the cube passes' constants, the skinned face bits, TwoSidedCasters once). CasterLean: the
+// lean caster check, in the default hash mode only (FastCasterHash on, CasterListCache off); with any other mode today's code runs. LeanGen:
+// the snapshots' generation, moved when CasterLean turns on (never 0, a new entry's inGen), so none made before a frame of today's code
+// (which writes 'transform' without one) or under another hash mode is trusted.
+static bool ShadowLean = false, CasterLean = false;
+static UInt32 LeanGen = 1;
+static_assert(sizeof(NiTransform) == 52 && sizeof(NiBound) == 16 && sizeof(NiAVObject::m_flags) == 4 && sizeof(NiShadeProperty::m_usFlags) == 2 &&
+	sizeof(NiShadeProperty::m_eShaderType) == 4 && sizeof(NiMaterialProperty::fAlpha) == 4, "the bytes today's caster hash reads (PointShadowCasterState)");
+// F10 counts for the "POINT SHADOWS LeanHooks" line (RenderShadowMaps; zeroed there) and the self-checks (NVR_TEST_TOOLS, F10, 1 in 64:
+// 0 transform kept, 1 a lamp's set hash and staticCasters, 2 a cube-walk verdict, 3 a skinned caster's face bits). Nothing reads them else.
+static struct LeanShadowStats {
+	unsigned motionSame, motionHashed, hashKept, hashMade, placeKept, placeLooked, verdictUsed, facesLean;
+	unsigned checks[4], misses[4], ticks[4];
+} LeanStats = {};
+#if NVR_TEST_TOOLS
+static bool LeanSample(int kind) { return LeanHooks::F10 && (++LeanStats.ticks[kind] & 63) == 0; }
+static void LeanCount(int kind, bool same) { LeanStats.checks[kind]++; if (!same) LeanStats.misses[kind]++; }
+#endif
 
 // UNOFFICIAL 2026-10-30 CasterListCache ([Main.Main.Performance], live, with FastCasterHash; ROOTPLAN round 7 step 18): the lamps' caster
 // check looked every caster up in CasterMotions once per lamp, every frame (the map lookup alone ~0.7 % of the main thread in the
@@ -145,6 +186,32 @@ struct LampCasterList { std::vector<std::pair<NiGeometry*, CasterMotion*>> caste
 static std::unordered_map<ShadowSceneLight*, LampCasterList> LampCasterLists;
 static UInt32 CasterMotionsGeneration = 1;
 static bool CasterListCacheOn() { return TheSettingManager->SettingsMain.Main.CasterListCache && TheSettingManager->SettingsMain.Main.FastCasterHash; }
+
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, lamp-caster-check-compare-not-hash (a)): RecentlyMoved's transform check while CasterLean is
+// on, with the hash left out when the transform's bytes are the ones 'transform' was made from (inWorld): the same bytes make the same hash,
+// so 'changed' and 'transform' stay as the hash would leave them (and when they differ it hashes and compares as today). Every write of
+// 'transform' made here writes inWorld with it; today's writes (RecentlyMoved off CasterLean, RecentlyMovedAt: CasterListCache, never in a
+// CasterLean frame) are followed by a LeanGen move before the next CasterLean frame.
+static void MotionCheckLean(NiGeometry* geo, CasterMotion& motion) {
+	if (motion.seen == SkinnedBoundFrame && motion.known) return;	// (today's test, turned round)
+	if (motion.known && motion.inGen == LeanGen && !memcmp(&geo->m_worldTransform, motion.inWorld, sizeof(motion.inWorld))) {
+		if (LeanHooks::F10) LeanStats.motionSame++;
+#if NVR_TEST_TOOLS
+		if (LeanSample(0)) LeanCount(0, HashCasterBytes(1469598103934665603ULL, &geo->m_worldTransform, sizeof(geo->m_worldTransform)) == motion.transform);
+#endif
+	}
+	else {
+		const UInt64 transform = HashCasterBytes(1469598103934665603ULL, &geo->m_worldTransform, sizeof(geo->m_worldTransform));
+		if (motion.known && transform != motion.transform) motion.changed = SkinnedBoundFrame;
+		motion.transform = transform;
+		motion.known = true;
+		memcpy(motion.inWorld, &geo->m_worldTransform, sizeof(motion.inWorld));
+		motion.inGen = LeanGen;
+		motion.inHashOk = false;	// casterHash was not made with these bytes
+		if (LeanHooks::F10) LeanStats.motionHashed++;
+	}
+	motion.seen = SkinnedBoundFrame;
+}
 
 static bool RecentlyMovedAt(NiGeometry* geo, CasterMotion& motion) {
 	if (motion.seen != SkinnedBoundFrame || !motion.known) {
@@ -160,7 +227,8 @@ static bool RecentlyMovedAt(NiGeometry* geo, CasterMotion& motion) {
 static bool RecentlyMoved(NiGeometry* geo, CasterMotion** out = nullptr) {
 	CasterMotion& motion = CasterMotions[geo];
 	if (out) *out = &motion;
-	if (motion.seen != SkinnedBoundFrame || !motion.known) {
+	if (CasterLean) MotionCheckLean(geo, motion);	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the same check, see there
+	else if (motion.seen != SkinnedBoundFrame || !motion.known) {
 		const UInt64 transform = HashCasterBytes(1469598103934665603ULL, &geo->m_worldTransform, sizeof(geo->m_worldTransform));
 		if (motion.known && transform != motion.transform) motion.changed = SkinnedBoundFrame;
 		motion.transform = transform;
@@ -192,6 +260,172 @@ static bool IsMovingCaster(NiGeometry* geo, NiShadeProperty* shade, CasterMotion
 	return RecentlyMoved(geo, motion);
 }
 
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, lamp-caster-check-compare-not-hash (e)): [Shaders.ShadowsInteriors.Main] TwoSidedCasters
+// once per RenderShadowMaps (its readers asked per lamp and per lamp layer drawn): the first reader of the call asks GetSettingI where
+// today's first read is, the others take that answer. Nothing writes the settings while the shadow maps are drawn, and the read has no
+// other effect for this key (ShelvedEffects::ForcedOff leaves it alone). ShadowLean only.
+static bool TwoSidedCastersOnce() {
+	static UInt32 frame = 0;	// SkinnedBoundFrame is 1 or more by the first reader
+	static bool twoSided = false;
+	if (frame != SkinnedBoundFrame) {
+		twoSided = TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Main", "TwoSidedCasters") != 0;
+		frame = SkinnedBoundFrame;
+	}
+	return twoSided;
+}
+
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, lamp-caster-check-compare-not-hash (a)): today's caster hash (PointShadowCasterState) in its
+// plain-bytes form (CasterListCache off), for a caster that is there: the same reads in the same order.
+static UInt64 CasterHashOf(NiGeometry* geo, NiShadeProperty* shade, NiMaterialProperty* material) {
+	UInt64 casterHash = 1469598103934665603ULL;
+	casterHash = HashCasterBytes(casterHash, &geo, sizeof(geo));
+	casterHash = HashCasterBytes(casterHash, &geo->m_flags, sizeof(geo->m_flags));
+	casterHash = HashCasterBytes(casterHash, &geo->m_worldTransform, sizeof(geo->m_worldTransform));
+	if (geo->m_kWorldBound) casterHash = HashCasterBytes(casterHash, geo->m_kWorldBound, sizeof(*geo->m_kWorldBound));
+	if (shade) {
+		casterHash = HashCasterBytes(casterHash, &shade->m_usFlags, sizeof(shade->m_usFlags));
+		casterHash = HashCasterBytes(casterHash, &shade->m_eShaderType, sizeof(shade->m_eShaderType));
+	}
+	if (material) casterHash = HashCasterBytes(casterHash, &material->fAlpha, sizeof(material->fAlpha));
+	return casterHash;
+}
+// The bytes that hash reads besides the caster's pointer (the map's key) and its transform (inWorld: MotionCheckLean): its flags, whether it
+// has a bound / shade property / material, the bound's 16 bytes, the shade's flags and shader type, the material's alpha. Field by field,
+// as bytes (memcmp: -0 / +0 and NaNs as the hash sees them); an absent one's bytes are neither kept nor compared.
+enum : UInt8 { InBound = 1, InShade = 2, InMaterial = 4 };
+static UInt8 CasterInputsHas(NiGeometry* geo, NiShadeProperty* shade, NiMaterialProperty* material) {
+	return (UInt8)((geo->m_kWorldBound ? InBound : 0) | (shade ? InShade : 0) | (material ? InMaterial : 0));
+}
+static bool CasterInputsSame(NiGeometry* geo, NiShadeProperty* shade, NiMaterialProperty* material, const CasterMotion& m) {
+	if (m.inHas != CasterInputsHas(geo, shade, material) || geo->m_flags != m.inFlags) return false;
+	if (memcmp(&geo->m_worldTransform, m.inWorld, sizeof(m.inWorld))) return false;
+	if (geo->m_kWorldBound && memcmp(geo->m_kWorldBound, m.inBound, sizeof(m.inBound))) return false;
+	if (shade && (memcmp(&shade->m_usFlags, m.inShadeFlags, sizeof(m.inShadeFlags)) || memcmp(&shade->m_eShaderType, m.inShaderType, sizeof(m.inShaderType)))) return false;
+	if (material && memcmp(&material->fAlpha, m.inAlpha, sizeof(m.inAlpha))) return false;
+	return true;
+}
+// Right after casterHash was made from the bytes read now: they are kept with it. inHashOk says casterHash and inWorld agree (the transform
+// it was made from is the one inWorld holds, written this frame by MotionCheckLean); else the next frame makes the hash again.
+static void CasterInputsKeep(NiGeometry* geo, NiShadeProperty* shade, NiMaterialProperty* material, CasterMotion& m) {
+	m.inHas = CasterInputsHas(geo, shade, material);
+	m.inFlags = geo->m_flags;
+	if (geo->m_kWorldBound) memcpy(m.inBound, geo->m_kWorldBound, sizeof(m.inBound));
+	if (shade) { memcpy(m.inShadeFlags, &shade->m_usFlags, sizeof(m.inShadeFlags)); memcpy(m.inShaderType, &shade->m_eShaderType, sizeof(m.inShaderType)); }
+	if (material) memcpy(m.inAlpha, &material->fAlpha, sizeof(m.inAlpha));
+	m.inHashOk = m.inGen == LeanGen && !memcmp(&geo->m_worldTransform, m.inWorld, sizeof(m.inWorld));
+}
+static bool AlwaysMovingCaster(NiGeometry* geo, NiShadeProperty* shade) {	// IsMovingCaster's first test (no CasterMotions entry), as there
+	return geo->skinInstance || geo->m_controller || IsWindClothCaster(geo, shade) || (shade && shade->m_eShaderType == NiShadeProperty::kProp_SpeedTreeLeaf);
+}
+
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, lamp-caster-check-compare-not-hash (b) + (c)): each lamp's list, by place in its geometry
+// list: the caster there, its CasterMotions entry (null: none looked up yet) and this frame's moving verdict (0 still, 1 moving, 2 none:
+// no geometry, or a skinned caster DropActors leaves out). Its own map, keyed by the light (lamps trade slots); CasterListCache's
+// LampCasterLists is never read or written here. Emptied when CasterMotionsGeneration moves (entries erased), lights not seen for 1024
+// frames dropped with the CasterMotions sweep (RenderShadowMaps).
+struct LeanCaster { NiGeometry* geo; CasterMotion* motion; UInt8 verdict; };
+struct LeanCasterList { std::vector<LeanCaster> casters; const ShadowSceneLight* light = nullptr; UInt32 generation = 0, seen = 0; };
+static std::unordered_map<const ShadowSceneLight*, LeanCasterList> LeanCasterLists;
+static LeanCasterList* LastLeanList = nullptr;			// the list PointShadowCastersLean filled last in this RenderShadowMaps (null at its start)
+static const LeanCasterList* CubeLeanList = nullptr;	// RenderShadowMaps, round a slot lamp's draws: that lamp's list (the pool's: none)
+
+#if NVR_TEST_TOOLS
+// F10 self-check (1 lamp walk in 64): the lamp's set hash and staticCasters worked out again the long way from the casters' bytes, with
+// CasterMotions read through find() only (moving from the entry's 'changed', which check 0 covers), against what the lean walk gave. Reads only.
+static void LeanCasterStateCheck(ShadowSceneLight* light, UInt64 hashBefore, UInt64 hash, bool staticCasters, bool dropActors) {
+	UInt64 again = hashBefore;
+	bool still = true;	// (the walk starts with staticCasters true: PointShadowCasterState left before it otherwise)
+	for (auto entry = light->kGeometryList.start; entry; entry = entry->next) {
+		NiGeometry* geo = entry->data;
+		if (!geo || (dropActors && geo->skinInstance)) continue;
+		NiShadeProperty* shade = static_cast<NiShadeProperty*>(geo->GetProperty(NiProperty::kType_Shade));
+		bool moving = AlwaysMovingCaster(geo, shade);
+		if (!moving) {
+			const auto it = CasterMotions.find(geo);
+			if (it == CasterMotions.end() || it->second.seen != SkinnedBoundFrame) { LeanCount(1, false); return; }
+			moving = it->second.changed && SkinnedBoundFrame - it->second.changed < MovingSettleFrames;
+		}
+		if (moving) { still = false; continue; }
+		again = PointShadowAddCasterHash(again, CasterHashOf(geo, shade, static_cast<NiMaterialProperty*>(geo->GetProperty(NiProperty::kType_Material))));
+	}
+	LeanCount(1, again == hash && still == staticCasters);
+}
+// For the cube walk's self-check (c): IsMovingCaster's answer for this caster now, read with find() only (no entry inserted, nothing written);
+// -1 where IsMovingCaster would still check the transform (it cannot be, after this frame's lamp walk).
+static int MovingNowRead(NiGeometry* geo, NiShadeProperty* shade) {
+	if (!geo) return 0;
+	if (AlwaysMovingCaster(geo, shade)) return 1;
+	const auto it = CasterMotions.find(geo);
+	if (it == CasterMotions.end() || it->second.seen != SkinnedBoundFrame || !it->second.known) return -1;
+	return it->second.changed && SkinnedBoundFrame - it->second.changed < MovingSettleFrames ? 1 : 0;
+}
+#endif
+
+// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, lamp-caster-check-compare-not-hash (a) + (b)): PointShadowCasterState's caster walk while
+// CasterLean is on. The same moving verdicts, staticCasters and set hash as today's walk (IsMovingCaster, then lines it hashes with), from:
+// (b) the CasterMotions entry this place of the lamp's list found before, while the same caster is there (the entry the map lookup returns:
+//     nodes never move, and entries are erased only where CasterMotionsGeneration moves, which empties the list); the always-moving test
+//     still runs every frame first, without an entry, as in IsMovingCaster; a place without an entry looks it up as today.
+// (a) a still caster's kept hash while every byte it was made from is the same now (CasterInputsSame, inHashOk): it IS the hash today's
+//     lines make; otherwise those lines (CasterHashOf) and the bytes kept (CasterInputsKeep).
+// It also leaves each place's verdict for this frame's RenderShadowCubeMap walk (c).
+static void PointShadowCastersLean(ShadowSceneLight* light, UInt64& hash, bool& staticCasters, bool dropActors) {
+	LeanCasterList& list = LeanCasterLists[light];
+	if (list.generation != CasterMotionsGeneration) { list.casters.clear(); list.generation = CasterMotionsGeneration; }
+	list.light = light;
+	list.seen = SkinnedBoundFrame;
+	LastLeanList = &list;
+#if NVR_TEST_TOOLS
+	const UInt64 hashBefore = hash;
+#endif
+	size_t at = 0;
+	for (auto entry = light->kGeometryList.start; entry; entry = entry->next, at++) {
+		NiGeometry* geo = entry->data;
+		if (at == list.casters.size()) list.casters.push_back({ nullptr, nullptr, 2 });
+		LeanCaster& place = list.casters[at];
+		if (place.geo != geo) { place.geo = geo; place.motion = nullptr; }	// another caster at this place: its entry is looked up below
+		place.verdict = 2;
+		if (!geo || (dropActors && geo->skinInstance)) continue;	// today: DropActors' skinned left out; no geometry not moving and adding nothing
+		NiShadeProperty* shade = static_cast<NiShadeProperty*>(geo->GetProperty(NiProperty::kType_Shade));
+		CasterMotion* motion = nullptr;
+		bool moving = AlwaysMovingCaster(geo, shade);
+		if (!moving) {	// RecentlyMoved: CasterMotions[geo], then the transform check
+			if (!place.motion) { place.motion = &CasterMotions[geo]; if (LeanHooks::F10) LeanStats.placeLooked++; }
+			else if (LeanHooks::F10) LeanStats.placeKept++;
+			motion = place.motion;
+			MotionCheckLean(geo, *motion);
+			moving = motion->changed && SkinnedBoundFrame - motion->changed < MovingSettleFrames;
+		}
+		place.verdict = moving ? 1 : 0;
+		if (moving) {
+			staticCasters = false;
+			continue;
+		}
+		if (motion && motion->hashKnown && motion->hashFrame == SkinnedBoundFrame) {	// made for another lamp this frame (as today)
+			hash = PointShadowAddCasterHash(hash, motion->casterHash);
+			continue;
+		}
+		NiMaterialProperty* material = static_cast<NiMaterialProperty*>(geo->GetProperty(NiProperty::kType_Material));
+		if (motion && motion->inGen == LeanGen && motion->inHashOk && CasterInputsSame(geo, shade, material, *motion)) {	// (a) the bytes it was made from
+			motion->hashFrame = SkinnedBoundFrame;
+			hash = PointShadowAddCasterHash(hash, motion->casterHash);
+			if (LeanHooks::F10) LeanStats.hashKept++;
+			continue;
+		}
+		const UInt64 casterHash = CasterHashOf(geo, shade, material);
+		if (motion) {
+			motion->casterHash = casterHash; motion->hashFrame = SkinnedBoundFrame; motion->hashKnown = true;
+			CasterInputsKeep(geo, shade, material, *motion);
+		}
+		hash = PointShadowAddCasterHash(hash, casterHash);
+		if (LeanHooks::F10) LeanStats.hashMade++;
+	}
+	if (list.casters.size() > at) list.casters.resize(at);
+#if NVR_TEST_TOOLS
+	if (LeanSample(1)) LeanCasterStateCheck(light, hashBefore, hash, staticCasters, dropActors);
+#endif
+}
+
 static void PointShadowCasterState(ShadowSceneLight* light, UInt64& hash, bool& staticCasters) {
 	// UNOFFICIAL LampGlassShadows / LampModelShadows (2026-10-20): switching them changes what a lamp's cube map holds, so they change
 	// the hash (a redraw); with LampModelShadows off so does a new listing of the cell's lamp models (LampFixtures::Generation).
@@ -203,7 +437,7 @@ static void PointShadowCasterState(ShadowSceneLight* light, UInt64& hash, bool& 
 			((UInt64)(SInt64)(LampFixtures::OwnLightDistance * 16.0f) << 16)) * 1099511628211ULL;
 	// UNOFFICIAL 2026-10-29 TwoSidedCasters ([Shaders.ShadowsInteriors.Main], RenderShadowCubeMap): switching it redraws the kept maps too
 	// (the first bench run switched it live and the static maps stayed as they were drawn).
-	if (TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Main", "TwoSidedCasters") != 0)
+	if (ShadowLean ? TwoSidedCastersOnce() : TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Main", "TwoSidedCasters") != 0)	// (2026-11-30 LeanHooks: TwoSidedCastersOnce)
 		hash = (hash ^ 0x2D5A6B1C3E4F7081ULL) * 1099511628211ULL;
 	if (!LampFixtures::NoShadowWords.empty())	// UNOFFICIAL NoShadowLampModels (2026-10-27): its words and the cell's lamp list redraw too
 		hash = (hash ^ (UInt64)std::hash<std::string>{}(LampFixtures::NoShadowFrom) ^ ((UInt64)LampFixtures::Generation << 40) ^
@@ -234,6 +468,9 @@ static void PointShadowCasterState(ShadowSceneLight* light, UInt64& hash, bool& 
 		if (kept->generation != CasterMotionsGeneration) { kept->casters.clear(); kept->generation = CasterMotionsGeneration; }
 		kept->seen = SkinnedBoundFrame;
 	}
+	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, lamp-caster-check-compare-not-hash): the same walk with less work (PointShadowCastersLean;
+	// CasterLean implies fast on and no kept list). Everything above, the FastCasterHash / CasterListCache switch handling included, is shared.
+	if (CasterLean && fast && !kept) { PointShadowCastersLean(light, hash, staticCasters, dropActors); return; }
 
 	// The hash covers only the casters that never move, so with moving ones it describes what RedrawActorsOnly keeps in
 	// the static cube map.
@@ -1364,7 +1601,7 @@ bool ShadowManager::RenderShadowCubeMap(ShadowSceneLight** Lights, UInt32 LightI
 	struct TwoSidedScope {
 		explicit TwoSidedScope(bool on) { RenderPass::TwoSided = on; }
 		~TwoSidedScope() { RenderPass::TwoSided = false; }
-	} twoSidedScope(TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Main", "TwoSidedCasters") != 0);
+	} twoSidedScope(ShadowLean ? TwoSidedCastersOnce() : TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Main", "TwoSidedCasters") != 0);	// (2026-11-30 LeanHooks: TwoSidedCastersOnce)
 	for (const CubeState& s : blendStates)
 		rs->SetRenderState(s.type, s.value, RenderStateArgs);
 
@@ -1387,9 +1624,29 @@ bool ShadowManager::RenderShadowCubeMap(ShadowSceneLight** Lights, UInt32 LightI
 	std::unordered_map<int, int> fixtureCache;
 	unsigned fixtureSkipped = 0;
 	if (useGeometryList) {
+		// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, lamp-caster-check-compare-not-hash (c)): in a slot lamp's static or people layer, the
+		// moving verdicts its lean walk left this frame (CubeLeanList), taken by place while the caster there is the one walked now (the place
+		// moves on only then). A verdict is IsMovingCaster's answer this frame (its inputs do not change during RenderShadowMaps, and it writes
+		// nothing once the entry was seen this frame) and every test before the layer split is a pure filter: so a caster of the other layer is
+		// left out first, before its memory is read, and the split takes the verdict instead of asking again. No list: as before.
+		const LeanCasterList* leanList = CubeLeanList && Layer != CubeLayer::All && CubeLeanList->light == Lights[LightIndex] &&
+			CubeLeanList->seen == SkinnedBoundFrame && CubeLeanList->generation == CasterMotionsGeneration ? CubeLeanList : nullptr;
+		size_t leanAt = 0;
 		// Since this is pure geometry, getting reference data will be difficult (read: slow)
 		for (auto iter = Lights[LightIndex]->kGeometryList.start; iter; iter = iter->next) {
 			NiGeometry* const geo = iter->data;
+			int verdict = -1;	// (2026-11-30 LeanHooks (c): -1 none: IsMovingCaster below, as before)
+			if (leanList && leanAt < leanList->casters.size() && leanList->casters[leanAt].geo == geo) {
+				const UInt8 listed = leanList->casters[leanAt++].verdict;
+				if (listed < 2) {
+					verdict = listed;
+					if (LeanHooks::F10) LeanStats.verdictUsed++;
+#if NVR_TEST_TOOLS
+					if (LeanSample(2)) LeanCount(2, MovingNowRead(geo, static_cast<NiShadeProperty*>(geo->GetProperty(NiProperty::kType_Shade))) == verdict);
+#endif
+					if ((verdict == 1) != (Layer == CubeLayer::MovingOnto)) continue;
+				}
+			}
 			if (geo == nullptr || (geo->m_flags & NiAVObject::APP_CULLED) != 0) continue;
 			if (IsExplodedShadowCaster(geo)) continue;
 
@@ -1401,7 +1658,7 @@ bool ShadowManager::RenderShadowCubeMap(ShadowSceneLight** Lights, UInt32 LightI
 			if (geo->skinInstance && dropActors) continue;
 
 			// UNOFFICIAL RedrawActorsOnly: the static layer takes what never moves, the moving layer the rest.
-			if (Layer != CubeLayer::All && IsMovingCaster(geo, casterShade) != (Layer == CubeLayer::MovingOnto))
+			if (Layer != CubeLayer::All && (verdict >= 0 ? verdict == 1 : IsMovingCaster(geo, casterShade)) != (Layer == CubeLayer::MovingOnto))	// (2026-11-30 LeanHooks (c): the verdict)
 				continue;
 
 			if (!CheckShaderFlags(geo)) continue;	// refraction, fire refraction, decals
@@ -1481,15 +1738,30 @@ bool ShadowManager::RenderShadowCubeMap(ShadowSceneLight** Lights, UInt32 LightI
 			if (casterShade->IsLightingProperty()) {
 				// UNOFFICIAL SkinnedShadowFaceTest: a skinned caster whose skeleton bound lies wholly beyond the cube map's far
 				// plane (the lamp's radius) cannot reach any face; the game's per-light list was built from its stale bound.
+				NiBound skinned;
+				int skinnedBound = -1;	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, (d)): SkinnedWorldBound's answer below (-1 not asked)
 				if (geo->skinInstance && TheSettingManager->SettingsMain.Main.SkinnedShadowFaceTest) {
-					NiBound skinned;
 					if (SkinnedWorldBound(geo, skinned)) {
+						skinnedBound = 1;
 						const float dx = skinned.Center.x - eyePos->x, dy = skinned.Center.y - eyePos->y, dz = skinned.Center.z - eyePos->z;
 						if (sqrtf(dx * dx + dy * dy + dz * dz) - skinned.Radius > cubeRange) { statSkinnedOutOfRange++; continue; }
 					}
-					else statSkinnedNoBound++;
+					else { skinnedBound = 0; statSkinnedNoBound++; }
 				}
 				faces = 0;
+				if (ShadowLean && skinnedBound >= 0 && geo->IsGeometry()) {	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, (d)): see SkinnedFacesLean
+					faces = SkinnedFacesLean(skinnedBound ? &skinned : nullptr, eyePos, FaceDirection);
+					if (LeanHooks::F10) LeanStats.facesLean++;
+#if NVR_TEST_TOOLS
+					if (LeanSample(3)) {
+						unsigned char asked = 0;
+						for (int face = 0; face < 6; face++)
+							if (TouchesShadowFace(geo, eyePos, FaceDirection[face])) asked |= (unsigned char)(1 << face);
+						LeanCount(3, asked == faces);
+					}
+#endif
+				}
+				else	// (as before)
 				for (int face = 0; face < 6; face++)
 					if (TouchesShadowFace(geo, eyePos, FaceDirection[face])) faces |= (unsigned char)(1 << face);
 				if (!faces) continue;
@@ -1647,6 +1919,17 @@ bool ShadowManager::RenderShadowCubeMap(ShadowSceneLight** Lights, UInt32 LightI
 		}
 	}
 
+	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, lean-cube-caster-draws): while LeanHooks is on, the face loop's passes upload only the
+	// constants that changed after each pass's first caster (RenderPass::LeanCube, RenderPass.cpp CubeLeanPass), all but the SpeedTree pass
+	// (its leaf data at c83-c130 covers the cube shader's c129). The values before come back after the loop (the pool's draws included).
+	struct LeanCubeScope {
+		bool on, wasCube;
+		RenderPass* wasExclude;
+		LeanCubeScope(bool lean, RenderPass* exclude) : on(lean), wasCube(RenderPass::LeanCube), wasExclude(RenderPass::LeanExclude) {
+			if (on) { RenderPass::LeanCube = true; RenderPass::LeanExclude = exclude; }
+		}
+		~LeanCubeScope() { if (on) { RenderPass::LeanCube = wasCube; RenderPass::LeanExclude = wasExclude; } }
+	} leanCubeScope(ShadowLean, speedTreePass);
 	for (int Face = 0; Face < 6; Face++) {
 		if (!((drawFaces >> Face) & 1)) continue;	// UNOFFICIAL CubeFaceCopySkip: nothing reaches it (it holds the static copy)
 		if (GpuTimer::Enabled) {	// UNOFFICIAL diagnostic (intshadow), see CubeFaceOutOfView
@@ -2069,6 +2352,9 @@ static bool DrawSunLayer(IDirect3DDevice9* Device, ShadowsExteriorEffect* Shadow
 }
 
 void ShadowManager::RenderShadowMaps() {
+	// UNOFFICIAL 2026-11-29 Occlusion (core/Occlusion.h): the newest occluder grid moved to this frame's camera, before any shadow map (their
+	// casters are tested against it); the main view's gathering reuses it.
+	if (WorldSceneGraph && WorldSceneGraph->camera) Occlusion::BeginMain(WorldSceneGraph->camera);
 	// UNOFFICIAL 2026-11-04: the Pip-Boy fit's object is the last first-person draw's, last frame's by now and maybe gone (a load, a weapon switch):
 	// ClothWind's partition draws in the shadow passes read it (crashed in PipboyFit::ForPartition, right after a load). Off for them.
 	PipboyFit::Active = nullptr;
@@ -2083,6 +2369,15 @@ void ShadowManager::RenderShadowMaps() {
 			TheShaderManager->Effects.ShadowsExteriors->Settings.Exteriors.UsePointShadowsNight);
 	ShadowAtlas::TickExterior(TheShaderManager && TheShaderManager->GameState.isExterior && !extUsePoint);
 	if (!TheSettingManager->SettingsMain.Main.RenderEffects) return; // cancel out if rendering effects is disabled
+	{	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the lamp shadows' lean switches for this call, before any caster is looked at (see
+		// ShadowLean). Its own edge test (not LeanHooks::Changed: this function may not run, or not get this far, on the frame it flips).
+		static bool casterLeanBefore = false;
+		ShadowLean = LeanHooks::On;
+		CasterLean = ShadowLean && TheSettingManager->SettingsMain.Main.FastCasterHash && !TheSettingManager->SettingsMain.Main.CasterListCache;
+		if (CasterLean && !casterLeanBefore && ++LeanGen == 0) LeanGen = 1;
+		casterLeanBefore = CasterLean;
+		LastLeanList = nullptr;
+	}
 	// UNOFFICIAL SkinnedShadowFaceTest: skeleton bounds are rebuilt once per frame; forget meshes not seen for a while.
 	if ((++SkinnedBoundFrame & 1023) == 0) {
 		SkinnedBounds.clear();
@@ -2093,6 +2388,8 @@ void ShadowManager::RenderShadowMaps() {
 		if (CasterMotions.size() != motionsBefore) CasterMotionsGeneration++;	// CasterListCache: the lamps' kept entries may be gone
 		for (auto it = LampCasterLists.begin(); it != LampCasterLists.end();)	// and lamps not seen for a while
 			it = SkinnedBoundFrame - it->second.seen > 1024 ? LampCasterLists.erase(it) : std::next(it);
+		for (auto it = LeanCasterLists.begin(); it != LeanCasterLists.end();)	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the lean lamp lists too (empty unless on)
+			it = SkinnedBoundFrame - it->second.seen > 1024 ? LeanCasterLists.erase(it) : std::next(it);
 	}
 
 	// track point lights for interiors and exteriors
@@ -2126,6 +2423,7 @@ void ShadowManager::RenderShadowMaps() {
 	fx->Constants.DynamicData = D3DXVECTOR4(0.0f, 0.0f, 0.0f, 0.0f);
 	if (!sunShadowsOn || !ShadowShadersLoaded) {
 		fx->TerrainShadows.Constants.Data.w = 0.0f;
+		fx->TerrainShadows.Publish();	// UNOFFICIAL 2026-11-28 (strength 0: the deferred sun leaves it)
 		SunFadeDeferred::Fading = false;
 		fx->DeferredFading = fx->DeferredHolding = fx->DeferredCapturePending = fx->DeferredCaptureReady = false;
 		fx->Constants.CrossFade.x = 0.0f;
@@ -2169,6 +2467,7 @@ void ShadowManager::RenderShadowMaps() {
 
 	DWORD savedZFunc;
 	dev->GetRenderState(D3DRS_ZFUNC, &savedZFunc); // backup in case of inverted depth
+	const DWORD savedRsZFunc = rs->GetRenderState(D3DRS_ZFUNC);
 
 	DWORD savedStencilEnable, savedStencilRef, savedStencilFunc;
 	DWORD savedAlphaRef, savedNormalize, savedPointSize;
@@ -2184,6 +2483,7 @@ void ShadowManager::RenderShadowMaps() {
 		rs->SetRenderState(D3DRS_ZFUNC, D3DCMP_GREATEREQUAL, RenderStateArgs);
 	else
 		rs->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL, RenderStateArgs);
+	dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
 
 	rs->SetRenderState(D3DRS_STENCILENABLE, 1, RenderStateArgs);
 	rs->SetRenderState(D3DRS_STENCILREF, 0, RenderStateArgs);
@@ -2527,6 +2827,18 @@ void ShadowManager::RenderShadowMaps() {
 					static const char* const reasonNames[] = { "max age", "sun moved", "camera moved" };
 					if (update) cascadeWhy[i] = reasonNames[reason];
 				}
+				else if (cachedCascade && !byChange && !ForceAllCascades && !update && D3DXVec3LengthSq(&CascadeRefreshForward[i]) > 0.25f) {
+					const D3DXVECTOR3 camera = WorldSceneGraph->camera->m_worldTransform.pos.toD3DXVEC3();
+					const D3DXVECTOR3 forward(TheRenderManager->CameraForward.x, TheRenderManager->CameraForward.y, TheRenderManager->CameraForward.z);
+					const D3DXVECTOR4& sphere = sm->ShadowMapCascadeCenterRadius;
+					const D3DXVECTOR3 moved = camera - CascadeRefreshCamera[i], turned = forward - CascadeRefreshForward[i];
+					const float drift = D3DXVec3Length(&moved) + D3DXVec3Length(&turned) * sqrtf(sphere.x * sphere.x + sphere.y * sphere.y + sphere.z * sphere.z);
+					const float turnDot = D3DXVec3Dot(&forward, &CascadeRefreshForward[i]);
+					if (drift > 0.25f * sphere.w || turnDot < 0.94f) {
+						update = true;
+						cascadeWhy[i] = "camera turn";
+					}
+				}
 				if (update) SunStats.Scheduled[i]++;
 				else if (cachedCascade && (CascadeHadMover[i] || MoversInCascade(i, sm, innerDepth))) {
 					update = true;
@@ -2557,7 +2869,7 @@ void ShadowManager::RenderShadowMaps() {
 					// A cached NEAR cascade (NearCascadeInterval 2) also moves its selection sphere with the
 					// camera: the centre is camera-relative, and the near sphere is small enough for a stale
 					// centre to matter. The rarely refreshed cascades keep their original behaviour.
-					if (i == MapNear || byChange) {	// (SunCacheByChange: every kept cascade, its map stays with the world)
+					if (i == MapNear || cachedCascade) {	// (cached cascades keep their selection sphere with the world)
 						sm->ShadowMapCascadeCenterRadius.x -= difference.x;
 						sm->ShadowMapCascadeCenterRadius.y -= difference.y;
 						sm->ShadowMapCascadeCenterRadius.z -= difference.z;
@@ -2590,12 +2902,13 @@ void ShadowManager::RenderShadowMaps() {
 				{
 					const ShadowsExteriorEffect::ShadowMapStruct& maps = fx->Settings.ShadowMaps;
 					const unsigned walked = updatedCascades & ~layeredCascades & ~flatCascades;
-					SunCastView = SunCastAny = 0;
+					SunCastView = SunCastAny = SunCastFresh = 0;
 					for (int c = 0; c < 4; c++) {
 						SunCoveringCount[c] = 0;
 						if (captureStaticOld) continue;	// 360-degree unculled static snapshot so turning the camera during fade never reveals culled shadows
 						const unsigned bit = 1u << c;
 						if (!(walked & bit) || !(freshCascades & bit)) continue;
+						SunCastFresh |= bit;	// UNOFFICIAL 2026-11-29 Occlusion
 						SunCastSphere[c] = fx->ShadowMaps[c].ShadowMapCascadeCenterRadius;
 						if (maps.CasterCulling && fx->ShadowMaps[c].CasterPlanesValid) SunCastView |= bit;
 						if (maps.SkipCoveredCasters)
@@ -2612,7 +2925,7 @@ void ShadowManager::RenderShadowMaps() {
 					SunCastDir = -SunCastDir;
 				}
 				WalkSunCascades(updatedCascades & ~layeredCascades & ~flatCascades);
-				SunCastView = SunCastAny = 0;
+				SunCastView = SunCastAny = SunCastFresh = 0;
 				{	// UNOFFICIAL 2026-11-04 CasterCulling: what it left out, every 1800 walks
 					static unsigned walks = 0;
 					if (++walks >= 1800) {
@@ -2928,6 +3241,7 @@ void ShadowManager::RenderShadowMaps() {
 		// UNOFFICIAL 2026-10-19 [ShadowsExteriors.TerrainShadows] (after Conor's port of Community Shaders' Terrain Shadows): the land's
 		// heights loaded and swept toward the sun on worker threads (effects/TerrainShadows.cpp); the SunFar pass applies them.
 		fx->TerrainShadows.Update(dev, D3DXVECTOR3(TheShaderManager->ShaderConst.SunDir));   // the real sun, not the quantized one
+		fx->TerrainShadows.Publish();	// UNOFFICIAL 2026-11-28 for the Vulkan deferred sun (core/TerrainShadowBridge.h)
 	}
 
 	// Render shadow maps for point lights
@@ -3042,6 +3356,10 @@ void ShadowManager::RenderShadowMaps() {
 				if (GpuTimer::Enabled && now.staticCasters) statStaticReused++;
 				continue;
 			}
+			if (!exteriorCell && Occlusion::Mode == 1 && Occlusion::IsLampHidden(shadowLight, &now.x, now.radius)) {
+				Occlusion::NoteCubeSkipped();
+				continue;
+			}
 			// UNOFFICIAL 2026-10-18 diagnostic (intshadow): lamps redrawn because they moved -- how far, and whether they wander or
 			// jitter round one place (a flickering light's movement) -- with the F10 profile on.
 			if (GpuTimer::Enabled && why == PointShadowRedraw::Moved) {
@@ -3086,12 +3404,14 @@ void ShadowManager::RenderShadowMaps() {
 			CubeRadiusOverride = radiusOverride;	// UNOFFICIAL InvisibleShadowFromLamp (0: the light's own)
 			CubeRelocated = relocated;
 			CubeSkipModel = skipModel;
+			// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, (c)): this lamp's verdicts from its PointShadowCasterState above (the pool's draws: none)
+			CubeLeanList = CasterLean && LastLeanList && LastLeanList->light == shadowLight ? LastLeanList : nullptr;
 			// UNOFFICIAL CubeFaceViewCull: only for a lamp redrawn every frame anyway (above RenderShadowCubeMap)
 			// (Any reader of the cube maps indoors -- the forward lookups or the screen-space lamp mask -- reads them for pixels in view.)
 			CubeCullAllowed = TheSettingManager->SettingsMain.Main.CubeFaceViewCull && interval <= 1 && !exteriorCell &&
 				(moving || why == PointShadowRedraw::Moved);
 			CubeCulledAny = false;
-			struct EyeReset { ~EyeReset() { CubeEyeOverride = nullptr; CubeCullAllowed = false; CubeRadiusOverride = 0.0f; CubeRelocated = false; CubeSkipModel = -1; } } eyeReset;
+			struct EyeReset { ~EyeReset() { CubeEyeOverride = nullptr; CubeCullAllowed = false; CubeRadiusOverride = 0.0f; CubeRelocated = false; CubeSkipModel = -1; CubeLeanList = nullptr; } } eyeReset;	// (2026-11-30 LeanHooks: CubeLeanList)
 			// UNOFFICIAL 2026-10-18 diagnostic (intshadow): GPU time per lamp of each kind of draw (avg per lamp; the counts per frame
 			// are in the POINT SHADOWS lines), F10 profile only.
 			static GpuTimer staticLayerTimer("  Cube static layer (1 lamp)", 480), movingOntoTimer("  Cube people onto copy (1 lamp)", 960),
@@ -3309,6 +3629,21 @@ void ShadowManager::RenderShadowMaps() {
 					intCfg->Forward.SkipOwnFixture ? "on" : "off", intCfg->Forward.OwnFixtureDistance, (unsigned)LampFixtures::Fixtures.size(),
 					(unsigned)FixtureSkips.size(), fixtureLamps, fixtureCasters);
 			}
+			if (ShadowLean) {	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): what the lean paths did, and their self-checks (differences: 0 expected)
+				const LeanShadowStats& s = LeanStats;
+				Logger::Log("POINT SHADOWS LeanHooks (caster check %s): per frame %.1f transforms kept (no hash) / %.1f hashed, %.1f caster hashes kept / %.1f made, "
+					"%.1f entries by list place / %.1f looked up, %.1f cube-walk verdicts used, %.1f skinned face sets from one bound, %.1f lean cube draws; "
+					"bones: %.1f partitions, %.1f sent in one call instead of several (%.1f calls saved); self-checks (differ / checked, test builds): "
+					"transform %u / %u, lamp hash %u / %u, verdict %u / %u, faces %u / %u, cube constants %u / %u (%u unread)",
+					CasterLean ? "on" : "off: FastCasterHash off or CasterListCache on", s.motionSame * perFrame, s.motionHashed * perFrame,
+					s.hashKept * perFrame, s.hashMade * perFrame, s.placeKept * perFrame, s.placeLooked * perFrame, s.verdictUsed * perFrame,
+					s.facesLean * perFrame, RenderPass::LeanCubeDraws * perFrame, RenderPass::LeanBoneParts * perFrame, RenderPass::LeanBoneGathered * perFrame,
+					RenderPass::LeanBoneCallsSaved * perFrame, s.misses[0], s.checks[0], s.misses[1], s.checks[1], s.misses[2], s.checks[2],
+					s.misses[3], s.checks[3], RenderPass::LeanCubeMisses, RenderPass::LeanCubeChecks, RenderPass::LeanCubeUnchecked);
+			}
+			LeanStats = {};	// (2026-11-30 LeanHooks: zero also while off, as the counts above)
+			RenderPass::LeanCubeDraws = RenderPass::LeanCubeChecks = RenderPass::LeanCubeMisses = RenderPass::LeanCubeUnchecked = 0;
+			RenderPass::LeanBoneParts = RenderPass::LeanBoneGathered = RenderPass::LeanBoneCallsSaved = 0;
 			statAnchored = 0; statMovedResized = 0; statMovedRadiusStep = 0.0f;
 			for (int k = 0; k < 3; k++) statViewFaces[k] = statViewFacesOut[k] = statFacesCulled[k] = 0;
 			statFacesSkipped = statFacesCopied = statFacesDrawn = statFacesOldPath = 0;
@@ -3344,7 +3679,7 @@ void ShadowManager::RenderShadowMaps() {
 	dev->SetDepthStencilSurface(savedDepth);
 	dev->SetRenderTarget(0, savedTarget);
 	dev->SetViewport(&savedViewport);
-	rs->SetRenderState(D3DRS_ZFUNC, savedZFunc, RenderStateArgs);
+	rs->SetRenderState(D3DRS_ZFUNC, savedRsZFunc, RenderStateArgs);
 	dev->SetRenderState(D3DRS_ZFUNC, savedZFunc);
 	dev->SetRenderState(D3DRS_STENCILENABLE, savedStencilEnable);
 	dev->SetRenderState(D3DRS_STENCILREF, savedStencilRef);

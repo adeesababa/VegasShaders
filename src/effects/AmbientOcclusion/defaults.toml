@@ -125,5 +125,5 @@ LegacyTilt = 0.0                       # [0-1] UNOFFICIAL (2026-11-10), live, a 
 Enabled = true                         # UNOFFICIAL (2026-10-17): the same ambient occlusion for less GPU time outdoors: sky and distant pixels really skip the occlusion samples and both blurs (the shader compiler had turned that early exit into work every pixel did). Off = the original passes. Applies immediately
 
 [_Shaders.AmbientOcclusion.Status]
-Enabled = true                          # Shadows based on object proximity/creases for more realistic light contribution.
+Enabled = false                         # Shadows based on object proximity/creases for more realistic light contribution.
 

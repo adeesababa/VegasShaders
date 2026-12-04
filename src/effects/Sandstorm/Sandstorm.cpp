@@ -289,7 +289,7 @@ namespace {
 	struct SandstormPush { UInt32 pointIndex, linearIndex, pad[2]; };
 
 	bool SandCopy(void* dst, const char* name, size_t bytes) {
-		auto found = TheShaderManager->ConstantsTable.find(name);
+		auto found = TheShaderManager->FindConstant(name);
 		if (found == TheShaderManager->ConstantsTable.end()) return false;
 		memcpy(dst, found->second, bytes);
 		return true;

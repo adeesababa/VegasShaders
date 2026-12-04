@@ -116,6 +116,11 @@ public:
 	// March, temporal, then the composite into the frame chain.
 	void	RenderClouds(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* RenderedSurface,
 		IDirect3DSurface9* SourceSurface);
+	// UNOFFICIAL 2026-12-02: update cloud march/history/shadow map before the world pass so the sky composite can run
+	// right before above-water particles (RenderBlendedHook(0)) and avoid compositing clouds on top of smoke/particles.
+	void	RenderBuffersForWorld(IDirect3DDevice9* Device);
+	void	CompositeIntoWorldSky(IDirect3DDevice9* Device);
+	void	OnDeviceLost();
 	// UNOFFICIAL 2026-10-21 cloud shadows through SunFar: the shadow map for this frame (once; RenderClouds draws it if nothing
 	// asked earlier), the strength SunFar puts on the land (0: no shadows to hand over), and whether SunFar drew them this frame
 	// (it sets this; the composite then leaves the land alone).
@@ -147,6 +152,13 @@ private:
 	ExtPass		extPasses[5];				// composite, march, temporal, shadow map, sky probe (2026-10-30)
 	ExtUniformBuffer	extUniforms;
 	CachedHandle	physicalSkyCache;		// TESR_SkyViewLUT: there only when the effect was compiled with PHYSICAL_SKY_ON
+	CachedHandle	worldSkyCache;			// UNOFFICIAL 2026-12-02: technique WorldSky
+	UInt32		buffersFrame = UINT_MAX;
+	UInt32		worldSkyFrame = UINT_MAX;
+	IDirect3DStateBlock9*	worldBufState = nullptr;
+	IDirect3DStateBlock9*	worldSkyState = nullptr;
+	void		RenderMarchAndBuffers(IDirect3DDevice9* Device);
+	void		SyncSamplerCache(IDirect3DDevice9* Device);
 	float		coverage = -1.0f, rain = 0.0f, typeBias = 0.0f;	// eased toward the weather's
 	unsigned int	lastUpdateFrame = 0;	// UNOFFICIAL 2026-10-21: the rendered frame (FrameRateManager::FrameNumber) of the last UpdateConstants
 	bool		updatedBefore = false;

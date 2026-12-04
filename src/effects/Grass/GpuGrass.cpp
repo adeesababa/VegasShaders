@@ -8,6 +8,7 @@
 #include "../../core/GrassShadows.h"	// UNOFFICIAL 2026-11-04 Enabled ([Shaders.Grass.Main] CastShadows) for the flashlight casters
 #include "../../core/CapturedNormals.h"	// UNOFFICIAL 2026-11-12 grass records (EndEarly: BeforeForeignDraw)
 #include "../../core/ForwardCloudShadows.h"	// UNOFFICIAL 2026-11-17 fast-restart: the volumetric clouds' shadow on the strands (ForwardShadows on)
+#include "../../core/Occlusion.h"
 
 // UNOFFICIAL 2026-10-27 GPU grass: see GpuGrass.h. Shaders: src\hlsl\NewVegas\Compute\GpuGrass* (.glsl, Cull.comp, .vert, .frag).
 
@@ -55,7 +56,7 @@ namespace {
 	const unsigned kMaxTufts = 524288;		// tufts a frame (d30 noon ~48k)
 	const unsigned kStatsBytes = 80;		// the indirect arguments (2 x 16), the cull pass's counters (32) and (2026-11-16) the count pass's sums (16)
 	// Buffer slots: ONE number per buffer, never shared between a uniform and a storage buffer (they meet in the same DXVK slot).
-	enum : UINT { SlotFrame = 0, SlotTufts = 1, SlotTuftDraw = 2, SlotDraws = 3, SlotBlades = 4, SlotArgs = 5, SlotSpotShadow = 6, SlotCloud = 7 };	// (6: 2026-11-04, the fragment's image; 7: 2026-11-17, the cull pass's cloud map)
+	enum : UINT { SlotFrame = 0, SlotTufts = 1, SlotTuftDraw = 2, SlotDraws = 3, SlotBlades = 4, SlotArgs = 5, SlotSpotShadow = 6, SlotCloud = 7, SlotHiz = 8 };	// (6: 2026-11-04, the fragment's image; 7: 2026-11-17, the cull pass's cloud map; 8: 2026-12-02 Hi-Z)
 
 	// UNOFFICIAL 2026-11-17 the cull pass's cloud map (GpuGrassCull.comp t_cloud): the volumetric clouds' shadow map while it is made; otherwise
 	// the depth buffer stands in (bound, never read: the frame block's strength is 0 then), as the strands' flashlight map does
@@ -185,6 +186,7 @@ namespace {
 				{ 0, 4, NVR_EXT_BIND_STORAGE_BUFFER, SlotBlades,   NVR_EXT_VIEW_2D, TRUE,  0 },
 				{ 0, 5, NVR_EXT_BIND_STORAGE_BUFFER, SlotArgs,     NVR_EXT_VIEW_2D, TRUE,  0 },
 				{ 0, 7, NVR_EXT_BIND_SAMPLED_IMAGE,  SlotCloud,    NVR_EXT_VIEW_2D, FALSE, 0 },	// (2026-11-17 the clouds' shadow map)
+				{ 0, 8, NVR_EXT_BIND_STORAGE_BUFFER, SlotHiz,      NVR_EXT_VIEW_2D, FALSE, 0 },	// (2026-12-02 Hi-Z occlusion)
 			};
 			std::vector<char> words;
 			if (!DxvkCompute::LoadSpirv("GpuGrassCull", words)) { TurnOff("Compute\\GpuGrassCull.spv missing"); return false; }
@@ -193,6 +195,7 @@ namespace {
 			cull.SpirvSize = (UINT)words.size();
 			cull.BindingCount = _countof(cullBindings);
 			cull.pBindings = cullBindings;
+			cull.PushConstantSize = 176;
 			cull.pDebugName = "GpuGrassCull";
 			if (FAILED(ext->CreateComputePipeline(&cull, &CullPipeline)) || !CullPipeline) { TurnOff("the cull pipeline was refused (DXVK's log says why)"); return false; }
 			// UNOFFICIAL 2026-11-16 grass-cull (docs/next/GRASS-CULL.md): the count pass (GpuGrassCull.comp with GG_COUNT 1), the same bindings.
@@ -597,6 +600,26 @@ namespace {
 		if (ok) { LastBlock = f; memcpy(LastEye, eye, sizeof(LastEye)); LastBlockFrame = TheFrameRateManager->FrameNumber; }
 
 		if (ok) {
+			Occlusion::GpuHizInfo hizInfo = {};
+			Occlusion::GetPrevGpuHiz(eye, hizInfo);
+			struct HizPush {
+				float origin[4], side[4], up[4], fwd[4], dim[4];
+				UINT lvl[6][4];
+			} hizPush = {};
+			static_assert(sizeof(HizPush) == 176, "HizPush size");
+			if (hizInfo.active) {
+				const auto& pv = hizInfo.prevView;
+				const float w0 = (float)hizInfo.lvl[0].w, h0 = (float)hizInfo.lvl[0].h;
+				const float fu = w0 / (pv.r - pv.l), fv = h0 / (pv.t - pv.b);
+				hizPush.origin[0] = hizInfo.camDelta[0]; hizPush.origin[1] = hizInfo.camDelta[1]; hizPush.origin[2] = hizInfo.camDelta[2]; hizPush.origin[3] = 1.0f;
+				hizPush.side[0] = pv.side[0] * fu; hizPush.side[1] = pv.side[1] * fu; hizPush.side[2] = pv.side[2] * fu; hizPush.side[3] = -pv.l * fu;
+				hizPush.up[0] = pv.up[0] * (-fv); hizPush.up[1] = pv.up[1] * (-fv); hizPush.up[2] = pv.up[2] * (-fv); hizPush.up[3] = pv.t * fv;
+				hizPush.fwd[0] = pv.fwd[0]; hizPush.fwd[1] = pv.fwd[1]; hizPush.fwd[2] = pv.fwd[2]; hizPush.fwd[3] = pv.n;
+				hizPush.dim[0] = w0; hizPush.dim[1] = h0;
+				for (int k = 0; k < 6; k++) { hizPush.lvl[k][0] = hizInfo.lvl[k].off; hizPush.lvl[k][1] = hizInfo.lvl[k].w; hizPush.lvl[k][2] = hizInfo.lvl[k].h; }
+			}
+			ID3D9NvrExtBuffer* hizBuf = hizInfo.buf ? hizInfo.buf : ArgsBuf;
+			if (!hizInfo.buf) hizPush.origin[3] = 0.0f;
 			const UINT clumps = (UINT)ceilf((std::min)((std::max)(S.Density, 1.0f), 6.0f));
 			const UINT groups = (std::min)((tufts * clumps + 63) / 64, 65535u);
 			const NVR_EXT_RESOURCE_BINDING cullRes[] = {
@@ -607,10 +630,13 @@ namespace {
 				{ SlotBlades,   NVR_EXT_BIND_STORAGE_BUFFER, BladeBuf, 0, 0, 0, FALSE },
 				{ SlotArgs,     NVR_EXT_BIND_STORAGE_BUFFER, ArgsBuf, 0, 0, 0, FALSE },
 				{ SlotCloud,    NVR_EXT_BIND_SAMPLED_IMAGE,  CloudMap(), 0, 0, 0, FALSE },	// (2026-11-17; read only while f.cloud.w > 0)
+				{ SlotHiz,      NVR_EXT_BIND_STORAGE_BUFFER, hizBuf, 0, 0, 0, FALSE },	// (2026-12-02 Hi-Z occlusion)
 			};
 			NVR_EXT_DISPATCH_DESC dispatch = {};
 			dispatch.BindingCount = _countof(cullRes);
 			dispatch.pBindings = cullRes;
+			dispatch.pPushData = &hizPush;
+			dispatch.PushDataSize = sizeof(hizPush);
 			dispatch.GroupsX = groups;
 			dispatch.GroupsY = dispatch.GroupsZ = 1;
 			// UNOFFICIAL 2026-11-16 grass-cull: first what every visible clump asks of its list (the cull pass reads the sums: a list that

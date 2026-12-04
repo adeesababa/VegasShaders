@@ -60,6 +60,7 @@ namespace ShelvedEffects {
 	inline bool SavedOn = false;
 	inline bool DistantLandSavedOn = false;
 	// True when section / key is a shelved switch (release builds only); value is then what it reads as (0). Under the settings lock.
+	// (2026-11-30 LeanHooks: GetSettingI / GetSettingF call it after the lock, on the frame thread too; harmless: its flags are only ever set.)
 	inline bool ForcedOff(const char* section, const char* key, int savedValue) {
 		if (!Active || !section || !key) return false;
 		if (!strcmp(key, "Enabled") && !strcmp(section, kSettingSections[0])) {

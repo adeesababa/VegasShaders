@@ -51,7 +51,7 @@ namespace PlantWind {
 	inline bool StaticsOn = false;	// ...and the static plants (CompiledIn)
 	inline std::vector<std::string> Words, Excluded;
 	inline std::string WordsFrom, ExcludeFrom;
-	inline std::unordered_map<const void*, std::pair<std::string, bool>> ByTexture;
+	inline std::unordered_map<const void*, ClothWind::TexVerdict> ByTexture;	// (UNOFFICIAL 2026-11-30 LeanHooks: was the pair TexVerdict extends)
 	inline float Strength = 1.0f;		// the weather's wind as the game's grass gets it, 1 at a middling wind (see BeginFrame)
 	inline float GrassMin = 5.0f, GrassMax = 125.0f;
 	inline double ClockNow = 0.0;		// the grass wind's clock this frame (radians, 0..8 pi, TimeOffset applied)
@@ -213,7 +213,9 @@ namespace PlantWind {
 		if (!diffuse || !diffuse->ddsPath1) return;
 		bool plant;
 		auto known = ByTexture.find(diffuse);
-		if (known != ByTexture.end() && known->second.first == diffuse->ddsPath1) plant = known->second.second;
+		// (UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): on, the path compared once per texture per RenderHook call, LeanHooks.h TexSame;
+		// RtLean above keeps the full compare)
+		if (known != ByTexture.end() && (LeanHooks::On ? LeanHooks::TexSame(known->second.Tag, known->second.first, diffuse->ddsPath1) : known->second.first == diffuse->ddsPath1)) plant = known->second.second;
 		else {
 			if (ByTexture.size() >= 4096) ByTexture.clear();
 			plant = IsPlantTexture(diffuse->ddsPath1); ByTexture[diffuse] = { std::string(diffuse->ddsPath1), plant };

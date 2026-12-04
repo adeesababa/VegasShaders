@@ -114,37 +114,40 @@ vec3 colorGrade(vec3 color) {
 
 // Sample a horizontal-strip LUT texture (LUT.frag's SampleLUT). N below 2: the colour passes through.
 vec3 sampleLUT(texture2D lut, vec3 color, float slotN) {
-    float N = max(slotN, 2.0);
-    float b = color.b * (N - 1.0);
+    if (slotN < 2.0) return color;
+    float b = color.b * (slotN - 1.0);
     float bCell = floor(b);
     float bFrac = fract(b);
 
-    float invW = 1.0 / (N * N);
-    float invH = 1.0 / N;
+    float invW = 1.0 / (slotN * slotN);
+    float invH = 1.0 / slotN;
 
     vec2 uv1, uv2;
-    uv1.x = (bCell * N + color.r * (N - 1.0) + 0.5) * invW;
-    uv1.y = (color.g * (N - 1.0) + 0.5) * invH;
-    uv2.x = ((bCell + 1.0) * N + color.r * (N - 1.0) + 0.5) * invW;
+    uv1.x = (bCell * slotN + color.r * (slotN - 1.0) + 0.5) * invW;
+    uv1.y = (color.g * (slotN - 1.0) + 0.5) * invH;
+    uv2.x = ((bCell + 1.0) * slotN + color.r * (slotN - 1.0) + 0.5) * invW;
     uv2.y = uv1.y;
 
-    vec3 graded = mix(texture(sampler2D(lut, NVR_SAMPLER(pc.samplerIndex)), uv1).rgb, texture(sampler2D(lut, NVR_SAMPLER(pc.samplerIndex)), uv2).rgb, bFrac);
-    return slotN >= 2.0 ? graded : color;
+    return mix(textureLod(sampler2D(lut, NVR_SAMPLER(pc.samplerIndex)), uv1, 0.0).rgb,
+               textureLod(sampler2D(lut, NVR_SAMPLER(pc.samplerIndex)), uv2, 0.0).rgb, bFrac);
 }
 
 vec3 lutGrade(vec3 color) {
     float strength = pc.lutData.y;
+    if (strength <= 0.0) return color;
     float hdrCompat = pc.lutBlend.z;
 
     float scale = max(max(color.r, color.g), max(color.b, 1.0));
     vec3 lutInput = color / mix(1.0, scale, hdrCompat);
 
-    vec3 dayColor = sampleLUT(t_day, lutInput, pc.lutData.x);
-    vec3 nightColor = sampleLUT(t_night, lutInput, pc.lutData.z);
-    vec3 interiorColor = sampleLUT(t_interior, lutInput, pc.lutData.w);
-
-    vec3 exteriorColor = mix(nightColor, dayColor, pc.lutBlend.x);
-    vec3 graded = mix(exteriorColor, interiorColor, pc.lutBlend.y);
+    vec3 exteriorColor = lutInput;
+    if (pc.lutBlend.y < 1.0) {
+        vec3 dayColor   = (pc.lutBlend.x > 0.0) ? sampleLUT(t_day, lutInput, pc.lutData.x) : lutInput;
+        vec3 nightColor = (pc.lutBlend.x < 1.0) ? sampleLUT(t_night, lutInput, pc.lutData.z) : lutInput;
+        exteriorColor = mix(nightColor, dayColor, pc.lutBlend.x);
+    }
+    vec3 interiorColor = (pc.lutBlend.y > 0.0) ? sampleLUT(t_interior, lutInput, pc.lutData.w) : lutInput;
+    vec3 graded        = mix(exteriorColor, interiorColor, pc.lutBlend.y);
 
     graded *= mix(1.0, scale, hdrCompat);
 

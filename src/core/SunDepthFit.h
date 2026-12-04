@@ -290,7 +290,7 @@ namespace SunDepthFit {
 				float shadowForwardData[4];
 			} u = {};
 			auto copyReq = [&](const char* name, void* dst, size_t bytes) -> bool {
-				auto it = TheShaderManager->ConstantsTable.find(name);
+				auto it = TheShaderManager->FindConstant(name);
 				if (it != TheShaderManager->ConstantsTable.end() && it->second) { memcpy(dst, it->second, bytes); return true; }
 				return false;
 			};
@@ -501,7 +501,7 @@ namespace SunDepthFit {
 			Readback && ComputePipeline && ComputeUbo && CountsGpu && set->ReadbackBuf && BlockSurface) {
 			auto depthIt = TheTextureManager->TextureNames.find("TESR_DepthBuffer");
 			IDirect3DBaseTexture9* depth = (depthIt != TheTextureManager->TextureNames.end() && depthIt->second) ? *depthIt->second : nullptr;
-			auto camIt = TheShaderManager->ConstantsTable.find("TESR_CameraData");
+			auto camIt = TheShaderManager->FindConstant("TESR_CameraData");
 			const float farZ = (camIt != TheShaderManager->ConstantsTable.end() && camIt->second) ? camIt->second->y : 0.0f;
 			if (depth && farZ > 0.0f) {
 				struct ReduceUbo {

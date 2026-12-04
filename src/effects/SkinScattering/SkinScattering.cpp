@@ -581,7 +581,7 @@ bool SkinScatteringEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9
 	uniforms.Projection = TheRenderManager->projMatrix;
 	uniforms.View = TheRenderManager->viewMatrix;
 	{
-		auto tbl = TheShaderManager->ConstantsTable.find("TESR_RenderScale");
+		auto tbl = TheShaderManager->FindConstant("TESR_RenderScale");
 		if (tbl != TheShaderManager->ConstantsTable.end() && tbl->second) memcpy(&uniforms.RenderScale, tbl->second, sizeof(uniforms.RenderScale));
 		else uniforms.RenderScale = D3DXVECTOR4(1.0f, 1.0f, 1.0f, 1.0f);
 	}

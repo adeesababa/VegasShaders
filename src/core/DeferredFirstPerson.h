@@ -583,7 +583,7 @@ namespace DeferredFirstPerson {
 					const D3DXVECTOR4& sa = TheShaderManager->ShaderConst.sunAmbient;
 					const D3DXVECTOR3 flat = RtLightUnits::DecodeColor(sa.x, sa.y, sa.z, RtLightUnits::AmbientScale());
 					amb = D3DXVECTOR4(flat.x, flat.y, flat.z, RtLightUnits::SkyScale());
-					auto found = TheShaderManager->ConstantsTable.find("TESR_SkyIrradianceObjects");
+					auto found = TheShaderManager->FindConstant("TESR_SkyIrradianceObjects");
 					if (found != TheShaderManager->ConstantsTable.end() && found->second) memcpy(sh, found->second, sizeof(sh));
 				}
 				d->SetPixelShaderConstantF(1, &amb.x, 1);

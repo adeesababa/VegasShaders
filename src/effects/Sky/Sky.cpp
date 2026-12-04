@@ -178,6 +178,9 @@ void SkyShaders::UpdateFogSky() {
 	// fog in use takes it. Indoors (the cell's fog colour), with WeatherFogColor 0, LegacyFog, ClassicLook or the FogReference test
 	// it is the raw colour, as those read it before. VolumetricFog.fx.hlsl reads it as TESR_FogColor.
 	const D3DXVECTOR4& fog = TheShaderManager->ShaderConst.fogColor;
+	const TESObjectCELL* cell = Player ? Player->parentCell : nullptr;
+	const bool skyIndoors = !TheShaderManager->GameState.isExterior && cell && (cell->flags0 & TESObjectCELL::kFlags0_BehaveLikeExterior);
+	if (!TheShaderManager->GameState.isExterior && !skyIndoors) Constants.FogSkyColor = fog;
 	const VolumetricFogEffect* volumetricFog = TheShaderManager->Effects.VolumetricFog;
 	const bool fogTakesIt = volumetricFog && volumetricFog->Constants.Sun.y > 0.0f && !volumetricFog->IsLegacy() && !volumetricFog->IsClassic() && !volumetricFog->referenceTest;
 	if (!look || !TheShaderManager->GameState.isExterior || !fogTakesIt) Constants.FogWeatherColor = fog;

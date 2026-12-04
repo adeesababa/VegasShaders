@@ -15,6 +15,7 @@
 // (EnvTemplate.hlsl, as the game's own shader), so the sum is the fog pass's result, the reflection fogged once instead of twice.
 // Alpha-blended objects (FOG_A / FOG_SA, or any alpha) keep their fog pass: it fogged what is behind them too. Multi-pass objects
 // (light-only + lamp passes) keep it as well. Off: the passes are rebuilt (iEnabledPasses bit 0x20000000, read nowhere else), as before.
+#include "LeanHooks.h"	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): IsAdtLean below
 namespace FoldFog {
 
 	constexpr UInt32 kEnabledPasses = 0x011F91D8;	// BSShaderManager::iEnabledPasses
@@ -38,6 +39,20 @@ namespace FoldFog {
 
 	inline bool IsEnv(UInt16 e) { return e >= 0x248 && e <= 0x24B; }
 	inline bool IsFog(UInt16 e) { return e == 0x252 || e == 0x254; }	// BSSM_FOG, BSSM_FOG_S (not the alpha ones)
+
+	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): "is this a one-pass lit pass (BSSM_ADT*)" kept per pass number, from the game's own
+	// answer the first time a number is seen, so a pass costs a table read, not the game's GetPassName (0x00B4F9D0) and a strncmp. Exact on
+	// the one condition that GetPassName stays what it is in the game: a switch from the pass number to fixed name strings (no other
+	// plugin detours it). Never cleared (nothing it depends on changes); numbers past the table ask the game every time, as before.
+	inline UInt8 AdtKnown[0x400] = {};	// 0 not asked yet, 1 no, 2 yes
+	inline bool AdtLive(UInt16 e) { const char* name = Pointers::Functions::GetPassDescription(e); return name && !strncmp(name, "BSSM_ADT", 8); }
+	inline bool IsAdtLean(UInt16 e) {
+		if (e >= 0x400) return AdtLive(e);
+		UInt8 known = AdtKnown[e];
+		if (!known) { known = AdtLive(e) ? 2 : 1; AdtKnown[e] = known; }
+		else if (LeanHooks::Sample(LeanHooks::CheckAdt)) LeanHooks::Count(LeanHooks::CheckAdt, (known == 2) == AdtLive(e));	// F10: against a detour
+		return known == 2;
+	}
 
 	inline bool Find(const void* geometry, bool insert) {
 		unsigned h = (unsigned)(((uintptr_t)geometry >> 4) * 2654435761u) & (kSlots - 1);
@@ -74,8 +89,13 @@ namespace FoldFog {
 			Skipped++;
 			return true;
 		}
+		if (LeanHooks::On) {	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the same test, the name's verdict from AdtKnown (see IsAdtLean)
+			if (!IsAdtLean(pass->passEnum) || !pass->geometry) return false;
+		}
+		else {
 		const char* name = Pointers::Functions::GetPassDescription(pass->passEnum);
 		if (!name || strncmp(name, "BSSM_ADT", 8) || !pass->geometry) return false;	// the one-pass lit passes (ADT, ADTS, ADT10, ADTS10, ...)
+		}
 		const BSShaderProperty* property = (const BSShaderProperty*)pass->geometry->propertyState.m_spShadeProperty;
 		if (!property || property->fAlpha < 1.0f || property->fFadeAlpha < 1.0f) return false;
 		const NiAlphaProperty* alpha = pass->geometry->propertyState.m_spAlphaProperty;

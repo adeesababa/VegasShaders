@@ -20,7 +20,7 @@ layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 o_color;
 
 // a sampler from the heap at point of use (GLSL rejects a sampler built outside the call)
-#define LUT_SAMPLE(t, p) texture(sampler2D(t, NVR_SAMPLER(pc.samplerIndex)), p)
+#define LUT_SAMPLE(t, p) textureLod(sampler2D(t, NVR_SAMPLER(pc.samplerIndex)), p, 0.0)
 
 vec3 lutStrip(texture2D table, float cells, vec3 c) {
     float b = c.b * (cells - 1.0);
@@ -34,22 +34,30 @@ vec3 lutStrip(texture2D table, float cells, vec3 c) {
 }
 
 vec3 gradeWith(texture2D table, float cells, vec3 c) {
-    return (cells >= 2.0) ? lutStrip(table, cells, clamp(c, vec3(0.0), vec3(1.0))) : c;
+    if (cells < 2.0) return c;
+    return lutStrip(table, cells, clamp(c, vec3(0.0), vec3(1.0)));
 }
 
 void main() {
     vec2 ruv = gl_FragCoord.xy / vec2(textureSize(sampler2D(t_rendered, NVR_SAMPLER(pc.samplerIndex)), 0));
     vec3 original = LUT_SAMPLE(t_rendered, ruv).rgb;
+    if (pc.lutData.y <= 0.0) {
+        o_color = vec4(original, 1.0);
+        return;
+    }
 
     bool hdr = pc.lutBlend.z > 0.5;
     float scale = hdr ? max(1.0, max(original.r, max(original.g, original.b))) : 1.0;
     vec3 lookup = original / scale;
 
-    vec3 day = gradeWith(t_day, pc.lutData.x, lookup);
-    vec3 night = gradeWith(t_night, pc.lutData.z, lookup);
-    vec3 interior = gradeWith(t_interior, pc.lutData.w, lookup);
+    vec3 exterior = lookup;
+    if (pc.lutBlend.y < 1.0) {
+        vec3 day   = (pc.lutBlend.x > 0.0) ? gradeWith(t_day, pc.lutData.x, lookup) : lookup;
+        vec3 night = (pc.lutBlend.x < 1.0) ? gradeWith(t_night, pc.lutData.z, lookup) : lookup;
+        exterior = mix(night, day, pc.lutBlend.x);
+    }
+    vec3 interior = (pc.lutBlend.y > 0.0) ? gradeWith(t_interior, pc.lutData.w, lookup) : lookup;
 
-    vec3 exterior = mix(night, day, pc.lutBlend.x);
     vec3 graded = mix(exterior, interior, pc.lutBlend.y) * scale;
 
     o_color = vec4(mix(original, graded, pc.lutData.y), 1.0);

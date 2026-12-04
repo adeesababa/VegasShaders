@@ -5,7 +5,7 @@
 
 // The constant's registered memory: the same one SetCT uploads from (a matrix is the D3DXMATRIX as stored).
 static const D3DXVECTOR4* Registered(const char* name) {
-	auto found = TheShaderManager->ConstantsTable.find(name);
+	auto found = TheShaderManager->FindConstant(name);
 	return found == TheShaderManager->ConstantsTable.end() ? nullptr : found->second;
 }
 

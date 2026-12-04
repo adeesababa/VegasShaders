@@ -35,6 +35,7 @@ static float BridgeT = 0.0f;		// how much the vanilla data decides this pixel's 
 static float BridgeF0 = 0.04f;		// the authored highlight's reflectance, 8 mask / (n + 2)
 static float BridgeRough = 1.0f;	// its roughness, (2 / (n + 2))^(1/4) (GGX() takes roughness^4 = alpha^2)
 static float BridgeTMap = 0.0f;	// VanillaBridgeOverMaps: BridgeT where an _rmaos map is active (applied after the map's roughness)
+static float BridgeRoughW = 0.0f;
 #define BRIDGE_OVER_MAP(r) lerp((r), BridgeRough, BridgeTMap)
 #ifndef PBR_DIELECTRIC_F0
     #define PBR_DIELECTRIC_F0 0.04f
@@ -187,7 +188,10 @@ void RmaosRead(float2 uv) {
     float2 dx = ddx(uv), dy = ddy(uv);
     [branch] if (RMAOS_ACTIVE) {
         RmaosValue = tex2Dgrad(NVR_RmaosMap, uv, dx, dy);
-        RmaosValue.rg = saturate(RmaosValue.rg + RmaosValue.rg * TESR_PBRMath.wz);
+        #if !defined(NVR_LIGHT_DEFERRED)
+            // Deferred compute passes apply RoughnessScale / MetalnessScale uniformly across all surfaces; keep G-buffer unscaled.
+            RmaosValue.rg = saturate(RmaosValue.rg + RmaosValue.rg * TESR_PBRMath.wz);
+        #endif
         #if defined(MATERIAL_RULES) && !defined(NVR_SLOT_TIGHT)
             if (TESR_MaterialRule.x > 0.0f && TESR_MaterialRule.y <= 0.0f) {
                 if (RmaosValue.g > 0.10f && RmaosValue.g < 0.62f && TESR_MaterialRough.x > 0.0f)
@@ -201,7 +205,7 @@ void RmaosRead(float2 uv) {
         #ifdef MICRO_SHADOW_ACTIVE
             // 2026-11-04 (user: "no visible change between 0-1 or 1-2"): the formula only bites below an occlusion of about 0.7, and
             // generated maps are mostly lighter; Strength above 1 deepens the map's occlusion (2: twice as far from white) before it.
-            MicroShadowAO = saturate(1.0f - (1.0f - RmaosValue.b) * TESR_MicroShadow.x * (RMAOS_FADING ? NVR_Rmaos.x : 1.0f));
+            MicroShadowAO = saturate(1.0f - (1.0f - RmaosValue.b) * TESR_MicroShadow.x * max(NVR_Rmaos.y, 0.0f) * (RMAOS_FADING ? NVR_Rmaos.x : 1.0f));
         #endif
     }
     #ifdef ENV_FROM_DATA
@@ -318,6 +322,11 @@ void BridgeSetup(float mask, float shine) {
         t = RMAOS_ACTIVE && !overMaps ? (RMAOS_FADING ? t * (1.0f - NVR_Rmaos.x) : 0.0f) : t;
     #endif
     BridgeT = t;
+    #ifdef VANILLA_BRIDGE_DIELECTRIC_MAX
+        BridgeRoughW = t * saturate(VANILLA_BRIDGE_DIELECTRIC_MAX / max(2.0f * a2, 1.0e-4f));
+    #else
+        BridgeRoughW = t;
+    #endif
 }
 #else
 #define BridgeSetup(mask, shine)
@@ -335,7 +344,16 @@ float getRoughness(float glossAmt) {
             r = lerp(TESR_MaterialRough.x, TESR_MaterialRough.y, saturate(1.0f - glossAmt));
     #endif
     #ifdef NVR_VANILLA_BRIDGE
-        r = lerp(r, BridgeRough, BridgeT);
+        #ifdef VANILLA_BRIDGE_DIELECTRIC_MAX
+            #ifdef MATERIAL_RULES
+                const float rSafe = (TESR_MaterialRule.x > 0.0f && TESR_MaterialRough.x >= 0.0f) ? r : max(r, min(BridgeRough, 0.40f));
+            #else
+                const float rSafe = max(r, min(BridgeRough, 0.40f));
+            #endif
+            r = lerp(rSafe, BridgeRough, BridgeRoughW);
+        #else
+            r = lerp(r, BridgeRough, BridgeT);
+        #endif
     #endif
     #ifdef RMAOS
         if (RMAOS_ACTIVE) r = RMAOS_FADING ? lerp(r, max(RmaosValue.r, 0.02f), NVR_Rmaos.x) : max(RmaosValue.r, 0.02f);	// FadeIn
@@ -595,7 +613,7 @@ float getMetalRoughness(float specMask) {
             roughness = lerp(TESR_MaterialRough.y, TESR_MaterialRough.x, getMetalMask(specMask));
     #endif
     #ifdef NVR_VANILLA_BRIDGE
-        roughness = lerp(roughness, min(roughness, BridgeRough), BridgeT);	// UNOFFICIAL 2026-11-05 VanillaBridge: never inflate metal roughness past satin/polished range
+        roughness = lerp(roughness, min(roughness, BridgeRough), BridgeT * getMetalMask(specMask));	// UNOFFICIAL 2026-11-05 VanillaBridge: sharpen polished metal without flattening matte rust
     #endif
     #ifdef RMAOS
         if (RMAOS_ACTIVE) roughness = RMAOS_FADING ? lerp(roughness, max(RmaosValue.r, 0.02f), NVR_Rmaos.x) : max(RmaosValue.r, 0.02f);	// FadeIn
@@ -666,7 +684,10 @@ float getDielectricEnvBRDF(float roughness, float NdotV) {
     const float bias0 = min(mixed.x * mixed.x, exp2(-9.28f * NdotV)) * mixed.x + mixed.y;
     const float2 scaleBias = float2(-1.04f, 1.04f) * bias0 + mixed.zw;
     const float smoothF = 1.0f - saturate(roughness);
-    return saturate(dielF0 * scaleBias.x + scaleBias.y * smoothF * saturate(50.0f * dielF0));
+    float ks = saturate(dielF0 * scaleBias.x + scaleBias.y * (smoothF * smoothF) * saturate(50.0f * dielF0));
+    if (TESR_PBRExtraData.y <= 1.0e-4f)
+        ks *= smoothstep(0.58f, 0.16f, roughness) * (0.35f * saturate(1.0f + TESR_PBRMath.y));
+    return ks;
 }
 
 // Unified surface IBL for metallic conductors and authored (_rmaos) dielectrics: the weather ambient and the sky along the
@@ -704,7 +725,7 @@ float3 getSurfaceIBL(float3 ambient, float3 f0, float roughness, float NdotV, fl
     skySharpness *= skySharpness;
     const float skyZ = lerp(worldNormal.z, upReflect, skySharpness);
     float indoorHemi = (skyValid > 0.0f && TESR_PBRExtraData.y <= 1.0e-4f)
-        ? (0.65f + 0.55f * saturate(skyZ * 0.5f + 0.5f))
+        ? (0.55f + 0.45f * saturate(skyZ * 0.5f + 0.5f))
         : 1.0f;
     float3 localEnv = ambient * (LIN_SCALE_AMBIENT * indoorHemi);
     [branch] if (LIN_SCALE_SKY > 0.0f && skyValid > 0.0f) {
@@ -725,7 +746,9 @@ float3 getSurfaceIBL(float3 ambient, float3 f0, float roughness, float NdotV, fl
         float liveLum = dot(liveLin, float3(0.2126f, 0.7152f, 0.0722f));
         // (2026-11-27 cube-visible) at most 2.5 x the local light, eased to 2.5 x CubeStrength above 1 (TESR_EnvCube.w = 1 / max(k, 1)):
         // a metal in shade keeps from glowing with a bright cube, but bright windows and lamps in it stay visible.
-        float occ = lerp(1.0f, saturate((localLum * 2.5f) / max(liveLum * TESR_EnvCube.w, 1.0e-4f)), 0.88f);
+        const bool isIndoorIbl = TESR_PBRExtraData.y <= 1.0e-4f;
+        float occW = isIndoorIbl ? lerp(1.0f, 0.88f, smoothstep(0.40f, 0.85f, metallic)) : 0.88f;
+        float occ = lerp(1.0f, saturate((localLum * (isIndoorIbl ? 1.4f : 2.5f)) / max(liveLum * TESR_EnvCube.w, 1.0e-4f)), occW);
         env = lerp(localEnv, liveLin * occ, TESR_EnvCube.x * live.a);
     }
     #endif
@@ -742,8 +765,12 @@ float3 getSurfaceIBL(float3 ambient, float3 f0, float roughness, float NdotV, fl
         float f0Top = max(metalF0.r, max(metalF0.g, metalF0.b));
         float3 metalHue = saturate(metalF0 / max(f0Top, 0.18f));
         float3 baseF90 = lerp(metalHue, 1.0f.xxx, 0.35f);
-        pearlF90 = max(pearlF90 * baseF90 * saturate(1.0f - metalRough * 0.85f), metalF0);
+        float smoothM = saturate(1.0f - metalRough);
+        float f90Boost = (smoothM * smoothM) * smoothstep(0.03f, 0.25f, f0Top);
+        pearlF90 = lerp(metalF0, max(pearlF90 * baseF90, metalF0), f90Boost);
         float3 totalRefl = (metalF0 * scaleBias.x + pearlF90 * max(scaleBias.y, 0.0f)) * msBoost * env;
+        if (TESR_PBRExtraData.y <= 1.0e-4f)
+            totalRefl *= smoothstep(0.82f, 0.28f, metalRough);
         [branch] if (TESR_SharpSky.y > 0.001f) {
             totalRefl *= CandyCoatAbsorption(metalF0, coatNdotV, TESR_SharpSky.y, 1.0f);
             float coatO = 1.0f - saturate(coatNdotV);
