@@ -265,6 +265,7 @@ private:
 	IDirect3DSurface9*	panoSurface[2] = {};
 	int					panoIndex = 0;			// the one written last
 	UINT				panoFrame = 0;			// the FrameNumber it was written in
+	UINT				panoStepFrame = 0;		// FrameNumber of the last RenderSkyPano call (so throttled frames stay continuous)
 	bool				panoReady = false;		// written this frame: the passes after it read it
 	bool				panoDrawing = false;	// inside its own pass (technique 10)
 	bool				panoFailed = false;
@@ -321,6 +322,8 @@ private:
 	void*		cubeCell = nullptr;		// the cell the cube was captured in
 	UINT		cubeFrame = 0;			// FrameNumber of the last cube update
 	UINT		cubeStepFrame = 0;		// FrameNumber of the last CubeStep call (so throttled frames stay continuous)
+	int			cubeFilterFace = 0;		// next cubemap face (0..5) to Karis-GGX prefilter when staggered
+	bool		cubeFilterPending = false;	// true while faces cubeFilterFace..5 still need filtering from Cubes.Capture[captureIndex]
 	D3DXVECTOR3	cubeCamPos = D3DXVECTOR3(0.0f, 0.0f, 0.0f);	// the camera's world position at the last cube update (jump test, distance moved)
 	D3DXVECTOR3	cubeCamFwd = D3DXVECTOR3(0.0f, 1.0f, 0.0f);
 	int			cubeLastSkyFallback = -1;	// (2026-12-03) flush the capture cube immediately when SkyFallback is toggled live
@@ -345,5 +348,6 @@ private:
 	UINT		gridFrames = 0, gridUsedFrames = 0;	// for the log: frames drawn with GridFallback on, and of them with a grid to read
 	void	GridStep();							// the light grid's constants and textures for this frame's trace
 	void	CubeStep(IDirect3DDevice9* Device);
-	void	RenderCube(IDirect3DDevice9* Device, bool reset, float movedDecay);
+	void	RenderCube(IDirect3DDevice9* Device, bool reset, float movedDecay, bool filterAll = true);
+	void	RenderCubeFilterFace(IDirect3DDevice9* Device, int face);
 };

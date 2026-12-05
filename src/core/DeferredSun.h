@@ -29,6 +29,7 @@
 #include "ScreenSpaceShadows.h"	// UNOFFICIAL 2026-11-26 Bottled Shaders Screen-Space Shadows (GPL-3.0 + Bend Apache-2.0)
 #include "TerrainShadowBridge.h"	// UNOFFICIAL 2026-11-28 mountain shadows on the sunlight (compute: kFlagTerrainShadow, rows 109-111)
 #include "DeferredWetness.h"	// UNOFFICIAL 2026-11-19 DeferredWetness: the land's water layer, drawn inside Apply; the film's sun highlight
+#include "VmCoat.h"
 #include "RainState.h"
 #include <unordered_set>
 
@@ -626,6 +627,8 @@ namespace DeferredSun {
 				{ 1, 15, NVR_EXT_BIND_SAMPLED_IMAGE,  15, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_terrainGround
 				{ 1, 16, NVR_EXT_BIND_STORAGE_IMAGE,  16, NVR_EXT_VIEW_2D,   TRUE,  0 }, // i_terrainMark (review 2026-11-28)
 				{ 1, 17, NVR_EXT_BIND_SAMPLED_IMAGE,  17, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_wetFilm
+				{ 1, 18, NVR_EXT_BIND_SAMPLED_IMAGE,  18, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_vmCoat
+				{ 1, 19, NVR_EXT_BIND_SAMPLED_IMAGE,  19, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_vmFlake
 				{ 2, 0,  NVR_EXT_BIND_UNIFORM_BUFFER, 0,  NVR_EXT_VIEW_2D,   FALSE, 0 }, // Constants
 				{ 0, 0,  NVR_EXT_BIND_SAMPLER,        0,  NVR_EXT_VIEW_2D,   FALSE, 0 }, // linearSampler
 				{ 0, 0,  NVR_EXT_BIND_SAMPLER,        1,  NVR_EXT_VIEW_2D,   FALSE, 4 }, // pointSampler
@@ -833,6 +836,8 @@ namespace DeferredSun {
 		}
 		if (filmTex) flags |= 1u << 27u;	// kFlagWetFilm
 		if (sheenPuddleGate) flags |= 1u << 28u;	// kFlagSheenPuddleGate
+		const bool vmCoatLive = Vm.on ? VmCoat::HasVmData(t.Width, t.Height) : VmCoat::HasWorldData(t.Width, t.Height);
+		if (vmCoatLive) flags |= 1u << 29u;	// kFlagVmCoat
 		// UNOFFICIAL 2026-11-28 mountain shadows on the sunlight (core/TerrainShadowBridge.h): outdoors, the map live and published this frame,
 		// and SunFar's Vulkan pass running (only it can leave the land's part out on the pixels lit here). The first person too: its
 		// position is near the camera, and SunFar leaves out the pixels the world's G-buffer marks deferred under it.
@@ -919,6 +924,8 @@ namespace DeferredSun {
 			{ 15, NVR_EXT_BIND_SAMPLED_IMAGE, terrainOn ? static_cast<IDirect3DBaseTexture9*>(TerrainShadowBridge::Ground) : depthTex, 0, 0, 0, FALSE },
 			{ 16, NVR_EXT_BIND_STORAGE_IMAGE, terrainOn ? TerrainMarkSurf : ComputeSpecDummySurf, 0, 0, 0, FALSE },
 			{ 17, NVR_EXT_BIND_SAMPLED_IMAGE, filmTex ? filmTex : depthTex,   0, 0, 0, FALSE },
+			{ 18, NVR_EXT_BIND_SAMPLED_IMAGE, vmCoatLive ? static_cast<IDirect3DBaseTexture9*>(VmCoat::CoatTex) : depthTex,  0, 0, 0, FALSE },
+			{ 19, NVR_EXT_BIND_SAMPLED_IMAGE, vmCoatLive ? static_cast<IDirect3DBaseTexture9*>(VmCoat::FlakeTex) : depthTex, 0, 0, 0, FALSE },
 			{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, ComputeUbo,                       0, 0, sizeof(cb), FALSE },
 			{ 0, NVR_EXT_BIND_SAMPLER,        DxvkCompute::LinearClamp(),       0, 0, 0, FALSE },
 			{ 1, NVR_EXT_BIND_SAMPLER,        DxvkCompute::PointClamp(),        0, 0, 0, FALSE },

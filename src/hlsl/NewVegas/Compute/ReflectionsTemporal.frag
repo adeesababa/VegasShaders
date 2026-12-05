@@ -11,6 +11,12 @@ void main() {
     vec2 pixelUV = uv - 0.5 * (LowTexel - cb.reciprocalResolution.xy);
     float depth = readDepthLod(pixelUV);
     bool centerWeapon = WeaponAt(pixelUV);
+    float roughness;
+    float amount = Reflectivity(pixelUV, depth, ViewNormal(pixelUV), roughness);
+    if (amount <= 0.0 || SurfaceProbeOnly || roughness < 0.03 || (centerWeapon && (pc.pass & 4u) != 0u)) {
+        o_color = current;
+        return;
+    }
 
     bool hasValid = current.a > 1.0e-4;
     vec3 curC = hasValid ? max(current.rgb / current.a, vec3(0.0)) : vec3(0.0);
@@ -57,12 +63,5 @@ void main() {
     } else {
         history = vec4(0.0);
     }
-    // (2026-11-06) mirrors (roughness under 0.03) take no history: RayGen / Trace trace them the same every frame (no noise), and the
-    // history is re-found where the MIRROR's surface was, not where the reflected thing was, so it smeared what a mirror shows.
-    // Rough surfaces keep it all (their rays scatter). Vulkan pass only.
-    float roughness;
-    float amount = Reflectivity(pixelUV, depth, ViewNormal(pixelUV), roughness);
-    // Deterministic non-RT weapon cubemap reflections (pass bit 2) and mirrors take no temporal history so they never smear or lag during weapon sway.
-    float keep = ((amount > 0.0 && roughness < 0.03) || (centerWeapon && (pc.pass & 4u) != 0u)) ? 0.0 : 1.0;
-    o_color = mix(current, history, HistoryWeight * inside * keep);
+    o_color = mix(current, history, HistoryWeight * inside);
 }

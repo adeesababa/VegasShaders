@@ -486,6 +486,7 @@ namespace {
 	FrameTexCache                sFrameTexCache;
 	double                       sCamOrigin[3] = {};
 	UInt32                       sClaimedCount  = 0;
+	bool                         sHasSunClaimed = false;
 	UInt32                       sSkinnedClaimed = 0;
 	UInt32                       sSkinnedParts  = 0;
 	UInt32                       sFallbackCount = 0;
@@ -1961,7 +1962,10 @@ namespace {
 		const bool alphaTest = alpha && (alpha->flags & NiAlphaProperty::TEST_ENABLE_MASK) != 0u;
 		const float alphaRef = alphaTest ? (float)alpha->alphaTestRef / 255.0f : 0.0f;
 
-		const bool hasSun = isExterior;
+		const auto* rpv = (const PointShadowForward::RenderPassView*)pass;
+		const bool hasDirLight = (passId != 0xCAu && passId != 0xD1u) &&
+			rpv->numLights > 0u && rpv->lights && rpv->lights[0] && !rpv->lights[0]->bPointLight;
+		const bool hasSun = isExterior || (DeferredSun::Live && hasDirLight);
 		const bool isSpecular = (fl0 & BSShaderProperty::Specular) != 0u;
 
 		const UInt32 clampNi = *(const UInt32*)(prop + 0xD8);
@@ -2058,7 +2062,7 @@ namespace {
 
 		sClaimedPasses.Insert(pass);
 		sClaimedCount++;
-		(void)passId;
+		if (hasSun) sHasSunClaimed = true;
 		return true;
 	}
 
@@ -2341,6 +2345,7 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 	sClaimedPasses.Clear();
 	sFrameTexCache.Clear();
 	sClaimedCount = 0;
+	sHasSunClaimed = false;
 	sSkinnedClaimed = 0;
 	sSkinnedParts = 0;
 	sFallbackCount = 0;
@@ -2977,6 +2982,19 @@ void RenderWorld(IDirect3DDevice9* dev) {
 	CapturedNormals::MaterialDrawn = true;
 	CapturedNormals::AlbedoDrawn   = true;
 
+	// Notify DeferredLamps / DeferredSun and ensure ManyLamps builds the world froxel table even if
+	// GpuDrivenWorld claimed every D3D9 deferred pass in view (otherwise DeferredBindsThisSpan == 0
+	// clears kFlagIntHasBinds and shuts off all point lights until a fallback D3D9 mesh enters view).
+	if (DeferredLamps::Live)
+		DeferredLamps::DeferredBindsThisSpan++;
+	if (DeferredSun::Live && sHasSunClaimed)
+		DeferredSun::LightFreeBindsThisSpan++;
+	if (ManyLamps::ListsFrame != ManyLamps::FrameId && !ManyLamps::TableFailed &&
+		(ManyLamps::StandaloneLive || (DeferredLamps::Live && ManyLamps::WorldBuild()))) {
+		ManyLamps::WorldDraw = true;
+		ManyLamps::BuildTable();
+	}
+
 	// Queue non-blocking async readback of GPU cull counters
 	if (sReadback) {
 		PollReadback();
@@ -3418,7 +3436,14 @@ namespace {
 					drawDesc.CullMode       = (b & 1) ? NVR_EXT_CULL_NONE : NVR_EXT_CULL_BACK;
 					drawDesc.IndirectOffset = bucketOffset[b] * (UINT)sizeof(DrawIndexedIndirectCmd);
 					drawDesc.MaxDrawCount   = bucketCount[b];
-					sBindless->DrawBindlessIndirectCount(&drawDesc);
+					const HRESULT hrDraw = sBindless->DrawBindlessIndirectCount(&drawDesc);
+					if (FAILED(hrDraw)) {
+						static bool sWarnedShadowDraw = false;
+						if (!sWarnedShadowDraw) {
+							sWarnedShadowDraw = true;
+							Logger::Log("[WARNING] GpuDrivenWorld: shadow DrawBindlessIndirectCount failed (hr=0x%08lX)", hrDraw);
+						}
+					}
 				}
 			} else {
 				static bool sWarnedShadowUpload = false;

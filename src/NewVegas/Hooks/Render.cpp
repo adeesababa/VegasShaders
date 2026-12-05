@@ -42,6 +42,7 @@
 #define MIXCHECK_IMPLEMENTATION	// UNOFFICIAL 2026-10-30 NvrDxvkMixCheck: the check's bodies are compiled here, once
 #include "../../core/MixCheck.h"
 #include "../../core/CapturedNormals.h"	// UNOFFICIAL 2026-10-28 CapturedNormals: the main list's surfaces write their smooth normals
+#include "../../core/VmCoat.h"
 #include "../../core/GBufferCensus.h"	// UNOFFICIAL 2026-11-14 GBufferCensus (test only): every draw of one frame by place, shader, blend and G-buffer write
 #include "../../core/PassSort.h"	// UNOFFICIAL 2026-11-14 PassSort (test only): pass 0xFC sorted by mesh before the main list (FD-BATCH-DESIGN.md iv)
 #include "../../core/MergeCopies.h"	// UNOFFICIAL 2026-11-14 MergeCopies (test only): pass 0xFC copies as one instanced draw (FD-MERGE-RESULTS.md)
@@ -1918,6 +1919,7 @@ namespace RmaosDraw {
 	// LastSeenMs: UNOFFICIAL 2026-11-12, the texture's size over all mip levels, when a draw last used it (BudgetClockMs) and when a
 	// draw last asked for this path at all (FrameNowMs))
 	struct Map { std::string File; IDirect3DTexture9* Texture = nullptr; bool Missing = false; bool Queued = false; double ArrivedMs = 0.0;
+		std::string CoatFile; IDirect3DTexture9* CoatTexture = nullptr; bool CoatMissing = false; bool CoatQueued = false; unsigned long long CoatBytes = 0;
 		float ReflRough = -1.0f; unsigned ReflGeneration = 0;	// UNOFFICIAL 2026-10-21 RoughnessOverrides (core/ReflMaterial.h), cached per map
 		unsigned long long Bytes = 0; double LastDrawMs = 0.0, LastSeenMs = 0.0; };
 	static std::unordered_map<std::string, Map> ByPath;			// normalised diffuse path -> its map
@@ -1925,7 +1927,7 @@ namespace RmaosDraw {
 	static std::unordered_map<const NiSourceTexture*, Entry> ByTexture;
 	static size_t ByTextureCap = 4096;	// UNOFFICIAL 2026-11-12: ByTexture is bounded (CapTextureLookup above; Forget)
 	static unsigned ByTextureCleared = ~0u;
-	struct Job { Map* Target; std::string File; std::vector<char> Bytes; std::string Note; };	// Note: DdsTranscode's line (UNOFFICIAL 2026-11-18)
+	struct Job { Map* Target; std::string File; std::vector<char> Bytes; std::string Note; bool IsCoat = false; };	// Note: DdsTranscode's line (UNOFFICIAL 2026-11-18)
 	static std::mutex Lock;
 	static std::condition_variable Wake;
 	static std::deque<Job> ToRead, Read;
@@ -2028,6 +2030,21 @@ namespace RmaosDraw {
 			map.Missing = false;
 			break;
 		}
+		map.CoatMissing = true;
+		{
+			std::vector<std::string> coatCandidates;
+			for (const std::string& stem : stems) coatCandidates.push_back(stem + "_coat.dds");
+			if (base.compare(0, 13, "textures\\pbr\\") != 0)
+				for (const std::string& stem : stems) coatCandidates.push_back("textures\\pbr\\" + stem.substr(9) + "_coat.dds");
+			for (const std::string& c : coatCandidates) {
+				const std::string file = "Data\\" + c;
+				if (!Exists(file)) continue;
+				map.CoatFile = file;
+				map.CoatMissing = false;
+				Logger::Log("[Rmaos] coat sidecar: %s -> %s", path.c_str(), file.c_str());
+				break;
+			}
+		}
 		if (log) Logger::Log("[Rmaos] %s -> %s", path.c_str(), map.Missing ? "none" : map.File.c_str());
 		return &map;
 	}
@@ -2039,7 +2056,7 @@ namespace RmaosDraw {
 		if (!CapTextureLookup(ByTexture, ByTextureCap, ByTextureCleared) || ByPath.size() < 16384) return;
 		for (auto entry = ByPath.begin(); entry != ByPath.end();) {
 			const Map& map = entry->second;
-			if (!map.Texture && !map.Queued && FrameNowMs - map.LastSeenMs > 600000.0) entry = ByPath.erase(entry); else ++entry;
+			if (!map.Texture && !map.CoatTexture && !map.Queued && !map.CoatQueued && FrameNowMs - map.LastSeenMs > 600000.0) entry = ByPath.erase(entry); else ++entry;
 		}
 	}
 
@@ -2094,25 +2111,29 @@ namespace RmaosDraw {
 	// (ShaderManager::ClearShaderSamplers has nothing to clear); ReflMaterial takes a yes / no and a roughness, not the texture; state
 	// blocks and the effects' GetTexture saves hold their own reference. A stage that could not be read counts as holding it if it is 2.
 	static void Drop(Map& map, Stages& stages) {
-		IDirect3DTexture9* texture = map.Texture;
-		if (!texture) return;
 		NiDX9RenderState* state = TheRenderManager->renderState;
-		for (DWORD stage = 0; stage < 16; stage++) {
-			const bool onDevice = stages.Known[stage] ? stages.Bound[stage] == texture : stage == 2;
-			if (!onDevice && state->unk10A0[stage] != (UInt32)texture) continue;
-			TheRenderManager->device->SetTexture(stage, nullptr);
-			state->NoteDeviceTexture(stage, nullptr);
-			stages.Bound[stage] = nullptr;
-			stages.Known[stage] = true;
-		}
-		texture->Release();
-		map.Texture = nullptr;
+		auto dropTex = [&](IDirect3DTexture9*& tex, unsigned long long& bytes) {
+			if (!tex) return;
+			for (DWORD stage = 0; stage < 16; stage++) {
+				const bool onDevice = stages.Known[stage] ? stages.Bound[stage] == tex : stage == 2;
+				if (!onDevice && state->unk10A0[stage] != (UInt32)tex) continue;
+				TheRenderManager->device->SetTexture(stage, nullptr);
+				state->NoteDeviceTexture(stage, nullptr);
+				stages.Bound[stage] = nullptr;
+				stages.Known[stage] = true;
+			}
+			tex->Release();
+			tex = nullptr;
+			HeldBytes -= (std::min)(HeldBytes, bytes);
+			ReleasedBytes += bytes;
+			bytes = 0;
+			Loaded--;
+			Released++;
+		};
+		dropTex(map.Texture, map.Bytes);
+		dropTex(map.CoatTexture, map.CoatBytes);
 		map.Queued = false;
-		HeldBytes -= (std::min)(HeldBytes, map.Bytes);
-		ReleasedBytes += map.Bytes;
-		map.Bytes = 0;
-		Loaded--;
-		Released++;
+		map.CoatQueued = false;
 	}
 
 	// UNOFFICIAL 2026-11-12 BudgetMB / KeepSeconds ([Shaders.PBR.Rmaos], live, read once a second; a build whose defaults lack the keys:
@@ -2204,7 +2225,7 @@ namespace RmaosDraw {
 		std::partial_sort(unseen.begin(), unseen.begin() + count, unseen.end(), [](const Map* a, const Map* b) { return a->LastDrawMs < b->LastDrawMs; });
 		Stages stages;
 		for (size_t i = 0; i < count && HeldBytes > target; i++) Drop(*unseen[i], stages);
-		Held.erase(std::remove_if(Held.begin(), Held.end(), [](const Map* map) { return !map->Texture; }), Held.end());
+		Held.erase(std::remove_if(Held.begin(), Held.end(), [](const Map* map) { return !map->Texture && !map->CoatTexture; }), Held.end());
 		if (HeldBytes <= target) Trimming = false;
 	}
 
@@ -2253,15 +2274,31 @@ namespace RmaosDraw {
 			// texture is counted: its bytes, in Held, and as drawn now, so it has KeepSeconds to be seen before it can be released.
 			// (A map that already has a texture cannot come here, one read at a time; if it ever did, the new one is not kept.)
 			Map& target = *job.Target;
-			target.Queued = false;
-			if (texture && target.Texture) texture->Release();
-			else if (texture) {
-				target.Texture = texture; target.ArrivedMs = CpuTimer::NowMs(); Loaded++;
-				target.Bytes = BytesOf(texture); target.LastDrawMs = BudgetClockMs;
-				HeldBytes += target.Bytes;
-				Held.push_back(&target);
+			if (job.IsCoat) {
+				target.CoatQueued = false;
+				if (texture && target.CoatTexture) texture->Release();
+				else if (texture) {
+					const bool alreadyHeld = (target.Texture != nullptr);
+					target.CoatTexture = texture;
+					target.CoatBytes = BytesOf(texture);
+					target.LastDrawMs = BudgetClockMs;
+					Loaded++;
+					HeldBytes += target.CoatBytes;
+					if (!alreadyHeld) Held.push_back(&target);
+				}
+				else { target.CoatMissing = true; Logger::Log("[Rmaos] could not load coat %s%s%s", job.File.c_str(), job.Note.empty() ? "" : ": ", job.Note.c_str()); }
+			} else {
+				target.Queued = false;
+				if (texture && target.Texture) texture->Release();
+				else if (texture) {
+					const bool alreadyHeld = (target.CoatTexture != nullptr);
+					target.Texture = texture; target.ArrivedMs = CpuTimer::NowMs(); Loaded++;
+					target.Bytes = BytesOf(texture); target.LastDrawMs = BudgetClockMs;
+					HeldBytes += target.Bytes;
+					if (!alreadyHeld) Held.push_back(&target);
+				}
+				else { target.Missing = true; Logger::Log("[Rmaos] could not load %s%s%s", job.File.c_str(), job.Note.empty() ? "" : ": ", job.Note.c_str()); }
 			}
-			else { target.Missing = true; Logger::Log("[Rmaos] could not load %s%s%s", job.File.c_str(), job.Note.empty() ? "" : ": ", job.Note.c_str()); }
 			if (texture && !job.Note.empty() && Converted++ < 40) Logger::Log("[Rmaos] %s: %s%s", job.File.c_str(), job.Note.c_str(),
 				Converted == 40 ? " (the last such line this session)" : "");
 			uploaded++;
@@ -2388,8 +2425,17 @@ namespace RmaosDraw {
 			ToRead.push_back({ map, map->File, {} });
 			Wake.notify_one();
 		}
+		if (map && !map->CoatMissing && !map->CoatTexture && !map->CoatQueued && pbr && pbr->RmaosSettings.On) {
+			map->CoatQueued = true;
+			std::lock_guard<std::mutex> hold(Lock);
+			if (!WorkerStarted) { WorkerStarted = true; std::thread(Worker).detach(); }
+			ToRead.push_back({ map, map->CoatFile, {}, {}, true });
+			Wake.notify_one();
+		}
 		const bool on = map && map->Texture && pbr && pbr->RmaosSettings.On;
-		if (on) { map->LastDrawMs = BudgetClockMs; BudgetDraws++; }	// UNOFFICIAL 2026-11-12 BudgetMB: in use (Trim releases the longest unseen)
+		const bool coatOn = map && map->CoatTexture && pbr && pbr->RmaosSettings.On;
+		if (on || coatOn) { map->LastDrawMs = BudgetClockMs; BudgetDraws++; }	// UNOFFICIAL 2026-11-12 BudgetMB: in use (Trim releases the longest unseen)
+		VmCoat::CurrentCoatTex = coatOn ? map->CoatTexture : nullptr;
 		float share = 1.0f;	// UNOFFICIAL FadeIn: the map's share while it comes in
 		if (on && FadeSeconds > 0.0f) share = std::clamp((float)((FrameNowMs - map->ArrivedMs) / (1000.0 * FadeSeconds)), 0.001f, 1.0f);
 		values[0] = on ? share : 0.0f;
@@ -2457,10 +2503,30 @@ namespace RmaosDraw {
 	// list, another plugin's draws) read whatever the last object left in c94: one object's metal on the next. Put "on, no flag" back.
 	static void AfterObject() {
 		LastTexture = nullptr;
+		VmCoat::CurrentCoatTex = nullptr;
 		if (!EnvData::Compiled || !EnvData::Dirty) return;
 		const float env[4] = { EnvData::Live ? 1.0f : 0.0f, 0.0f, 0.0f, EnvData::NoMask };
 		TheRenderManager->device->SetPixelShaderConstantF(94, env, 1);
 		EnvData::Dirty = false;
+	}
+
+	static bool HasSidecarMap(const NiSourceTexture* diffuse) {
+		EnsureChecked();
+		if (!Compiled || !diffuse || !diffuse->ddsPath1 || !diffuse->ddsPath1[0]) return false;
+		PBRShaders* pbr = TheShaderManager ? TheShaderManager->Shaders.PBR : nullptr;
+		if (!pbr || !pbr->RmaosSettings.On) return false;
+		Map* map = nullptr;
+		auto known = ByTexture.find(diffuse);
+		if (known != ByTexture.end() && (LeanHooks::On ? LeanHooks::TexSame(known->second.Tag, known->second.Path, diffuse->ddsPath1) : known->second.Path == diffuse->ddsPath1)) {
+			map = known->second.Found;
+		} else {
+			Forget();
+			map = Find(MaterialRules::Normalize(diffuse->ddsPath1), pbr->RmaosSettings.LogMatches);
+			ByTexture[diffuse] = { std::string(diffuse->ddsPath1), map };
+		}
+		if (!map) return false;
+		map->LastSeenMs = FrameNowMs;
+		return !map->Missing || !map->CoatMissing;
 	}
 
 	int LoadedCount() { return Loaded; }
@@ -4887,6 +4953,7 @@ static bool MaterialWFor(const void* Pass, float& w, bool inSpan, int ruleHint) 
 }
 static bool GpuWorldSkipMaterial(NiGeometry* geometry, const NiSourceTexture* diffuse) {
 	if (diffuse) {
+		if (RmaosDraw::HasSidecarMap(diffuse)) return true;
 		auto cloth = ClothWind::ByTexture.find(diffuse);
 		if (cloth != ClothWind::ByTexture.end() && cloth->second.second) return true;
 		if (TreeFoliagePass(diffuse)) return true;
@@ -4898,6 +4965,7 @@ static void GpuWorldQueryMaterial(NiGeometry* geometry, const NiSourceTexture* d
 	out = {};
 	out.matClass = (hangsOnSkeleton || (geometry && geometry->skinInstance)) ? 2u : 1u;
 	if (diffuse) {
+		if (RmaosDraw::HasSidecarMap(diffuse)) { out.skip = true; return; }
 		auto cloth = ClothWind::ByTexture.find(diffuse);
 		if (cloth != ClothWind::ByTexture.end() && cloth->second.second) { out.skip = true; return; }
 		if (TreeFoliagePass(diffuse)) { out.skip = true; return; }

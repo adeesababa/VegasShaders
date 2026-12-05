@@ -10,6 +10,8 @@
 // t_gbAlbedo (30) and t_gbNormals (31), whose bindings 28 / 29 here hold this fork's film and smooth normals: read through those
 #define t_albedo t_gbAlbedo          // TESR_AlbedoBuffer (CapturedNormals::AlbedoTexture; cb.wetFx2.z > 0.5)
 #define t_capNormals t_gbNormals     // CapturedNormals::Texture (COLOR3, GBufferV2 FDSunVisDecode; cb.wetFx2.w > 0.5)
+layout(set = 1, binding = 33) uniform texture2D t_vmCoat;      // VmCoat::CoatTex (R=clearcoat, G=flakeCov, B=pearl, A=sharpness; pc.pass & 4u)
+layout(set = 1, binding = 34) uniform texture2D t_vmFlake;     // VmCoat::FlakeTex (RG=Jacobian dir, B=tiltMag, A=seed; pc.pass & 4u)
 
 float pow5(float x) { float x2 = x * x; return x2 * x2 * x; }
 
@@ -51,6 +53,37 @@ vec3 PearlF90Tint(vec3 metalCol, float pearl, float metal) {
     if (pearl <= 0.001 || metal <= 0.05) return vec3(1.0);
     float pTop = max(metalCol.r, max(metalCol.g, metalCol.b));
     return mix(vec3(1.0), clamp(metalCol / max(pTop, 0.25), vec3(0.0), vec3(1.0)), pearl * smoothstep(0.05, 0.40, metal) * 0.75);
+}
+
+vec3 EvalChameleonColor(vec3 baseCol, float angleCos, float chameleonAmt, float metal) {
+    if (chameleonAmt <= 0.001) return baseCol;
+    float shift = clamp(1.0 - clamp(angleCos, 0.0, 1.0), 0.0, 1.0);
+    float baseMax = max(baseCol.r, max(baseCol.g, baseCol.b));
+    float invMax = 1.0 / max(baseMax, 1.0e-4);
+    float redW = smoothstep(0.0, 0.25, (baseCol.r - max(baseCol.g, baseCol.b)) * invMax);
+    float grnW = smoothstep(0.0, 0.25, (baseCol.g - baseCol.r) * invMax) * smoothstep(-0.15, 0.15, (baseCol.g - baseCol.b * 0.75) * invMax);
+    float bluW = smoothstep(0.0, 0.25, (baseCol.b - max(baseCol.r, baseCol.g * 0.90)) * invMax);
+    float wSum = redW + grnW + bluW;
+    float fbW = max(1.0 - wSum, 0.0);
+    float normS = 1.0 / max(wSum + fbW, 1.0e-4);
+
+    vec3 fbMid  = HueShift(baseCol, -1.10);
+    vec3 fbFlop = HueShift(baseCol, -2.15);
+    float midScale  = clamp(baseMax * 1.45 + 0.25, 0.22, 1.25);
+    float flopScale = clamp(baseMax * 1.35 + 0.22, 0.18, 1.15);
+
+    vec3 sectorMid = (vec3(0.62, 0.045, 0.48) * redW + vec3(0.03, 0.54, 0.72) * grnW + vec3(0.46, 0.07, 0.62) * bluW) * midScale + fbMid * (fbW * 1.15);
+    vec3 sectorFlop = (vec3(0.06, 0.09, 0.56) * redW + vec3(0.28, 0.07, 0.68) * grnW + vec3(0.68, 0.42, 0.07) * bluW) * flopScale + fbFlop * (fbW * 1.08);
+    vec3 midCol  = sectorMid * normS;
+    vec3 flopCol = sectorFlop * normS;
+
+    vec3 redBoost = vec3(0.10, 0.005, 0.015) * (baseMax * redW);
+    vec3 otherBoost = baseCol * (0.10 * (1.0 - redW));
+    vec3 faceCol = clamp(baseCol * 1.18 + redBoost + otherBoost, vec3(0.0), vec3(1.0));
+    vec3 t1 = mix(faceCol, midCol, smoothstep(0.12, 0.54, shift));
+    vec3 chamCol = mix(t1, flopCol, smoothstep(0.48, 0.90, shift));
+    float w = clamp(chameleonAmt, 0.0, 1.0) * smoothstep(0.05, 0.30, max(metal, chameleonAmt * 0.6));
+    return clamp(mix(baseCol, chamCol, w), vec3(0.0), vec3(1.0));
 }
 
 vec3 CandyCoatAbsorption(vec3 metalCol, float NdotV, float coatAmt, float metal) {
@@ -241,11 +274,30 @@ void main() {
     }
 
     bool pixelWeapon = WeaponAt(ruv);
+    vec4 vmCoat = vec4(0.0);
+    vec4 vmFlake = vec4(0.0);
+    if ((pc.pass & 4u) != 0u) {
+        if (pixelWeapon) {
+            vmCoat = textureLod(sampler2D(t_vmCoat, POINT_S), ruv, 0.0);
+            vmFlake = textureLod(sampler2D(t_vmFlake, POINT_S), ruv, 0.0);
+        } else if (!IsWeapon(ruv)) {
+            vec4 c = textureLod(sampler2D(t_vmCoat, POINT_S), ruv, 0.0);
+            if (dot(c, vec4(1.0)) > 0.001) {
+                vec4 f = textureLod(sampler2D(t_vmFlake, POINT_S), ruv, 0.0);
+                float gbDist = textureLod(sampler2D(t_capNormals, POINT_S), ruv, 0.0).b;
+                if (f.b > 0.001 && abs(f.b - gbDist) <= max(gbDist * 0.01, 2.0)) {
+                    vmCoat = c;
+                    vmFlake = f;
+                }
+            }
+        }
+    }
+    bool hasCoat = dot(vmCoat, vec4(1.0)) > 0.001;
     float effRough = pixelWeapon ? sqrt(clamp(roughness * roughness + normalVar * 0.55, 0.0004, 1.0)) : roughness;
     vec3 surfPos = SurfacePosition(ruv, depth);
     vec3 V = normalize(surfPos);   // (2026-10-30: the weapon's own FOV)
     vec4 reflection = vec4(0.0);
-    if (pixelWeapon && (pc.pass & 2u) != 0u && DebugView < 4.5) {
+    if ((pixelWeapon || hasCoat) && (pc.pass & 2u) != 0u && DebugView < 4.5) {
         // Non-RT weapon reflections read the prefiltered cubemap directly at full resolution with the pixel's exact shading normal,
         // avoiding half-res temporal/16px-blur ghosting across steep weapon bevels.
         vec3 worldR = ViewToWorldDir(reflect(V, N));
@@ -274,6 +326,9 @@ void main() {
         float brightest = max(colour.r, max(colour.g, colour.b));
         colour *= min(1.0, mix(4.0, 1.5, saturate(effRough * 2.0)) / max(brightest, 1.0e-4));
         reflection = vec4(Tame(colour) * confidence, confidence);
+    } else if (SurfaceProbeOnly && DebugView < 0.5) {
+        vec2 rectMaxTap = max(cb.renderScale.xy - 0.5 * LowTexel, 0.5 * LowTexel);
+        reflection = textureLod(sampler2D(t_buffer, LINEAR_S), clamp(ruv, 0.5 * LowTexel, rectMaxTap), 0.0);
     } else {
         // Depth-aware bilinear upsample (clamped to active trace sub-rect so right/bottom RenderScale borders never read stale texels).
         vec2 position = ruv / LowTexel - 0.5;
@@ -319,8 +374,9 @@ void main() {
     else if (SurfaceWetGloss > 0.0 || Wetness > 0.0) baseDielectricF0 = mix(baseDielectricF0, 0.02, max(SurfaceWetGloss, saturate(Wetness)));
     float dielectricF0 = mix(baseDielectricF0, 1.0, SurfaceMirror);
     vec3 f0 = vec3(dielectricF0);
+    vec3 vmCoatShare = vec3(0.0);
     vec3 share;
-    if (MaterialOn || GBufferOn || (pixelWeapon && SurfaceMetal > 0.0)) {
+    if (MaterialOn || GBufferOn || (pixelWeapon && SurfaceMetal > 0.0) || vmCoat.r > 0.001 || vmCoat.b > 0.001) {
         vec3 metalF0;
         if (pixelWeapon && !SurfaceRmaos) {
             // Non-PBR weapon diffuse textures paint dark blued steel at linear ~0.03-0.08 (sRGB 0.2-0.3); map perceptual
@@ -360,13 +416,22 @@ void main() {
         }
         float pearlAmt = clamp(cb.sunDirection.w, 0.0, 1.0);
         metalF0 = ApplyPearlescence(metalF0, NdotV, pearlAmt, SurfaceMetal);
+        if (hasCoat && vmCoat.b > 0.001) {
+            metalF0 = EvalChameleonColor(metalF0, NdotV, vmCoat.b, SurfaceMetal);
+            pearlAmt = max(pearlAmt, vmCoat.b);
+        }
         f0 = mix(vec3(dielectricF0), metalF0, SurfaceMetal);
         // (2026-11-27 upstream 1.1.5 merge: upstream's tinted, multi-scattered base and clear coat, with our fresnelRough, the damp
         // film's smoother Fresnel, in place of the plain roughness; the multi-scatter boost keeps the metal's own roughness)
         vec3 baseFres = EnvironmentFresnelF0Tinted(fresnelRough, NdotV, f0, PearlF90Tint(metalF0, pearlAmt, SurfaceMetal)) * MultiScatterMetalBoost(metalF0, effRough, NdotV, SurfaceMetal);
-        float clearcoatAmt = clamp(cb.mirrorLamp.w, 0.0, 1.0) * smoothstep(0.05, 0.45, SurfaceMetal);
+        float clearcoatAmt = max(clamp(cb.mirrorLamp.w, 0.0, 1.0) * smoothstep(0.05, 0.45, SurfaceMetal), vmCoat.r);
         if (clearcoatAmt > 0.001) baseFres *= CandyCoatAbsorption(metalF0, NdotV, clearcoatAmt, SurfaceMetal);
-        vec3 coatShare = clearcoatAmt > 0.001 ? saturate(amount * EnvironmentFresnelF0(0.06, NdotV, vec3(0.04)) * clearcoatAmt) * saturate(reflection.a) : vec3(0.0);
+        vec3 coatShare = clearcoatAmt > 0.001
+            ? (vmCoat.r > 0.001
+                ? saturate(amount * EnvironmentFresnelF0(0.025, NdotV, vec3(0.055)) * clamp(clearcoatAmt * 1.45, 0.0, 1.45)) * saturate(reflection.a)
+                : saturate(amount * EnvironmentFresnelF0(0.06, NdotV, vec3(0.04)) * clearcoatAmt) * saturate(reflection.a))
+            : vec3(0.0);
+        if (vmCoat.r > 0.001) vmCoatShare = coatShare;
         float weaponRoughFade = pixelWeapon ? (1.0 - smoothstep(0.45, 0.78, effRough)) : 1.0;
         vec3 baseShare = saturate(amount * baseFres) * weaponRoughFade * saturate(reflection.a);
         share = saturate(baseShare * (1.0 - coatShare) + coatShare);
@@ -393,10 +458,21 @@ void main() {
     }
     vec3 reflected = Untame(reflection.rgb / max(reflection.a, 1.0e-4));
     if (any(isnan(reflected)) || any(isinf(reflected)) || isnan(reflection.a)) { o_color = color; return; }
-    // REFL_SPECOCC_ON: SpecularOcclusion (world floor attenuation + roughness-aware occlusion on shadowed weapons).
+    vec3 reflectedOut = reflected;
+    if (hasCoat && vmCoat.r > 0.001 && CubeOn > 0.0) {
+        vec4 coatEnv = EnvAlong(ViewToWorldDir(reflect(V, SmoothViewNormal(ruv))), 0.015);
+        if (coatEnv.a > 0.001) {
+            float coatFrac = clamp(dot(vmCoatShare, vec3(0.3333)) / max(dot(share, vec3(0.3333)), 1.0e-4), 0.0, 1.0);
+            reflectedOut = mix(reflected, coatEnv.rgb / max(coatEnv.a, 1.0e-4), coatFrac * coatEnv.a);
+        }
+    }
+    // REFL_SPECOCC_ON: SpecularOcclusion (world floor attenuation + roughness-aware occlusion on shadowed weapons and world metals).
     // (2026-11-26 puddle mirror) water on the surface (SurfaceWetShare: wet film, puddles) is not occluded: its darkness is the water darkening the ground
     // (2026-11-27 upstream 1.1.5 merge: upstream's weapon term 0.75 x smoothstep(0.08, 0.45), our wet share on the world)
-    float specOcc = pixelWeapon ? cb.data4.w * 0.75 * smoothstep(0.08, 0.45, effRough) : cb.data4.w * (1.0 - SurfaceMirror) * (1.0 - SurfaceWetShare);
+    float worldMetalOcc = mix(1.0, 0.55 * smoothstep(0.10, 0.55, effRough), SurfaceMetal);
+    float specOcc = pixelWeapon
+        ? cb.data4.w * 0.75 * smoothstep(0.08, 0.45, effRough)
+        : cb.data4.w * (1.0 - SurfaceMirror) * (1.0 - SurfaceWetShare) * worldMetalOcc;
     if (SpecOccOn && specOcc > 0.0) {
         float surfaceLight = luma(linearize(color.rgb));
         float reflectedLight = max(luma(reflected) * cb.layoutData.z, 1.0e-6);
@@ -421,7 +497,7 @@ void main() {
         forwardEnvSpec = WetSkyReflectionLinear(worldR) * wetRefl * saturate(reflection.a);
     }
     lin = max(lin - forwardEnvSpec, vec3(0.0));
-    if (!pixelWeapon) lin = MirrorLampHighlight(ruv, lin, surfPos, N, depth, share, effRough);
+    if (!pixelWeapon && !SurfaceProbeOnly) lin = MirrorLampHighlight(ruv, lin, surfPos, N, depth, share, effRough);
     // 2. Energy-conserving additive indirect reflection: metals keep 100% of lin (preserving direct sun & lamp GGX highlights);
     //    dielectrics attenuate only the diffuse body up to diffuseCeiling while keeping direct specular highlights un-dimmed.
     float reflectAdd = AddOn ? clamp(cb.data4.z, 0.0, 1.0) : 0.0;
@@ -433,7 +509,31 @@ void main() {
         ? max(nonMetal, rmaosMetalReplace)
         : (pixelWeapon ? max(nonMetal, SurfaceMetal * 0.85) : mix(nonMetal, 1.0, SurfaceMirror));
     vec3 attenShare = share * bodyFactor * (1.0 - reflectAdd);
-    lin = (lin - bodyToDim * attenShare) + reflected * share;
+    lin = (lin - bodyToDim * attenShare) + reflectedOut * share;
+    if (hasCoat && (pc.pass & 4u) != 0u && vmCoat.g > 0.002 && CubeOn > 0.0 && dZ < depth * 0.05 + 2.0) {
+        vec2 fVec = vmFlake.rg;
+        float fMag = length(fVec);
+        if (fMag > 0.002) {
+            vec2 fDir = fVec / fMag;
+            vec3 perturb = dFdx(surfPos) * fDir.x + dFdy(surfPos) * fDir.y;
+            perturb -= N * dot(perturb, N);
+            float pLen2 = dot(perturb, perturb);
+            vec3 N_flake = pLen2 > 1.0e-12 ? normalize(N + perturb * (inversesqrt(pLen2) * fMag)) : N;
+            vec4 fEnv = EnvAlong(ViewToWorldDir(reflect(V, N_flake)), 0.03);
+            if (fEnv.a > 0.001) {
+                vec3 fLin = fEnv.rgb / max(fEnv.a, 1.0e-4);
+                float fLum = dot(fLin, vec3(0.2126, 0.7152, 0.0722));
+                float gate = smoothstep(0.08, 0.65, fLum) * (0.45 + 0.55 * vmFlake.a);
+                float fCos = clamp(dot(-V, N_flake), 0.0, 1.0);
+                vec3 baseAl = albedoKnown ? albedoSample.rgb : vec3(0.55, 0.05, 0.07);
+                vec3 phaseCol = EvalChameleonColor(baseAl, clamp(fCos + (vmFlake.a - 0.5) * 0.45, 0.0, 1.0), vmCoat.b, 1.0);
+                vec3 whiteGlint = mix(vec3(0.94, 0.98, 1.0), vec3(1.0, 0.95, 0.86), smoothstep(0.0, 0.35, baseAl.r - baseAl.b));
+                vec3 fTint = mix(clamp(phaseCol * 1.45 + (phaseCol * 0.25 + vec3(0.06)) * vmCoat.a, vec3(0.14), vec3(1.0)),
+                                 whiteGlint, smoothstep(0.62, 0.95, vmFlake.a) * mix(0.55, 0.88, vmCoat.a));
+                lin += fLin * fTint * (gate * vmCoat.g * fEnv.a * 1.8);
+            }
+        }
+    }
     if (SurfaceMirror > 0.0) lin += FlashlightHighlight(surfPos, N, effRough, f0) * attenShare;
     o_color = vec4(delinearize(lin), color.a);
 }

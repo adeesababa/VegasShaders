@@ -26,6 +26,7 @@
 #include "../../core/FdIndirect.h"	// UNOFFICIAL 2026-11-15 DeferredReflections (full deferred renderer, phase 6: docs/next/FD-GI-RESULTS.md)
 #include "../../core/DeferredRenderer.h"
 #include "../../core/DeferredWetness.h"	// UNOFFICIAL 2026-11-20 deferred wetness step 3: the floors' water from the film
+#include "../../core/VmCoat.h"
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -434,7 +435,7 @@ static void LogReflShaderFiles() {
 	// (2026-11-24) written by tools\nvr-dxvk\refl-hashes.py, which compile-compute.sh runs after every build: by hand it went stale (1.1.3 and
 	// 1.1.4 shipped 10 of these 11 old, so every log called the build's own files OLD and Install check showed 1 to fix). Edit the names only.
 	static const Want wants[] = {
-		{ "ReflectionsComposite", 0x196E4114u }, { "ReflectionsRTResolve", 0x3F0D3DA0u }, { "ReflectionsRayGen", 0xF1698C44u }, { "ReflectionsTemporal", 0x795C9CD4u },
+		{ "ReflectionsComposite", 0x9B4E596Fu }, { "ReflectionsRTResolve", 0x3F0D3DA0u }, { "ReflectionsRayGen", 0xF1698C44u }, { "ReflectionsTemporal", 0x795C9CD4u },
 		{ "ReflectionsCapture", 0x57D21BF4u }, { "ReflectionsFilter", 0xAA13AFC6u },
 		{ "RtReflDenoiseOursReproject", 0x68822988u }, { "Rt\\ReflectionsRT", 0x5DB278C7u },
 		{ "Rt\\ReflectionsRTAlpha", 0xDE40151Fu }, { "Rt\\ReflectionsRTTex", 0x5B941841u }, { "Rt\\ReflectionsRTTexGlow", 0xCADF2215u },
@@ -1391,7 +1392,12 @@ void ReflectionsEffect::RenderSkyPano(IDirect3DDevice9* Device) {
 	panoLastSky = sc.skyColor;
 	panoLastHorizon = sc.horizonColor;
 	panoSkyJumped = skyJump;
-	const bool reset = panoFrame == 0 || panoFrame + 1 != now || TheShaderManager->GameState.isCameraCut || skyJump;
+	const bool reset = panoStepFrame == 0 || panoStepFrame + 1 != now || TheShaderManager->GameState.isCameraCut || skyJump;
+	panoStepFrame = now;
+	if (!reset && panoFrame != 0 && (now - panoFrame) < 3u) {
+		panoReady = true;
+		return;
+	}
 	const int write = panoIndex ^ 1;
 	const D3DXVECTOR4 cube = Constants.Cube;
 	Constants.Cube = D3DXVECTOR4(0.0f, (float)kSkyPanoSize, 0.0f, reset ? 1.0f : 0.0f);
@@ -1583,13 +1589,42 @@ void ReflectionsEffect::CubeStep(IDirect3DDevice9* Device) {
 	if (Settings.CubeMode < 2 || now - cubeWorldPendingFrame > 120) cubeWorldPending = false;
 	const D3DXVECTOR3 camDelta(camPos.x - cubeCamPos.x, camPos.y - cubeCamPos.y, camPos.z - cubeCamPos.z);
 	const D3DXVECTOR3 fwdNow(TheRenderManager->InvViewMatrix._31, TheRenderManager->InvViewMatrix._32, TheRenderManager->InvViewMatrix._33);
-	if (cubeOnly && cubeValid && !empty && !skyFlush && !cubeWorldPending && cell == cubeCell) {
-		const UINT age = now - cubeFrame;
-		if (age < 8u || (age < 32u && D3DXVec3LengthSq(&camDelta) < 256.0f && D3DXVec3Dot(&fwdNow, &cubeCamFwd) > 0.995f)) {
+	const bool forceFull = empty || skyFlush || cubeWorldPending;
+	if (!forceFull && cubeValid && cell == cubeCell) {
+		if (cubeOnly) {
+			const UINT age = now - cubeFrame;
+			if (age < 8u || (age < 32u && D3DXVec3LengthSq(&camDelta) < 256.0f && D3DXVec3Dot(&fwdNow, &cubeCamFwd) > 0.995f)) {
+				return;
+			}
+		} else {
+			if (cubeFilterPending) {
+				RenderCubeFilterFace(Device, cubeFilterFace);
+				cubeFilterFace++;
+				if (cubeFilterFace >= 6) {
+					cubeFilterPending = false;
+					cubeFilterFace = 0;
+				}
+				return;
+			}
+			const UINT age = now - cubeFrame;
+			const bool still = D3DXVec3LengthSq(&camDelta) < 64.0f && D3DXVec3Dot(&fwdNow, &cubeCamFwd) > 0.998f;
+			if (age < (still ? 12u : 6u)) {
+				return;
+			}
+			RenderCube(Device, false, movedDecay, false);
+			cubeFilterFace = 1;
+			cubeFilterPending = true;
+			cubeCell = cell;
+			cubeValid = true;
+			cubeFrame = now;
+			cubeCamPos = D3DXVECTOR3(camPos.x, camPos.y, camPos.z);
+			cubeCamFwd = fwdNow;
 			return;
 		}
 	}
-	RenderCube(Device, empty || skyFlush, movedDecay);
+	RenderCube(Device, empty || skyFlush, movedDecay, true);
+	cubeFilterFace = 0;
+	cubeFilterPending = false;
 	cubeCell = cell;
 	cubeValid = true;
 	cubeFrame = now;
@@ -1597,10 +1632,22 @@ void ReflectionsEffect::CubeStep(IDirect3DDevice9* Device) {
 	cubeCamFwd = fwdNow;
 }
 
+void ReflectionsEffect::RenderCubeFilterFace(IDirect3DDevice9* Device, int face) {
+	Cubes.CaptureLastSlot = Cubes.Capture[captureIndex];
+	Cubes.CaptureNewSlot = Cubes.Capture[captureIndex];
+	Cubes.EnvSlot = Cubes.Env;
+	for (UINT m = 0; m < cubeLevels; m++) {
+		IDirect3DSurface9* envFace = Cubes.EnvFace[m][face];
+		Constants.Cube = D3DXVECTOR4((float)face, (float)(cubeSize >> m), (float)m, 0.0f);
+		Device->SetRenderTarget(0, envFace);
+		Render(Device, envFace, envFace, 6, false, nullptr);
+	}
+}
+
 // The surroundings cube (techniques 5 Capture, 6 Filter): each face of the new capture cube from last frame's and the
 // image; then every face of every mip of the reflection cube from the new capture. The techniques
 // unbind the cube they write (Texture[n] = NoTexture), so a cube is never read and written in the same pass.
-void ReflectionsEffect::RenderCube(IDirect3DDevice9* Device, bool reset, float movedDecay) {
+void ReflectionsEffect::RenderCube(IDirect3DDevice9* Device, bool reset, float movedDecay, bool filterAll) {
 	const int write = captureIndex ^ 1;
 	Cubes.CaptureLastSlot = Cubes.Capture[captureIndex];
 	Cubes.CaptureNewSlot = Cubes.Capture[write];
@@ -1619,13 +1666,11 @@ void ReflectionsEffect::RenderCube(IDirect3DDevice9* Device, bool reset, float m
 	}
 	ClearPassTextures();
 	captureIndex = write;
-	for (UINT m = 0; m < cubeLevels; m++) {
-		for (int f = 0; f < 6; f++) {
-			IDirect3DSurface9* face = Cubes.EnvFace[m][f];
-			Constants.Cube = D3DXVECTOR4((float)f, (float)(cubeSize >> m), (float)m, 0.0f);
-			Device->SetRenderTarget(0, face);
-			Render(Device, face, face, 6, false, nullptr);
-		}
+	if (filterAll) {
+		for (int f = 0; f < 6; f++)
+			RenderCubeFilterFace(Device, f);
+	} else {
+		RenderCubeFilterFace(Device, 0);
 	}
 }
 
@@ -1765,6 +1810,13 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 			NVR_EXT_BINDING_DESC bindings[_countof(ReflBindings) + 1];
 			memcpy(bindings, ReflBindings, sizeof(ReflBindings));
 			bindings[_countof(ReflBindings)] = { 1, 32, NVR_EXT_BIND_SAMPLED_IMAGE, ReflWorldCubeSlot, NVR_EXT_VIEW_CUBE, FALSE, 0 };
+			pass.Pipeline = DxvkCompute::CreateGraphicsPipeline(spvNames[techniqueIndex], bindings, _countof(bindings), sizeof(ReflPush), true);
+		}
+		else if (techniqueIndex == 0) {
+			NVR_EXT_BINDING_DESC bindings[_countof(ReflBindings) + 2];
+			memcpy(bindings, ReflBindings, sizeof(ReflBindings));
+			bindings[_countof(ReflBindings)] = { 1, 33, NVR_EXT_BIND_SAMPLED_IMAGE, 32, NVR_EXT_VIEW_2D, FALSE, 0 };
+			bindings[_countof(ReflBindings) + 1] = { 1, 34, NVR_EXT_BIND_SAMPLED_IMAGE, 33, NVR_EXT_VIEW_2D, FALSE, 0 };
 			pass.Pipeline = DxvkCompute::CreateGraphicsPipeline(spvNames[techniqueIndex], bindings, _countof(bindings), sizeof(ReflPush), true);
 		}
 		else pass.Pipeline = DxvkCompute::CreateGraphicsPipeline(spvNames[techniqueIndex], ReflBindings, _countof(ReflBindings), sizeof(ReflPush), true);
@@ -2021,6 +2073,18 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 	resources[26].Slot = 29; resources[26].Type = NVR_EXT_BIND_SAMPLED_IMAGE; resources[26].pResource = gbuffer || albedoTex ? (IUnknown*)CapturedNormals::AlbedoTexture : (IUnknown*)depth;
 	resources[27].Slot = 30; resources[27].Type = NVR_EXT_BIND_SAMPLED_IMAGE; resources[27].pResource = gbuffer || capNormTex ? (IUnknown*)CapturedNormals::Texture : (IUnknown*)depth;
 	UINT resourceCount = _countof(ReflBindings);
+	bool vmCoatComposite = false;
+	if (techniqueIndex == 0) {
+		D3DSURFACE_DESC rtDesc = {};
+		const bool useVmCoat = RenderedSurface && SUCCEEDED(RenderedSurface->GetDesc(&rtDesc)) && VmCoat::HasAnyData(rtDesc.Width, rtDesc.Height);
+		resources[resourceCount].Slot = 32; resources[resourceCount].Type = NVR_EXT_BIND_SAMPLED_IMAGE;
+		resources[resourceCount].pResource = useVmCoat ? (IUnknown*)VmCoat::CoatTex : (IUnknown*)depth;
+		resourceCount++;
+		resources[resourceCount].Slot = 33; resources[resourceCount].Type = NVR_EXT_BIND_SAMPLED_IMAGE;
+		resources[resourceCount].pResource = useVmCoat ? (IUnknown*)VmCoat::FlakeTex : (IUnknown*)depth;
+		resourceCount++;
+		vmCoatComposite = useVmCoat;
+	}
 	if (techniqueIndex == 5) {
 		resources[resourceCount].Slot = ReflWorldCubeSlot; resources[resourceCount].Type = NVR_EXT_BIND_SAMPLED_IMAGE;
 		resources[resourceCount].pResource = Cubes.World ? (IUnknown*)Cubes.World : (IUnknown*)Cubes.Capture[captureIndex];
@@ -2072,7 +2136,7 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 	}
 	ReflPush push = {};
 	push.cube = Constants.Cube;
-	push.pass = techniqueIndex == 4 ? 1u : (techniqueIndex == 0) ? ((Cubes.EnvSlot ? 1u : 0u) | (!rtResolved ? 2u : 0u)) : 0u;	// Blur Y; Composite: bit 0 = cube bound, bit 1 = non-RT full-res weapon reflections
+	push.pass = techniqueIndex == 4 ? 1u : (techniqueIndex == 0) ? ((Cubes.EnvSlot ? 1u : 0u) | (!rtResolved ? 2u : 0u) | (vmCoatComposite ? 4u : 0u)) : 0u;	// Blur Y; Composite: bit 0 = cube bound, bit 1 = non-RT full-res weapon reflections, bit 2 = VmCoat
 	if (techniqueIndex == 2 || techniqueIndex == 4) {
 		// UNOFFICIAL 2026-10-29 RT reflections: the hit-distance share (Resolve drew it this frame) and the narrowest radius share.
 		const bool spread = rtResolved && Rt.Spread && Settings.RtContactSharpness < 1.0f;

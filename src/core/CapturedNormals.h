@@ -36,6 +36,7 @@
 #include "WaterMask.h"	// UNOFFICIAL 2026-11-12 PTGrassOwnPixel: grass without records goes into the path tracer's mask of the game's own pixels
 #include "GpuProfiler.h"	// UNOFFICIAL ShadowContrast step timer	// UNOFFICIAL 2026-10-29 lean hook: AfterStateBlock
 #include "RtCore.h"	// UNOFFICIAL 2026-11-15 RT master switches (RtCore::Gated: the grass records for the RT GI)
+#include "VmCoat.h"
 
 namespace RtPathTrace { bool Replacing(); }	// UNOFFICIAL 2026-11-12 (core/RtPathTrace.h): the foliage records are written only while it is true
 
@@ -1107,6 +1108,7 @@ namespace CapturedNormals {
 	}
 
 	inline void Release() {
+		VmCoat::Release();
 		PopVmNativeGBuffer();
 		ReleasePassStateBlocks();
 		LastClearedW = LastClearedH = 0;
@@ -1807,6 +1809,8 @@ namespace CapturedNormals {
 		const HRESULT r = MergeCopies::DrawAction && MergeCopies::Inner((void*)NextDIP) ? MergeCopies::AtDraw(d, NextDIP, t, b, mi, nv, s, pc) : NextDIP(d, t, b, mi, nv, s, pc);
 		if (census) GBufferCensus::After(d);
 		AfterDraw(d);	// (2026-11-11 BlendedAlpha)
+		if ((InSpan || VmSpan) && VmCoat::CurrentCoatTex && SUCCEEDED(r))
+			VmCoat::CaptureDraw(d, Texture, VmSpan, [&]() { return NextDIP(d, t, b, mi, nv, s, pc); });
 		if (GrassPass && GrassOwnOk && SUCCEEDED(r)) GrassOwnDraw(d, [&]() { return NextDIP(d, t, b, mi, nv, s, pc); });	// UNOFFICIAL 2026-11-12 PTGrassOwnPixel
 		return r;
 	}
@@ -2053,6 +2057,7 @@ namespace CapturedNormals {
 		Drawn = false;
 		LastPS = nullptr;
 		SharedDrawState::Valid = Lean();	// UNOFFICIAL SharedDrawState: what LinearScene may read until EndSpan
+		VmCoat::BeginWorldSpan(TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0u);
 	}
 
 	inline void EndSpan(IDirect3DDevice9* d) {
@@ -2278,6 +2283,7 @@ namespace CapturedNormals {
 
 	// Render.cpp RenderFirstPersonHook, right round the game's first-person render
 	inline void BeginViewModelSpan(IDirect3DDevice9* d) {
+		VmCoat::BeginViewModelSpan(TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0u);
 		if (GrassLateBound) GrassLateEnd(d);	// UNOFFICIAL 2026-11-12 (the world's late grass is over)
 		GrassArmed = GrassLateOk = false;
 		GrassOwnOk = false;	// (PTGrassOwnPixel)

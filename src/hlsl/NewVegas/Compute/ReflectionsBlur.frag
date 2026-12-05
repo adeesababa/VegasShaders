@@ -21,7 +21,7 @@ void main() {
     float depth = readDepthLod(pixelUV);
     float roughness;
     float amount = Reflectivity(pixelUV, depth, ViewNormal(pixelUV), roughness);
-    if (amount <= 0.0) { o_color = centre; return; }
+    if (amount <= 0.0 || SurfaceProbeOnly) { o_color = centre; return; }
 
     // Wider on rough ground, narrow on wet ground, so puddles stay sharp.
     // (2026-11-06) mirrors get no blur: below roughness 0.03 none, full from 0.15 (a mirror needs no denoising: its rays do not scatter;

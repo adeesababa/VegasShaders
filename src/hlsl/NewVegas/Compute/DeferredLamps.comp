@@ -21,6 +21,8 @@ layout(set = 1, binding = 7, rgba16f) uniform image2D i_scene;    // Scene HDR R
 layout(set = 1, binding = 8, rgba16f) uniform image2D i_skinSpec; // DeferredSkin::Spec (optional; 1x1 dummy when inactive)
 layout(set = 1, binding = 9) uniform textureCube t_envCube;      // TESR_ReflectionsEnv (stand-in 1x1 dummy cube)
 layout(set = 1, binding = 10) uniform texture2D t_wetFilm;       // DeferredWetness::FilmTexture (stand-in t_depth when inactive)
+layout(set = 1, binding = 11) uniform texture2D t_vmCoat;        // VmCoat::CoatTex (stand-in t_depth when inactive)
+layout(set = 1, binding = 12) uniform texture2D t_vmFlake;       // VmCoat::FlakeTex (stand-in t_depth when inactive)
 
 layout(push_constant) uniform Push {
     uint linearSampler;   // 0: LINEAR, CLAMP (shadow atlas)
@@ -103,6 +105,7 @@ const uint kFlagTileAligned      = 1u << 23u;
 const uint kFlagPbrV2            = 1u << 24u;   // [Shaders.PBR.Main] PbrV2: the PbrCore.glsl BRDF
 const uint kFlagIsInterior       = 1u << 25u;   // !GameState.isExterior: allow indoor IBL & ShadowDetail
 const uint kFlagWetFilm          = 1u << 26u;   // DeferredWetness::FilmTexture active for land lamp streaks
+const uint kFlagVmCoat           = 1u << 27u;   // VmCoat: per-pixel viewmodel clearcoat + micro-flake layer (t_vmCoat / t_vmFlake)
 
 shared uint s_tileHasLamps;
 
@@ -266,6 +269,11 @@ float PbrV2MicroRough(float baseRough, float pixelCav, float albLum, float metal
 }
 
 void EvalIntIblAt(PbrV2Pixel p, vec3 N, vec3 Nw, vec3 V, float rough, float metal, float cavityAo, float reflKeep, float localSurfLum, out float indirectMul, out vec3 indirectAdd) {
+    if (metal <= 0.01 && rough >= 0.58 && p.clearcoat <= 0.0) {
+        indirectMul = 1.0;
+        indirectAdd = vec3(0.0);
+        return;
+    }
     const vec3 R = PbrV2DominantDir(N, V, rough);
     const float hemi = 0.62 + 0.38 * clamp(R.z * 0.5 + 0.5, 0.0, 1.0);
     const vec3 cellAmb = max(cb.pbrAmb.rgb, vec3(0.0));
@@ -1097,7 +1105,7 @@ void main() {
         (abs(baseModel - 4.0) > 0.5 || cb.dlLand.y > 0.5) &&
         abs(baseModel - 8.0) > 0.5 && abs(baseModel - 9.0) > 0.5 && abs(baseModel - 10.0) > 0.5;
     const bool wantIntIbl = intPbrV2 && intSurfaceOk;
-    const bool wantIntSd = (cb.spare.z > 0.001 || cb.spare.w > 0.001) && intSurfaceOk &&
+    const bool wantIntSd = (cb.spare.z > 0.001) && intSurfaceOk &&
         abs(baseModel - 5.0) > 0.5 && abs(baseModel - 7.0) > 0.5 && abs(mat4v.g) <= 1.001;
     const bool wantIntIndirect = wantIntIbl || wantIntSd;
     if (!wantLamps && !wantIntDir && !wantIntIndirect) return;
@@ -1168,7 +1176,7 @@ void main() {
         (abs(baseModel - 4.0) > 0.5 || cb.dlLand.y > 0.5) &&
         abs(baseModel - 8.0) > 0.5 && abs(baseModel - 9.0) > 0.5 && abs(baseModel - 10.0) > 0.5;
     const bool wantIntIbl = intPbrV2 && intSurfaceOk;
-    const bool wantIntSd = (cb.spare.z > 0.001 || cb.spare.w > 0.001) && intSurfaceOk &&
+    const bool wantIntSd = (cb.spare.z > 0.001) && intSurfaceOk &&
         abs(baseModel - 5.0) > 0.5 && abs(baseModel - 7.0) > 0.5 && abs(mat4v.g) <= 1.001;
     const bool wantIntIndirect = wantIntIbl || wantIntSd;
     if (!wantLamps && !wantIntDir && !wantIntIndirect) return;
@@ -1318,15 +1326,7 @@ void main() {
 #endif
 
     const float objModel = FDModel(mat4v.r);
-    const float aoScale = max(cb.pbrData.x, 0.0);
-    const float cavStrength = cb.spare.w * aoScale;
-    float pixelCav = 1.0;
-    if (wantIntSd && cavStrength > 0.001) {
-        const float cavDistFade = 1.0 - smoothstep(1400.0, 3800.0, norm4.b);
-        if (cavDistFade > 0.001) {
-            pixelCav = EvalMicroCavity(px, N, smoothN, norm4.b, cavStrength, cavDistFade);
-        }
-    }
+    const float pixelCav = 1.0;
 
     // PBR v2: the pixel's surface once, for every lamp. A lamp's bulb has a size ([Shaders.PointShadows] lamp size, the one
     // its soft shadows use; 5 units, about 7 cm, when that is off), so its highlight is a small disc, not a point.
@@ -1337,6 +1337,34 @@ void main() {
         ? PbrV2MicroRough(baseV2Rough, pixelCav, luma(albedo4.rgb), metal, hasSpecBit)
         : baseV2Rough;
     const float v2F0 = hasSpecBit ? dlSpecF0 : kPbrV2MatteF0;
+#ifndef DL_FAST_PATH
+    vec4 vmCoat = vec4(0.0);
+    vec4 vmFlake = vec4(0.0);
+    bool hasVmCoat = false;
+    bool hasVmFlake = false;
+    vec3 vmFlakeN = N;
+    vec3 vmFlakeF0 = vec3(0.04);
+    float vmFlakeRough = 0.14;
+    if (HasFlag(kFlagVmCoat) && !isLand && !isDeferredSkin) {
+        vmCoat = texelFetch(t_vmCoat, px, 0);
+        if (dot(vmCoat, vec4(1.0)) > 0.001) {
+            vmFlake = texelFetch(t_vmFlake, px, 0);
+            if (!HasFlag(kFlagViewModel) && (vmFlake.b <= 0.001 || abs(vmFlake.b - norm4.b) > max(norm4.b * 0.01, 2.0))) {
+                vmCoat = vec4(0.0);
+            } else {
+                hasVmCoat = true;
+                hasVmFlake = (vmCoat.g > 0.002 && length(vmFlake.rg) > 0.002);
+                if (hasVmFlake) {
+                    const vec3 dRayDx = cb.dlRight.xyz * (2.0 * cb.dlView.x * cb.dlRight.w);
+                    const vec3 dRayDy = -cb.dlUp.xyz * (2.0 * cb.dlView.y * cb.dlUp.w);
+                    vmFlakeN = EvalVmFlakeNormal(view, dRayDx, dRayDy, N, smoothN, vmFlake);
+                    vmFlakeF0 = VmFlakeF0(gradedAlbedo, vmFlake.a, vmCoat.a, clamp(dot(vmFlakeN, V), 0.0, 1.0), vmCoat.b);
+                    vmFlakeRough = mix(0.085, 0.036, vmCoat.a);
+                }
+            }
+        }
+    }
+#endif
     PbrV2Pixel v2px;
     if (pbrV2 && !isDeferredSkin) {
         if (isLand) {
@@ -1347,7 +1375,11 @@ void main() {
 #ifdef DL_FAST_PATH
             v2px = PbrV2Setup(gradedAlbedo, metal, v2Rough, v2F0, N, V, 0.0, 0.0);
 #else
-            v2px = PbrV2Setup(gradedAlbedo, metal, v2Rough, v2F0, N, V, hasSpecBit ? clamp(cb.spare.x, 0.0, 1.0) : 0.0, hasSpecBit ? clamp(cb.spare.y, 0.0, 1.0) : 0.0);
+            const float dlCoat = max(hasSpecBit ? clamp(cb.spare.x, 0.0, 1.0) : 0.0, hasVmCoat ? vmCoat.r : 0.0);
+            const float dlPearl = max(hasSpecBit ? clamp(cb.spare.y, 0.0, 1.0) : 0.0, hasVmCoat ? vmCoat.b : 0.0);
+            v2px = hasVmCoat
+                ? PbrV2SetupCoat(gradedAlbedo, metal, v2Rough, v2F0, N, V, dlCoat, dlPearl, true)
+                : PbrV2Setup(gradedAlbedo, metal, v2Rough, v2F0, N, V, dlCoat, dlPearl);
 #endif
         }
     }
@@ -1381,7 +1413,11 @@ void main() {
         const float geomHorizon = smoothstep(-0.15, 0.05, dot(smoothFacingN, L));
         if (!dbg1 && !isDeferredSkin && !isDeferredGrass) {
             if (!(geomHorizon > 0.0)) continue;
+#ifndef DL_FAST_PATH
+            if ((isLand || !canBacklight) && !(dot(N, L) > 0.0) && !(filmWetActive && dot(filmN, L) > 0.0) && !(hasVmFlake && dot(vmFlakeN, L) > 0.0)) continue;
+#else
             if ((isLand || !canBacklight) && !(dot(N, L) > 0.0) && !(filmWetActive && dot(filmN, L) > 0.0)) continue;
+#endif
         }
 
         const float sh = cb.dlDebug.y > 0.5 ? DLShadow(lampIdx, shadowPos, smoothFacingN, att, k) : 1.0;
@@ -1497,10 +1533,19 @@ void main() {
             const vec3 rad = color * (linScaleLight * fAtt);
             const vec3 Hlamp = PbrNormalize(V + L);
             const float intLampSpecKeep = inIntScene ? IntDirectSpecKeep(rough, metal, max(dot(N, V), 0.0), max(dot(N, L), 0.0), max(dot(N, Hlamp), 0.0), luma(gradedAlbedo), pixelCav, hasSpecBit) : 1.0;
-            const vec3 pbrTerm = pbrV2
-                ? (inIntScene ? EvalPbrV2IntLamp(v2px, hasSpecBit, v2Rough, metal, gradedAlbedo, pixelCav, N, V, toLamp, toLampLen, bulbRadius, rad)
-                              : (PbrV2Lamp(v2px, N, V, toLamp, toLampLen, bulbRadius) * rad))
-                : PBRFull(metal, rough, gradedAlbedo, N, V, L, rad, diffKeep, true, clamp(cb.spare.x, 0.0, 1.0), clamp(cb.spare.y, 0.0, 1.0), dlSpecF0, intLampSpecKeep);
+            vec3 pbrTerm;
+            if (pbrV2 && hasVmCoat) {
+                pbrTerm = PbrV2LightDualCoat(v2px, N, smoothN, V, L, PbrSphereSpecDir(N, V, toLamp, bulbRadius), PbrAreaNorm(v2px.s.alpha, bulbRadius / toLampLen), true) * rad;
+            } else {
+                pbrTerm = pbrV2
+                    ? (inIntScene ? EvalPbrV2IntLamp(v2px, hasSpecBit, v2Rough, metal, gradedAlbedo, pixelCav, N, V, toLamp, toLampLen, bulbRadius, rad)
+                                  : (PbrV2Lamp(v2px, N, V, toLamp, toLampLen, bulbRadius) * rad))
+                    : PBRFull(metal, rough, gradedAlbedo, N, V, L, rad, diffKeep, true, clamp(cb.spare.x, 0.0, 1.0), clamp(cb.spare.y, 0.0, 1.0), dlSpecF0, intLampSpecKeep);
+            }
+            if (hasVmFlake && dot(vmFlakeN, L) > 0.0) {
+                const float fRad = bulbRadius * 1.4;
+                pbrTerm += EvalVmFlakeDirect(vmFlakeF0, vmFlakeRough, vmFlakeN, V, PbrSphereSpecDir(vmFlakeN, V, toLamp, fRad), PbrAreaNorm(PbrAlpha(vmFlakeRough), fRad / toLampLen), vmCoat.g) * rad;
+            }
             const vec3 sssTerm = (k < 2)
                 ? EvalLampMaterialSSS(objModel, rough, metal, gradedAlbedo, N, V, L, rad)
                 : vec3(0.0);
@@ -1621,14 +1666,19 @@ void main() {
     }
 #endif
 
+    const float iblRough = isLand ? (rough < 0.0 ? 1.0 : rough) : v2Rough;
+    const float iblMetal = isLand ? cb.dlLand.z : metal;
+    const bool hasCoatIbl = pbrV2 && !isDeferredSkin && !isLand && v2px.clearcoat > 0.0;
+    const bool activeIntIbl = wantIntIbl && (iblMetal > 0.01 || iblRough < 0.58 || hasCoatIbl);
+    const bool activeIntIndirect = activeIntIbl || wantIntSd;
     const bool hasDirect = dot(light, vec3(1.0)) > 1.0e-9;
-    if (!hasDirect && !wantIntIndirect) return;
+    if (!hasDirect && !activeIntIndirect) return;
 
     // Read-modify-write directly into scene HDR RT0 (no CopyTex, no LightTex, no FogPass!)
     const vec4 dst = imageLoad(i_scene, px);
     float intIndirectMul = 1.0;
     vec3 intIndirectAdd = vec3(0.0);
-    if (wantIntIndirect) {
+    if (activeIntIndirect) {
         if (wantIntSd) {
             float sdMul; vec3 sdAdd;
             EvalIntShadowDetail(N, smoothN, V, norm4.b, isLand ? cb.dlLand.z : metal,
@@ -1636,18 +1686,13 @@ void main() {
             intIndirectMul *= sdMul;
             intIndirectAdd += sdAdd;
         }
-        if (wantIntIbl) {
-            const float iblRough = isLand ? (rough < 0.0 ? 1.0 : rough) : v2Rough;
-            const float iblMetal = isLand ? cb.dlLand.z : metal;
+        if (activeIntIbl) {
             float reflKeep = 1.0;
             if (cb.pbrReflHandoff.x > 0.001 && !isLand && hasSpecBit) {
                 const float maxR = max(cb.pbrReflHandoff.y, 0.05);
                 const float reflCov = cb.pbrReflHandoff.x * (1.0 - smoothstep(0.6 * maxR, maxR, iblRough));
                 reflKeep = 1.0 - reflCov * 0.85;
             }
-#ifdef DL_FAST_PATH
-            const vec3 baseLinForIbl = max(dst.rgb, vec3(0.0));
-#else
             vec3 baseLinForIbl;
             if (cb.dlFog.w > 0.5 && keep < 0.999) {
                 const float gIbl = max(cb.dlTable.z, 1.0);
@@ -1658,7 +1703,6 @@ void main() {
             } else {
                 baseLinForIbl = cb.dlFwd.w > 0.5 ? max(dst.rgb, vec3(0.0)) : pow(max(dst.rgb, vec3(0.0)), vec3(cb.dlTable.z));
             }
-#endif
             const float localSurfLum = luma(baseLinForIbl + max(light, vec3(0.0)));
             float iMul; vec3 iAdd;
             EvalIntIblAt(v2px, N, smoothN, V, iblRough, iblMetal, pixelCav, reflKeep, localSurfLum, iMul, iAdd);
@@ -1666,16 +1710,9 @@ void main() {
             intIndirectAdd += iAdd;
         }
     }
-#ifdef DL_FAST_PATH
-    vec3 outRgb = dst.rgb + light * keep;
-    if (wantIntIndirect) {
-        outRgb = max(max(dst.rgb, vec3(0.0)) * mix(1.0, intIndirectMul, keep) + intIndirectAdd * keep, dst.rgb * mix(1.0, 0.10, keep)) + light * keep;
-    }
-    imageStore(i_scene, px, vec4(outRgb, dst.a));
-#else
     vec3 outRgb;
     if (cb.dlFog.w > 0.5 && keep < 0.999) {
-        if (wantIntIndirect) {
+        if (activeIntIndirect) {
             const float gamma = max(cb.dlTable.z, 1.0);
             const float invGamma = 1.0 / gamma;
             const vec3 stored = max(dst.rgb, vec3(0.0));
@@ -1691,13 +1728,13 @@ void main() {
         }
     } else if (cb.dlFwd.w > 0.5) {
         outRgb = dst.rgb + light * keep;
-        if (wantIntIndirect) {
+        if (activeIntIndirect) {
             outRgb = max(max(dst.rgb, vec3(0.0)) * mix(1.0, intIndirectMul, keep) + intIndirectAdd * keep, dst.rgb * mix(1.0, 0.10, keep)) + light * keep;
         }
     } else {
         const vec3 stored = max(dst.rgb, vec3(0.0));
         const vec3 linA = pow(stored, vec3(cb.dlTable.z));
-        if (wantIntIndirect) {
+        if (activeIntIndirect) {
             const vec3 linFinal = max(linA * mix(1.0, intIndirectMul, keep) + intIndirectAdd * keep, linA * mix(1.0, 0.10, keep)) + light * keep;
             outRgb = pow(max(linFinal, vec3(0.0)), vec3(cb.dlTable.w));
         } else {
@@ -1705,5 +1742,4 @@ void main() {
         }
     }
     imageStore(i_scene, px, vec4(outRgb, dst.a));
-#endif
 }

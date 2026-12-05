@@ -71,7 +71,9 @@ void main() {
         dot(f.vpRows[2].xyz, wp) + f.vpRows[2].w,
         dot(f.vpRows[3].xyz, wp) + f.vpRows[3].w);
 
-    gl_Position = vec4(clip.x, -clip.y, clip.z, clip.w);
+    // Match DXVK's D3D9 half-pixel center convention (+0.5 px in X and Y in active render viewport)
+    const vec2 halfPxClip = vec2(1.0 / max(f.viewport.x, 1.0), 1.0 / max(f.viewport.y, 1.0)) * clip.w;
+    gl_Position = vec4(clip.x + halfPxClip.x, -clip.y + halfPxClip.y, clip.z, clip.w);
 
     v_worldPos     = wp;
     v_smoothNormal = TransformVec(vert.norm_v.xyz, r0, r1, r2);

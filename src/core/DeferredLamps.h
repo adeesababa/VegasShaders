@@ -18,6 +18,7 @@
 #include "DeferredWetness.h"	// UNOFFICIAL 2026-11-20 the land's wet film (DeferredLamps.comp t_wetFilm + D3D9 DL_LAND_FILM_ONLY)
 #include "DxvkCompute.h"	// UNOFFICIAL 2026-11-19 (Phase 2B): Vulkan Compute DeferredLamps pass
 #include "MaterialSSSProto.h"	// UNOFFICIAL 2026-11-25 MaterialSSS point-lamp & interior-dir SSS
+#include "VmCoat.h"
 
 namespace DeferredLamps {
 	inline const char* kSection = "Shaders.ShadowsInteriors.Deferred";
@@ -571,6 +572,8 @@ namespace DeferredLamps {
 				{ 1, 8, NVR_EXT_BIND_STORAGE_IMAGE,  8, NVR_EXT_VIEW_2D,   TRUE,  0 }, // i_skinSpec
 				{ 1, 9, NVR_EXT_BIND_SAMPLED_IMAGE,  9, NVR_EXT_VIEW_CUBE, FALSE, 0 }, // t_envCube
 				{ 1, 10, NVR_EXT_BIND_SAMPLED_IMAGE, 10, NVR_EXT_VIEW_2D,  FALSE, 0 }, // t_wetFilm
+				{ 1, 11, NVR_EXT_BIND_SAMPLED_IMAGE, 11, NVR_EXT_VIEW_2D,  FALSE, 0 }, // t_vmCoat
+				{ 1, 12, NVR_EXT_BIND_SAMPLED_IMAGE, 12, NVR_EXT_VIEW_2D,  FALSE, 0 }, // t_vmFlake
 				{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D,   FALSE, 0 }, // Constants
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        0, NVR_EXT_VIEW_2D,   FALSE, 0 }, // linearSampler
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        1, NVR_EXT_VIEW_2D,   FALSE, 4 }, // pointSampler
@@ -840,6 +843,8 @@ namespace DeferredLamps {
 			DebugView == 0 && (linear || fogExact) && TheSettingManager &&
 			TheSettingManager->GetSettingI("Main.Main.Quality", "DeferredWetLampFilm") != 0;
 		if (wetFilmLive) flags |= 1u << 26u;	// kFlagWetFilm
+		const bool vmCoatLive = Vm.on ? VmCoat::HasVmData(t.Width, t.Height) : VmCoat::HasWorldData(t.Width, t.Height);
+		if (vmCoatLive) flags |= 1u << 27u;	// kFlagVmCoat
 		memcpy(cb.pbrIbl, &PBRShaders::IblParams, sizeof(cb.pbrIbl));
 		memcpy(cb.pbrAmb, &PBRShaders::IblAmbient, sizeof(cb.pbrAmb));
 		memset(cb.pbrReflHandoff, 0, sizeof(cb.pbrReflHandoff));
@@ -908,14 +913,16 @@ namespace DeferredLamps {
 			{ 8, NVR_EXT_BIND_STORAGE_IMAGE,  SkinSpecSurface ? SkinSpecSurface : ComputeSpecDummySurf, 0, 0, 0, FALSE },
 			{ 9, NVR_EXT_BIND_SAMPLED_IMAGE,  envCube,                          0, 0, 0, FALSE },
 			{ 10, NVR_EXT_BIND_SAMPLED_IMAGE, wetFilmLive ? static_cast<IDirect3DBaseTexture9*>(DeferredWetness::FilmTexture) : depthTex, 0, 0, 0, FALSE },
+			{ 11, NVR_EXT_BIND_SAMPLED_IMAGE, vmCoatLive ? static_cast<IDirect3DBaseTexture9*>(VmCoat::CoatTex) : depthTex, 0, 0, 0, FALSE },
+			{ 12, NVR_EXT_BIND_SAMPLED_IMAGE, vmCoatLive ? static_cast<IDirect3DBaseTexture9*>(VmCoat::FlakeTex) : depthTex, 0, 0, 0, FALSE },
 			{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, ComputeUbo,                       0, 0, sizeof(cb), FALSE },
 			{ 0, NVR_EXT_BIND_SAMPLER,        DxvkCompute::LinearClamp(),       0, 0, 0, FALSE },
 			{ 1, NVR_EXT_BIND_SAMPLER,        DxvkCompute::PointClamp(),        0, 0, 0, FALSE },
 			{ 2, NVR_EXT_BIND_SAMPLER,        mipSampler ? mipSampler : DxvkCompute::LinearClamp(), 0, 0, 0, FALSE },
 		};
 		const bool useFast = ComputeFastPipeline != nullptr &&
-			!RtLampShadows::CompiledIn && DebugView == 0 && !Vm.on &&
-			CapturedNormals::V2CompiledIn() && linear && !fogExact &&
+			!RtLampShadows::CompiledIn && DebugView == 0 && !Vm.on && !vmCoatLive &&
+			CapturedNormals::V2CompiledIn() &&
 			PointShadowForward::Quality <= 1.5f &&
 			PointShadowForward::Soft[0] <= 0.0f && PointShadowForward::Soft[3] <= 0.0f &&
 			cb.spare[0] <= 0.001f && cb.spare[1] <= 0.001f;
@@ -923,12 +930,12 @@ namespace DeferredLamps {
 			static bool loggedFast = false, loggedSlow = false;
 			if (useFast && !loggedFast) {
 				loggedFast = true;
-				Logger::Log("UNOFFICIAL DeferredLamps: fast compute pipeline ACTIVE (intDir=%d skinSpec=%d tileAligned=%d box=%dx%d)",
-					(int)intDir.active, SkinSpecSurface ? 1 : 0, (int)tileAligned, tileMaxX - tileMinX, tileMaxY - tileMinY);
+				Logger::Log("UNOFFICIAL DeferredLamps: fast compute pipeline ACTIVE (intDir=%d skinSpec=%d tileAligned=%d vmCoat=%d lin=%d fog=%d box=%dx%d)",
+					(int)intDir.active, SkinSpecSurface ? 1 : 0, (int)tileAligned, (int)vmCoatLive, (int)linear, (int)fogExact, tileMaxX - tileMinX, tileMaxY - tileMinY);
 			} else if (!useFast && ComputeFastPipeline != nullptr && !loggedSlow) {
 				loggedSlow = true;
-				Logger::Log("UNOFFICIAL DeferredLamps: fast compute pipeline SKIPPED (rt=%d dbg=%d vm=%d v2=%d lin=%d fog=%d q=%.1f soft=%.2f/%.2f cc=%.2f/%.2f)",
-					(int)RtLampShadows::CompiledIn, DebugView, (int)Vm.on, (int)CapturedNormals::V2CompiledIn(), (int)linear, (int)fogExact,
+				Logger::Log("UNOFFICIAL DeferredLamps: fast compute pipeline SKIPPED (rt=%d dbg=%d vm=%d v2=%d vmCoat=%d lin=%d fog=%d q=%.1f soft=%.2f/%.2f cc=%.2f/%.2f)",
+					(int)RtLampShadows::CompiledIn, DebugView, (int)Vm.on, (int)CapturedNormals::V2CompiledIn(), (int)vmCoatLive, (int)linear, (int)fogExact,
 					PointShadowForward::Quality, PointShadowForward::Soft[0], PointShadowForward::Soft[3], cb.spare[0], cb.spare[1]);
 			}
 		}

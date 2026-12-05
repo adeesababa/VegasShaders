@@ -1656,7 +1656,7 @@ diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
 index 74da75e..1874905 100644
 --- a/src/dxvk/dxvk_context.h
 +++ b/src/dxvk/dxvk_context.h
-@@ -999,6 +999,41 @@ namespace dxvk {
+@@ -999,6 +999,51 @@ namespace dxvk {
        m_descriptorState.dirtyStages(VK_SHADER_STAGE_ALL);
      }
  
@@ -1673,10 +1673,20 @@ index 74da75e..1874905 100644
 +     */
 +    VkCommandBuffer nvrBeginRawCommands() {
 +      this->endCurrentPass(true);
++      if (unlikely(!m_deferredClears.empty()))
++        this->flushClears(false);
 +      this->flushBarriers();
 +      VkCommandBuffer cmd = m_cmd->nvrExecBuffer();
 +      nvrFullBarrier(cmd);
 +      return cmd;
++    }
++
++    VkCommandBuffer nvrBeginRawCommandsNoBarrier() {
++      this->endCurrentPass(true);
++      if (unlikely(!m_deferredClears.empty()))
++        this->flushClears(false);
++      this->flushBarriers();
++      return m_cmd->nvrExecBuffer();
 +    }
 +
 +    void nvrEndRawCommands(VkCommandBuffer cmd) {

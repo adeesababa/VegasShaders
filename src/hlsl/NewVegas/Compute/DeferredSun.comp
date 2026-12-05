@@ -32,6 +32,8 @@ layout(set = 1, binding = 15) uniform texture2D t_terrainGround;  // TESR_Terrai
 layout(set = 1, binding = 16, rgba16f) uniform image2D i_terrainMark; // (review 2026-11-28) 1 where the land's shadow went on the sunlight
                                                                   //     here (TerrainShadowBridge::Mark; SunFar leaves it out there)
 layout(set = 1, binding = 17) uniform texture2D t_wetFilm;        // DeferredWetness::FilmTexture (stand-in t_depth unless FilmLive)
+layout(set = 1, binding = 18) uniform texture2D t_vmCoat;         // VmCoat::CoatTex (R=clearcoat, G=flakeCov, B=pearl, A=sharpness)
+layout(set = 1, binding = 19) uniform texture2D t_vmFlake;        // VmCoat::FlakeTex (RG=Jacobian dir, B=tiltMag, A=seed)
 
 layout(push_constant) uniform Push {
     uint linearSampler;   // 0: LINEAR, CLAMP (cloud shadow)
@@ -139,6 +141,7 @@ const uint kFlagPbrV2            = 1u << 25u;   // [Shaders.PBR.Main] PbrV2: the
 const uint kFlagTerrainShadow    = 1u << 26u;   // (2026-11-28) the land's shadow on the sunlight (rows 109-111, t_terrainShadow / t_terrainGround)
 const uint kFlagWetFilm          = 1u << 27u;   // DeferredWetness's film target holds this frame's film (DS_WET_FILM)
 const uint kFlagSheenPuddleGate  = 1u << 28u;   // SunSheen: drop it on the land's smooth pixels without film
+const uint kFlagVmCoat           = 1u << 29u;   // VmCoat: per-pixel viewmodel clearcoat + micro-flake layer (t_vmCoat / t_vmFlake)
 
 bool HasFlag(uint bit) { return (pc.flags & bit) != 0u; }
 
@@ -1249,6 +1252,34 @@ void main() {
     }
     const float filmSheenKeep = 1.0 - smoothstep(0.0, 0.2, filmGloss);
 
+    vec4 vmCoat = vec4(0.0);
+    vec4 vmFlake = vec4(0.0);
+    bool hasVmCoat = false;
+    bool hasVmFlake = false;
+    vec3 vmFlakeN = N;
+    vec3 vmFlakeF0 = vec3(0.04);
+    float vmFlakeRough = 0.14;
+    if (HasFlag(kFlagVmCoat) && !skinPx && !foliage && !land) {
+        vmCoat = texelFetch(t_vmCoat, px, 0);
+        if (dot(vmCoat, vec4(1.0)) > 0.001) {
+            vmFlake = texelFetch(t_vmFlake, px, 0);
+            if (!HasFlag(kFlagViewModel) && (vmFlake.b <= 0.001 || abs(vmFlake.b - normals.b) > max(normals.b * 0.01, 2.0))) {
+                vmCoat = vec4(0.0);
+            } else {
+                hasVmCoat = true;
+                hasVmFlake = (vmCoat.g > 0.002 && length(vmFlake.rg) > 0.002);
+                if (hasVmFlake) {
+                    const vec3 dRayDx = cb.dd[0].xyz * (2.0 * cb.dd[3].x * cb.dd[0].w);
+                    const vec3 dRayDy = -cb.dd[1].xyz * (2.0 * cb.dd[3].y * cb.dd[1].w);
+                    vmFlakeN = EvalVmFlakeNormal(ray, dRayDx, dRayDy, N, Nw, vmFlake);
+                    const vec3 gradedFlake = mix(vec3(luma(albedo.rgb)), albedo.rgb, cb.pbrExtraData.x);
+                    vmFlakeF0 = VmFlakeF0(gradedFlake, vmFlake.a, vmCoat.a, clamp(dot(vmFlakeN, V), 0.0, 1.0), vmCoat.b);
+                    vmFlakeRough = mix(0.085, 0.036, vmCoat.a);
+                }
+            }
+        }
+    }
+
     float sssAmbScalar = 0.0;
     vec3 light;
     if (skinPx) {
@@ -1265,7 +1296,27 @@ void main() {
             }
         } else {
             const float isSpec = FDSunSpecular(albedo.a, m.r);
-            light = GetSunLightingModel(isSpec, L, sunLin, V, N, albedo.rgb, rawR, roughScale, metal, dsSpecF0, dsSpecFade, cavityMul);
+            if (pbrV2On && hasVmCoat && isSpec > 0.5) {
+                const float coatEff = max(clamp(cb.dsSheen.z, 0.0, 1.0), vmCoat.r);
+                const float pearlEff = max(clamp(cb.dsSheen.w, 0.0, 1.0), vmCoat.b);
+                const vec3 scaledSun = sunLin * LinScale(cb.pbrData.z);
+                const vec3 gradedSun = mix(vec3(luma(albedo.rgb)), albedo.rgb, cb.pbrExtraData.x);
+                const vec3 nrm = normalize(N);
+                const vec3 vDir = normalize(V);
+                const vec3 lDir = normalize(L);
+                const float rSpec = PbrV2MicroRough(clamp(rawR * roughScale, 0.04, 1.0), cavityMul, luma(albedo.rgb), metal, true);
+                const PbrV2Pixel pCoat = PbrV2SetupCoat(gradedSun, metal, rSpec, dsSpecF0, nrm, vDir, coatEff, pearlEff, true);
+                light = PbrV2LightDualCoat(pCoat, nrm, Nw, vDir, lDir, PbrSphereSpecDir(nrm, vDir, lDir, kSunRadius), PbrAreaNorm(pCoat.s.alpha, kSunRadius), true) * scaledSun;
+            } else {
+                light = GetSunLightingModel(isSpec, L, sunLin, V, N, albedo.rgb, rawR, roughScale, metal, dsSpecF0, dsSpecFade, cavityMul);
+            }
+            if (hasVmFlake && isSpec > 0.5) {
+                const vec3 scaledSun = sunLin * LinScale(cb.pbrData.z);
+                const vec3 vDir = normalize(V);
+                const vec3 lDir = normalize(L);
+                const vec3 Lflake = PbrSphereSpecDir(vmFlakeN, vDir, lDir, kSunRadius * 1.8);
+                light += EvalVmFlakeDirect(vmFlakeF0, vmFlakeRough, vmFlakeN, vDir, Lflake, PbrAreaNorm(PbrAlpha(vmFlakeRough), kSunRadius * 1.8), vmCoat.g) * scaledSun;
+            }
             if (cb.dsSheen.x > 0.0001) {
                 ApplySunSheen(light, N, V, L, albedo.rgb, sunLin * LinScale(cb.pbrData.z), r, metal, model, cb.dsSheen.x, cb.dsSheen.y, filmSheenKeep, !HasFlag(kFlagPbrV2));
             }
@@ -1442,9 +1493,11 @@ void main() {
             const float baseRV2 = land ? (rawR < 0.0 ? 1.0 : rawR) : clamp((hasSpec ? rawR : PbrV2MatteRough(rawR)) * roughScale, 0.04, 1.0);
             const float rV2 = land ? baseRV2 : PbrV2MicroRough(baseRV2, cavityMul, luma(albedo.rgb), effMetal, hasSpec);
             const float f0V2 = land ? 0.04 : (hasSpec ? dsSpecF0 : kPbrV2MatteF0);
-            const float coatV2 = (!land && hasSpec) ? clamp(cb.dsSheen.z, 0.0, 1.0) : 0.0;
-            const float pearlV2 = (!land && hasSpec) ? clamp(cb.dsSheen.w, 0.0, 1.0) : 0.0;
-            const PbrV2Pixel v2Ibl = PbrV2Setup(graded, effMetal, rV2, f0V2, N, V, coatV2, pearlV2);
+            const float coatV2 = (!land && hasSpec) ? max(clamp(cb.dsSheen.z, 0.0, 1.0), hasVmCoat ? vmCoat.r : 0.0) : 0.0;
+            const float pearlV2 = (!land && hasSpec) ? max(clamp(cb.dsSheen.w, 0.0, 1.0), hasVmCoat ? vmCoat.b : 0.0) : 0.0;
+            const PbrV2Pixel v2Ibl = (hasVmCoat && !land && hasSpec)
+                ? PbrV2SetupCoat(graded, effMetal, rV2, f0V2, N, V, coatV2, pearlV2, true)
+                : PbrV2Setup(graded, effMetal, rV2, f0V2, N, V, coatV2, pearlV2);
             const vec3 R = PbrV2DominantDir(N, V, rV2);
             vec3 envRad;
             float localLum;
@@ -1468,10 +1521,11 @@ void main() {
                 envRad = PbrV2MatchEnvCube(envRad, sharpC, coarseC, cb.pbrIbl.x, localLum, cb.pbrIbl.w, effMetal);
                 if (v2Ibl.clearcoat > 0.0) {
                     const vec3 Rc = reflect(-V, Nw);
-                    const float cLod = PbrV2CubeLod(0.06, cb.pbrIbl.y, cb.pbrIbl.w);
+                    const float cLod = PbrV2CubeLod(hasVmCoat ? 0.025 : 0.06, cb.pbrIbl.y, cb.pbrIbl.w);
                     const vec4 cSharp = textureLod(samplerCube(t_envCube, NVR_SAMPLER(pc.mipSampler)), Rc, cLod);
                     const vec4 cCoarse = cSharp.a < 0.996 ? textureLod(samplerCube(t_envCube, NVR_SAMPLER(pc.mipSampler)), Rc, min(cLod + 2.0, cb.pbrIbl.y)) : cSharp;
                     coatEnvRad = PbrV2MatchEnvCube(coatEnvRad, cSharp, cCoarse, cb.pbrIbl.x, localLum, cb.pbrIbl.w, 1.0);
+                    if (hasVmCoat) coatEnvRad *= 1.35;
                 }
             }
             const float rawAo = clamp(cavityMul, 0.25, 1.0) * clamp(1.0 - 0.25 * (1.0 - sunVis), 0.75, 1.0);
@@ -1489,6 +1543,21 @@ void main() {
             const float dielScaleIbl = cb.pbrAmb.w * reflKeep * (isExt ? 1.0 : (smoothstep(0.45, 0.12, rV2) * 0.28));
             indirectMul *= mix(1.0, clamp(1.0 - luma(PbrV2IblEnvSpec(v2Ibl, rV2)) * dielScaleIbl, 0.0, 1.0), nonMetal);
             indirectAdd += PbrV2EvalIblSpec(v2Ibl, N, Nw, V, rV2, effMetal, ao, envRad, metalScaleIbl, dielScaleIbl, coatEnvRad, coatHor);
+            if (hasVmFlake && !land && hasSpec) {
+                const vec3 Rf = reflect(-V, vmFlakeN);
+                vec3 flakeEnv = isExt
+                    ? LinColor(mix(SkySHSharp(Rf, false), SkySHDiffuse(Rf, false), clamp(vmFlakeRough * 1.15, 0.0, 1.0))) * max(skyScale, 0.05)
+                    : max(cb.pbrAmb.rgb, vec3(0.0005)) * (0.62 + 0.38 * clamp(Rf.z * 0.5 + 0.5, 0.0, 1.0));
+                if (cb.pbrIbl.x > 0.001) {
+                    const float fLod = PbrV2CubeLod(vmFlakeRough, cb.pbrIbl.y, cb.pbrIbl.w);
+                    const vec4 fSharp = textureLod(samplerCube(t_envCube, NVR_SAMPLER(pc.mipSampler)), Rf, fLod);
+                    const vec4 fCoarse = fSharp.a < 0.996 ? textureLod(samplerCube(t_envCube, NVR_SAMPLER(pc.mipSampler)), Rf, min(fLod + 2.0, cb.pbrIbl.y)) : fSharp;
+                    flakeEnv = PbrV2MatchEnvCube(flakeEnv, fSharp, fCoarse, cb.pbrIbl.x, localLum, cb.pbrIbl.w, 1.0);
+                }
+                const float fHor = PbrHorizonOcc(Rf, Nw);
+                const float fGlint = pow(max(luma(flakeEnv), 1.0e-4), 0.45);
+                indirectAdd += flakeEnv * vmFlakeF0 * (vmCoat.g * 1.15 * fHor * ao * max(metalScaleIbl, 0.45) * (0.45 + 0.85 * fGlint));
+            }
         }
     }
 

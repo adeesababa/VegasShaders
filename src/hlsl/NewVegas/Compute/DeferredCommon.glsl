@@ -329,6 +329,133 @@ vec3 PbrV2Lamp(PbrV2Pixel p, vec3 N, vec3 V, vec3 toLamp, float dist, float bulb
     return PbrV2Light(p, N, V, toLamp * (1.0 / dist), PbrSphereSpecDir(N, V, toLamp, bulbRadius), PbrAreaNorm(p.s.alpha, bulbRadius / dist));
 }
 
+// Multi-layer weapon finish helpers (VmCoat): hue-adaptive multi-tone chameleon color shift + UV-locked micro-flake normal + sparkle + glossy clearcoat.
+vec3 EvalChameleonColor(vec3 baseCol, float angleCos, float chameleonAmt, float metal) {
+    if (chameleonAmt <= 0.001) return baseCol;
+    const float shift = clamp(1.0 - clamp(angleCos, 0.0, 1.0), 0.0, 1.0);
+    const float baseMax = max(baseCol.r, max(baseCol.g, baseCol.b));
+    const float invMax = 1.0 / max(baseMax, 1.0e-4);
+    const float redW = smoothstep(0.0, 0.25, (baseCol.r - max(baseCol.g, baseCol.b)) * invMax);
+    const float grnW = smoothstep(0.0, 0.25, (baseCol.g - baseCol.r) * invMax) * smoothstep(-0.15, 0.15, (baseCol.g - baseCol.b * 0.75) * invMax);
+    const float bluW = smoothstep(0.0, 0.25, (baseCol.b - max(baseCol.r, baseCol.g * 0.90)) * invMax);
+    const float wSum = redW + grnW + bluW;
+    const float fbW = max(1.0 - wSum, 0.0);
+    const float normS = 1.0 / max(wSum + fbW, 1.0e-4);
+
+    const vec3 fbMid  = HueShift(baseCol, -1.10);
+    const vec3 fbFlop = HueShift(baseCol, -2.15);
+    const float midScale  = clamp(baseMax * 1.45 + 0.25, 0.22, 1.25);
+    const float flopScale = clamp(baseMax * 1.35 + 0.22, 0.18, 1.15);
+
+    const vec3 sectorMid = (vec3(0.62, 0.045, 0.48) * redW + vec3(0.03, 0.54, 0.72) * grnW + vec3(0.46, 0.07, 0.62) * bluW) * midScale + fbMid * (fbW * 1.15);
+    const vec3 sectorFlop = (vec3(0.06, 0.09, 0.56) * redW + vec3(0.28, 0.07, 0.68) * grnW + vec3(0.68, 0.42, 0.07) * bluW) * flopScale + fbFlop * (fbW * 1.08);
+    const vec3 midCol  = sectorMid * normS;
+    const vec3 flopCol = sectorFlop * normS;
+
+    const vec3 redBoost = vec3(0.10, 0.005, 0.015) * (baseMax * redW);
+    const vec3 otherBoost = baseCol * (0.10 * (1.0 - redW));
+    const vec3 faceCol = clamp(baseCol * 1.18 + redBoost + otherBoost, vec3(0.0), vec3(1.0));
+    const vec3 t1 = mix(faceCol, midCol, smoothstep(0.12, 0.54, shift));
+    const vec3 chamCol = mix(t1, flopCol, smoothstep(0.48, 0.90, shift));
+    const float w = clamp(chameleonAmt, 0.0, 1.0) * smoothstep(0.05, 0.30, max(metal, chameleonAmt * 0.6));
+    return clamp(mix(baseCol, chamCol, w), vec3(0.0), vec3(1.0));
+}
+
+PbrV2Pixel PbrV2SetupCoat(vec3 graded, float metal, float r, float dielF0, vec3 N, vec3 V, float clearcoat, float pearl, bool allowNonMetalCoat) {
+    const float NdotV = dot(N, V);
+    if (allowNonMetalCoat && pearl > 0.001) {
+        const vec3 chamBase = EvalChameleonColor(graded, max(NdotV, 0.0001), pearl, metal);
+        PbrV2Pixel p = PbrV2Setup(mix(graded, chamBase, 0.35), metal, r, dielF0, N, V, clearcoat, 0.0);
+        p.metalCol = chamBase;
+        p.s = PbrSetup(mix(graded, chamBase, 0.35), ReflectivityF0Rough(mix(vec3(dielF0), p.metalCol, metal), r), metal, r, NdotV);
+        const float reflScale = clamp(1.0 + cb.pbrMath.y, 0.0, 2.0);
+        const float s1 = 1.0 - clamp(r, 0.0, 1.0);
+        const float f0Max = max(p.s.f0.x, max(p.s.f0.y, p.s.f0.z));
+        const float dielF90 = max(clamp(s1 * s1 * reflScale, 0.0, 1.0), f0Max);
+        const float metalF90 = mix(f0Max, p.s.f90, s1 * s1 * smoothstep(0.03, 0.25, f0Max));
+        p.s.f90 = mix(dielF90, metalF90, metal);
+        const vec3 dfg = PbrDfg(p.s.NdotV, r);
+        p.s.envSpec = (p.s.f0 * dfg.x + vec3(p.s.f90 * dfg.y)) * p.s.specScale;
+        const vec3 kD = max(vec3(1.0) - p.s.envSpec, vec3(0.0)) * (1.0 - metal);
+        p.s.diffuse = mix(graded, chamBase, 0.35) * kD * dfg.z;
+        if (clearcoat > 0.001) p.clearcoat = clearcoat;
+        return p;
+    }
+    PbrV2Pixel p = PbrV2Setup(graded, metal, r, dielF0, N, V, clearcoat, pearl);
+    if (allowNonMetalCoat && clearcoat > 0.001) p.clearcoat = clearcoat;
+    return p;
+}
+
+vec3 EvalVmFlakeNormal(vec3 ray, vec3 dRayDx, vec3 dRayDy, vec3 N, vec3 Nw, vec4 vmFlake) {
+    const vec2 fVec = vmFlake.rg;
+    const float fMag = length(fVec);
+    if (fMag <= 1.0e-4) return N;
+    const vec2 fDir = fVec / fMag;
+    const float rDotN = dot(ray, Nw);
+    const float denom = rDotN < 0.0 ? min(rDotN, -0.05) : max(rDotN, 0.05);
+    const vec3 dPdx = dRayDx - ray * (dot(dRayDx, Nw) / denom);
+    const vec3 dPdy = dRayDy - ray * (dot(dRayDy, Nw) / denom);
+    vec3 perturb = dPdx * fDir.x + dPdy * fDir.y;
+    perturb -= N * dot(perturb, N);
+    const float pLen2 = dot(perturb, perturb);
+    return pLen2 > 1.0e-12 ? PbrNormalize(N + perturb * (inversesqrt(pLen2) * fMag)) : N;
+}
+
+vec3 VmFlakeF0(vec3 graded, float seed, float foilSharp, float angleCos, float chameleonAmt) {
+    const vec3 phaseCol = EvalChameleonColor(graded, clamp(angleCos + (seed - 0.5) * 0.45, 0.0, 1.0), chameleonAmt, 1.0);
+    const vec3 baseTint = clamp(phaseCol * 1.45 + (phaseCol * 0.25 + vec3(0.06)) * foilSharp, vec3(0.14), vec3(1.0));
+    const vec3 secondTint = mix(baseTint, clamp(phaseCol * 1.35 + vec3(0.18), vec3(0.18), vec3(1.0)), smoothstep(0.32, 0.72, seed) * 0.45);
+    const vec3 whiteGlint = mix(vec3(0.94, 0.98, 1.0), vec3(1.0, 0.95, 0.86), smoothstep(0.0, 0.35, graded.r - graded.b));
+    return mix(secondTint, whiteGlint, smoothstep(0.62, 0.95, seed) * mix(0.55, 0.88, foilSharp));
+}
+
+vec3 EvalVmFlakeDirect(vec3 flakeF0, float flakeRough, vec3 N_flake, vec3 V, vec3 Lspec, float areaNorm, float flakeMask) {
+    const float NdotLs = dot(N_flake, Lspec);
+    if (!(NdotLs > 0.0) || flakeMask <= 0.001) return vec3(0.0);
+    const float NdotV = clamp(dot(N_flake, V), 1.0e-4, 1.0);
+    PbrSurf s = PbrSetup(vec3(0.0), flakeF0, 1.0, flakeRough, NdotV);
+    const vec3 H = PbrNormalize(V + Lspec);
+    const float NdotHs = clamp(dot(N_flake, H), 0.0, 1.0);
+    const float VdotHs = clamp(dot(V, H), 0.0, 1.0);
+    const vec3 NxH = cross(N_flake, H);
+    const vec3 spec = PbrSpecularLobe(s, min(NdotLs, 1.0), NdotHs, dot(NxH, NxH), VdotHs, areaNorm) * (NdotLs * flakeMask * 5.2);
+    return min(spec, vec3(26.0));
+}
+
+vec3 PbrV2LightDualCoat(PbrV2Pixel p, vec3 N, vec3 Ncoat, vec3 V, vec3 L, vec3 Lspec, float areaNorm, bool allowNonMetalCoat) {
+    const PbrLobes o = PbrDirectLobes(p.s, N, V, L, Lspec, areaNorm);
+    if (p.clearcoat <= 0.0) return o.diffuse + o.specular;
+    vec3 total = o.diffuse + o.specular * CandyCoatAbsorption(p.metalCol, p.s.NdotV, p.clearcoat, p.metal);
+    const float NdotLs = dot(Ncoat, Lspec);
+    if (NdotLs > 0.0) {
+        const vec3 H = PbrNormalize(V + Lspec);
+        const vec3 NxH = cross(Ncoat, H);
+        const float VdotH = clamp(dot(V, H), 0.0, 1.0);
+        const float coatNdotV = clamp(dot(Ncoat, V), 1.0e-4, 1.0);
+        PbrSurf coat;
+        coat.diffuse = vec3(0.0);
+        coat.f0 = vec3(0.055);
+        coat.specScale = vec3(1.0);
+        coat.envSpec = vec3(0.0);
+        coat.alpha = PbrAlpha(0.028);
+        coat.a2 = coat.alpha * coat.alpha;
+        coat.NdotV = coatNdotV;
+        coat.visVBase = sqrt(coat.NdotV * coat.NdotV * (1.0 - coat.a2) + coat.a2);
+        coat.f90 = 1.0;
+        coat.chanFdV = 1.0;
+        coat.chanFdMix = 0.0;
+        coat.chanFbScale = 0.0;
+        coat.chanFbExp = -8.9;
+        const float coatW = allowNonMetalCoat ? p.clearcoat : (p.clearcoat * p.metal);
+        const float Fc = 0.055 + 0.945 * PbrPow5(1.0 - VdotH);
+        const float widen = areaNorm >= 1.0 ? 0.0 : p.s.alpha * (inversesqrt(max(areaNorm, 1.0e-8)) - 1.0);
+        const float coatRatio = coat.alpha / clamp(coat.alpha + widen, 1.0e-4, 1.0);
+        const float coatSpec = PbrSpecularLobe(coat, min(NdotLs, 1.0), clamp(dot(Ncoat, H), 0.0, 1.0), dot(NxH, NxH), VdotH, coatRatio * coatRatio).x * NdotLs;
+        total = total * (1.0 - coatW * Fc) + vec3(coatSpec * coatW * 1.85);
+    }
+    return total;
+}
+
 const float kFdFoliageLeafBase = 16.0;
 const float kFdFoliageGrassBase = 32.0;
 const float kFdFoliageGrassTop = 1024.0;

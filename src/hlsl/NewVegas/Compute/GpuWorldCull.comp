@@ -53,7 +53,7 @@ void BuildHizCorners(in vec3 corners[8], out vec3 hizCorners[8], out float world
     worldH = wext.z;
     worldSpan = max(max(wext.x, wext.y), worldH);
     const vec3 padMin = wmin - vec3(4.0);
-    const vec3 padMax = wmax + vec3(4.0, 4.0, worldH < 16.0 ? 12.0 : 4.0);
+    const vec3 padMax = wmax + vec3(4.0, 4.0, worldH < 28.0 ? 16.0 : 4.0);
     for (int k = 0; k < 8; k++) {
         hizCorners[k] = vec3(
             (k & 1) != 0 ? padMax.x : padMin.x,
@@ -111,14 +111,14 @@ void main() {
             if (clip.w <= nearW) { crossesNear = true; break; }
             minW = min(minW, clip.w);
             const float invW = 1.0 / clip.w;
-            const float u = (clip.x * invW * 0.5 + 0.5) * f.viewport.x;
-            const float v = (-clip.y * invW * 0.5 + 0.5) * f.viewport.y;
+            const float u = (clip.x * invW * 0.5 + 0.5) * f.viewport.x + 0.5;
+            const float v = (-clip.y * invW * 0.5 + 0.5) * f.viewport.y + 0.5;
             umin = min(umin, u); umax = max(umax, u);
             vmin = min(vmin, v); vmax = max(vmax, v);
             zMaxRev = max(zMaxRev, clamp(clip.z * invW, 0.0, 1.0));
         }
 
-        visible = crossesNear || (minW < 300.0) || (worldH < 16.0 && minW < 1200.0);
+        visible = crossesNear || (minW < 300.0) || (worldH < 28.0 && minW < 2400.0);
         if (!visible) {
             const int gw = int(f.hizDim.z), gh = int(f.hizDim.w);
             if (gw <= 0 || gh <= 0) {
@@ -191,7 +191,7 @@ void main() {
             wmin = min(wmin, w); wmax = max(wmax, w);
             zmin = min(zmin, z);
         }
-        if (zOk && zmin >= 300.0 && !(worldH < 16.0 && zmin < 1200.0) &&
+        if (zOk && zmin >= 300.0 && !(worldH < 28.0 && zmin < 2400.0) &&
             umin >= 0.0 && umax <= f.hizDim.x && wmin >= 0.0 && wmax <= f.hizDim.y) {
             const int w0 = int(f.hizDim.x), h0 = int(f.hizDim.y);
             int i0 = max(int(floor(umin - 1.0)), 0), i1 = min(int(floor(umax + 1.0)), w0 - 1);
