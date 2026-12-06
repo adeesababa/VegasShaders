@@ -26,6 +26,11 @@ public:
 	static const UInt32 CreateRenderedTexture = 0x00B6B610;	// BSTextureManager
 	// water, forms, tools
 	static const UInt32 GetWaterHeightLOD = 0x0045CD80, IsWaterNodeVisible = 0x004E62E0, LoadForm = 0x004601D0;
+	// UNOFFICIAL 2026-12-01 surgical planar reflection skip inside TESWaterSystem::UpdatePlaceableWater (0x004E21B0):
+	// skip only the planar reflection camera setup/render passes while letting UpdateWaterSystem / DepthMap run every frame.
+	static const UInt32 WaterMTSetupWorldRefl = 0x004EAA00, WaterMTRenderWorldRefl = 0x004EB540;
+	static const UInt32 WaterMTSetupSkyRefl = 0x004EAF80, WaterMTRenderSkyRefl = 0x004EBBE0;
+	static const UInt32 WaterMTSetupSelectiveRefl = 0x004E9D40, WaterMTRenderSelectiveRefl = 0x004EB220;
 	static const UInt32 ShowDetectorWindow = 0x004D61B0, UpdateFlyCam = 0x0094A8C0;
 };
 

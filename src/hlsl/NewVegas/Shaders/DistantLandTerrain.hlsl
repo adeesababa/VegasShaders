@@ -185,15 +185,17 @@ TerrainPSOut TerrainPS(TerrainVSOut IN) {
 	float steepMask = smoothstep(0.03f, 0.22f, slope);
 
 	// Footprint-clamped multi-scale procedural rock/ridge FBM & strata relief (zero origin-dependent moire).
-	float2 wp = IN.worldPos.xy;
-	float3 nMacro = ValueNoiseGrad(wp * 0.00022f);  // ~4500 unit desert patches
-	float3 nBroad = ValueNoiseGrad(wp * 0.00085f + nMacro.z * 1.4f); // ~1200 unit ridges/washes
-	float3 nMid   = ValueNoiseGrad(wp * 0.0028f);   // ~360 unit boulders/ledges
-	float3 nFine  = ValueNoiseGrad(wp * 0.0095f);   // ~105 unit scree/grit
-
 	float fadeBroad = saturate(1100.0f / (2.5f * footprint) - 0.5f);
 	float fadeMid   = saturate(350.0f  / (2.5f * footprint) - 0.5f);
 	float fadeFine  = saturate(105.0f  / (2.5f * footprint) - 0.5f);
+
+	float2 wp = IN.worldPos.xy;
+	float3 nMacro = ValueNoiseGrad(wp * 0.00022f);  // ~4500 unit desert patches
+	float3 nBroad = ValueNoiseGrad(wp * 0.00085f + nMacro.z * 1.4f); // ~1200 unit ridges/washes
+	float3 nMid   = float3(0.0f, 0.0f, 0.5f);
+	[branch] if (fadeMid > 0.0f || psFogData.w > 0.5f) nMid = ValueNoiseGrad(wp * 0.0028f);   // ~360 unit boulders/ledges
+	float3 nFine  = float3(0.0f, 0.0f, 0.5f);
+	[branch] if (fadeFine > 0.0f) nFine = ValueNoiseGrad(wp * 0.0095f);   // ~105 unit scree/grit
 
 	float ridgeBroad = 1.0f - abs(nBroad.z * 2.0f - 1.0f);
 	float ridgeMid   = 1.0f - abs(nMid.z * 2.0f - 1.0f);
@@ -238,8 +240,9 @@ TerrainPSOut TerrainPS(TerrainVSOut IN) {
 		* lerp(1.0f, 0.86f + 0.28f * nFine.z, fadeFine);
 
 	// Real worldspace macro albedo (LOD diffuse DDS / VCLR * LTEX): preserve authored hue & brightness with subtle neutral micro-detail.
+	float gamma = max(psSkyData.w, 1.0f);
 	float4 macroSrgb = tex2D(sMacroAlbedoPS, IN.uvOut.xy);
-	float3 macroLin = pow(max(macroSrgb.rgb, 1.0e-4f), 2.2f);
+	float3 macroLin = (gamma > 1.001f ? pow(max(macroSrgb.rgb, 1.0e-4f), gamma) : macroSrgb.rgb);
 	float microStrata = lerp(0.92f, 1.08f, 0.5f + 0.5f * strataWave);
 	float microRidge  = lerp(0.90f, 1.10f, ridgeMid * 0.6f + ridgeBroad * 0.4f);
 	float microDetail = lerp(1.0f, microStrata * microRidge, steepMask * fadeMid) * lerp(1.0f, 0.90f + 0.20f * nFine.z, fadeFine);
@@ -263,7 +266,6 @@ TerrainPSOut TerrainPS(TerrainVSOut IN) {
 	}
 
 	// Linear lighting conversion matching Terrain.hlsl / LinearLight.hlsl.
-	float gamma = max(psSkyData.w, 1.0f);
 	float invGamma = 1.0f / gamma;
 	float3 ambLin = (gamma > 1.001f ? pow(max(psAmbient.rgb, 1.0e-6f), gamma) : psAmbient.rgb)
 	              * (gamma > 1.001f ? pow(max(psAmbient.w, 1.0e-6f), gamma) : psAmbient.w);

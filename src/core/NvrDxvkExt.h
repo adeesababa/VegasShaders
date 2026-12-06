@@ -46,7 +46,7 @@
 #include <unknwn.h>
 
 #define NVR_EXT_VERSION_MAJOR 1
-#define NVR_EXT_VERSION_MINOR 6
+#define NVR_EXT_VERSION_MINOR 7
 
 // 1.5-sm6 (NVR SM6 builds of its own passes, 2026-10-26): 64 resource slots per type and 96 bindings per pipeline (were 32 / 32),
 // so a pass compiled without ps_3_0 limits is not held to 16-ish textures by the extension. NVR reads MaxSlots from GetInfo.
@@ -75,6 +75,7 @@ enum NVR_EXT_BUFFER_FLAGS {
   NVR_EXT_BUFFER_TRANSFER_SRC = 0x4,  // CopyBufferToTexture source, CopyBuffer source, ReadBuffer source
   NVR_EXT_BUFFER_TRANSFER_DST = 0x8,  // UpdateBuffer, ClearBuffer, CopyTextureToBuffer, CopyBuffer destination
   NVR_EXT_BUFFER_INDIRECT     = 0x10, // (1.7-grass) indirect draw arguments for DrawGeometryScene (a compute shader may write them as a storage buffer)
+  NVR_EXT_BUFFER_INDEX        = 0x20, // (1.9-gpuworld) uint32 index buffer for DrawBindlessIndirectCount
 };
 
 enum NVR_EXT_FILTER {
@@ -96,6 +97,7 @@ enum NVR_EXT_BLEND {
   NVR_EXT_BLEND_ALPHA    = 1,  // src.a * src + (1 - src.a) * dst
   NVR_EXT_BLEND_ADD      = 2,  // src + dst
   NVR_EXT_BLEND_MULTIPLY = 3,  // src * dst
+  NVR_EXT_BLEND_MIN      = 4,  // min(src, dst)
 };
 
 #define NVR_EXT_MAX_TARGETS 4
@@ -1249,4 +1251,88 @@ ID3D9NvrExtRtSeq : public IUnknown {
 
 #ifndef _MSC_VER
 __CRT_UUID_DECL(ID3D9NvrExtRtSeq,      0x6e2b0f3a,0x9c14,0x4d57,0x8a,0x41,0xb2,0xf0,0xc7,0xa9,0xd3,0x34);
+#endif
+
+/**
+ * UNOFFICIAL 2026-12-03 (1.9-gpuworld, fork patch 0038): bindless indirect world rendering.
+ * Query ID3D9NvrExtBindless from ID3D9NvrExt (or IDirect3DDevice9) with QueryInterface.
+ * Provides an UPDATE_AFTER_BIND sampled-texture heap (set 0, binding 0 = sampler[4], binding 1 = texture2D[]),
+ * storage buffer descriptors (set 1, binding 0..7), programmable vertex pulling + vkCmdDrawIndexedIndirectCount
+ * directly into up to 4 MRTs + depth-stencil via Vulkan 1.3 dynamic rendering.
+ */
+#define NVR_EXT_BINDLESS_MAX_BUFFERS 8
+
+struct NVR_EXT_BINDLESS_INFO {
+  BOOL  Supported;
+  BOOL  HasDrawIndirectCount;
+  BOOL  HasDrawIndirectFirstInstance;
+  BOOL  HasNonUniformIndexing;
+  UINT  MaxTextures;
+  UINT  MaxDrawIndirectCount;
+  char  Reason[96];
+};
+
+struct NVR_EXT_BINDLESS_PIPELINE_DESC {
+  const void*   pVertexSpirv;
+  UINT          VertexSpirvSize;
+  const void*   pFragmentSpirv;
+  UINT          FragmentSpirvSize;
+  UINT          StorageBufferCount; // 0..NVR_EXT_BINDLESS_MAX_BUFFERS (set 1, bindings 0..Count-1)
+  UINT          PushConstantSize;   // 4-aligned, <= 128
+  UINT          ColorTargetCount;   // 1..NVR_EXT_MAX_TARGETS
+  NVR_EXT_BLEND Blend;
+  const char*   pDebugName;
+};
+
+struct NVR_EXT_BINDLESS_DRAW_DESC {
+  struct ID3D9NvrExtBindlessPipeline* pPipeline;
+  UINT                                TargetCount;
+  NVR_EXT_TARGET                      Targets[NVR_EXT_MAX_TARGETS];
+  const NVR_EXT_DEPTH_STENCIL*        pDepthStencil;
+  INT                                 ViewportX;
+  INT                                 ViewportY;
+  UINT                                ViewportWidth;
+  UINT                                ViewportHeight;
+  NVR_EXT_CULL                        CullMode;
+  BOOL                                Multisample;
+  UINT                                StorageBufferCount;
+  ID3D9NvrExtBuffer*                  pStorageBuffers[NVR_EXT_BINDLESS_MAX_BUFFERS];
+  ID3D9NvrExtBuffer*                  pIndexBuffer;    // optional (NVR_EXT_BUFFER_INDEX), uint32 indices
+  ID3D9NvrExtBuffer*                  pIndirectArgs;   // NVR_EXT_BUFFER_INDIRECT
+  UINT                                IndirectOffset;
+  UINT                                IndirectStride;  // >= 20 indexed, >= 16 non-indexed
+  ID3D9NvrExtBuffer*                  pCountBuffer;    // NVR_EXT_BUFFER_INDIRECT (optional: null = MaxDrawCount fixed draws)
+  UINT                                CountOffset;
+  UINT                                MaxDrawCount;
+  const void*                         pPushData;
+  UINT                                PushDataSize;
+};
+
+MIDL_INTERFACE("6e2b0f3a-9c14-4d57-8a41-b2f0c7a9d339")
+ID3D9NvrExtBindlessPipeline : public IUnknown {
+};
+
+MIDL_INTERFACE("6e2b0f3a-9c14-4d57-8a41-b2f0c7a9d338")
+ID3D9NvrExtBindless : public IUnknown {
+  virtual void STDMETHODCALLTYPE GetBindlessInfo(
+          NVR_EXT_BINDLESS_INFO*                pInfo) = 0;
+
+  virtual HRESULT STDMETHODCALLTYPE RegisterTexture(
+          IUnknown*                             pTexture,
+          BOOL                                  Srgb,
+          UINT*                                 pSlot) = 0;
+
+  virtual HRESULT STDMETHODCALLTYPE ResetTextures() = 0;
+
+  virtual HRESULT STDMETHODCALLTYPE CreateBindlessPipeline(
+    const NVR_EXT_BINDLESS_PIPELINE_DESC*       pDesc,
+          ID3D9NvrExtBindlessPipeline**         ppPipeline) = 0;
+
+  virtual HRESULT STDMETHODCALLTYPE DrawBindlessIndirectCount(
+    const NVR_EXT_BINDLESS_DRAW_DESC*           pDesc) = 0;
+};
+
+#ifndef _MSC_VER
+__CRT_UUID_DECL(ID3D9NvrExtBindless,         0x6e2b0f3a,0x9c14,0x4d57,0x8a,0x41,0xb2,0xf0,0xc7,0xa9,0xd3,0x38);
+__CRT_UUID_DECL(ID3D9NvrExtBindlessPipeline, 0x6e2b0f3a,0x9c14,0x4d57,0x8a,0x41,0xb2,0xf0,0xc7,0xa9,0xd3,0x39);
 #endif

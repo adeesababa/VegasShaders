@@ -19,7 +19,12 @@
 float4 TESR_ReciprocalResolution;
 float4 TESR_WetnessReflectionData;   // x: strength, y: max ray distance (game units), z: thickness, w: steps
 float4 TESR_WetnessReflectionFade;   // x: roughness cutoff, y: screen edge fade (uv), z: debug view, w: camera distance fade end
-float4 TESR_WetnessReflectionBump;   // UNOFFICIAL 2026-11-18 DeferredBumpedNormals: x 1 = s4 holds the shading normals this frame (else 0: as before)
+float4 TESR_WetnessReflectionBump;   // UNOFFICIAL 2026-11-18 DeferredBumpedNormals: x 1 = s4 holds the shading normals this frame (else 0: as before);
+                                     // y (2026-11-19 DeferredWetness) 1 = s8 holds the near land's film this frame, s6 / s7 the G-buffer; z (2026-11-20) 1 = the land lamp pass drew the land's lamp streaks (with their shadows): left out here
+                                     // w (2026-11-20 unified reflections step 2) the Reflections effect's reach over the wet floors this frame (0: none): no trace on
+                                     // the floors it mirrors (Shaders/DeferredWetness.hlsl DWSkyKeep's share, which also took their sky out)
+float4 TESR_WetnessLampFilm;         // UNOFFICIAL 2026-11-19 DeferredWetLampFilm: x 1 = on this frame, y the froxel lists' texels, z the lamp table's rows, w its first tile row
+float4 TESR_LinearScales;            // x the lamps' light scale (the objects' forward film takes it, the land's does not: Object.hlsl LIN_SCALE_LIGHT)
 
 sampler2D TESR_RenderedBuffer : register(s0) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = LINEAR; MINFILTER = LINEAR; MIPFILTER = NONE; };
 sampler2D TESR_DepthBuffer : register(s1) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = POINT; MINFILTER = POINT; MIPFILTER = NONE; };
@@ -27,53 +32,29 @@ sampler2D TESR_NormalsBuffer : register(s2) = sampler_state { ADDRESSU = CLAMP; 
 // UNOFFICIAL 2026-11-18 DeferredBumpedNormals: no texture slot of its own; WetnessReflectionsEffect::BindShadingNormals sets it every frame
 // (the shading normals, or TESR_NormalsBuffer while the switch is off). s3 is the wetness include's ortho / puddle map.
 sampler2D NVR_WetShadingNormals : register(s4) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = POINT; MINFILTER = POINT; MIPFILTER = NONE; };
-// UNOFFICIAL 2026-11-20: exclude the 1st-person viewmodel from standalone wetness SSR (both origin and hit).
-sampler2D TESR_DepthBufferViewModel : register(s5) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = POINT; MINFILTER = POINT; MIPFILTER = NONE; };
+// UNOFFICIAL 2026-11-19 [Main.Main.Quality] DeferredWetLampFilm (WetnessReflectionsEffect::BindShadingNormals sets these, no texture
+// slots; stages past the TESR_ samplers, which EffectRecord binds by declaration order, s0-s3, and past s9): the frame's lamp table (core/ManyLamps.h, the
+// froxel lists the deferred lamp pass reads), the G-buffer's material (TESR_MaterialBuffer: the shading model) and its albedo
+// (TESR_AlbedoBuffer: its alpha says which pixels a deferred record drew, and their fog keep).
+sampler2D NVR_WetLampTable : register(s5) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = POINT; MINFILTER = POINT; MIPFILTER = NONE; };
+sampler2D NVR_WetMaterial : register(s6) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = POINT; MINFILTER = POINT; MIPFILTER = NONE; };
+sampler2D NVR_WetAlbedo : register(s7) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = POINT; MINFILTER = POINT; MIPFILTER = NONE; };
+// UNOFFICIAL 2026-11-19 DeferredWetness (core/DeferredWetness.h, Shaders/DeferredWetness.hlsl): the film that pass worked out for the near land
+// this frame (r round(8 murk) + 0.99 gloss, g roughness, b / a the film normal, octahedral); set with s6 / s7 by BindShadingNormals.
+sampler2D NVR_WetFilm : register(s8) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = POINT; MINFILTER = POINT; MIPFILTER = NONE; };
+// UNOFFICIAL 2026-11-20: exclude the 1st-person viewmodel from standalone wetness SSR (both origin and hit); placed on NVR_ s9 after s5..s8 so TESR_OrthoMapBuffer stays on s3.
+sampler2D NVR_WetDepthViewModel : register(s9) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = POINT; MINFILTER = POINT; MIPFILTER = NONE; };
 
 #include "Includes/Helpers.hlsl"
 #include "Includes/Depth.hlsl"
-// The forward shaders' colour encoding (Shaders/Includes/LinearLight.hlsl) and sky reflection under BOTH SkylightingMode 0
-// (TESR_SkyIrradianceObjects[9], spherical harmonics) and SkylightingMode 1 (directional sky sample, Includes/Sky.hlsl).
+// The forward shaders' colour encoding (Shaders/Includes/LinearLight.hlsl, whose own includes do not resolve from this folder) and
+// sky reflection: the spherical harmonic sky (SkylightingMode 0; WetnessReflectionsEffect::ShouldRender runs D3D9 only then).
 float4 TESR_LinearLighting;   // x: the gamma colours are decoded with (1 or less = off), y: 1 / x
 float3 LinColor(float3 c) { return TESR_LinearLighting.x > 1.0f ? pow(max(c, 0.0f), TESR_LinearLighting.x) : c; }
 float3 LinEncode(float3 c) { return TESR_LinearLighting.x > 1.0f ? pow(max(c, 0.0f), TESR_LinearLighting.y) : c; }
 #define LinSky(c) LinColor(c)
-float4 TESR_SkyIrradianceObjects[9];
-float4 TESR_SkyColor;
-float4 TESR_SkyLowColor;
-float4 TESR_HorizonColor;
-float4 TESR_SunPosition;
-float4 TESR_SkyData;
-float4 TESR_SunAmount;
-float4 TESR_SunDiskColor;
-float4 TESR_SunsetColor;
-#include "../Shaders/Includes/Sky.hlsl"
-float3 SkyAmbientRadiance(float3 N, float lean) {
-	if (TESR_WetnessReflectionBump.y > 0.5f) {
-		float3 zenith = float3(0.0f, 0.0f, 1.0f);
-		float3 mixed = lerp(zenith, N, lean);
-		float mixedLen = length(mixed);
-		float3 look = (mixedLen > 1e-4f) ? (mixed / mixedLen) : zenith;
-		float seen = 0.5f * dot(N, zenith) + 0.5f;
-		float height = pows(compress(dot(look, zenith)), 3.0f);
-		float sunUp = shade(TESR_SunPosition.xyz, zenith);
-		float haze = pows(1.0f - height, 2.0f) * TESR_SkyData.x;
-		float towardSun = pows(compress(dot(look, TESR_SunPosition.xyz)), 1.0f / max(TESR_SkyData.y, 1.0e-4f));
-		float3 disc = GetSunColor(sunUp, TESR_SkyData.x, TESR_SunAmount.x, TESR_SunDiskColor.rgb, TESR_SunsetColor.rgb);
-		float3 skyRad = GetSkyColor(height, haze, sunUp, towardSun, TESR_SkyData.z, TESR_SkyColor.rgb, TESR_SkyLowColor.rgb, TESR_HorizonColor.rgb, disc);
-		return sqrt(max(skyRad, 0.0f)) * seen;
-	}
-	float3 E = TESR_SkyIrradianceObjects[0].rgb
-		+ TESR_SkyIrradianceObjects[1].rgb * N.y
-		+ TESR_SkyIrradianceObjects[2].rgb * N.z
-		+ TESR_SkyIrradianceObjects[3].rgb * N.x
-		+ TESR_SkyIrradianceObjects[4].rgb * (N.x * N.y)
-		+ TESR_SkyIrradianceObjects[5].rgb * (N.y * N.z)
-		+ TESR_SkyIrradianceObjects[6].rgb * (3.0f * N.z * N.z - 1.0f)
-		+ TESR_SkyIrradianceObjects[7].rgb * (N.x * N.z)
-		+ TESR_SkyIrradianceObjects[8].rgb * (N.x * N.x - N.y * N.y);
-	return sqrt(max(E, 0.0f));
-}
+#define SKYLIGHTING_MODE 0
+#include "../Shaders/Includes/SkyAmbient.hlsl"
 #define WETNESS_ORTHO_REG s3
 #define PUDDLES_RUNTIME	// 2026-11-08 Puddles: the same puddle field as the surface shaders (live: TESR_PuddleData.w 0 = off)
 #include "../Shaders/Includes/Wetness.hlsl"
@@ -121,8 +102,58 @@ float2 RayUV(float3 q, out bool onScreen)
 
 bool IsWeapon(float2 uv)
 {
-	float vm = tex2Dlod(TESR_DepthBufferViewModel, float4(uv, 0.0f, 0.0f)).x;
+	float vm = tex2Dlod(NVR_WetDepthViewModel, float4(uv, 0.0f, 0.0f)).x;
 	return TESR_DepthConstants.z == 0.0f ? vm < 0.99999f : vm > 0.0f;
+}
+
+// UNOFFICIAL 2026-11-19 DeferredWetLampFilm: the lamps' highlight on the wet film, stretched toward the eye (the wet-road streak), for the
+// pixels a deferred record drew. The forward land and object records draw it in their lamp loops (TerrainTemplate.hlsl / ObjectTemplate.hlsl
+// WetLampFilm); the deferred records have every lamp compiled out and the deferred lamp pass has no wet film, so under the deferred renderer
+// a fire or a street lamp left no streak on wet ground. Here, every lamp of the pixel's froxel list (the table read as
+// Shaders/Includes/ForwardPlus.hlsl FPLampSum reads it: keep the two in step), each through Wetness.hlsl's own WetLampFilm with the forward
+// records' inputs (the film's normal, roughness and gloss from GetWetness above, the murk tint, the stretch). Unshadowed, as the forward
+// land's film without RT lamp shadows. The falloff is the table walk's 1 - (d / r)^2.
+#define WL_TEXELS 2048.0f
+float4 WLTexel(float col, float row) { return tex2Dlod(NVR_WetLampTable, float4((col + 0.5f) / WL_TEXELS, (row + 0.5f) / TESR_WetnessLampFilm.z, 0.0f, 0.0f)); }
+float WLTileRow() { return TESR_WetnessLampFilm.w; }	// (core/ManyLamps.h TileRow)
+float4 WLHeader(float k) { return WLTexel(WL_TEXELS - 1.0f - k, WLTileRow() + 1.0f); }	// (core/ForwardPlusHeader.h PutHeader)
+float4 WLList(float t) { const float row = floor(t / WL_TEXELS); return WLTexel(t - row * WL_TEXELS, row + 1.0f); }
+
+// p: the pixel, camera-relative world; n: the film's normal (world, unit); V: toward the eye (world, unit).
+float3 WetLampFilmSum(float3 p, float3 n, float3 V, float roughness, float stretch)
+{
+	const float4 cam = WLHeader(0.0f);
+	[branch] if (!(cam.w > 0.5f)) return 0.0f;	// no froxel lists for this frame's world view
+	const float4 fwd = WLHeader(1.0f), right = WLHeader(2.0f), up = WLHeader(3.0f), grid = WLHeader(4.0f);
+	const float viewZ = dot(p, fwd.xyz);
+	[branch] if (!(viewZ > 0.0f)) return 0.0f;
+	const float2 local = float2(0.5f + 0.5f * dot(p, right.xyz) / (viewZ * fwd.w), 0.5f - 0.5f * dot(p, up.xyz) / (viewZ * right.w));
+	const float2 tile = min(floor(saturate(local) * grid.xy), grid.zw - 1.0f);
+	const float slice = viewZ < 64.0f ? 0.0f : min(7.0f, floor(log2(viewZ)) - 5.0f);
+	const float base = (slice * grid.z * grid.w + tile.y * grid.z + tile.x) * TESR_WetnessLampFilm.y;
+	const int lamps = (int)min(WLList(base).x, TESR_WetnessLampFilm.y * 4.0f - 1.0f);
+	const float3 q = cam.xyz + p;
+	float3 sum = 0.0f;
+	[loop] for (int k = 0; k < lamps; k++) {
+		const float e = (float)k + 1.0f;
+		const float t = floor((e + 0.5f) / 4.0f);
+		const float c = e - t * 4.0f;
+		const float i = dot(WLList(base + t), float4(c < 0.5f, abs(c - 1.0f) < 0.5f, abs(c - 2.0f) < 0.5f, c > 2.5f));
+		const float4 lamp = WLTexel(i * 2.0f, 0.0f);
+		const float3 toLamp = lamp.xyz - q;
+		const float att = lamp.w > 0.0f ? 1.0f - saturate(dot(toLamp, toLamp) / (lamp.w * lamp.w)) : 0.0f;
+		[branch] if (att > 0.0f) sum += att * WetLampFilm(n, V, normalize(toLamp), WLTexel(i * 2.0f + 1.0f, 0.0f).rgb, roughness, stretch);
+	}
+	return sum;
+}
+
+// (Shaders/Includes/Shadow.hlsl ShadowDecodeNormal, keep in step) the octahedral code back to a unit vector
+float3 WRDecodeOct(float2 e)
+{
+	float3 n = float3(e, 1.0f - abs(e.x) - abs(e.y));
+	float t = saturate(-n.z);
+	n.xy += float2(n.x >= 0.0f ? -t : t, n.y >= 0.0f ? -t : t);
+	return normalize(n);
 }
 
 float4 WetReflections(VSOUT IN) : COLOR0
@@ -150,19 +181,78 @@ float4 WetReflections(VSOUT IN) : COLOR0
 	float3 worldN = normalize(mul(float4(N, 0.0f), TESR_InvViewTransform).xyz);
 	float3 worldNs = normalize(mul(float4(Ns, 0.0f), TESR_InvViewTransform).xyz);
 	Wetness wet = GetWetness(worldPos, worldN, worldNs);
+	// UNOFFICIAL 2026-11-19 DeferredWetness: where the near land's lighting-free record drew the pixel (albedo alpha 1 + keep, COLOR2.r the land's
+	// code 20 without the far land's 1 / 64 mark), the film that pass drew it with (its puddles, ripples and murk), not this pass's estimate, so
+	// the streaks and the reflection sit on the same water it darkened and lit; its sky reflection is the one taken out below
+	bool filmHere = false;
+	float3 filmRayN = 0.0f;	// the ray's normal there: the surface under the film without the rain rings (below)
+	bool landPx = false;	// (2026-11-20) the near land's pixel (its lamp streaks may be the land lamp pass's)
+	[branch] if (TESR_WetnessReflectionBump.y > 0.5f) {
+		const float a = tex2Dlod(NVR_WetAlbedo, float4(uv, 0.0f, 0.0f)).a;
+		const float4 mat = tex2Dlod(NVR_WetMaterial, float4(uv, 0.0f, 0.0f));
+		const float r = mat.r;
+		// (2026-11-20 step 2) every pixel DeferredWetness wrote a film for (the near land, objects, parallax: its roughness, g, is never 0 there;
+		// the target is cleared to 0 each wet frame), not only the land's
+		// (2026-11-20 step 3) and every pixel its fallback wrote one for (core/DeferredWetness.h Fallback, right before this pass: forward records,
+		// the game's own shaders), worked out with the records' wetness, not this pass's lighter one (PUDDLES_RUNTIME)
+		const float4 f = tex2Dlod(NVR_WetFilm, float4(uv, 0.0f, 0.0f));
+		[branch] if (f.g > 0.001f) {
+			landPx = abs(r - 20.0f) < 0.5f / 64.0f;
+			wet.gloss = saturate((f.r - floor(f.r)) / 0.99f);
+			wet.roughness = max(f.g, 0.01f);
+			wet.normal = WRDecodeOct(f.ba);
+		#ifdef PUDDLES_COMPILED
+			wet.murk = saturate(floor(f.r) / 8.0f);
+		#endif
+			filmHere = true;
+			// (2026-11-19, owner's first look: the puddles' reflections of posts and walls came out smeared and speckled) the film's normal
+			// carries the rain rings, which bend every ray of this sharp mirror lookup; the forward sky they shimmer is smooth enough not to
+			// show it. The ray takes the normal under the film instead: DeferredWetness's flattened shading normal (COLOR2.g / a; the smooth
+			// one where none was recorded), what this pass reflected with before.
+			// (review 2026-11-20) the shading normal only with DeferredBumpedNormals on (x): off, the smooth normal, as this pass took before (the
+			// bumped one makes a sharp mirror grainy, commit edbc43f)
+			// (2026-11-20 step 3) only where a record wrote the G-buffer (a pixel no record drew holds 0 there, which would decode as straight up)
+			filmRayN = TESR_WetnessReflectionBump.x > 0.5f && a > 0.5f && abs(mat.g) <= 1.001f ? WRDecodeOct(mat.ga) : worldN;
+		}
+	}
 	float gloss = wet.gloss;
 	float rough = wet.roughness;
+	// (2026-11-19 DeferredWetLampFilm, above) the lamps on the wet film where a deferred record drew the pixel (albedo alpha above 1; forward
+	// records write 1 and drew their own streak) and only the land and objects (models 1-4: the shaders whose forward records have the film),
+	// added in linear light as the forward records add it, fogged as the deferred passes fog their light (Includes/DeferredPixel.hlsl
+	// FDAddedLightKeep: the keep is the alpha's fraction above its code 1, 3 or 5)
+	[branch] if (TESR_WetnessLampFilm.x > 0.5f && gloss > 0.05f && !(landPx && TESR_WetnessReflectionBump.z > 0.5f)) {	// (2026-11-20: the land lamp pass drew the land's, shadowed)
+		const float a = tex2Dlod(NVR_WetAlbedo, float4(uv, 0.0f, 0.0f)).a;
+		const float r = tex2Dlod(NVR_WetMaterial, float4(uv, 0.0f, 0.0f)).r;
+		float model = floor(r + 0.01f);
+		model -= model >= 16.0f ? 16.0f : 0.0f;
+		[branch] if (a > 1.01f && model > 0.5f && model < 4.5f) {
+			const float keep = saturate(a > 4.5f ? a - 5.0f : a > 2.5f ? a - 3.0f : a - 1.0f);
+			float3 film = WetLampFilmSum(worldPos, normalize(wet.normal), -normalize(worldPos), rough, lerp(1.0f, 0.3f, gloss))
+				* (smoothstep(0.0f, 0.2f, gloss) * keep * (model < 3.5f ? TESR_LinearScales.x : 1.0f));
+		#ifdef PUDDLES_COMPILED
+			film *= PuddleMurkTint(wet.murk);
+		#endif
+			if (any(film > 0.0f)) scene.rgb = LinEncode(LinColor(scene.rgb) + film);
+		}
+	}
+	// (2026-11-20 unified reflections step 2) the share of this pass's reflection that is still its own: none on the floors the Reflections effect
+	// mirrors (DWSkyKeep's share and fade, the smooth normal), all of it on walls, steep slopes and past its reach
+	float reflKeep = 1.0f;
+	[branch] if (TESR_WetnessReflectionBump.w > 0.0f)
+		reflKeep = 1.0f - saturate((worldN.z - 0.75f) / 0.2f) * (1.0f - smoothstep(0.7f * TESR_WetnessReflectionBump.w, TESR_WetnessReflectionBump.w, P.z));
+	if (reflKeep <= 0.001f) return Result(scene, gloss, 0.0f);
 	float glossy = gloss * (1.0f - smoothstep(TESR_WetnessReflectionFade.x * 0.5f, TESR_WetnessReflectionFade.x, rough));
 	if (glossy <= 0.01f) return Result(scene, gloss, 0.0f);
 
 	// The normal the film reflects with. Off: N, exactly as before. On: the film's own normal as the forward shaders reflect with it
 	// (wet.normal: the bumped normal, flattened toward the smooth one under standing water and streaks, with the ripples on top), so a
 	// puddle does not mirror the ground's bumps beneath it. View space: the transpose of the view-to-world rotation.
-	const bool bumped = TESR_WetnessReflectionBump.x > 0.5f;
+	const bool bumped = TESR_WetnessReflectionBump.x > 0.5f || filmHere;	// (2026-11-19: the land film's own normal, as DeferredWetness reflected the sky with)
 	float3 worldNr = worldN;
 	float3 Nr = N;
 	if (bumped) {
-		worldNr = normalize(wet.normal);
+		worldNr = filmHere ? filmRayN : normalize(wet.normal);
 		Nr = normalize(mul((float3x3)TESR_InvViewTransform, worldNr));
 		if (dot(Nr, V) > 0.0f) { Nr = N; worldNr = worldN; }	// facing away from the camera: the smooth normal
 	}
@@ -231,7 +321,7 @@ float4 WetReflections(VSOUT IN) : COLOR0
 	float3 skySeen = LinEncode(max(WetSkyReflection(worldR), 0.0f));
 
 	float3 hitColor = tex2Dlod(TESR_RenderedBuffer, float4(hitUV, 0.0f, 0.0f)).rgb;
-	float weight = reflectance * confidence * TESR_WetnessReflectionData.x;
+	float weight = reflectance * confidence * TESR_WetnessReflectionData.x * reflKeep;
 
 	if (DEBUG_VIEW) return Result(scene, gloss, hitColor * confidence);
 

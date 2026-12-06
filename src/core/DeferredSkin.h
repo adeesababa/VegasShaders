@@ -71,10 +71,12 @@ namespace DeferredSkin {
 		return LightFreeRecords::WantedAtStartup() &&
 			(LightFreeRecords::Eligible(name, tmpl) || (WantedAtStartup() && Eligible(name, tmpl)));
 	}
+	// Under DeferredRenderer 2, opaque wetness runs in DeferredWetness; keeping wetness on in the forward fallback
+	// pushed SLS2023/2024/2026/2027/2034/2036 over ps_3_0's 32 temp registers (X4505), stripping cloud shadows first.
 	inline const D3DXMACRO* LeanFallbackOverrides() {
 		static const D3DXMACRO overrides[] = {
 			{ "SUN_CROSSFADE", "0" }, { "CONTACT_HARDENING", "0" },
-			{ "PUDDLES_LEAN", "1" }, { "PUDDLES_NOMAP", "1" }, { NULL, NULL }
+			{ "WETNESS_OFF", "1" }, { NULL, NULL }
 		};
 		return overrides;
 	}
@@ -181,10 +183,12 @@ namespace DeferredSkin {
 	inline unsigned long long StatSss = 0;
 	inline ID3D9NvrExtPipeline* ComputePrepPipeline = nullptr;
 	inline ID3D9NvrExtPipeline* ComputeBlurPipeline = nullptr;
+	inline ID3D9NvrExtPipeline* ComputeFillPipeline = nullptr;
 	inline ID3D9NvrExtBuffer*   ComputeSssUbo = nullptr;
 	inline IDirect3DTexture9*   ComputeRt0DummyTex = nullptr;
 	inline IDirect3DSurface9*   ComputeRt0DummySurf = nullptr;
 	inline bool ComputeSssTried = false, ComputeSssFailed = false;
+	inline bool ComputeFillTried = false, ComputeFillFailed = false;
 
 	// A render target texture of the frame's size and format (made again when either changes).
 	inline bool EnsureTarget(IDirect3DDevice9* d, const D3DSURFACE_DESC& t, D3DFORMAT format, IDirect3DTexture9*& tex, IDirect3DSurface9*& surf, D3DSURFACE_DESC& made) {
@@ -520,8 +524,104 @@ namespace DeferredSkin {
 	// blurSurface / albedoSurface: the effect's draw surfaces; frameLinear: the frame holds linear light now (LinearScene), gamma: its decode.
 	// The share: 0 in v1; with v2's highlight target, enc(frame) - enc(frame - highlights x keep), as the forward skin record writes it.
 	// True = filled (the blur then has skin to take this frame).
-	inline bool FillBlurTargets(IDirect3DDevice9* d, IDirect3DSurface9* blurSurface, IDirect3DSurface9* albedoSurface, float gamma, bool frameLinear) {
+	struct ComputeFillPush { int rect[4]; float params[4]; };
+
+	inline bool TryFillBlurCompute(IDirect3DDevice9* d, IDirect3DSurface9* target, const D3DSURFACE_DESC& t,
+		IDirect3DSurface9* blurSurface, IDirect3DSurface9* albedoSurface, float gamma, bool frameLinear, const RECT* bounds) {
+		if (ComputeFillFailed || t.Format != D3DFMT_A16B16G16R16F || t.MultiSampleType != D3DMULTISAMPLE_NONE ||
+			!DxvkCompute::PassesOnRect() || !DxvkCompute::Available() || DxvkCompute::KeptOnD3D9("DeferredSkin")) return false;
+		if (!ComputeFillPipeline) {
+			if (ComputeFillTried) return false;
+			ComputeFillTried = true;
+			static const NVR_EXT_BINDING_DESC kFillBindings[] = {
+				{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE,  0, NVR_EXT_VIEW_2D, FALSE, 0 },
+				{ 1, 1, NVR_EXT_BIND_SAMPLED_IMAGE,  1, NVR_EXT_VIEW_2D, FALSE, 0 },
+				{ 1, 2, NVR_EXT_BIND_SAMPLED_IMAGE,  2, NVR_EXT_VIEW_2D, FALSE, 0 },
+				{ 1, 3, NVR_EXT_BIND_STORAGE_IMAGE,  3, NVR_EXT_VIEW_2D, FALSE, 0 },
+				{ 1, 4, NVR_EXT_BIND_STORAGE_IMAGE,  4, NVR_EXT_VIEW_2D, TRUE,  0 },
+				{ 1, 5, NVR_EXT_BIND_STORAGE_IMAGE,  5, NVR_EXT_VIEW_2D, TRUE,  0 },
+			};
+			ComputeFillPipeline = DxvkCompute::CreatePipeline("DeferredSkinFill", kFillBindings, _countof(kFillBindings), sizeof(ComputeFillPush), false);
+			if (!ComputeFillPipeline) {
+				ComputeFillFailed = true;
+				Logger::Log("[WARNING] UNOFFICIAL DeferredSkin: Compute\\DeferredSkinFill.spv could not be set up; using D3D9 fill");
+				return false;
+			}
+			Logger::Log("UNOFFICIAL DeferredSkin: Vulkan compute fill ready (Compute\\DeferredSkinFill.spv)");
+		}
+		if (!ComputeRt0DummySurf) {
+			if (FAILED(d->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &ComputeRt0DummyTex, NULL)) ||
+				FAILED(ComputeRt0DummyTex->GetSurfaceLevel(0, &ComputeRt0DummySurf))) {
+				ComputeFillFailed = true;
+				return false;
+			}
+		}
+
+		D3DVIEWPORT9 vp = {};
+		d->GetViewport(&vp);
+		if (vp.Width == 0 || vp.Height == 0) { vp.X = 0; vp.Y = 0; vp.Width = t.Width; vp.Height = t.Height; vp.MinZ = 0.0f; vp.MaxZ = 1.0f; }
+
+		int rx0 = (int)vp.X, ry0 = (int)vp.Y;
+		int rx1 = (int)(vp.X + vp.Width), ry1 = (int)(vp.Y + vp.Height);
+		if (bounds) {
+			rx0 = (std::max)(rx0, (int)bounds->left);
+			ry0 = (std::max)(ry0, (int)bounds->top);
+			rx1 = (std::min)(rx1, (int)bounds->right);
+			ry1 = (std::min)(ry1, (int)bounds->bottom);
+		}
+		if (rx1 <= rx0 || ry1 <= ry0) return true; // Empty rect: ClearTarget already zeroed targets
+
+		IDirect3DBaseTexture9* specOrDummy = (SpecThisFrame && SpecTex) ? SpecTex : CapturedNormals::Texture;
+		NVR_EXT_RESOURCE_BINDING bindings[] = {
+			{ 0, NVR_EXT_BIND_SAMPLED_IMAGE, CapturedNormals::Texture,       0, 0, 0, FALSE },
+			{ 1, NVR_EXT_BIND_SAMPLED_IMAGE, CapturedNormals::AlbedoTexture, 0, 0, 0, FALSE },
+			{ 2, NVR_EXT_BIND_SAMPLED_IMAGE, specOrDummy,                    0, 0, 0, FALSE },
+			{ 3, NVR_EXT_BIND_STORAGE_IMAGE, target,                         0, 0, 0, FALSE },
+			{ 4, NVR_EXT_BIND_STORAGE_IMAGE, blurSurface,                    0, 0, 0, FALSE },
+			{ 5, NVR_EXT_BIND_STORAGE_IMAGE, albedoSurface,                  0, 0, 0, FALSE },
+		};
+		const float invG = (gamma > 1.0f) ? (1.0f / gamma) : 1.0f;
+		ComputeFillPush push = {
+			{ rx0, ry0, rx1 - rx0, ry1 - ry0 },
+			{ gamma, frameLinear ? 1.0f : 0.0f, (SpecThisFrame && SpecTex) ? 1.0f : 0.0f, invG }
+		};
+		NVR_EXT_DISPATCH_DESC dispatch = {};
+		dispatch.pPipeline = ComputeFillPipeline;
+		dispatch.BindingCount = _countof(bindings);
+		dispatch.pBindings = bindings;
+		dispatch.pPushData = &push;
+		dispatch.PushDataSize = sizeof(push);
+		dispatch.GroupsX = (UINT)((push.rect[2] + 7) / 8);
+		dispatch.GroupsY = (UINT)((push.rect[3] + 7) / 8);
+		dispatch.GroupsZ = 1u;
+
+		static GpuTimer timer("Deferred skin blur fill");
+		GpuProfileScope gpu(timer, d);
+		DxvkCompute::PreLoad(bindings, _countof(bindings));
+		d->SetRenderTarget(0, ComputeRt0DummySurf);
+		const HRESULT hr = DxvkCompute::Extension()->Dispatch(&dispatch);
+		d->SetRenderTarget(0, target);
+		d->SetViewport(&vp);
+		if (FAILED(hr)) {
+			ComputeFillFailed = true;
+			Logger::Log("[WARNING] UNOFFICIAL DeferredSkin: compute fill dispatch failed (%08lX); falling back to D3D9 fill", hr);
+			return false;
+		}
+		return true;
+	}
+
+	inline bool FillBlurTargets(IDirect3DDevice9* d, IDirect3DSurface9* blurSurface, IDirect3DSurface9* albedoSurface, float gamma, bool frameLinear, const RECT* bounds = nullptr) {
 		if (!DrawnThisSpan || FillFailed || !blurSurface || !albedoSurface || !CapturedNormals::Texture || !CapturedNormals::AlbedoTexture) return false;
+		if (bounds && (bounds->right <= bounds->left || bounds->bottom <= bounds->top)) return false;
+		IDirect3DSurface9* target = nullptr;
+		d->GetRenderTarget(0, &target);
+		if (!target) return false;
+		D3DSURFACE_DESC t = {};
+		if (SUCCEEDED(target->GetDesc(&t)) && TryFillBlurCompute(d, target, t, blurSurface, albedoSurface, gamma, frameLinear, bounds)) {
+			target->Release();
+			StatFills++;
+			return true;
+		}
 		if (!FillScatterPS) {
 			static const char* kScatter =
 				"sampler2D N : register(s0); sampler2D A : register(s1);"
@@ -555,11 +655,8 @@ namespace DeferredSkin {
 			FillScatterPS = CapturedNormals::FullScreenShader(d, kScatter, "DeferredSkinBlur distance fill", FillFailed);
 			FillAlbedoPS = FillScatterPS ? CapturedNormals::FullScreenShader(d, kAlbedo, "DeferredSkinBlur albedo fill", FillFailed) : nullptr;
 			FillSharePS = FillAlbedoPS ? CapturedNormals::FullScreenShader(d, kShare, "DeferredSkinSSS highlight share fill", FillFailed) : nullptr;
-			if (!FillScatterPS || !FillAlbedoPS || !FillSharePS) { FillFailed = true; return false; }
+			if (!FillScatterPS || !FillAlbedoPS || !FillSharePS) { target->Release(); FillFailed = true; return false; }
 		}
-		IDirect3DSurface9* target = nullptr;
-		d->GetRenderTarget(0, &target);
-		if (!target) return false;
 		if (!CopyFrame(d, target)) {
 			static bool told = false;
 			if (!told) { told = true; Logger::Log("[WARNING] UNOFFICIAL DeferredSkinBlur: could not copy the frame: the deferred skin is not blurred"); }

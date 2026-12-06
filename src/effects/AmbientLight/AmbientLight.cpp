@@ -969,7 +969,8 @@ namespace {
 		{ "AmbientLightEstimate-gi1", 3,  0, 1 },
 		{ "AmbientLightEstimate-gi2", 3,  0, 1 },
 		{ "AmbientLightGIAccumulate", 4,  0, 0 },
-		{ "AmbientLightApply-gi",     16, (1u << 1) | (1u << 5) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 13) | (1u << 15), 0 },
+		{ "AmbientLightApply-gi",      16, (1u << 1) | (1u << 5) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 13) | (1u << 15), 0 },
+		{ "AmbientLightApply-gi-fast", 16, (1u << 1) | (1u << 5) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 13) | (1u << 15), 0 },
 		{ "AmbientLightEstimateRT",   3,  0, 0 },	// UNOFFICIAL 2026-10-28 (fork RT): prep, the traced values (AmbientOcclusionEffect::RtRaw), the bounce light (RtGI; 2026-10-29)
 	};
 	static_assert(_countof(ALExtShaders) == AmbientLightEffect::ExtShaderCount, "ALExtShaders matches ExtShader enum");
@@ -1662,7 +1663,11 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 						applyViewport.Width = RenderRect::Width(original.Width);
 						applyViewport.Height = RenderRect::Height(original.Height);
 					}
-					if ((giDrawn || giD3D9Texture) && giTest == 0) drawn = ExtDraw(ExtGIApply, targets, 1, texturesGI, variant, applyViewport);
+					if ((giDrawn || giD3D9Texture) && giTest == 0) {
+						if (!interiorMode && Constants.Data2.w < 0.5f && (variant & 2u) == 0u)
+							drawn = ExtDraw(ExtGIApplyFast, targets, 1, texturesGI, variant, applyViewport);
+						if (!drawn) drawn = ExtDraw(ExtGIApply, targets, 1, texturesGI, variant, applyViewport);
+					}
 					if (!drawn) drawn = ExtDraw(ExtApply, targets, 1, texturesPlain, variant, applyViewport);
 					if (giDrawn && giTest == 0 && drawn && giFrames == 1) Logger::Log("UNOFFICIAL AmbientLight: ComputeGI's bounce light applied (GI pass, accumulate, apply as Vulkan passes).");
 				}

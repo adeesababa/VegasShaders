@@ -124,7 +124,7 @@ static bool RetiredSetting(const std::string& Name) {
 	};
 	for (const char* k : kKeys) if (Name == k) return true;
 	// (2026-11-19: BloodFlow, BloodLens, and dead Blood stub removed; keep old user configs quiet)
-	static const char* const kPrefixes[] = { "Shaders.BloodFlow", "Shaders.BloodLens", "Shaders.Blood" };
+	static const char* const kPrefixes[] = { "Shaders.WetWorld", "Shaders.BloodFlow", "Shaders.BloodLens", "Shaders.Blood" };
 	for (const char* p : kPrefixes) {
 		const size_t n = strlen(p);
 		if (Name.compare(0, n, p) == 0 && (Name.size() == n || Name[n] == '.')) return true;
@@ -262,6 +262,7 @@ void SettingManager::Configuration::Init() {
 		TomlConfig.at("_Unofficial").contains("SettingsVersion") && TomlConfig.at("_Unofficial").at("SettingsVersion").is_integer())
 		savedVersion = (int)TomlConfig.at("_Unofficial").at("SettingsVersion").as_integer();
 	UpdateOldDefaults();
+	ApplyRainWetnessSwitch();	// UNOFFICIAL 2026-11-20 (before anything reads Puddles' switch)
 	const std::vector<std::string> unknown = WarnUnknownKeys(TomlConfig, DefaultConfig);
 	const char* slash = strrchr(userFile, '\\');
 	InstallCheck::OnSettingsRead(userFileRead, slash ? slash + 1 : userFile, savedVersion, UnofficialSettingsVersion, unknown);
@@ -457,22 +458,19 @@ static bool FillNodeNoThrow(SettingManager::Configuration& config, SettingNode* 
 	}
 
 	float lo = 0.0f, hi = 0.0f;
-	if ((node->Type == NodeType::Float || node->Type == NodeType::Integer) && config.GetSettingRange(section, key, lo, hi)) {
-		if (node->Type == NodeType::Float) {
-			const float cur = std::isfinite(node->FloatValue) ? node->FloatValue : lo;
-			const float clamped = std::clamp(cur, lo, hi);
-			if (!std::isfinite(node->FloatValue) || clamped != node->FloatValue) {
-				StoreFloat(node, clamped);
-				PutNodeText(node->Value, toml::format(toml::value((double)clamped), 0, 5).c_str());
-			}
-		} else {
-			const int low = (int)std::lround(lo);
-			const int high = (int)std::lround(hi);
-			const int clamped = std::clamp(node->IntValue, low, high);
-			if (clamped != node->IntValue) {
-				StoreInt(node, clamped);
-				PutNodeText(node->Value, SettingManager::ToString<int>(clamped).c_str());
-			}
+	if (node->Type == NodeType::Float) {
+		if (!std::isfinite(node->FloatValue)) {
+			const float fallback = config.GetSettingRange(section, key, lo, hi) ? lo : 0.0f;
+			StoreFloat(node, fallback);
+			PutNodeText(node->Value, toml::format(toml::value((double)fallback), 0, 5).c_str());
+		}
+	} else if (node->Type == NodeType::Integer && config.GetSettingRange(section, key, lo, hi)) {
+		const int low = (int)std::lround(lo);
+		const int high = (int)std::lround(hi);
+		const int clamped = std::clamp(node->IntValue, low, high);
+		if (clamped != node->IntValue) {
+			StoreInt(node, clamped);
+			PutNodeText(node->Value, SettingManager::ToString<int>(clamped).c_str());
 		}
 	}
 
@@ -700,24 +698,21 @@ bool SettingManager::Configuration::FillNodeToday(ConfigNode* node, const char* 
 		}
 	}
 
-	// Authoritative internal clamp on read so out-of-range disk/preset/typed values cannot leak into shaders or UI.
+	// Keep integer enum/mode indices in range and guard non-finite floats, without clamping valid preset/disk floats to UI slider bounds.
 	float lo = 0.0f, hi = 0.0f;
-	if ((node->Type == NodeType::Float || node->Type == NodeType::Integer) && GetSettingRange(section, key, lo, hi)) {
-		if (node->Type == NodeType::Float) {
-			const float cur = std::isfinite(node->FloatValue) ? node->FloatValue : lo;
-			const float clamped = std::clamp(cur, lo, hi);
-			if (!std::isfinite(node->FloatValue) || clamped != node->FloatValue) {
-				StoreFloat(node, clamped);
-				PutNodeText(node->Value, toml::format(toml::value((double)clamped), 0, 5).c_str());
-			}
-		} else {
-			const int low = (int)std::lround(lo);
-			const int high = (int)std::lround(hi);
-			const int clamped = std::clamp(node->IntValue, low, high);
-			if (clamped != node->IntValue) {
-				StoreInt(node, clamped);
-				PutNodeText(node->Value, ToString<int>(clamped).c_str());
-			}
+	if (node->Type == NodeType::Float) {
+		if (!std::isfinite(node->FloatValue)) {
+			const float fallback = GetSettingRange(section, key, lo, hi) ? lo : 0.0f;
+			StoreFloat(node, fallback);
+			PutNodeText(node->Value, toml::format(toml::value((double)fallback), 0, 5).c_str());
+		}
+	} else if (node->Type == NodeType::Integer && GetSettingRange(section, key, lo, hi)) {
+		const int low = (int)std::lround(lo);
+		const int high = (int)std::lround(hi);
+		const int clamped = std::clamp(node->IntValue, low, high);
+		if (clamped != node->IntValue) {
+			StoreInt(node, clamped);
+			PutNodeText(node->Value, ToString<int>(clamped).c_str());
 		}
 	}
 
@@ -974,6 +969,21 @@ tomlValue* SettingManager::Configuration::UserSection(const char* section) {
 // first call the version is current and it returns at once.
 // SettingManager::Configuration::UpdateOldDefaults() moved to SettingMigrations.cpp.
 extern D3DXVECTOR4 NvrGameMultisample;	// UNOFFICIAL 2026-11-05 Hooks/Settings.cpp (TESR_GameMultisample; .z / .w set below)
+
+void SettingManager::Configuration::ApplyRainWetnessSwitch() {
+	ConfigNode node;
+	if (!FillNode(&node, "Main.Main.Quality", "DeferredWetness") || !node.BoolValue) return;
+	const bool wet = FillNode(&node, "Shaders.WetnessEffects.Status", "Enabled") && node.BoolValue;
+	if (FillNode(&node, "Shaders.Puddles.Status", "Enabled") && node.BoolValue == wet) return;
+	tomlValue* saved = UserSection("Shaders.Puddles.Status");
+	if (!saved || !saved->is_table()) {
+		Logger::Log("[WARNING] UNOFFICIAL settings: DeferredWetness: [Shaders.Puddles.Status] is not in your settings file, so Puddles could not be switched %s "
+			"with Wetness Effects this session (save the settings once from the menu)", wet ? "on" : "off");
+		return;
+	}
+	(*saved)["Enabled"] = wet;
+	Logger::Log("UNOFFICIAL settings: DeferredWetness: Puddles switched %s with Wetness Effects (one Rain wetness switch)", wet ? "on" : "off");
+}
 
 void SettingManager::Configuration::SetValue(ConfigNode* node) {
 	// UNOFFICIAL 2026-10-15: a value Max Quality sets goes into its own layer (read at once, saved to the user's Max Quality
@@ -1996,23 +2006,20 @@ void SettingManager::SetSetting(Configuration::ConfigNode* node) {
 	SettingsRevision++;
 
 	float lo = 0.0f, hi = 0.0f;
-	if ((node->Type == Configuration::NodeType::Float || node->Type == Configuration::NodeType::Integer) &&
+	if (node->Type == Configuration::NodeType::Float) {
+		if (!std::isfinite(node->FloatValue)) {
+			const float fallback = Config.GetSettingRange(node->Section, node->Key, lo, hi) ? lo : 0.0f;
+			StoreFloat(node, fallback);
+			PutNodeText(node->Value, ToString<float>(fallback).c_str());
+		}
+	} else if (node->Type == Configuration::NodeType::Integer &&
 		Config.GetSettingRange(node->Section, node->Key, lo, hi)) {
-		if (node->Type == Configuration::NodeType::Float) {
-			const float cur = std::isfinite(node->FloatValue) ? node->FloatValue : lo;
-			const float clamped = std::clamp(cur, lo, hi);
-			if (!std::isfinite(node->FloatValue) || clamped != node->FloatValue) {
-				StoreFloat(node, clamped);
-				PutNodeText(node->Value, ToString<float>(clamped).c_str());
-			}
-		} else {
-			const int low = (int)std::lround(lo);
-			const int high = (int)std::lround(hi);
-			const int clamped = std::clamp(node->IntValue, low, high);
-			if (clamped != node->IntValue) {
-				StoreInt(node, clamped);
-				PutNodeText(node->Value, ToString<int>(clamped).c_str());
-			}
+		const int low = (int)std::lround(lo);
+		const int high = (int)std::lround(hi);
+		const int clamped = std::clamp(node->IntValue, low, high);
+		if (clamped != node->IntValue) {
+			StoreInt(node, clamped);
+			PutNodeText(node->Value, ToString<int>(clamped).c_str());
 		}
 	}
 
@@ -2352,9 +2359,15 @@ SettingManager::MenuSwitch SettingManager::GetMenuShaderSwitch(const char* Name)
 }
 
 
+bool SettingManager::RainWetnessOneSwitch() {
+	return GetSettingI("Main.Main.Quality", "DeferredWetness") != 0;
+}
+
 bool SettingManager::GetMenuShaderEnabled(const char* name) {
 	// UNOFFICIAL 2026-11-04 HudRaindrops has no section of its own: it is switched under Wetness Effects (HudRaindropsEffect::UpdateSettings).
 	if (!strcmp(name, "HudRaindrops")) return GetSettingI("Shaders.WetnessEffects.HudRaindrops", "Enabled") != 0;
+	// UNOFFICIAL 2026-11-20 one Rain wetness switch: Puddles is on exactly when Wetness Effects is (ApplyRainWetnessSwitch keeps the setting so)
+	if (!strcmp(name, "Puddles") && RainWetnessOneSwitch()) return GetMenuShaderEnabled("WetnessEffects");
 	// UNOFFICIAL 2026-11-12 (sungi p4) SunGI ([Shaders.AmbientLight.Main] SunGI, the one switch for the exterior sun bounce) implies AmbientLight's
 	// Status Enabled: it is on at load and after a revert (the runtime flag; AmbientLight::UpdateSettings follows a live change). The toml is not written;
 	// AmbientLight::ShouldRender keeps it off indoors while only SunGI has it on, so interiors stay as the user set them.
@@ -2399,6 +2412,11 @@ bool SettingManager::GetMenuShaderEnabled(const char* name) {
 
 void SettingManager::SetMenuShaderEnabled(const char* name, bool enabled) {
 	if (!strcmp(name, "HudRaindrops")) { SetSetting("Shaders.WetnessEffects.HudRaindrops", "Enabled", enabled); return; }	// UNOFFICIAL 2026-11-04 (above)
+	// UNOFFICIAL 2026-11-20 one Rain wetness switch (RainWetnessOneSwitch): Wetness Effects' switch sets Puddles' too; Puddles has none of its own
+	if (RainWetnessOneSwitch()) {
+		if (!strcmp(name, "Puddles")) return;
+		if (!strcmp(name, "WetnessEffects")) SetSetting("Shaders.Puddles.Status", "Enabled", enabled);
+	}
 	if (!strcmp(name, "AmbientLight") && !enabled) {
 		// SunGI / RoomGI force AmbientLight on in GetMenuShaderEnabled() and UpdateSettings(), so clear both when turning AmbientLight off.
 		Configuration::ConfigNode node;

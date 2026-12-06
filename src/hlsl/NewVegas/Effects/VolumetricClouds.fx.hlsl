@@ -776,7 +776,13 @@ float4 CompositePS(VSOUT IN) : COLOR0 {
 	}
 	[branch] if (TESR_CloudsPhysical.z > 0.5) return color;	// UNOFFICIAL 2026-12-02: sky already composited in-world before particles
 	float4 clouds = CloudsHere(huv);
-	float3 lin = linearize(max(color.rgb, 0.0)) * clouds.a + clouds.rgb * TESR_CloudsLayout.w;
+	float3 bgLin = linearize(max(color.rgb, 0.0));
+	float bgLuma = dot(bgLin, float3(0.2126, 0.7152, 0.0722));
+	float baseScale = bgLuma > 1.5 ? (1.5 / bgLuma) : 1.0;
+	float3 baseBg = bgLin * baseScale;
+	float3 excessBg = bgLin - baseBg;
+	float discTrans = clouds.a * smoothstep(0.02, 0.20, clouds.a);
+	float3 lin = baseBg * clouds.a + excessBg * discTrans + clouds.rgb * TESR_CloudsLayout.w;
 	return float4(delinearize(max(lin, 0.0)), color.a);
 }
 
@@ -964,10 +970,16 @@ VSOUT WorldSkyVS(VSIN IN) {
 
 float4 WorldSkyPS(VSOUT IN, float2 vpos : VPOS) : COLOR0 {
 	float2 ruv = (vpos + 0.5) * TESR_ReciprocalResolution.xy;
-	float2 huv = (vpos + 0.5) * TESR_CloudsReflectData.xy + TESR_CloudsHistoryScale.zw;
+	float2 huv = rectToScreen(ruv) + TESR_CloudsHistoryScale.zw;
 	float4 color = tex2Dlod(TESR_RenderedBuffer, float4(ruv, 0, 0));
 	float4 clouds = CloudsHere(huv);
-	float3 lin = linearize(max(color.rgb, 0.0)) * clouds.a + clouds.rgb * TESR_CloudsLayout.w;
+	float3 bgLin = linearize(max(color.rgb, 0.0));
+	float bgLuma = dot(bgLin, float3(0.2126, 0.7152, 0.0722));
+	float baseScale = bgLuma > 1.5 ? (1.5 / bgLuma) : 1.0;
+	float3 baseBg = bgLin * baseScale;
+	float3 excessBg = bgLin - baseBg;
+	float discTrans = clouds.a * smoothstep(0.02, 0.20, clouds.a);
+	float3 lin = baseBg * clouds.a + excessBg * discTrans + clouds.rgb * TESR_CloudsLayout.w;
 	return float4(delinearize(max(lin, 0.0)), color.a);
 }
 

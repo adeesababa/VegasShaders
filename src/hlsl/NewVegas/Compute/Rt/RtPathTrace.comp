@@ -1069,12 +1069,12 @@ void LoadScratchLayout() {
 	const vec2 c9 = FrameTexel(9), c12 = FrameTexel(12);
 	if ((uint(p.accum.w) & 524288u) != 0u && c9.y >= 0.5 && c9.y <= 22.5 && c12.y >= 0.0 && c12.y <= pages) {
 		const uint base = uint(c12.y + 0.5) * 4096u, entries = 1u << uint(c9.y + 0.5);
-		if (base + 16u * entries <= total && (!restir || base >= reservoirs)) { gScratchCache = true; gCacheBase = base; gCacheMask = entries - 1u; }
+		if (base + 8u * entries <= total && (!restir || base >= reservoirs)) { gScratchCache = true; gCacheBase = base; gCacheMask = entries - 1u; }
 	}
 	const vec2 e22 = FrameTexel(22);
 	// (flag 8388608: RtPathTrace.cpp could not add the list's build pass this frame: the blocks are last frame's, never read)
 	if (e22.x >= 0.5 && e22.y >= 0.0 && e22.y <= pages && (uint(p.accum.w) & 8388608u) == 0u) {
-		const uint base = uint(e22.y + 0.5) * 4096u, cacheEnd = gCacheBase + 16u * (gCacheMask + 1u);
+		const uint base = uint(e22.y + 0.5) * 4096u, cacheEnd = gCacheBase + 8u * (gCacheMask + 1u);
 		if (base + kEmWords <= total && (!restir || base >= reservoirs) && (!gScratchCache || base >= cacheEnd || base + kEmWords <= gCacheBase)) {
 			gEmBase = base;
 			gEmCount = PtCount(e22.x, int(kEmMax));

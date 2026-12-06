@@ -1336,7 +1336,7 @@ void ShaderRecord::CreateCT(ID3DXBuffer* ShaderSource, ID3DXConstantTable* Const
 
 // extract info about texture from the shader source code
 void ShaderTextureValue::GetSamplerStateString(ID3DXBuffer* Source, UINT32 SamplerIndex) {
-	const std::string source((const char*)Source->GetBufferPointer());
+	const std::string source((const char*)Source->GetBufferPointer(), Source->GetBufferSize());
 
 	// The sampler's declaration: "register ( s<SamplerIndex> )" and the rest of its line.
 	const size_t declAt = source.find("register ( s" + std::to_string(SamplerIndex) + " )");

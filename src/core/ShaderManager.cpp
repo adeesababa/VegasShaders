@@ -34,6 +34,8 @@
 #include "../effects/GpuParticles/GpuParticles.h"	// UNOFFICIAL 2026-10-26 (NVR DXVK 1.5-particles)
 #include "SunDepthFit.h"	// UNOFFICIAL 2026-10-27 FitToDepth
 #include "../effects/CoverMap/CoverMap.h"	// UNOFFICIAL 2026-10-27 Persistent wetness and snow
+#include "RainState.h"	// UNOFFICIAL 2026-11-21 the one rain clock
+#include "DeferredWetness.h"	// UNOFFICIAL 2026-11-19 DeferredWetness
 #include "RtCore.h"	// UNOFFICIAL 2026-10-28 (NVR DXVK) the ray tracing core
 #include "RtSunShadows.h"	// UNOFFICIAL 2026-10-28 RT sun shadows
 #include "Upscaler.h"	// UNOFFICIAL 2026-10-30 DLSS Ray Reconstruction (RayReconstructionFrameBegin)
@@ -340,14 +342,13 @@ void ShaderManager::Initialize() {
 	EnrollEffect<SunFarEffect>(sm, sm->Effects.SunFar);	// UNOFFICIAL 2026-10-19
 	EnrollEffect<SpecularEffect>(sm, sm->Effects.Specular);
 	EnrollEffect<SnowEffect>(sm, sm->Effects.Snow);
-	// UNOFFICIAL 2026-10-27 Persistent wetness and snow (CoverMap.h): the cover map WetWorld and SnowAccumulation read when their
-	// Persistent setting is on. No settings section of its own: always on when its file loads, does nothing while both are off.
+	// UNOFFICIAL 2026-10-27 Persistent snow (CoverMap.h): the cover map SnowAccumulation reads when its Persistent setting is on (2026-11-21:
+	// its wet half went with WetWorld). No settings section of its own: always on when its file loads, does nothing while it is off.
 	EnrollEffect<CoverMapEffect>(sm, TheCoverMap);
 	EnrollEffect<SnowAccumulationEffect>(sm, sm->Effects.SnowAccumulation);
 	EnrollEffect<UnderwaterEffect>(sm, sm->Effects.Underwater);
 	EnrollEffect<VolumetricFogEffect>(sm, sm->Effects.VolumetricFog);
 	EnrollEffect<WaterLensEffect>(sm, sm->Effects.WaterLens);
-	EnrollEffect<WetWorldEffect>(sm, sm->Effects.WetWorld);
 	EnrollEffect<HeatHazeEffect>(sm, sm->Effects.HeatHaze);
 	EnrollEffect<SandstormEffect>(sm, sm->Effects.Sandstorm);
 	EnrollEffect<VolumetricLightEffect>(sm, sm->Effects.VolumetricLight);
@@ -454,6 +455,7 @@ void ShaderManager::Initialize() {
 	sm->InitializeConstants();
 	DeferredDepth::LoadShaders();	// UNOFFICIAL 2026-11-14 DeferredDepth: its linear pass and the probe, at startup (nothing when off)
 	if (Occlusion::GridSurface[0]) Occlusion::LoadShaders();	// UNOFFICIAL 2026-11-29 Occlusion: the grid pass
+	DeferredWetness::LoadShaders();	// UNOFFICIAL 2026-11-19 DeferredWetness: before DeferredSun & shader load (sets LightFreeRecords::WetCompiled)
 	DeferredSun::LoadShaders();	// UNOFFICIAL 2026-11-14 DeferredSun: the sun pass, at startup (only with the lighting-free records)
 	DeferredFirstPerson::Load();	// UNOFFICIAL 2026-11-15 DeferredFirstPerson / GearWeather: their passes, at startup (nothing when off)
 	WorldSurface::Load();	// UNOFFICIAL 2026-11-24 WorldSurface: world-space surface detail & weathering pass
@@ -1352,6 +1354,10 @@ void ShaderManager::UpdateConstants() {
 
 	TheTextureManager->TargetsFrame();	// UNOFFICIAL 2026-11-12 (memleak) idle targets: an effect switched on has its real buffers before it draws
 
+	// UNOFFICIAL 2026-11-21 the one rain clock (RainState.h, Wetness Effects' weather clock): this frame's rain and wetness before anything
+	// reads them, every frame whatever is switched on (the readers call it too; it runs once a frame).
+	RainState::Tick();
+
 	// Constants of what is on: the families, then the effects (each effect's time kept for the menu).
 	for (const auto& entry : ShaderNames) {
 		ShaderCollection* family = *entry.second;
@@ -1926,6 +1932,15 @@ bool ShaderManager::LoadShader(NiD3DPixelShader* Shader) {
 				if (!leanFirst) TouchCacheCopy("PuddlesLean\\", pixel->Name);
 				Logger::Log("UNOFFICIAL Puddles: %s's main record did not fit with the full puddles: made with the lean path (PUDDLES_LEAN).", pixel->Name);
 			}
+		}
+		// UNOFFICIAL 2026-11-27: main record that fits neither with full nor lean puddles is made dry (WETNESS_OFF, Cache\Dry)
+		if (!pixel->ShaderProg[ShaderRecordType::Default] && tmpl.Name &&
+			(!strcmp(tmpl.Name, "ObjectTemplate") || !strcmp(tmpl.Name, "ParallaxTemplate") || !strcmp(tmpl.Name, "TerrainTemplate")) &&
+			TheSettingManager->GetSettingI("Shaders.WetnessEffects.Status", "Enabled")) {
+			static D3DXMACRO dry[2] = { { "WETNESS_OFF", "1" }, { NULL, NULL } };
+			pixel->ShaderProg[ShaderRecordType::Default] = (ShaderRecordPixel*)ShaderRecord::LoadShader(pixel->Name, NULL, tmpl, "Dry\\", dry);
+			if (pixel->ShaderProg[ShaderRecordType::Default])
+				Logger::Log("UNOFFICIAL Wetness Effects: %s's main record did not fit with the water layer (full or lean puddles): made without it (WETNESS_OFF), dry, instead of leaving it to the game's shader.", pixel->Name);
 		}
 		// UNOFFICIAL 2026-11-16 fast-restart (LateInteriors below): while the start's shaders load, the lamp-shadow records wait for LateInteriors'
 		// attach (their compiles run on the worker threads after everything the start needs); any other time, and with ParallelShaderCompile
@@ -3233,6 +3248,9 @@ ShaderCollection* ShaderManager::GetShaderCollectionByName(const char* collectio
 * Also creates or deletes the corresponding Effect Record.
 */
 void ShaderManager::SwitchShaderStatus(const char* shaderName) {
+	// UNOFFICIAL 2026-11-20 deferred wetness step 3 (SettingManager::RainWetnessOneSwitch): Puddles has no switch of its own then
+	const bool oneSwitch = TheSettingManager->RainWetnessOneSwitch();
+	if (oneSwitch && !strcmp(shaderName, "Puddles")) return;
 	IsMenuSwitch = true;	// (true only while the switch is made)
 
 	// An effect or a family flips itself (loading what it needs); its new state is stored as the menu's.
@@ -3259,6 +3277,8 @@ void ShaderManager::SwitchShaderStatus(const char* shaderName) {
 	// ShadowManager reads each frame) just flips its setting.
 	// SetMenuShaderEnabled picks the setting (Status, or [Shaders.<Name>.Main] Enabled for Cloth/CloudShadows; none for Foliage).
 	TheSettingManager->SetMenuShaderEnabled(shaderName, nowOn);
+	if (oneSwitch && !strcmp(shaderName, "WetnessEffects"))
+		if (ShaderCollection* puddles = GetShaderCollectionByName("Puddles")) puddles->Enabled = nowOn;
 	IsMenuSwitch = false;
 }
 

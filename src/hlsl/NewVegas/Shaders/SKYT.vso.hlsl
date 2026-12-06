@@ -27,7 +27,9 @@ VtxVaryings main(VtxAttrs va) {
     vr.f_position = mul(ModelViewProj, va.f_position).xyww;
 
     #ifdef REVERSED_DEPTH
-        vr.f_position.z *= 0.000100017f; // invert depth
+        // Keep INTZ at 0.0 (pure sky) so VolumetricClouds / SkyCoverage / SunGlareCover see the sun/moon as sky
+        // and distant LOD mountains occlude them cleanly.
+        vr.f_position.z = 0.0f;
     #else
         vr.f_position.z *= 0.999899983f; // place in front of the moon mask that hides the stars
     #endif

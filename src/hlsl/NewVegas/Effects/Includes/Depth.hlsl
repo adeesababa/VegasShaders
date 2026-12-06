@@ -3,6 +3,8 @@
 // UNOFFICIAL 2026-10-27 RenderScale v2 (Includes/RenderRect.hlsl, docs/next/RENDERSCALE-V2.md): uv arguments are texture ("rect")
 // coordinates; the NDC maths below takes the screen position they show (rectToScreen), and projectPosition returns a texture
 // coordinate again (screenToRect). With RenderScale off both are the identity, so nothing changes.
+#ifndef NVR_EFFECTS_DEPTH_HLSL
+#define NVR_EFFECTS_DEPTH_HLSL
 #include "Includes/RenderRect.hlsl"
 
 uniform float4x4 TESR_ProjectionTransform;
@@ -112,3 +114,4 @@ float4 reconstructWorldPositionLod(float2 uv, out float view_depth){
     float4 world_space = mul(view_space, TESR_InvViewTransform);
     return float4(world_space.xyz, 1.0f);
 }
+#endif // NVR_EFFECTS_DEPTH_HLSL

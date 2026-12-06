@@ -317,6 +317,12 @@ namespace FlashlightDeferred {
 				Logger::Log("[WARNING] UNOFFICIAL FlashlightDeferred: Compute\\FlashlightDeferred.spv could not be set up");
 				return false;
 			}
+			if (FAILED(DxvkCompute::Extension()->UpdateBuffer(ComputeUbo, (UINT)offsetof(ComputeConstants, pbrDfg), (UINT)sizeof(kPbrDfgLut), kPbrDfgLut))) {
+				DxvkCompute::Drop(ComputePipeline);
+				DxvkCompute::Drop(ComputeUbo);
+				ComputeFailed = true;
+				return false;
+			}
 			Logger::Log("UNOFFICIAL FlashlightDeferred: Vulkan compute path ready (Compute\\FlashlightDeferred.spv)");
 		}
 		if (!ComputeRt0DummySurf) {
@@ -411,10 +417,8 @@ namespace FlashlightDeferred {
 		if (sceneIsLinear) flags |= 1u << 10u;
 		// UNOFFICIAL 2026-12-01 PBR v2 ([Shaders.PBR.Main] PbrV2, live): kFlagPbrV2 and the table PbrCore.glsl reads.
 		if (TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0) flags |= 1u << 11u;
-		memcpy(cb.pbrDfg, kPbrDfgLut, sizeof(cb.pbrDfg));
-
 		ID3D9NvrExt* ext = DxvkCompute::Extension();
-		if (FAILED(ext->UpdateBuffer(ComputeUbo, 0, sizeof(cb), &cb))) return false;
+		if (FAILED(ext->UpdateBuffer(ComputeUbo, 0, (UINT)offsetof(ComputeConstants, pbrDfg), &cb))) return false;
 
 		IDirect3DBaseTexture9* shadowOrDummy = shadowed ? static_cast<IDirect3DBaseTexture9*>(fs.shadowMap) : depthTex;
 		IDirect3DBaseTexture9* cookieOrDummy = cookieTexture ? cookieTexture : depthTex;

@@ -577,21 +577,24 @@ void main() {
     const vec3 bloodCol = (fluidCol * fWeight + spatterCol * sWeight) / wTot;
     const vec3 bNorm = clamp(bloodCol / max(max(bloodCol.r, max(bloodCol.g, bloodCol.b)), 1.0e-4), vec3(0.005), vec3(1.0));
     const vec3 bDeep = pow(bNorm, vec3(1.15));
+    const vec3 bCal  = mix(bDeep, bNorm, 0.35);
 
-    // Photo-1 deep obsidian-crimson Beer-Lambert optics (creature-tinted via bNorm/bDeep)
-    const float soakMask = saturate(1.0 - exp(-bloodDepth * 2.6));
+    // Decal-calibrated Beer-Lambert blood optics (consistent indoor & outdoor albedo + wet roughness)
+    const float soakMask = saturate(1.0 - exp(-bloodDepth * 2.2));
     const float filmMask = smoothstep(0.10, 0.72, bloodDepth);
-    const vec3 soakTint = mix(vec3(0.018), vec3(0.14), pow(bNorm, vec3(0.85)));
-    const vec3 wetFloor = albedo.rgb * mix(vec3(1.0), soakTint * mix(1.0, 1.4, origMetal), soakMask * 0.96);
-    const vec3 sigma = mix(vec3(82.0), vec3(9.5), pow(bNorm, vec3(0.65)));
-    const vec3 trans = exp(-sigma * (bloodDepth * 0.85));
-    const vec3 freshCore = mix(vec3(0.00018), vec3(bMovie ? 0.0130 : 0.0095), bDeep);
-    const vec3 dryCore   = mix(vec3(0.00020), vec3(bMovie ? 0.0048 : 0.0036), bDeep);
+    const vec3 soakTint = mix(vec3(0.035), vec3(0.18), bCal);
+    const vec3 wetFloor = albedo.rgb * mix(vec3(1.0), soakTint * mix(1.0, 1.35, origMetal), soakMask * 0.90);
+    const vec3 sigma = mix(vec3(38.0), vec3(4.2), pow(bNorm, vec3(0.70)));
+    const vec3 trans = exp(-sigma * (bloodDepth * 0.42));
+    const float isRedBlood = smoothstep(0.15, 0.45, bDeep.r - max(bDeep.g, bDeep.b));
+    const vec3 bDry = mix(bCal, vec3(bCal.r, max(bCal.g, bCal.r * 0.055), bCal.b * 0.45), isRedBlood);
+    const vec3 freshCore = mix(vec3(0.0012), vec3(bMovie ? 0.115 : 0.088), bCal);
+    const vec3 dryCore   = mix(vec3(0.0009), vec3(bMovie ? 0.062 : 0.048), bDry);
     const vec3 bloodCore = mix(freshCore, dryCore, age);
     const vec3 a = wetFloor * trans + bloodCore * (1.0 - trans);
 
-    const float wetRough = mix(bMovie ? 0.042 : 0.052, bMovie ? 0.38 : 0.48, pow(age, 1.35));
-    const float haloRough = min(origRough, mix(0.20, 0.58, age));
+    const float wetRough = mix(bMovie ? 0.24 : 0.28, bMovie ? 0.80 : 0.86, pow(age, 1.15));
+    const float haloRough = min(origRough, mix(0.32, 0.88, age));
     float rough = mix(origRough, haloRough, soakMask * 0.82);
     rough = mix(rough, min(rough, wetRough), filmMask);
     const float metal = origMetal * (1.0 - saturate(max(filmMask, soakMask * 0.75)));
@@ -622,16 +625,16 @@ void main() {
     const vec3 nDiff = a * (1.0 - metal);
     const float oLum = dot(oDiff, vec3(0.2126, 0.7152, 0.0722));
     const float sLum = dot(sLin, vec3(0.2126, 0.7152, 0.0722));
-    const vec3 scalarIrrad = vec3(clamp(sLum / max(oLum, 0.025), 0.0, 4.0));
-    const vec3 chanIrrad = clamp(sLin / max(oDiff, vec3(0.035)), vec3(0.0), vec3(4.0));
-    const vec3 chanTrust = smoothstep(vec3(0.03), vec3(0.10), oDiff);
-    const vec3 estIrrad = oLum > 0.015 ? mix(scalarIrrad, chanIrrad, chanTrust) : ambFallback;
+    const float lumaIrrad = clamp(sLum / max(oLum, 0.025), 0.0, 4.0);
+    const vec3 chIrrad = clamp(sLin / max(oDiff, vec3(0.035)), vec3(0.0), vec3(3.5));
+    const float chBlend = smoothstep(0.03, 0.14, min(oDiff.r, min(oDiff.g, oDiff.b)));
+    const vec3 estIrrad = oLum > 0.015 ? mix(vec3(lumaIrrad), chIrrad, chBlend) : ambFallback;
     const float metFade = origMetal > 0.02 ? mix(1.0, saturate(metal / origMetal), 0.65 * origMetal) : 1.0;
     const vec3 newLin = mix(sLin, estIrrad * nDiff * metFade, saturate(max(soakMask, filmMask)));
     const vec3 outScene = cb.gamma.z > 0.5 ? newLin : pow(max(newLin, vec3(0.0)), vec3(cb.gamma.y));
 
     const vec2 e = hasN ? WSEncode(N) : m.ga;
-    const float outSpec = (isStatic && filmMask > 0.10 && age < 0.78) ? 16.0 : specular;
+    const float outSpec = specular;
     imageStore(i_scene, px, vec4(outScene, scene.a));
     imageStore(i_albedo, px, vec4(a, albedo.a));
     imageStore(i_material, px, vec4(model + outSpec + 0.49 * saturate(metal), e.x, saturate(rough), e.y));

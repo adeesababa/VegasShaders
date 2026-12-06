@@ -1,4 +1,6 @@
 // Sampling functions.
+#ifndef NVR_EFFECTS_SAMPLING_HLSL
+#define NVR_EFFECTS_SAMPLING_HLSL
 
 #if defined(__INTELLISENSE__)
     #include "Helpers.hlsl"
@@ -94,3 +96,4 @@ float4 UpsampleTent9(uniform sampler2D buf, float2 uv, float2 filter_radius) {
     
     return upsample_v;
 }
+#endif // NVR_EFFECTS_SAMPLING_HLSL

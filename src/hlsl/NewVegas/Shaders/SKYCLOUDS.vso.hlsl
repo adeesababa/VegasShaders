@@ -34,7 +34,7 @@ VtxVaryings main(VtxAttrs va) {
     vr.f_position = mul(ModelViewProj, va.f_position).xyww;
 
     #ifdef REVERSED_DEPTH
-        vr.f_position.z *= 0.000100017f; // invert depth
+        vr.f_position.z = 0.0f; // pure sky depth so volumetric clouds and reflections agree
     #else
         vr.f_position.z *= 0.999899983f; // scale to appear in front of the moon mask
     #endif

@@ -4701,9 +4701,17 @@ bool RtCore::UpdateGate(bool Exterior) {
 	// reprojection) then see the exchange their camera was stamped for, as without the key. Mode 1 collects at the next RtCore::Frame.
 	if (TheCore.pendingN && TheCore.pendingOverlap && TheCore.overlapMode == 2) TheCore.CollectEarly(TheRenderManager->device, Core::kAtStart);
 	MasterGate& g = TheGate;
-	SettingManager::Configuration::ConfigNode node;
-	const bool interiors = !TheSettingManager->Config.FillNode(&node, "Main.Main.RayTracing", "RTInteriors") || node.BoolValue;	// (a missing key: on)
-	const bool exteriors = !TheSettingManager->Config.FillNode(&node, "Main.Main.RayTracing", "RTExteriors") || node.BoolValue;
+	static UInt32 sGateRev = 0xFFFFFFFFu;
+	static bool sGateInteriors = true, sGateExteriors = true;
+	const UInt32 rev = TheSettingManager->SettingsRevision;
+	if (sGateRev != rev) {
+		SettingManager::Configuration::ConfigNode node;
+		sGateInteriors = !TheSettingManager->Config.FillNode(&node, "Main.Main.RayTracing", "RTInteriors") || node.BoolValue;	// (a missing key: on)
+		sGateExteriors = !TheSettingManager->Config.FillNode(&node, "Main.Main.RayTracing", "RTExteriors") || node.BoolValue;
+		sGateRev = rev;
+	}
+	const bool interiors = sGateInteriors;
+	const bool exteriors = sGateExteriors;
 	if (!g.known ? (!interiors || !exteriors) : (interiors != g.interiors || exteriors != g.exteriors))
 		Logger::Log("UNOFFICIAL RT master switches: Ray tracing indoors %s, Ray tracing outdoors %s ([Main.Main.RayTracing] RTInteriors / RTExteriors; "
 			"a switch that is off makes every ray-traced effect stand down in that kind of space, the effects' own settings unchanged).",

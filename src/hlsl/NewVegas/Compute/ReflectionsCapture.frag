@@ -4,15 +4,17 @@
 #extension GL_GOOGLE_include_directive : enable
 #include "Reflections.glsl"
 
-layout(set = 1, binding = 30) uniform textureCube t_worldCube;   // 2026-11-24 the world cubemap (CubeMode 2; ReflectionsEffect::RenderCube)
+layout(set = 1, binding = 32) uniform textureCube t_worldCube;   // 2026-11-24 the world cubemap (CubeMode 2; ReflectionsEffect::RenderCube). (2026-11-27 upstream 1.1.5 merge: binding 30 is Reflections.glsl t_gbAlbedo; moved to 32, slot 31 in Reflections.cpp)
 
 // CubeMode 1 and 2: what a direction the screen has not shown holds (Reflections.fx.hlsl CubeBackdropFx).
-vec3 CubeBackdrop(vec3 ndir) {
+// Returns premultiplied RGBA: outdoors with SkyFallback off (SkyFallback < -0.5) leaves open sky empty (alpha 0) so only
+// real 3D geometry (t_worldCube) reflects instead of painting a flat grey sheet over puddles.
+vec4 CubeBackdrop(vec3 ndir) {
     if (SkyFallback > 0.0) {
         vec3 horizonLin = linearize(cb.horizonColor.rgb);
         vec3 skyCol = SkyGradientAlong(ndir);   // (2026-11-24 review: the sky's own function, not a copy of it)
-        // the sun's glow, by the sun's share of the sky as the D3D9 pass (2026-11-24: guard by positive sun elevation so dusk/dawn doesn't glow underground)
-        if (cb.sunAmount.x > 0.02 && cb.sunPosition.z > 0.0) {
+        // Only add the synthetic sun corona/disk when SkyPanorama is off: PanoAlong already captures the drawn sun & clouds.
+        if (!SkyPanoOn && cb.sunAmount.x > 0.02 && cb.sunPosition.z > 0.0) {
             vec3 sunPos = normalize(cb.sunPosition.xyz);
             float sunCos = max(dot(ndir, sunPos), 0.0);
             float corona = pow(sunCos, 48.0) * 0.45 + smoothstep(0.9985, 0.9998, sunCos) * 12.0;
@@ -24,14 +26,22 @@ vec3 CubeBackdrop(vec3 ndir) {
             vec4 g = GridAlong(vec3(0.0), ndir);
             env = mix(env, g.rgb, saturate(g.a));
         }
-        return env;
+        return vec4(env, 1.0);
+    }
+    if (SkyFallback < -0.5) {
+        if (GridOn > 0.5) {
+            vec4 g = GridAlong(vec3(0.0), ndir);
+            float ga = saturate(g.a);
+            return vec4(g.rgb * ga, ga);
+        }
+        return vec4(0.0);
     }
     vec3 fallbackLin = linearize(cb.horizonColor.rgb) * 0.15;
     if (GridOn > 0.5) {
         vec4 g = GridAlong(vec3(0.0), ndir);
-        return mix(fallbackLin, g.rgb, saturate(g.a));
+        return vec4(mix(fallbackLin, g.rgb, saturate(g.a)), 1.0);
     }
-    return fallbackLin;
+    return vec4(fallbackLin, 1.0);
 }
 
 void main() {
@@ -52,28 +62,29 @@ void main() {
     vec4 result;
     if (CubeOn >= 1.5) {
         vec3 ndir = normalize(dir);
-        vec3 baseEnv = CubeBackdrop(ndir);
+        vec4 baseEnv = CubeBackdrop(ndir);
         if (CubeOn > 2.5) {
             vec4 world = textureLod(samplerCube(t_worldCube, LINEAR_S), ndir, 0.0);
-            baseEnv = mix(baseEnv, world.rgb, clamp(world.a, 0.0, 1.0));
+            baseEnv = mix(baseEnv, vec4(world.rgb, 1.0), clamp(world.a, 0.0, 1.0));
         }
         float decay = (CubeOn > 2.5 && !onScreen) ? max(CubeFade, -min(CubeReset, 0.0)) : CubeFade;
         vec4 prev = textureLod(samplerCube(t_capture, POINT_S), dir, 0.0);
-        result = CubeReset > 0.0 ? vec4(baseEnv, 1.0) : mix(prev, vec4(baseEnv, 1.0), decay);
+        result = CubeReset > 0.0 ? baseEnv : mix(prev, baseEnv, decay);
     } else {
         result = CubeReset > 0.0 ? vec4(0.0) : textureLod(samplerCube(t_capture, POINT_S), dir, 0.0) * (1.0 - CubeFade);
     }
 
     if (onScreen) {
-        // A cube texel covers a patch of many screen pixels: average a 4 x 4 grid of reads across it.
+        // A cube texel covers a patch of many screen pixels: average a 2 x 2 bilinear grid across it.
         vec2 du = ToScreen(WorldToViewDir(FaceDirection(CubeFace, st + vec2(2.0 / CubeSize, 0.0)))) - uv;
         vec2 dv = ToScreen(WorldToViewDir(FaceDirection(CubeFace, st + vec2(0.0, 2.0 / CubeSize)))) - uv;
         vec3 sum = vec3(0.0);
         float found = 0.0;
-        for (int y = 0; y < 4; y++) {
-            for (int x = 0; x < 4; x++) {
-                vec2 at = uv + du * ((float(x) - 1.5) / 4.0) + dv * ((float(y) - 1.5) / 4.0);
-                bool usable = all(greaterThan(at, vec2(0.0))) && all(lessThan(at, cb.renderScale.xy)) && !IsWeapon(at) && readDepthLod(at) > 40.0;
+        for (int y = 0; y < 2; y++) {
+            for (int x = 0; x < 2; x++) {
+                vec2 at = uv + du * ((float(x) - 0.5) * 0.5) + dv * ((float(y) - 0.5) * 0.5);
+                float tapZ = readDepthLod(at);
+                bool usable = all(greaterThan(at, vec2(0.0))) && all(lessThan(at, cb.renderScale.xy)) && !IsWeapon(at) && tapZ > 40.0 && (SkyFallback >= -0.5 || tapZ < farZ * 0.98);
                 vec3 c = linearize(textureLod(sampler2D(t_rendered, LINEAR_S), at, 0.0).rgb);
                 float brightest = max(c.r, max(c.g, c.b));
                 sum += usable ? c * min(1.0, 8.0 / max(brightest, 1.0e-4)) : vec3(0.0);
@@ -82,7 +93,7 @@ void main() {
         }
         if (found > 0.0) {
             vec2 edge = min(suv, 1.0 - suv);
-            float blend = CaptureBlend * saturate(min(edge.x, edge.y) * 20.0) * found / 16.0;
+            float blend = CaptureBlend * saturate(min(edge.x, edge.y) * 20.0) * found / 4.0;
             result = mix(result, vec4(sum / found, 1.0), blend);
         }
     }

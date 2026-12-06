@@ -58,8 +58,8 @@ vec4 applyInteriorShadowDepth(vec2 coord, vec4 color, float shadowSample, float 
     Shadow = clamp(mix(darkness, 1.0, Shadow), 0.0, 1.0); // shadow darkness to apply in the scene - 0 is full shadow 1 is full light
     float shadowPower = 1.0 - Shadow;                     // 1 is full shadow, useful for scaling effect
 
-    // apply shadows to darkest values (< 1)
-    vec4 finalColor = clamp(Shadow * pow(clamp(color, 0.0, 1.0), vec4(1.0 - shadowPower * 0.2)), 0.0, 1.0); // boost the gamma of the base image
+    // apply linear interior darkening without gamma-lifting dark detail into flat grey
+    vec4 finalColor = clamp(Shadow * clamp(color, 0.0, 1.0), 0.0, 1.0);
     // add some saturation back to the darker parts of the image: lerp(luma(finalColor), finalColor, ...)
     finalColor = mix(vec4(luma(finalColor)), finalColor, 1.0 + shadowPower * 0.3);
 

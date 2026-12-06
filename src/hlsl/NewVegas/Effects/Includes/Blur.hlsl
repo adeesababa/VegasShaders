@@ -1,3 +1,5 @@
+#ifndef NVR_EFFECTS_BLUR_HLSL
+#define NVR_EFFECTS_BLUR_HLSL
 #define cKernelSize (12)
 static const float2 OffsetMaskH = float2(1.0, 0.0);
 static const float2 OffsetMaskV = float2(0.0, 1.0);
@@ -76,3 +78,4 @@ float4 Blur(VSOUT px, uniform sampler2D buf,  uniform float2 offset_mask, unifor
     return float4(color.rgb, 1.0);
 }
 #endif // BLUR_FULL_WRITE_ONLY
+#endif // NVR_EFFECTS_BLUR_HLSL

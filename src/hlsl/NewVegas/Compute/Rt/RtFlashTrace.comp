@@ -49,7 +49,7 @@ void main() {
 		float tEnd = 1.0 - p.params.y / dist;
 		float tMin = min(offset / dist, tEnd);
 		rayQueryEXT q;
-		rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT, uint(p.params.z), origin, tMin, toLight, tEnd);
+		rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT, uint(p.params.z) & ~0x01u, origin, tMin, toLight, tEnd);
 		for (uint rtCap_ = 0u; rayQueryProceedEXT(q); ) if (++rtCap_ > 256u) { rayQueryTerminateEXT(q); break; } else { }
 		if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT) lit = 0.0;
 	}

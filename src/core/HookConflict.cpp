@@ -288,9 +288,10 @@ namespace {
 	}
 
 	bool IsCooperativeException(const std::string& dllName, Domain domain, SIZE_T addr, bool hardConflict) {
+		const std::string low = ToLower(dllName);
+		if (low == "nvse_stewie_tweaks.dll") return true;
 		if (hardConflict) return false;
 		if (domain == Domain::ExtraCamera) return true;
-		const std::string low = ToLower(dllName);
 		if (low == "lodflickerfix.dll" || low == "vanillaplusterrain.dll")
 			return true;
 		if ((low == "fallout shader loader.dll" || low == "shaderloader.dll") &&
@@ -448,6 +449,10 @@ namespace {
 					: f->dllName + " installs runtime hooks in Vegas Shaders' rendering path (") +
 					exList + (f->hardConflict ? ". " : "). ") +
 					"Disable or remove " + f->dllName + " in Mod Organizer 2 / Vortex (or Data\\NVSE\\Plugins) if visuals, RenderScale, DoF, water, or shadows break.";
+				const std::string dllLow = ToLower(f->dllName);
+				if (dllLow.find("dof-fix") != std::string::npos || dllLow.find("doffix") != std::string::npos) {
+					fix += " Uninstall the whole Depth of Field Fix mod or also delete Data\\Shaders\\Loose\\ISDOF.pso and ISDOF.vso (leaving those loose shaders behind without DoF-Fix.dll blurs NPC faces in dialogue).";
+				}
 
 				std::string logLine = "HOOKCONFLICT " + f->dllName +
 					(f->hardConflict ? " [HARD]: " : ": ") + domList + " | " + exList;

@@ -63,7 +63,7 @@ namespace ShaderFallback {
 		const char* Loss;		// what is different without it
 	};
 	inline const FeatureInfo Features[FeatureCount] = {
-		{ "Shaders.WetnessEffects.Status", "Enabled", true, "Wetness Effects", "Wetness Effects", "off on every surface for this session; Wet World's screen pass draws the rain wetness instead" },
+		{ "Shaders.WetnessEffects.Status", "Enabled", true, "Wetness Effects", "Wetness Effects", "off on every surface for this session: no wet ground or puddles in the rain (DXVK has no shader length limit)" },
 		{ "Shaders.Terrain.Macro", "Enabled", false, "Terrain Macro", "Terrain Macro", "no large-scale colour variation on the ground" },
 		{ "Shaders.Terrain.Variation", "Enabled", false, "Terrain Variation", "Terrain Variation", "the ground textures repeat as they do without it" },
 		{ "Shaders.Terrain.Blending", "Enabled", false, "Terrain Blending", "Terrain Blending", "objects meet the ground in a hard line" },

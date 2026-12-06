@@ -38,6 +38,17 @@ namespace {
 
 	bool Exists(const std::string& relative) { return GetFileAttributesA((Paths::GameRoot() + "\\" + relative).c_str()) != INVALID_FILE_ATTRIBUTES; }
 
+	bool FileContains(const std::string& relative, const char* needle) {
+		if (!needle || !*needle) return false;
+		FILE* f = nullptr;
+		if (fopen_s(&f, (Paths::GameRoot() + "\\" + relative).c_str(), "rb") != 0 || !f) return false;
+		char buf[65536];
+		const size_t n = fread(buf, 1, sizeof(buf), f);
+		fclose(f);
+		const size_t needleLen = strlen(needle);
+		return n >= needleLen && std::search(buf, buf + n, needle, needle + needleLen) != buf + n;
+	}
+
 	bool AnyFile(const std::string& relativeFolder, const char* pattern) {
 		WIN32_FIND_DATAA entry;
 		const HANDLE search = FindFirstFileA((Paths::GameRoot() + "\\" + relativeFolder + pattern).c_str(), &entry);
@@ -216,6 +227,18 @@ void InstallCheck::OnDevice(const std::string& gpuWindows, const std::string& gp
 void InstallCheck::OnPlugins(const std::vector<std::string>& plugins) {
 	gLoadedPlugins = plugins;
 	gPluginsSeen = true;
+	Clear("orphaned_shaders");
+	bool hasShaderLoader = false, hasDofFix = false;
+	for (const std::string& p : plugins) {
+		const std::string low = Lower(p);
+		if (low == "fallout shader loader.dll" || low == "shaderloader.dll") hasShaderLoader = true;
+		if (low.find("dof-fix") != std::string::npos || low.find("doffix") != std::string::npos) hasDofFix = true;
+	}
+	if (hasShaderLoader && !hasDofFix && FileContains("Data\\Shaders\\Loose\\ISDOF.pso", "DepthParams")) {
+		Add(Level::Warning, "orphaned_shaders",
+			"Orphaned Depth of Field Fix shader: Data\\Shaders\\Loose\\ISDOF.pso (DoF-Fix.dll is not loaded)",
+			"Fallout Shader Loader is still loading DoF-Fix's loose ISDOF.pso without DoF-Fix.dll, which breaks vanilla dialogue/VATS depth of field (blurring NPC faces). Uninstall the entire Depth of Field Fix mod or delete Data\\Shaders\\Loose\\ISDOF.pso and ISDOF.vso.");
+	}
 }
 
 void InstallCheck::OnLoadOrder(const std::vector<std::string>& plugins, unsigned hash) {

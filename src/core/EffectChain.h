@@ -66,4 +66,6 @@ namespace EffectChain {
 	};
 	// Runs the stage's table in order (stops early only if a step sets ctx.stop).
 	void Run(ShaderManager* manager, Stage stage, ChainContext& ctx);
+	// Optional callback invoked for each step executed (DeepProbe per-step VS CPU breakdown).
+	inline void (*OnStepCpu)(const char* name, double ms) = nullptr;
 }

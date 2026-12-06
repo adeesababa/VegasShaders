@@ -1,4 +1,5 @@
 #include "../../core/DxvkCompute.h"
+#include "../VolumetricClouds/VolumetricClouds.h"
 #include "SunGlare.h"
 
 // UNOFFICIAL 2026-11-13 (modern lighting): see SunGlare.h and README.md.
@@ -125,7 +126,8 @@ struct SunGlareUniforms {
 struct SunGlarePush {
 	UInt32 linearSampler;
 	UInt32 pointSampler;
-	UInt32 pad[2];
+	UInt32 cloudValid;
+	UInt32 pad;
 };
 
 static IDirect3DBaseTexture9* SunGlareNamedTex(const char* name) {
@@ -133,16 +135,18 @@ static IDirect3DBaseTexture9* SunGlareNamedTex(const char* name) {
 	return (found == TheTextureManager->TextureNames.end() || !found->second) ? nullptr : *found->second;
 }
 
-static ID3D9NvrExtPipeline* SunGlarePipeline(EffectRecord::ExtPass& pass, const char* spvName, NVR_EXT_BLEND blend) {
+static ID3D9NvrExtPipeline* SunGlarePipeline(EffectRecord::ExtPass& pass, const char* spvName, NVR_EXT_BLEND blend, UINT texCount = 2) {
 	if (!pass.Tried) {
 		pass.Tried = true;
-		NVR_EXT_BINDING_DESC bindings[5] = {};
-		bindings[0].Set = 1; bindings[0].Binding = 0; bindings[0].Type = NVR_EXT_BIND_SAMPLED_IMAGE; bindings[0].Slot = 0; bindings[0].ViewType = NVR_EXT_VIEW_2D;
-		bindings[1].Set = 1; bindings[1].Binding = 1; bindings[1].Type = NVR_EXT_BIND_SAMPLED_IMAGE; bindings[1].Slot = 1; bindings[1].ViewType = NVR_EXT_VIEW_2D;
-		bindings[2].Set = 2; bindings[2].Binding = 0; bindings[2].Type = NVR_EXT_BIND_UNIFORM_BUFFER; bindings[2].Slot = 0; bindings[2].ViewType = NVR_EXT_VIEW_2D;
-		bindings[3].Type = NVR_EXT_BIND_SAMPLER; bindings[3].Slot = 0; bindings[3].PushOffset = 0;
-		bindings[4].Type = NVR_EXT_BIND_SAMPLER; bindings[4].Slot = 1; bindings[4].PushOffset = 4;
-		pass.Pipeline = DxvkCompute::CreateGraphicsPipeline(spvName, bindings, _countof(bindings), sizeof(SunGlarePush), true, 1, blend);
+		NVR_EXT_BINDING_DESC bindings[6] = {};
+		UINT n = 0;
+		for (UINT i = 0; i < texCount; i++) {
+			bindings[n++] = { 1, i, NVR_EXT_BIND_SAMPLED_IMAGE, i, NVR_EXT_VIEW_2D, FALSE, 0 };
+		}
+		bindings[n++] = { 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 };
+		bindings[n++] = { 0, 0, NVR_EXT_BIND_SAMPLER, 0, NVR_EXT_VIEW_2D, FALSE, 0 };
+		bindings[n++] = { 0, 0, NVR_EXT_BIND_SAMPLER, 1, NVR_EXT_VIEW_2D, FALSE, 4 };
+		pass.Pipeline = DxvkCompute::CreateGraphicsPipeline(spvName, bindings, n, sizeof(SunGlarePush), true, 1, blend);
 	}
 	return pass.Pipeline;
 }
@@ -182,20 +186,23 @@ bool SunGlareEffect::ExtRunCover(IDirect3DDevice9* Device) {
 	SunGlareUniforms uniforms;
 	if (!FillUniforms(uniforms)) return false;
 	ID3D9NvrExtBuffer* cb = ExtUniforms(extUniforms, &uniforms, sizeof(uniforms));
-	ID3D9NvrExtPipeline* pipeline = SunGlarePipeline(extCover, "SunGlareCover", NVR_EXT_BLEND_ALPHA);
+	ID3D9NvrExtPipeline* pipeline = SunGlarePipeline(extCover, "SunGlareCover", NVR_EXT_BLEND_ALPHA, 3);
 	ID3D9NvrExtSampler* linear = DxvkCompute::LinearClamp();
 	ID3D9NvrExtSampler* point = DxvkCompute::PointClamp();
 	if (!cb || !pipeline || !linear || !point) return false;
 	const DWORD frame = (DWORD)TheFrameRateManager->FrameNumber;
 	if (frame - coverFrame > 1) Device->ColorFill(coverSurface, NULL, D3DCOLOR_ARGB(0, 0, 0, 0));
 	coverFrame = frame;
-	NVR_EXT_RESOURCE_BINDING resources[5] = {};
+	VolumetricCloudsEffect* vc = TheShaderManager->Effects.VolumetricClouds;
+	IDirect3DBaseTexture9* cloudHist = (vc && vc->Enabled && vc->ShouldRender() && vc->Textures.HistoryRead) ? vc->Textures.HistoryRead : nullptr;
+	NVR_EXT_RESOURCE_BINDING resources[6] = {};
 	resources[0].Slot = 0; resources[0].Type = NVR_EXT_BIND_SAMPLED_IMAGE; resources[0].pResource = rendered;
 	resources[1].Slot = 1; resources[1].Type = NVR_EXT_BIND_SAMPLED_IMAGE; resources[1].pResource = depth;
-	resources[2].Slot = 0; resources[2].Type = NVR_EXT_BIND_UNIFORM_BUFFER; resources[2].pResource = cb;
-	resources[3].Slot = 0; resources[3].Type = NVR_EXT_BIND_SAMPLER; resources[3].pResource = linear;
-	resources[4].Slot = 1; resources[4].Type = NVR_EXT_BIND_SAMPLER; resources[4].pResource = point;
-	SunGlarePush push = {};
+	resources[2].Slot = 2; resources[2].Type = NVR_EXT_BIND_SAMPLED_IMAGE; resources[2].pResource = cloudHist ? cloudHist : depth;
+	resources[3].Slot = 0; resources[3].Type = NVR_EXT_BIND_UNIFORM_BUFFER; resources[3].pResource = cb;
+	resources[4].Slot = 0; resources[4].Type = NVR_EXT_BIND_SAMPLER; resources[4].pResource = linear;
+	resources[5].Slot = 1; resources[5].Type = NVR_EXT_BIND_SAMPLER; resources[5].pResource = point;
+	SunGlarePush push = { 0, 0, cloudHist ? 1u : 0u, 0u };
 	return ExtDrawTo(pipeline, &coverSurface, 1, resources, _countof(resources), &push, sizeof(push), nullptr, ExtUv::ScreenQuad);
 }
 

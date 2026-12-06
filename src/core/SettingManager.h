@@ -327,7 +327,8 @@ public:
 		tomlValue*		UserSection(const char* section);	// the user's own table for a section, or NULL
 		static void		StorageKeys(const char* section, StringList* steps);
 		void			UpdateOldDefaults();	// one-time moves of saved old defaults ([_Unofficial] SettingsVersion)
-		static constexpr int UnofficialSettingsVersion = 106;	// user config [_Unofficial] SettingsVersion this build brings it up to
+		void			ApplyRainWetnessSwitch();	// UNOFFICIAL 2026-11-20 deferred wetness step 3: one Rain wetness switch (Wetness Effects' drives Puddles')
+		static constexpr int UnofficialSettingsVersion = 108;	// user config [_Unofficial] SettingsVersion this build brings it up to
 
 		tomlValue		TomlConfig;		// the user's settings
 		tomlValue		DefaultConfig;	// the defaults (with their comments)
@@ -375,6 +376,7 @@ public:
 	MenuSwitch				GetMenuShaderSwitch(const char* Name);
 	bool					GetMenuShaderEnabled(const char* name);
 	void					SetMenuShaderEnabled(const char* name, bool enabled);
+	bool					RainWetnessOneSwitch();	// UNOFFICIAL 2026-11-20 deferred wetness step 3: Puddles follows Wetness Effects' switch (has none of its own)
 	bool					GetMenuMiscEnabled(const char* key);	// [Main.Main.Misc]
 	void					SetMenuMiscEnabled(const char* key, bool enabled);
 	SettingsWaterStruct*	GetSettingsWater(const char* location);	// NULL when there is no such set

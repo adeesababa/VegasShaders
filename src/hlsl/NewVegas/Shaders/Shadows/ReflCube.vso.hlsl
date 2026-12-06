@@ -47,7 +47,6 @@ VtxVaryings main(VtxAttrs va) {
 
     float4 tmp_r0 = float4(va.f_position.xyz, 1.0f);
     float3 worldN = va.f_normal;
-    float plant_lean = 0.0f;
 
     if (TESR_ShadowData.x == 1.0f) { // Skinned (Actors)
         float4 ofs = va.f_blendindexes.zyxw * loc_const_0.y;
@@ -67,18 +66,8 @@ VtxVaryings main(VtxAttrs va) {
         float3 tmp_n4 = mul(float3x4(Bones[0 + ofs.y], Bones[1 + ofs.y], Bones[2 + ofs.y]), nw_v);
         worldN = ((1.0f - weight(va.f_blendweight.xyz)) * tmp_n8) + (va.f_blendweight.z * tmp_n6) + (va.f_blendweight.x * tmp_n5) + (tmp_n4 * va.f_blendweight.y);
     }
-    else if (TESR_ShadowData.x == 2.0f) { // Leaves (SpeedTree)
-        float4 rock_params = RockParams, rustle_params = RustleParams;
-        [branch] if (TESR_PlantLeafWind.w > 0.0f) {
-            const float2 base_col = float2(TESR_ShadowWorldTransform._m30, TESR_ShadowWorldTransform._m31) + TESR_CameraPosition.xy;
-            const float gust_f = PlantLeafGust(base_col, TESR_PlantLeafWind.xy, TESR_PlantLeafWind.z);
-            const float boost_f = 1.0f + TESR_PlantLeafWind2.w * gust_f;
-            rock_params.x *= boost_f;
-            rustle_params.x *= boost_f;
-            const float rise_f = saturate(va.f_position.z * TESR_PlantLeafWind2.z);
-            plant_lean = TESR_PlantLeafWind2.y * gust_f * rise_f * rise_f;
-        }
-        tmp_r0 = SpeedTreeTransform(BillboardUp, BillboardRight, rock_params, rustle_params, Bones, WIND_MATRICES_BASE, LEAF_BASE_BASE, va.f_blendindexes, tmp_r0);
+    else if (TESR_ShadowData.x == 2.0f) { // Leaves (SpeedTree): skip dynamic gust wind math for 64px cubemap
+        tmp_r0 = SpeedTreeTransform(BillboardUp, BillboardRight, RockParams, RustleParams, Bones, WIND_MATRICES_BASE, LEAF_BASE_BASE, va.f_blendindexes, tmp_r0);
         worldN = float3(0.0f, 0.0f, 1.0f);
     }
     else if (TESR_ShadowData.x == 3.0f) { // Terrain LOD
@@ -91,16 +80,11 @@ VtxVaryings main(VtxAttrs va) {
         tmp_r0.z = tmp_r1.z - ((tmp_q0 * tmp_q1) * LODLandParams.y);
     }
 
-#if PLANT_WIND_ON
-    [branch] if (TESR_ShadowData.x == 0.0f && PlantA.x < -0.5f) tmp_r0.xyz += PlantWindMove(tmp_r0.xyz);
-#endif
-
     if (TESR_ShadowData.x != 1.0f) {
         tmp_r0 = mul(tmp_r0, TESR_ShadowWorldTransform);
         if (TESR_ShadowData.x != 2.0f)
             worldN = mul(worldN, (float3x3)TESR_ShadowWorldTransform);
     }
-    [branch] if (plant_lean != 0.0f) tmp_r0.xy += TESR_PlantLeafWind3.xy * plant_lean;
 
     float3 relPos = tmp_r0.xyz;
     vr.f_position = mul(tmp_r0, TESR_ShadowViewProjTransform);

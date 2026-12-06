@@ -39,7 +39,8 @@ void TerrainShaders::BeginWorldScene() {
 	TerrainShaders* terrain = TheShaderManager->Shaders.Terrain;
 	// UNOFFICIAL 2026-10-27: displacement's ObjectBlend (PrepareDisplaceDepth) takes the same copy, with or without blending.
 	const bool wanted = terrain && (terrain->BlendingSettings.Enabled || DxvkCompute::DisplaceDepthWanted());
-	if (!wanted || !TheTextureManager->TerrainBlendDepthTexture || !TheShaderManager->GameState.isExterior) return;
+	if (!wanted || !TheShaderManager->GameState.isExterior) return;
+	if (!TheTextureManager->TerrainBlendDepthTexture) return;
 	IDirect3DSurface9* depth = nullptr;
 	TheRenderManager->device->GetDepthStencilSurface(&depth);
 	if (!depth) return;

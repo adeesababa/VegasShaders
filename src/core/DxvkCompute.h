@@ -19,7 +19,7 @@ public:
 	static void					Initialize(IDirect3DDevice9* device);	// RenderManager::Initialize; logs the outcome
 	static bool					HasExtension() { return Ext != nullptr; }	// true when NVR DXVK extension is loaded (even if one compute pass later failed)
 	static bool					Available() { return Ext != nullptr && !Failed; }
-	static ID3D9NvrExt*			Extension() { return Ext; }
+	static ID3D9NvrExt*			Extension();
 	static const NVR_EXT_INFO&	Info() { return ExtInfo; }
 	static const char*			Status();	// one line for the log and the menu
 
@@ -66,10 +66,26 @@ public:
 	// pending; nothing for the render targets. Every Draw/Dispatch call passes its bindings through this first.
 	static void					PreLoad(const NVR_EXT_RESOURCE_BINDING* Bindings, UINT Count);
 
+	struct DxvkProfileDelta {
+		bool valid = false;
+		double frames = 0.0, frameMs = 0.0, apiMs = 0.0, dxvkWorkMs = 0.0;
+		double presentWaitMs = 0.0, csSyncMs = 0.0, gpuSyncMs = 0.0;
+		double csBusyMs = 0.0, gpuBusyMs = 0.0;
+		double draws = 0.0, renderPasses = 0.0, barriers = 0.0, submits = 0.0, csChunks = 0.0, apiCalls = 0.0;
+		unsigned long long newPipelines = 0;
+	};
+
 	// UNOFFICIAL 2026-10-26 (extension 1.5, diagnostic): while On (F10 profiling), a "DXVK PROFILE" line every 120 frames: where a frame
 	// goes between the game thread (the game and NVR outside D3D9 calls; inside them DXVK's own work and its waits), DXVK's command
 	// thread and the GPU. RenderHook calls it once a frame; an older NVR DXVK, native D3D9 or stock DXVK: nothing.
 	static void					ProfileTick(bool On);
+	static void					SetProbeProfiling(bool On);
+	static bool					ReadProfileRaw(NVR_EXT_PROFILE& Out);
+	static DxvkProfileDelta		ComputeProfileDelta(const NVR_EXT_PROFILE& A, const NVR_EXT_PROFILE& B);
+	// Opt-in per-.spv GPU timing through GpuTimer/GpuProfileScope (DeepProbe Exact per-shader GPU mode).
+	static void					SetSpvTiming(bool On, IDirect3DDevice9* Device);
+	static bool					SpvTimingActive();
+	static const char*			PipelineName(ID3D9NvrExtPipeline* Pipeline);
 
 	// Phase 2 (extension 1.2): [Main.Main.Performance] NvrDxvkReplacements. Called by ShaderRecord::LoadShader before the device
 	// sees a pixel shader's bytecode: if Data\Shaders\VegasShaders\Compute\Replace\<Name>@<hash>.spv (FNV-1a of the bytecode,

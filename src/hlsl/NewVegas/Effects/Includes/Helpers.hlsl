@@ -1,5 +1,7 @@
 // Small shared helpers for the post-process effects: range remaps, luma, colour constants,
 // sRGB <-> linear conversion and a ten-way colour picker.
+#ifndef NVR_EFFECTS_HELPERS_HLSL
+#define NVR_EFFECTS_HELPERS_HLSL
 
 // remap between [0,1] and [-1,1]
 #define	expand(x)	        (((x) - 0.5f) / 0.5f)
@@ -96,3 +98,4 @@ float3 selectColor(float sel, float3 c0, float3 c1, float3 c2, float3 c3, float3
     if (sel >= 0.9 && sel < 1.0) return c9;
     return black.rgb;
 }
+#endif // NVR_EFFECTS_HELPERS_HLSL

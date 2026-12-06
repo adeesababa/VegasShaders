@@ -52,6 +52,8 @@
 #include "Branding.h"
 #include "Paths.h"
 #include "DxvkCompute.h"
+#include "EffectChain.h"
+#include "GpuDrivenWorld.h"
 #include "DeepProbeWriter.h"
 
 namespace DeepProbe {
@@ -64,6 +66,9 @@ namespace DeepProbe {
 	static constexpr unsigned kLiveStackCopy = 16 * 1024;		// live mode: shorter copy, shorter suspension
 	static constexpr unsigned kMaxScripts = 8192;
 	static constexpr unsigned kMaxCensusMeshes = 4096;
+	static constexpr unsigned kMaxLiveGpu = 256;
+	static constexpr unsigned kMaxGameShaders = 1024;
+	static constexpr unsigned kGpuSampleCap = 2048;
 	static constexpr unsigned kNoBucket = CpuSplit::kBucketCount;
 	static constexpr unsigned kRows = CpuSplit::kBucketCount + 1;
 	static constexpr unsigned kFrameBins = 10000;				// 0.1 ms bins up to 1 s (+1 overflow bin)
@@ -136,8 +141,26 @@ namespace DeepProbe {
 	};
 	struct GpuPassRow {
 		std::string name;
+		double avgMs = 0.0, perFrameMs = 0.0, p50Ms = 0.0, p90Ms = 0.0, maxMs = 0.0;
+		unsigned samples = 0, zeroSamples = 0;
+		bool isSubPass = false;
+	};
+	struct ShaderGpuRow {
+		std::string context, name;
+		bool isNvr = false;
 		double avgMs = 0.0, maxMs = 0.0;
-		unsigned samples = 0;
+		unsigned frames = 0;
+	};
+	struct GameShaderRow {
+		std::string psName, vsName, sampleMesh, contextDesc;
+		bool psNvr = false, vsNvr = false;
+		double bindsPerFrame = 0.0, hookMsPerFrame = 0.0;
+		unsigned long long binds = 0;
+	};
+	struct VsCpuStepRow {
+		std::string name;
+		double avgMs = 0.0, maxMs = 0.0;
+		unsigned calls = 0;
 	};
 	struct DrawModRow {
 		std::string modName;
@@ -150,12 +173,14 @@ namespace DeepProbe {
 	struct SpikeRow {
 		UInt32 frame = 0;
 		double atSec = 0.0, ms = 0.0, stageMs = 0.0, scriptMs = 0.0;
-		std::string dlls, stage, script;	// dlls: "name 40%; name 25%" (sampled, near view); empty when no sample fell in it
+		float gpuPassMs = 0.0f;
+		unsigned newPipelines = 0;
+		std::string dlls, stage, script, gpuPass, shaderDetail;	// dlls: "name 40%; name 25%" (sampled, near view); empty when no sample fell in it
 	};
 
 	struct Summary {
 		bool valid = false;
-		bool live = false, final = true;
+		bool live = false, final = true, exactShaderGpu = false;
 		double durationSec = 0.0;
 		unsigned frames = 0, loadingFrames = 0, spikesTotal = 0;
 		double loadingMs = 0.0;
@@ -163,7 +188,7 @@ namespace DeepProbe {
 		double avgFps = 0.0, low1Fps = 0.0, low01Fps = 0.0;
 		double updateMs = 0.0, renderCpuMs = 0.0, presentMs = 0.0, gpuVegasMs = 0.0;
 		double ai1BusyMs = 0.0, ai2BusyMs = 0.0;
-		double vasUsedMB = 0.0, vasTotalMB = 0.0;
+		double vasUsedMB = 0.0, vasTotalMB = 0.0, texMemFreeMB = 0.0;
 		double probeMs = 0.0, probeSamplerMs = 0.0, probeScriptMs = 0.0, probeOwnMs = 0.0, stallUsPerSample = 0.0;
 		unsigned loadedPlugins = 0, loadedDlls = 0;
 		unsigned censusWorldDraws = 0, censusFirstPersonDraws = 0, censusReflDraws = 0, censusOtherDraws = 0;
@@ -174,6 +199,11 @@ namespace DeepProbe {
 		unsigned long long totalScriptCalls = 0;
 		double totalScriptSelfMs = 0.0;
 		bool scriptHookOk = false;
+		DxvkCompute::DxvkProfileDelta dxvk;
+		GpuDrivenWorld::LiveStats gdw;
+		double shaderHookMsPerFrame = 0.0;
+		unsigned shaderBindsPerFrame = 0, shaderPixelChangesPerFrame = 0, shaderNvrUploadsPerFrame = 0, shaderFamilyChangesPerFrame = 0, shaderFirstUsesTotal = 0;
+		unsigned shaderTimelineFrames = 0, shaderTimelineDropped = 0, shaderTimelineMaxMarks = 0;
 		std::string cellDesc, runtimeDesc, verdict, folder;
 		std::vector<StageRow> stages;
 		std::vector<DllRow> dlls;
@@ -181,6 +211,10 @@ namespace DeepProbe {
 		std::vector<ScriptModRow> scriptMods;
 		std::vector<ScriptRow> scripts;
 		std::vector<GpuPassRow> gpuPasses;
+		std::vector<GpuPassRow> spvPasses;
+		std::vector<ShaderGpuRow> shaderGpu;
+		std::vector<GameShaderRow> gameShaders;
+		std::vector<VsCpuStepRow> vsCpuSteps;
 		std::vector<DrawModRow> drawMods;
 		std::vector<DrawMeshRow> drawMeshes;
 		std::vector<SpikeRow> spikes;		// newest first
@@ -191,23 +225,43 @@ namespace DeepProbe {
 	struct LiveDll { std::string name, role; double nearMs = 0.0, ownMs = 0.0; };
 	struct LiveScriptMod { std::string name; double ms = 0.0; };
 	struct LiveStage { const char* name = ""; double ms = 0.0; };
-	struct LiveSpike { double agoSec = 0.0; float ms = 0.0f; std::string dlls, stage, script; };
+	struct LiveGpuPass { std::string name; double perFrameMs = 0.0, avgRunMs = 0.0, maxMs = 0.0; unsigned samples = 0; bool isSubPass = false; };
+	struct LiveSpike { double agoSec = 0.0; float ms = 0.0f; std::string dlls, stage, script, extra; };
 	struct LiveView {
-		bool live = false;
+		bool live = false, exactShaderGpu = false;
 		int windowSec = 10;
 		double recSec = 0.0, windowAvgMs = 0.0, avg1Ms = 0.0, avg10Ms = 0.0, avgSessionMs = 0.0, p99SessionMs = 0.0, worst10Ms = 0.0;
-		double updateMs = 0.0, renderMs = 0.0, presentMs = 0.0;
+		double updateMs = 0.0, renderMs = 0.0, presentMs = 0.0, gpuVegasMs = 0.0, texMemFreeMB = 0.0;
 		double probeMs = 0.0, probeSamplerMs = 0.0, probeScriptMs = 0.0, probeOwnMs = 0.0, stallUs = 0.0, samplesPerSec = 0.0;
 		double nextAutosaveSec = -1.0;
 		unsigned frames = 0, spikes = 0, windowSamples = 0, missed = 0, watchdogTrips = 0;
 		bool samplerOff = false;
+		DxvkCompute::DxvkProfileDelta dxvk;
+		GpuDrivenWorld::LiveStats gdw;
 		std::string folder;
 		std::vector<LiveDll> dlls;
 		std::vector<LiveScriptMod> scriptMods;
 		std::vector<LiveStage> stages;
+		std::vector<LiveGpuPass> gpuPasses;
 		std::vector<LiveSpike> spikesList;	// newest first
 		float recent[kRecent] = {};
 		int recentHead = 0;
+	};
+
+	// ---- Effect Impact Sweep (Batch 3) ------------------------------------------------------------------------------------
+
+	struct SweepRow {
+		std::string name;
+		double offAvgMs = 0.0, offP50Ms = 0.0, offGpuBusyMs = 0.0, offRenderCpuMs = 0.0;
+		double deltaAvgMs = 0.0, deltaP50Ms = 0.0, deltaGpuBusyMs = 0.0, deltaRenderCpuMs = 0.0;
+		unsigned frames = 0;
+	};
+	struct SweepSummary {
+		bool valid = false;
+		std::string cellDesc, runtimeDesc, reportPath, reportText;
+		double baseAvgMs = 0.0, baseP50Ms = 0.0, baseGpuBusyMs = 0.0, baseRenderCpuMs = 0.0;
+		unsigned baseFrames = 0;
+		std::vector<SweepRow> rows;
 	};
 
 	// ---- Pure-POD SEH helpers (no C++ objects requiring stack unwinding inside __try) -------------------------------------
@@ -418,7 +472,42 @@ namespace DeepProbe {
 
 		struct GpuStat {
 			double sumMs = 0.0, maxMs = 0.0;
-			unsigned samples = 0;
+			unsigned samples = 0, zeroSamples = 0;
+			int liveIdx = -1;
+			std::vector<float> sampleBuf;
+			void AddSample(double ms) {
+				sumMs += ms;
+				if (ms > maxMs) maxMs = ms;
+				if (ms <= 0.0) zeroSamples++;
+				samples++;
+				if (sampleBuf.size() < kGpuSampleCap) {
+					sampleBuf.push_back((float)ms);
+				} else {
+					const unsigned slot = (samples * 2654435761u) % kGpuSampleCap;
+					sampleBuf[slot] = (float)ms;
+				}
+			}
+		};
+
+		struct ShaderGpuStat {
+			std::string context, name;
+			bool isNvr = false;
+			double sumMs = 0.0, maxMs = 0.0;
+			unsigned frames = 0;
+		};
+
+		struct GameShaderRec {
+			const void* psKey = nullptr;
+			std::string psName, vsName, sampleMesh;
+			bool psNvr = false, vsNvr = false;
+			unsigned contextMask = 0;
+			unsigned long long binds = 0;
+			double hookMs = 0.0;
+		};
+
+		struct VsCpuStepStat {
+			double sumMs = 0.0, maxMs = 0.0;
+			unsigned calls = 0;
 		};
 
 		struct CensusMod {
@@ -434,9 +523,13 @@ namespace DeepProbe {
 		struct SpikeRec {
 			LONG frame = 0;
 			float ms = 0.0f, stageMs = 0.0f, scriptMs = 0.0f, scriptTotalMs = 0.0f;
+			float gpuPassMs = 0.0f;
 			double atMs = 0.0;
 			UInt8 stage = 0xFF;				// CpuSplit bucket, 0xFF = none
 			UInt16 scriptMod = 0x100;		// load-order index, 0x100 = none
+			unsigned newPipelines = 0;
+			char gpuPass[64] = {};
+			char shaderDetail[256] = {};
 			bool dllsIn = false;
 			UInt16 dllTotal = 0;
 			UInt8 dllN = 0;
@@ -496,9 +589,23 @@ namespace DeepProbe {
 			unsigned activeLights, totalLights;
 			unsigned actorsHigh, actorsMidHigh, actorsMidLow, actorsLow;
 			unsigned loadedPlugins;
-			double vasUsedMB, vasTotalMB;
+			double vasUsedMB, vasTotalMB, texMemFreeMB;
 			char cellDesc[200];
 			CensusMod censusByMod[256];
+			GpuDrivenWorld::LiveStats gdw;
+
+			// Live-mode GPU pass accumulators (main thread; POD for lockless SecSnap copy)
+			char gpuPassNames[kMaxLiveGpu][64];
+			double gpuPassSumMs[kMaxLiveGpu];
+			double gpuPassMaxMs[kMaxLiveGpu];
+			unsigned gpuPassSamples[kMaxLiveGpu];
+			unsigned gpuPassCount;
+
+			// ShaderSplit counters (main thread)
+			unsigned long long shaderBindsTotal, shaderPixelChangesTotal, shaderNvrUploadsTotal, shaderFamilyChangesTotal;
+			unsigned shaderFirstUsesTotal;
+			double shaderHookMsTotal;
+			unsigned shaderTimelineFrames, shaderTimelineDropped, shaderTimelineMaxMarks;
 		};
 
 		// Cumulative values once a second (live mode), for the 1 s / 10 s windows.
@@ -511,6 +618,9 @@ namespace DeepProbe {
 			unsigned own[kMaxModules + 1], near_[kMaxModules + 1];
 			unsigned long long modTicks[256];
 			double bucketSum[CpuSplit::kBucketCount];
+			double gpuPassSumMs[kMaxLiveGpu];
+			unsigned gpuPassSamples[kMaxLiveGpu];
+			NVR_EXT_PROFILE dxvk;
 		};
 
 		struct FrameMark { float ms; UInt8 spike; };
@@ -519,6 +629,7 @@ namespace DeepProbe {
 			Counters d;
 
 			bool live = false;
+			bool exactShaderGpu = false;
 			double durationSec = 10.0;
 			bool reopenMenu = true;
 			bool armStop = false;
@@ -533,8 +644,21 @@ namespace DeepProbe {
 			double spikeMs = 33.4, autosaveSec = 60.0;
 			bool sampleAI = true;
 
-			// GPU passes (main thread)
+			// GPU passes, .spv passes, shader split, game shaders, VS CPU steps (main thread)
 			std::unordered_map<std::string, GpuStat> gpuPasses;
+			std::unordered_map<std::string, GpuStat> spvPasses;
+			std::unordered_map<std::string, ShaderGpuStat> shaderGpu;
+			std::unordered_map<const void*, GameShaderRec> gameShaders;
+			std::unordered_map<std::string, VsCpuStepStat> vsCpuSteps;
+
+			// Per-frame DXVK + GPU spike tracking
+			IDirect3DDevice9* device = nullptr;
+			NVR_EXT_PROFILE dxvkStart = {};
+			NVR_EXT_PROFILE dxvkPrevFrame = {};
+			bool hasDxvkStart = false;
+			bool hasDxvkPrevFrame = false;
+			std::string frameWorstGpuName;
+			double frameWorstGpuMs = 0.0;
 
 			// 1-frame Census
 			bool censusArmed = false;
@@ -598,6 +722,7 @@ namespace DeepProbe {
 		// UI / Control state (main thread only)
 		inline bool PendingStart = false;
 		inline bool PendingLive = false;
+		inline bool PendingExactShaders = false;
 		inline double PendingDurationSec = 10.0;
 		inline bool PendingReopenMenu = true;
 		inline bool JustFinished = false;
@@ -609,6 +734,7 @@ namespace DeepProbe {
 		inline Summary CachedSummary;
 		inline volatile LONG GameInFront = 1;	// the game window is in front (main thread, PollProbeKey); read by the watchdog
 		inline const char* (*OtherSampler)() = nullptr;	// another stack sampler running (test builds: Render.cpp), or null
+		inline void (*SpikeDetailProvider)(char* buffer, size_t size) = nullptr;
 		inline bool SamplerZombie = false;		// a sampler thread did not stop in time: no sampler again this session
 
 		// Notes from the sampler and watchdog threads, logged by the writer thread (they never log or allocate themselves)
@@ -626,7 +752,7 @@ namespace DeepProbe {
 		// The report: built from a copy on the writer thread, handed back through Result.
 		struct ReportInput {
 			Counters d;
-			bool live = false, final = true, scriptHookOk = false;
+			bool live = false, final = true, scriptHookOk = false, exactShaderGpu = false;
 			double durationSec = 0.0, ticksPerMs = 3000000.0, nowMs = 0.0, startWallMs = 0.0, scriptCostPerCallMs = 0.0, qpcFreq = 1.0;
 			double spikeMs = 33.4;
 			unsigned sampleHz = 0;
@@ -634,8 +760,13 @@ namespace DeepProbe {
 			std::string modNameTable[256];
 			std::vector<ScriptRec> scripts;
 			std::vector<std::pair<std::string, GpuStat>> gpuPasses;
+			std::vector<std::pair<std::string, GpuStat>> spvPasses;
+			std::vector<ShaderGpuStat> shaderGpu;
+			std::vector<GameShaderRec> gameShaders;
+			std::vector<std::pair<std::string, VsCpuStepStat>> vsCpuSteps;
 			std::vector<std::pair<std::string, unsigned>> censusMeshes;
 			std::vector<SpikeRec> spikes;
+			DxvkCompute::DxvkProfileDelta dxvk;
 		};
 		struct ReportResult {
 			Summary sum;
@@ -1192,13 +1323,49 @@ namespace DeepProbe {
 			d.bucketFrames++;
 		}
 
+		inline bool IsSubPassName(const std::string& name) {
+			if (name.compare(0, 2, "  ") == 0) return true;
+			if (name.compare(0, 6, "[SPV] ") == 0) return true;
+			if (name.find("(game)") != std::string::npos) return true;
+			if (name == "Game frame total" || name == "Game call 0x871A50" || name == "Game image space" ||
+				name == "Pre-scene (to world scene)" || name == "First person: deferred (all)" ||
+				name == "TAA / DLAA (pre-tonemap HDR)" || name == "DLSS Ray Reconstruction") return true;
+			if (name.compare(0, 13, "FSR upscale (") == 0) return true;
+			return false;
+		}
+
 		inline void OnGpuPassSample(const char* name, double ms) {
 			CaptureState* st = Active;
 			if (!st || !name) return;
+			if (strncmp(name, "[SPV] ", 6) == 0) {
+				st->spvPasses[name + 6].AddSample(ms);
+				return;
+			}
 			GpuStat& g = st->gpuPasses[name];
-			g.sumMs += ms;
-			if (ms > g.maxMs) g.maxMs = ms;
-			g.samples++;
+			g.AddSample(ms);
+			if (g.liveIdx < 0 && st->d.gpuPassCount < kMaxLiveGpu) {
+				g.liveIdx = (int)st->d.gpuPassCount++;
+				strncpy_s(st->d.gpuPassNames[g.liveIdx], 64, name, _TRUNCATE);
+			}
+			if (g.liveIdx >= 0) {
+				st->d.gpuPassSumMs[g.liveIdx] += ms;
+				if (ms > st->d.gpuPassMaxMs[g.liveIdx]) st->d.gpuPassMaxMs[g.liveIdx] = ms;
+				st->d.gpuPassSamples[g.liveIdx]++;
+			}
+			const std::string nm(name);
+			if (!IsSubPassName(nm) && ms > st->frameWorstGpuMs) {
+				st->frameWorstGpuMs = ms;
+				st->frameWorstGpuName = nm;
+			}
+		}
+
+		inline void OnVsCpuStep(const char* name, double ms) {
+			CaptureState* st = Active;
+			if (!st || !name) return;
+			VsCpuStepStat& v = st->vsCpuSteps[name];
+			v.sumMs += ms;
+			if (ms > v.maxMs) v.maxMs = ms;
+			v.calls++;
 		}
 
 		// ---- Histograms -------------------------------------------------------------------------------------------------
@@ -1283,6 +1450,47 @@ namespace DeepProbe {
 			return idx < 256 ? in.modNameTable[idx] : none;
 		}
 
+		inline std::string FormatContextMask(unsigned mask) {
+			std::string out;
+			static const char* const tags[5] = { "W", "R", "1P", "Ext", "Oth" };
+			for (int i = 0; i < 5; i++) {
+				if (mask & (1u << i)) {
+					if (!out.empty()) out += '/';
+					out += tags[i];
+				}
+			}
+			return out.empty() ? "-" : out;
+		}
+
+		inline std::vector<GpuPassRow> FinalizeGpuRows(const std::vector<std::pair<std::string, GpuStat>>& src, double frameDiv, double* topLevelSumOut) {
+			std::vector<GpuPassRow> rows;
+			rows.reserve(src.size());
+			double vsTotal = 0.0;
+			for (const auto& kv : src) {
+				if (!kv.second.samples) continue;
+				GpuPassRow r;
+				r.name = kv.first;
+				r.samples = kv.second.samples;
+				r.zeroSamples = kv.second.zeroSamples;
+				r.avgMs = kv.second.sumMs / kv.second.samples;
+				r.perFrameMs = kv.second.sumMs / frameDiv;
+				r.maxMs = kv.second.maxMs;
+				r.isSubPass = IsSubPassName(r.name);
+				if (!kv.second.sampleBuf.empty()) {
+					std::vector<float> s = kv.second.sampleBuf;
+					std::sort(s.begin(), s.end());
+					const size_t n = s.size();
+					r.p50Ms = s[n / 2];
+					r.p90Ms = s[(n * 9) / 10];
+				}
+				if (!r.isSubPass) vsTotal += r.perFrameMs;
+				rows.push_back(std::move(r));
+			}
+			std::sort(rows.begin(), rows.end(), [](const GpuPassRow& a, const GpuPassRow& b) { return a.perFrameMs > b.perFrameMs; });
+			if (topLevelSumOut) *topLevelSumOut = vsTotal;
+			return rows;
+		}
+
 		inline ReportResult* BuildReport(const ReportInput& in) {
 			ReportResult* res = new ReportResult();
 			res->live = in.live;
@@ -1293,6 +1501,7 @@ namespace DeepProbe {
 			sum.valid = true;
 			sum.live = in.live;
 			sum.final = in.final;
+			sum.exactShaderGpu = in.exactShaderGpu;
 			sum.folder = in.folder;
 			sum.durationSec = in.durationSec < 0.001 ? 0.001 : in.durationSec;
 			sum.scriptHookOk = in.scriptHookOk;
@@ -1300,6 +1509,9 @@ namespace DeepProbe {
 			sum.loadedDlls = (unsigned)modCount;
 			sum.vasUsedMB = d.vasUsedMB;
 			sum.vasTotalMB = d.vasTotalMB;
+			sum.texMemFreeMB = d.texMemFreeMB;
+			sum.dxvk = in.dxvk;
+			sum.gdw = d.gdw;
 			sum.cellDesc = d.cellDesc;
 			sum.runtimeDesc = in.runtimeDesc;
 			sum.activeLights = d.activeLights;
@@ -1350,26 +1562,63 @@ namespace DeepProbe {
 			sum.probeMs = sum.probeSamplerMs + sum.probeScriptMs + sum.probeOwnMs;
 			sum.stallUsPerSample = d.threadSamples[0] ? (double)d.stallQpc / qpcPerMs * 1000.0 / d.threadSamples[0] : 0.0;
 
-			// GPU passes
-			for (const auto& kv : in.gpuPasses) {
-				if (!kv.second.samples) continue;
-				GpuPassRow r;
-				r.name = kv.first;
-				r.avgMs = kv.second.sumMs / kv.second.samples;
-				r.maxMs = kv.second.maxMs;
-				r.samples = kv.second.samples;
-				if (r.name != "Game frame total" &&
-					r.name.compare(0, 2, "  ") != 0 &&
-					r.name.find("(game)") == std::string::npos &&
-					r.name != "Game call 0x871A50" &&
-					r.name != "Game image space" &&
-					r.name != "Pre-scene (to world scene)" &&
-					r.name != "First person: deferred (all)") {
-					sum.gpuVegasMs += r.avgMs;
-				}
-				sum.gpuPasses.push_back(std::move(r));
+			sum.shaderBindsPerFrame = (unsigned)(d.shaderBindsTotal / frameDiv + 0.5);
+			sum.shaderPixelChangesPerFrame = (unsigned)(d.shaderPixelChangesTotal / frameDiv + 0.5);
+			sum.shaderNvrUploadsPerFrame = (unsigned)(d.shaderNvrUploadsTotal / frameDiv + 0.5);
+			sum.shaderFamilyChangesPerFrame = (unsigned)(d.shaderFamilyChangesTotal / frameDiv + 0.5);
+			sum.shaderFirstUsesTotal = d.shaderFirstUsesTotal;
+			sum.shaderHookMsPerFrame = d.shaderHookMsTotal / frameDiv;
+			sum.shaderTimelineFrames = d.shaderTimelineFrames;
+			sum.shaderTimelineDropped = d.shaderTimelineDropped;
+			sum.shaderTimelineMaxMarks = d.shaderTimelineMaxMarks;
+
+			// GPU passes (amortized ms/frame + percentiles; top-level total ignores sub-passes & game buckets)
+			sum.gpuPasses = FinalizeGpuRows(in.gpuPasses, frameDiv, &sum.gpuVegasMs);
+			sum.spvPasses = FinalizeGpuRows(in.spvPasses, frameDiv, nullptr);
+
+			// ShaderSplit GPU rows (per shader family, or exact pixel shaders)
+			for (const auto& sg : in.shaderGpu) {
+				if (!sg.frames) continue;
+				ShaderGpuRow r;
+				r.context = sg.context;
+				r.name = sg.name;
+				r.isNvr = sg.isNvr;
+				const double sdiv = d.shaderTimelineFrames ? (double)d.shaderTimelineFrames : (double)sg.frames;
+				r.avgMs = sg.sumMs / sdiv;
+				r.maxMs = sg.maxMs;
+				r.frames = sg.frames;
+				sum.shaderGpu.push_back(std::move(r));
 			}
-			std::sort(sum.gpuPasses.begin(), sum.gpuPasses.end(), [](const GpuPassRow& a, const GpuPassRow& b) { return a.avgMs > b.avgMs; });
+			std::sort(sum.shaderGpu.begin(), sum.shaderGpu.end(), [](const ShaderGpuRow& a, const ShaderGpuRow& b) { return a.avgMs > b.avgMs; });
+
+			// Individual game pixel shaders (binds + hook CPU ms)
+			for (const auto& gs : in.gameShaders) {
+				if (!gs.binds) continue;
+				GameShaderRow r;
+				r.psName = gs.psName;
+				r.vsName = gs.vsName;
+				r.sampleMesh = gs.sampleMesh;
+				r.contextDesc = FormatContextMask(gs.contextMask);
+				r.psNvr = gs.psNvr;
+				r.vsNvr = gs.vsNvr;
+				r.binds = gs.binds;
+				r.bindsPerFrame = (double)gs.binds / frameDiv;
+				r.hookMsPerFrame = gs.hookMs / frameDiv;
+				sum.gameShaders.push_back(std::move(r));
+			}
+			std::sort(sum.gameShaders.begin(), sum.gameShaders.end(), [](const GameShaderRow& a, const GameShaderRow& b) { return a.binds > b.binds; });
+
+			// Per-step VS EffectChain CPU cost
+			for (const auto& vs : in.vsCpuSteps) {
+				if (!vs.second.calls) continue;
+				VsCpuStepRow r;
+				r.name = vs.first;
+				r.avgMs = vs.second.sumMs / frameDiv;
+				r.maxMs = vs.second.maxMs;
+				r.calls = vs.second.calls;
+				sum.vsCpuSteps.push_back(std::move(r));
+			}
+			std::sort(sum.vsCpuSteps.begin(), sum.vsCpuSteps.end(), [](const VsCpuStepRow& a, const VsCpuStepRow& b) { return a.avgMs > b.avgMs; });
 
 			// CpuSplit stages
 			const unsigned bFrames = d.bucketFrames ? d.bucketFrames : 1;
@@ -1535,10 +1784,14 @@ namespace DeepProbe {
 				r.stageMs = it->stageMs;
 				r.script = it->scriptMod < 0x100 ? ModNameAt(in, it->scriptMod) : "";
 				r.scriptMs = it->scriptMs;
+				r.gpuPass = it->gpuPass;
+				r.gpuPassMs = it->gpuPassMs;
+				r.shaderDetail = it->shaderDetail;
+				r.newPipelines = it->newPipelines;
 				sum.spikes.push_back(std::move(r));
 			}
 
-			// Compute plain-English Verdict
+			// Compute plain-English Verdict (uses real DXVK GPU busy when available)
 			{
 				double pluginsMs = 0.0, vegasCpuMs = 0.0;
 				for (const auto& dl : sum.dlls) {
@@ -1546,12 +1799,26 @@ namespace DeepProbe {
 					else if (dl.role == "Vegas Shaders") vegasCpuMs += dl.exclMs;
 				}
 				char vbuf[512];
+				const double gpuBusyPct = (sum.dxvk.valid && sum.dxvk.frameMs > 0.0) ? (100.0 * sum.dxvk.gpuBusyMs / sum.dxvk.frameMs) : -1.0;
+				const double csBusyPct = (sum.dxvk.valid && sum.dxvk.frameMs > 0.0) ? (100.0 * sum.dxvk.csBusyMs / sum.dxvk.frameMs) : -1.0;
 				if (sum.avgMs <= 0.0) {
 					sprintf_s(vbuf, "Too few frames collected (%u) to diagnose.", sum.frames);
 				}
+				else if (sum.dxvk.valid && gpuBusyPct >= 80.0 && sum.dxvk.gpuBusyMs >= sum.renderCpuMs) {
+					sprintf_s(vbuf, "GPU-bound (DXVK GPU busy %.1f / %.1f ms = %.0f%%; Vegas Shaders GPU %.1f ms/f, DXVK CS %.1f ms/f, Game Render CPU %.1f ms/f).",
+						sum.dxvk.gpuBusyMs, sum.dxvk.frameMs, gpuBusyPct, sum.gpuVegasMs, sum.dxvk.csBusyMs, sum.renderCpuMs);
+				}
+				else if (sum.dxvk.valid && csBusyPct >= 75.0 && sum.dxvk.csBusyMs > sum.renderCpuMs) {
+					sprintf_s(vbuf, "DXVK command-thread bound (CS busy %.1f ms/f = %.0f%%; %.0f draws, %.0f barriers; GPU busy %.1f ms/f).",
+						sum.dxvk.csBusyMs, csBusyPct, sum.dxvk.draws, sum.dxvk.barriers, sum.dxvk.gpuBusyMs);
+				}
 				else if (sum.presentMs > sum.updateMs && sum.presentMs > sum.renderCpuMs && sum.presentMs > 0.45 * sum.avgMs) {
-					sprintf_s(vbuf, "GPU / VSync / Present-limited: %.1f ms/f spent in Present/GPU wait vs %.1f ms Game Update + %.1f ms Render CPU (Vegas Shaders GPU ~%.1f ms).",
-						sum.presentMs, sum.updateMs, sum.renderCpuMs, sum.gpuVegasMs);
+					if (sum.dxvk.valid && gpuBusyPct < 70.0)
+						sprintf_s(vbuf, "VSync / frame-cap / Present idle-limited (Present %.1f ms/f, GPU busy %.1f ms/f = %.0f%% vs Update %.1f + Render CPU %.1f ms).",
+							sum.presentMs, sum.dxvk.gpuBusyMs, gpuBusyPct, sum.updateMs, sum.renderCpuMs);
+					else
+						sprintf_s(vbuf, "GPU / VSync / Present-limited: %.1f ms/f spent in Present/GPU wait vs %.1f ms Game Update + %.1f ms Render CPU (Vegas Shaders GPU ~%.1f ms).",
+							sum.presentMs, sum.updateMs, sum.renderCpuMs, sum.gpuVegasMs);
 				}
 				else if (sum.totalScriptSelfMs > 3.5 || (!sum.scriptMods.empty() && sum.scriptMods[0].selfMs > 2.0)) {
 					sprintf_s(vbuf, "Script-heavy CPU bottleneck: %.2f ms/f inside scripts (%.0f calls/frame), Update %.1f ms + Render %.1f ms (Vegas Shaders CPU ~%.1f ms).",
@@ -1566,8 +1833,10 @@ namespace DeepProbe {
 						sum.renderCpuMs, sum.censusTotalDraws, sum.activeLights, sum.updateMs, vegasCpuMs, sum.gpuVegasMs);
 				}
 				else {
-					sprintf_s(vbuf, "CPU Update %.1f ms/f | Game Render CPU %.1f ms/f | Present/GPU wait %.1f ms/f | Scripts %.2f ms/f | Native Plugins %.1f ms/f | Vegas Shaders CPU ~%.1f ms, GPU ~%.1f ms.",
-						sum.updateMs, sum.renderCpuMs, sum.presentMs, sum.totalScriptSelfMs, pluginsMs, vegasCpuMs, sum.gpuVegasMs);
+					char db[64] = {};
+					if (sum.dxvk.valid) sprintf_s(db, " (GPU busy %.1f ms)", sum.dxvk.gpuBusyMs);
+					sprintf_s(vbuf, "CPU Update %.1f ms/f | Render CPU %.1f ms/f | Present %.1f ms/f | Scripts %.2f ms/f | VS CPU ~%.1f ms | VS GPU %.1f ms/f%s",
+						sum.updateMs, sum.renderCpuMs, sum.presentMs, sum.totalScriptSelfMs, vegasCpuMs, sum.gpuVegasMs, db);
 				}
 				sum.verdict = vbuf;
 			}
@@ -1599,8 +1868,8 @@ namespace DeepProbe {
 			appendf("Location     : %s\n", sum.cellDesc.c_str());
 			appendf("Capture      : %.2f s | %u frames (+%u loading frames, %.1f s, left out) | Loaded ESP/ESM: %u | Loaded DLLs: %u\n",
 				sum.durationSec, sum.frames, sum.loadingFrames, sum.loadingMs / 1000.0, sum.loadedPlugins, sum.loadedDlls);
-			appendf("32-bit VAS   : %.0f / %.0f MB (%.1f%% used)\n",
-				sum.vasUsedMB, sum.vasTotalMB, sum.vasTotalMB > 0.0 ? (100.0 * sum.vasUsedMB / sum.vasTotalMB) : 0.0);
+			appendf("32-bit VAS   : %.0f / %.0f MB (%.1f%% used) | D3D9 TexMem Free: ~%.0f MB\n",
+				sum.vasUsedMB, sum.vasTotalMB, sum.vasTotalMB > 0.0 ? (100.0 * sum.vasUsedMB / sum.vasTotalMB) : 0.0, sum.texMemFreeMB);
 			appendf("Probe cost   : ~%.3f ms/frame (sampler %.3f: %.1f us per sample at %u Hz; script timing ~%.3f; bookkeeping + drawing %.3f); %u samples missed\n",
 				sum.probeMs, sum.probeSamplerMs, sum.stallUsPerSample, in.sampleHz, sum.probeScriptMs, sum.probeOwnMs, sum.samplerMissed);
 			if (sum.watchdogTrips)
@@ -1613,9 +1882,17 @@ namespace DeepProbe {
 				sum.avgFps, sum.avgMs, sum.p50Ms, sum.p95Ms, sum.p99Ms, sum.maxMs);
 			appendf("Lows         : 1%% low %.1f fps | 0.1%% low %.1f fps\n", sum.low1Fps, sum.low01Fps);
 			appendf("Spikes       : %u frames over %.1f ms or 2.5x the 10 s mean\n", sum.spikesTotal, in.spikeMs);
-			appendf("CPU Split    : Game Update %.2f ms | Game Render CPU %.2f ms | Present/Wait %.2f ms | Vegas Shaders GPU ~%.2f ms\n",
+			appendf("CPU Split    : Game Update %.2f ms | Game Render CPU %.2f ms | Present/Wait %.2f ms | Vegas Shaders GPU %.2f ms/f\n",
 				sum.updateMs, sum.renderCpuMs, sum.presentMs, sum.gpuVegasMs);
-			appendf("AI Threads   : AI1 busy %.2f ms/frame | AI2 busy %.2f ms/frame\n\n", sum.ai1BusyMs, sum.ai2BusyMs);
+			appendf("AI Threads   : AI1 busy %.2f ms/frame | AI2 busy %.2f ms/frame\n", sum.ai1BusyMs, sum.ai2BusyMs);
+			if (sum.dxvk.valid) {
+				appendf("DXVK Profile : GPU busy %.2f ms (%.0f%%) | CS busy %.2f ms | D3D9 API %.2f ms (work %.2f + pres %.2f + csSync %.2f + gpuSync %.2f, %.0f calls)\n",
+					sum.dxvk.gpuBusyMs, sum.dxvk.frameMs > 0.0 ? 100.0 * sum.dxvk.gpuBusyMs / sum.dxvk.frameMs : 0.0,
+					sum.dxvk.csBusyMs, sum.dxvk.apiMs, sum.dxvk.dxvkWorkMs, sum.dxvk.presentWaitMs, sum.dxvk.csSyncMs, sum.dxvk.gpuSyncMs, sum.dxvk.apiCalls);
+				appendf("DXVK Counts  : draws %.0f/f | render passes %.0f/f | barriers %.0f/f | submits %.1f/f | chunks %.0f/f | new pipelines %llu\n",
+					sum.dxvk.draws, sum.dxvk.renderPasses, sum.dxvk.barriers, sum.dxvk.submits, sum.dxvk.csChunks, sum.dxvk.newPipelines);
+			}
+			appendf("\n");
 
 			appendf("--- 2. TOP ENGINE STAGES (CpuSplit) ----------------------------------------------------\n");
 			appendf("%-32s %8s %8s %8s %7s %8s\n", "Stage", "Avg ms", "p95 ms", "Max ms", "Frame%", "CPU Busy");
@@ -1666,11 +1943,58 @@ namespace DeepProbe {
 			}
 			appendf("\n");
 
-			appendf("--- 5. VEGAS SHADERS GPU PASSES --------------------------------------------------------\n");
-			appendf("%-32s %8s %8s %8s\n", "Pass", "Avg ms", "Max ms", "Samples");
-			for (size_t i = 0; i < sum.gpuPasses.size() && i < 24; i++) {
+			appendf("--- 5. VEGAS SHADERS GPU PASSES & CPU STEPS --------------------------------------------\n");
+			appendf("%-34s %8s %8s %8s %8s %8s %7s %6s\n", "Pass", "ms/f", "AvgRun", "p50 ms", "p90 ms", "Max ms", "Samples", "Zero");
+			for (size_t i = 0; i < sum.gpuPasses.size() && i < 256; i++) {
 				const GpuPassRow& g = sum.gpuPasses[i];
-				appendf("%-32.32s %8.3f %8.3f %8u\n", g.name.c_str(), g.avgMs, g.maxMs, g.samples);
+				appendf("%-34.34s %8.3f %8.3f %8.3f %8.3f %8.3f %7u %6u\n",
+					g.name.c_str(), g.perFrameMs, g.avgMs, g.p50Ms, g.p90Ms, g.maxMs, g.samples, g.zeroSamples);
+			}
+			if (!sum.vsCpuSteps.empty()) {
+				appendf("\n  Top EffectChain Steps (VS Main-Thread CPU):\n");
+				appendf("  %-34s %8s %8s %8s\n", "Step", "Avg ms/f", "Max ms", "Calls");
+				for (size_t i = 0; i < sum.vsCpuSteps.size() && i < 30; i++) {
+					const VsCpuStepRow& s = sum.vsCpuSteps[i];
+					appendf("  %-34.34s %8.3f %8.3f %8u\n", s.name.c_str(), s.avgMs, s.maxMs, s.calls);
+				}
+			}
+			appendf("\n");
+
+			appendf("--- 5b. SHADERS (%s) -------------------------------------------------\n",
+				sum.exactShaderGpu ? "Exact Per-Shader GPU + Game Shader Binds + Vulkan .spv" : "Shader Families + Game Shader Binds");
+			appendf("SetShaders : %u binds/f | %u pixel changes/f | %u NVR uploads/f | %u family changes/f | Hook CPU %.3f ms/f | First uses %u\n",
+				sum.shaderBindsPerFrame, sum.shaderPixelChangesPerFrame, sum.shaderNvrUploadsPerFrame,
+				sum.shaderFamilyChangesPerFrame, sum.shaderHookMsPerFrame, sum.shaderFirstUsesTotal);
+			if (sum.shaderTimelineFrames || sum.shaderTimelineDropped)
+				appendf("Timeline   : %u frames resolved (%u dropped on mark limit, max marks/f %u)\n",
+					sum.shaderTimelineFrames, sum.shaderTimelineDropped, sum.shaderTimelineMaxMarks);
+			if (!sum.shaderGpu.empty()) {
+				appendf("\n  GPU Time by %s (GpuTimeline):\n", sum.exactShaderGpu ? "Pixel Shader" : "Shader Family");
+				appendf("  %-14s %-32s %-7s %8s %8s %7s\n", "Context", "Shader", "Owner", "Avg ms", "Max ms", "Frames");
+				for (size_t i = 0; i < sum.shaderGpu.size() && i < 60; i++) {
+					const ShaderGpuRow& sg = sum.shaderGpu[i];
+					appendf("  %-14.14s %-32.32s %-7s %8.4f %8.4f %7u\n",
+						sg.context.c_str(), sg.name.c_str(), sg.isNvr ? "NVR" : "vanilla", sg.avgMs, sg.maxMs, sg.frames);
+				}
+			}
+			if (!sum.spvPasses.empty()) {
+				appendf("\n  Vulkan Compute / Pass Shaders (.spv):\n");
+				appendf("  %-34s %8s %8s %8s %8s %8s %7s\n", ".spv", "ms/f", "AvgRun", "p50 ms", "p90 ms", "Max ms", "Samples");
+				for (size_t i = 0; i < sum.spvPasses.size() && i < 80; i++) {
+					const GpuPassRow& g = sum.spvPasses[i];
+					appendf("  %-34.34s %8.3f %8.3f %8.3f %8.3f %8.3f %7u\n",
+						g.name.c_str(), g.perFrameMs, g.avgMs, g.p50Ms, g.p90Ms, g.maxMs, g.samples);
+				}
+			}
+			if (!sum.gameShaders.empty()) {
+				appendf("\n  Top Individual Game Shaders (by binds):\n");
+				appendf("  %-18s %-18s %-5s %-12s %8s %8s  %s\n", "Pixel Shader", "Vertex Shader", "Owner", "Context", "Binds/f", "Hook ms", "Sample Mesh");
+				for (size_t i = 0; i < sum.gameShaders.size() && i < 40; i++) {
+					const GameShaderRow& gs = sum.gameShaders[i];
+					appendf("  %-18.18s %-18.18s %-5s %-12.12s %8.1f %8.3f  %s\n",
+						gs.psName.c_str(), gs.vsName.c_str(), gs.psNvr ? "NVR" : "game",
+						gs.contextDesc.c_str(), gs.bindsPerFrame, gs.hookMsPerFrame, gs.sampleMesh.c_str());
+				}
 			}
 			appendf("\n");
 
@@ -1684,6 +2008,13 @@ namespace DeepProbe {
 			appendf("Point Lights : %u active / %u in ShadowSceneNode\n", sum.activeLights, sum.totalLights);
 			appendf("Actors       : High %u | Mid-High %u | Mid-Low %u | Low %u\n",
 				sum.actorsHigh, sum.actorsMidHigh, sum.actorsMidLow, sum.actorsLow);
+			if (sum.gdw.available) {
+				appendf("GpuDrivenWld : %s | claimed %u (skinned %u/%u, p1 %u/%u, p2 %u/%u, frustum %u, hiz %u) | grass %u (%u tufts, fb %u) | shadows %u (c=%u) | cube %u (f=%u) | fb %u\n",
+					sum.gdw.active ? "active" : "idle", sum.gdw.claimed, sum.gdw.skinnedClaimed, sum.gdw.skinnedParts,
+					sum.gdw.pass1Back, sum.gdw.pass1TwoSided, sum.gdw.pass2Back, sum.gdw.pass2TwoSided,
+					sum.gdw.frustumCulled, sum.gdw.hizOccluded, sum.gdw.grassClaimed, sum.gdw.grassTufts, sum.gdw.grassFallback,
+					sum.gdw.shadowClaimed, sum.gdw.shadowCascades, sum.gdw.cubeClaimed, sum.gdw.cubeFaces, sum.gdw.fallbackPasses);
+			}
 			if (!sum.drawMods.empty()) {
 				appendf("\n  Top Mods by Draw Calls (1 frame):\n");
 				for (size_t i = 0; i < sum.drawMods.size() && i < 15; i++) {
@@ -1721,21 +2052,23 @@ namespace DeepProbe {
 				appendf("  Worst:\n");
 				for (size_t i = 0; i < worst.size() && i < 10; i++) {
 					const SpikeRow& s = *worst[i];
-					appendf("    %7.1f s  %6.1f ms  stage %s %.1f ms | script %s %.2f ms | DLLs %s\n", s.atSec, s.ms,
+					appendf("    %7.1f s  %6.1f ms  stage %s %.1f ms | script %s %.2f ms | gpu %s %.2f ms | pso+ %u | DLLs %s%s\n", s.atSec, s.ms,
 						s.stage.empty() ? "-" : s.stage.c_str(), s.stageMs, s.script.empty() ? "-" : s.script.c_str(), s.scriptMs,
-						s.dlls.empty() ? "(no sample)" : s.dlls.c_str());
+						s.gpuPass.empty() ? "-" : s.gpuPass.c_str(), s.gpuPassMs, s.newPipelines,
+						s.dlls.empty() ? "(no sample)" : s.dlls.c_str(), s.shaderDetail.c_str());
 				}
 				appendf("  Latest:\n");
 				for (size_t i = 0; i < sum.spikes.size() && i < 10; i++) {
 					const SpikeRow& s = sum.spikes[i];
-					appendf("    %7.1f s  %6.1f ms  stage %s %.1f ms | script %s %.2f ms | DLLs %s\n", s.atSec, s.ms,
+					appendf("    %7.1f s  %6.1f ms  stage %s %.1f ms | script %s %.2f ms | gpu %s %.2f ms | pso+ %u | DLLs %s%s\n", s.atSec, s.ms,
 						s.stage.empty() ? "-" : s.stage.c_str(), s.stageMs, s.script.empty() ? "-" : s.script.c_str(), s.scriptMs,
-						s.dlls.empty() ? "(no sample)" : s.dlls.c_str());
+						s.gpuPass.empty() ? "-" : s.gpuPass.c_str(), s.gpuPassMs, s.newPipelines,
+						s.dlls.empty() ? "(no sample)" : s.dlls.c_str(), s.shaderDetail.c_str());
 				}
 				appendf("\n");
 			}
 			if (in.live) {
-				appendf("Files: report.txt, modules.csv (per DLL, with its path), script_plugins.csv, scripts.csv, spikes.csv, frames.csv.\n");
+				appendf("Files: report.txt, modules.csv, script_plugins.csv, scripts.csv, gpu_passes.csv, shaders.csv, stages.csv, spikes.csv, frames.csv.\n");
 				appendf("MO2 mod names: py -3.10 -I tools\\deepprobe_mo2.py \"%s\" --mo2 <MO2 folder>\n", in.folder.c_str());
 			}
 
@@ -1769,25 +2102,66 @@ namespace DeepProbe {
 				}
 				Writer::WriteFileAtomic(in.folder + "\\scripts.csv", t);
 
-				t = "frame,at_s,ms,top_near_dlls,top_stage,stage_ms,top_script_plugin,script_ms\n";
+				t = "pass,ms_per_frame,avg_run_ms,p50_ms,p90_ms,max_ms,samples,zero_samples,sub_pass\n";
+				for (const auto& g : sum.gpuPasses) {
+					char nums[192];
+					sprintf_s(nums, ",%.4f,%.4f,%.4f,%.4f,%.4f,%u,%u,%u\n",
+						g.perFrameMs, g.avgMs, g.p50Ms, g.p90Ms, g.maxMs, g.samples, g.zeroSamples, g.isSubPass ? 1u : 0u);
+					t += CsvText(g.name) + nums;
+				}
+				for (const auto& g : sum.spvPasses) {
+					char nums[192];
+					sprintf_s(nums, ",%.4f,%.4f,%.4f,%.4f,%.4f,%u,%u,2\n",
+						g.perFrameMs, g.avgMs, g.p50Ms, g.p90Ms, g.maxMs, g.samples, g.zeroSamples);
+					t += CsvText(std::string("[SPV] ") + g.name) + nums;
+				}
+				Writer::WriteFileAtomic(in.folder + "\\gpu_passes.csv", t);
+
+				t = "kind,context,name,owner,avg_ms_per_frame,max_ms,binds_or_frames\n";
+				for (const auto& sg : sum.shaderGpu) {
+					char nums[160];
+					sprintf_s(nums, ",%.5f,%.5f,%u\n", sg.avgMs, sg.maxMs, sg.frames);
+					t += "timeline," + CsvText(sg.context) + "," + CsvText(sg.name) + "," + CsvText(sg.isNvr ? "NVR" : "vanilla") + nums;
+				}
+				for (const auto& gs : sum.gameShaders) {
+					char nums[160];
+					sprintf_s(nums, ",%.5f,%.5f,%llu\n", gs.hookMsPerFrame, gs.bindsPerFrame, gs.binds);
+					t += "game_shader," + CsvText(gs.contextDesc) + "," + CsvText(gs.psName + " + " + gs.vsName) + "," + CsvText(gs.psNvr ? "NVR" : "game") + nums;
+				}
+				Writer::WriteFileAtomic(in.folder + "\\shaders.csv", t);
+
+				t = "stage,avg_ms,p95_ms,max_ms,frame_pct,cpu_busy_pct\n";
+				for (const auto& stg : sum.stages) {
+					char nums[160];
+					sprintf_s(nums, ",%.4f,%.4f,%.4f,%.2f,%.2f\n", stg.avgMs, stg.p95Ms, stg.maxMs, stg.pct, stg.busyPct);
+					t += CsvText(stg.name) + nums;
+				}
+				Writer::WriteFileAtomic(in.folder + "\\stages.csv", t);
+
+				t = "frame,at_s,ms,top_near_dlls,top_stage,stage_ms,top_script_plugin,script_ms,top_gpu_pass,gpu_pass_ms,new_pipelines,shader_detail\n";
 				for (auto it = sum.spikes.rbegin(); it != sum.spikes.rend(); ++it) {
 					char head[64]; sprintf_s(head, "%u,%.2f,%.2f,", it->frame, it->atSec, it->ms);
 					char st1[32]; sprintf_s(st1, ",%.2f,", it->stageMs);
-					char st2[32]; sprintf_s(st2, ",%.3f\n", it->scriptMs);
-					t += head + CsvText(it->dlls) + "," + CsvText(it->stage) + st1 + CsvText(it->script) + st2;
+					char st2[32]; sprintf_s(st2, ",%.3f,", it->scriptMs);
+					char st3[64]; sprintf_s(st3, ",%.3f,%u,", it->gpuPassMs, it->newPipelines);
+					t += head + CsvText(it->dlls) + "," + CsvText(it->stage) + st1 + CsvText(it->script) + st2 + CsvText(it->gpuPass) + st3 + CsvText(it->shaderDetail) + "\n";
 				}
 				Writer::WriteFileAtomic(in.folder + "\\spikes.csv", t);
 			}
 
-			// Keep UI vectors concise
+			// Keep UI vectors bounded cleanly (high limits so no silent 24-row truncation)
 			if (sum.stages.size() > 32) sum.stages.resize(32);
-			if (sum.dlls.size() > 40) sum.dlls.resize(40);
-			if (sum.scriptMods.size() > 30) sum.scriptMods.resize(30);
-			if (sum.scripts.size() > 40) sum.scripts.resize(40);
-			if (sum.gpuPasses.size() > 30) sum.gpuPasses.resize(30);
-			if (sum.drawMods.size() > 25) sum.drawMods.resize(25);
-			if (sum.drawMeshes.size() > 25) sum.drawMeshes.resize(25);
-			if (sum.spikes.size() > 50) sum.spikes.resize(50);
+			if (sum.dlls.size() > 64) sum.dlls.resize(64);
+			if (sum.scriptMods.size() > 40) sum.scriptMods.resize(40);
+			if (sum.scripts.size() > 60) sum.scripts.resize(60);
+			if (sum.gpuPasses.size() > 256) sum.gpuPasses.resize(256);
+			if (sum.spvPasses.size() > 256) sum.spvPasses.resize(256);
+			if (sum.shaderGpu.size() > 256) sum.shaderGpu.resize(256);
+			if (sum.gameShaders.size() > 200) sum.gameShaders.resize(200);
+			if (sum.vsCpuSteps.size() > 80) sum.vsCpuSteps.resize(80);
+			if (sum.drawMods.size() > 30) sum.drawMods.resize(30);
+			if (sum.drawMeshes.size() > 30) sum.drawMeshes.resize(30);
+			if (sum.spikes.size() > 80) sum.spikes.resize(80);
 
 			const std::string logsDir = Paths::GameRoot() + "\\" + Paths::LogsFolder;
 			CreateDirectoryA(logsDir.c_str(), nullptr);
@@ -1803,12 +2177,28 @@ namespace DeepProbe {
 			return res;
 		}
 
+		inline void SnapshotEnvStats(CaptureState* st, IDirect3DDevice9* device) {
+			if (!st) return;
+			SafeCopyCellText(st->d.cellDesc, sizeof(st->d.cellDesc));
+			SafeSnapshotWorldStats(st->d.activeLights, st->d.totalLights, st->d.actorsHigh, st->d.actorsMidHigh, st->d.actorsMidLow, st->d.actorsLow, st->d.loadedPlugins);
+			MEMORYSTATUSEX ms = { sizeof(ms) };
+			if (GlobalMemoryStatusEx(&ms)) {
+				st->d.vasTotalMB = ms.ullTotalVirtual / 1048576.0;
+				st->d.vasUsedMB = (ms.ullTotalVirtual - ms.ullAvailVirtual) / 1048576.0;
+			}
+			IDirect3DDevice9* dev = device ? device : st->device;
+			if (dev) st->d.texMemFreeMB = (double)dev->GetAvailableTextureMem() / 1048576.0;
+			st->d.gdw = GpuDrivenWorld::GetStats();
+		}
+
 		// Main thread: copies everything the report needs and hands it to the writer thread. No engine data is read there.
 		inline void PostReport(CaptureState* st, bool final) {
 			auto in = std::make_shared<ReportInput>();
+			SnapshotEnvStats(st, st->device);
 			memcpy(&in->d, &st->d, sizeof(Counters));
 			in->live = st->live;
 			in->final = final;
+			in->exactShaderGpu = st->exactShaderGpu;
 			in->scriptHookOk = ScriptHookOk;
 			const double nowMs = final && st->stopWallMs > 0.0 ? st->stopWallMs : CpuTimer::NowMs();
 			in->nowMs = nowMs;
@@ -1825,8 +2215,18 @@ namespace DeepProbe {
 			in->scripts.reserve(st->scripts.size());
 			for (const auto& kv : st->scripts) in->scripts.push_back(kv.second);
 			in->gpuPasses.assign(st->gpuPasses.begin(), st->gpuPasses.end());
+			in->spvPasses.assign(st->spvPasses.begin(), st->spvPasses.end());
+			in->shaderGpu.reserve(st->shaderGpu.size());
+			for (const auto& kv : st->shaderGpu) in->shaderGpu.push_back(kv.second);
+			in->gameShaders.reserve(st->gameShaders.size());
+			for (const auto& kv : st->gameShaders) in->gameShaders.push_back(kv.second);
+			in->vsCpuSteps.assign(st->vsCpuSteps.begin(), st->vsCpuSteps.end());
 			in->censusMeshes.assign(st->censusMeshes.begin(), st->censusMeshes.end());
 			in->spikes.assign(st->spikes.begin(), st->spikes.end());
+			NVR_EXT_PROFILE dxvkEnd = {};
+			if (st->hasDxvkStart && DxvkCompute::ReadProfileRaw(dxvkEnd)) {
+				in->dxvk = DxvkCompute::ComputeProfileDelta(st->dxvkStart, dxvkEnd);
+			}
 			in->folder = st->folder;
 			in->outPath = st->live ? st->folder + "\\report.txt" : FormatTimeStampFilename();
 			const bool reopen = st->reopenMenu;
@@ -1884,7 +2284,7 @@ namespace DeepProbe {
 			return (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart / 2000.0 * 1.5;
 		}
 
-		inline bool StartCapture(double durationSec, bool reopenMenu, bool live) {
+		inline bool StartCapture(IDirect3DDevice9* device, double durationSec, bool reopenMenu, bool live, bool exactShaderGpu) {
 			if (Active) return false;
 			if (SamplerZombie) {
 				StatusText = "Not started: an earlier sampler thread did not stop in time; the probe stays off until the game restarts.";
@@ -1904,7 +2304,9 @@ namespace DeepProbe {
 			CaptureState* st = new CaptureState();
 			memset(&st->d, 0, sizeof(Counters));
 			st->d.wow64Cpu = -1;
+			st->device = device;
 			st->live = live;
+			st->exactShaderGpu = exactShaderGpu;
 			st->durationSec = live ? 0.0 : (durationSec < 1.0 ? 1.0 : durationSec > 60.0 ? 60.0 : durationSec);
 			st->reopenMenu = !live && reopenMenu;
 			st->nearDepth = (unsigned)SettingI("NearDepth", 8, 0, 16);
@@ -1952,9 +2354,17 @@ namespace DeepProbe {
 			RemainingSec = st->durationSec;
 			StatusText = live ? "Live..." : "Capturing...";
 
+			DxvkCompute::SetProbeProfiling(true);
+			st->hasDxvkStart = DxvkCompute::ReadProfileRaw(st->dxvkStart);
+			st->dxvkPrevFrame = st->dxvkStart;
+			st->hasDxvkPrevFrame = st->hasDxvkStart;
+			if (exactShaderGpu) DxvkCompute::SetSpvTiming(true, device);
+			SnapshotEnvStats(st, device);
+
 			GpuTimer::OnSample = &OnGpuPassSample;
 			GpuTimer::ProbeActive = true;
 			CpuSplit::OnFrameBuckets = &OnCpuSplitBuckets;
+			EffectChain::OnStepCpu = &OnVsCpuStep;
 			ScriptDepth = 0;
 			ScriptActive = ScriptHookOk;
 
@@ -1985,9 +2395,12 @@ namespace DeepProbe {
 
 			InCensusFrame = false;
 			ScriptActive = false;
+			EffectChain::OnStepCpu = nullptr;
 			CpuSplit::OnFrameBuckets = nullptr;
 			GpuTimer::OnSample = nullptr;
 			GpuTimer::ProbeActive = false;
+			DxvkCompute::SetSpvTiming(false, nullptr);
+			DxvkCompute::SetProbeProfiling(false);
 			st->endTsc = __rdtsc();
 			st->stopWallMs = CpuTimer::NowMs();
 
@@ -2012,15 +2425,7 @@ namespace DeepProbe {
 				Logger::Log("DEEP PROBE: the sampler thread did not stop within %u ms: left to run down on its own; the probe stays off until the game restarts.", kStopWaitMs);
 			}
 
-			if (!st->censusDone) {
-				SafeCopyCellText(st->d.cellDesc, sizeof(st->d.cellDesc));
-				SafeSnapshotWorldStats(st->d.activeLights, st->d.totalLights, st->d.actorsHigh, st->d.actorsMidHigh, st->d.actorsMidLow, st->d.actorsLow, st->d.loadedPlugins);
-				MEMORYSTATUSEX ms = { sizeof(ms) };
-				if (GlobalMemoryStatusEx(&ms)) {
-					st->d.vasTotalMB = ms.ullTotalVirtual / 1048576.0;
-					st->d.vasUsedMB = (ms.ullTotalVirtual - ms.ullAvailVirtual) / 1048576.0;
-				}
-			}
+			if (!st->censusDone) SnapshotEnvStats(st, st->device);
 			if (st->live) Writer::CloseFrames();
 
 			Running.store(false, std::memory_order_release);
@@ -2062,6 +2467,11 @@ namespace DeepProbe {
 			memcpy(s.near_, d.nearSamples, sizeof(s.near_));
 			memcpy(s.modTicks, d.modSelfTicks, sizeof(s.modTicks));
 			memcpy(s.bucketSum, d.bucketSumMs, sizeof(s.bucketSum));
+			memcpy(s.gpuPassSumMs, d.gpuPassSumMs, sizeof(s.gpuPassSumMs));
+			memcpy(s.gpuPassSamples, d.gpuPassSamples, sizeof(s.gpuPassSamples));
+			DxvkCompute::ReadProfileRaw(s.dxvk);
+			if (st->device) st->d.texMemFreeMB = (double)st->device->GetAvailableTextureMem() / 1048576.0;
+			st->d.gdw = GpuDrivenWorld::GetStats();
 			st->snapNext = (st->snapNext + 1) % kSnapCount;
 			if (st->snapCount < kSnapCount) st->snapCount++;
 			st->secWorstMs = 0.0;
@@ -2103,6 +2513,14 @@ namespace DeepProbe {
 			for (unsigned i = 0; i < 256; i++) scriptTicks += st->frameModTicks[i];
 			const double scriptMs = tscPerMs > 0.0 ? scriptTicks / tscPerMs : 0.0;
 			bool spike = false;
+			double frameUpd = 0.0, framePres = 0.0;
+			unsigned newPsoDelta = 0;
+			NVR_EXT_PROFILE dxvkNow = {};
+			if (st->hasDxvkPrevFrame && DxvkCompute::ReadProfileRaw(dxvkNow)) {
+				if (dxvkNow.GraphicsPipelines >= st->dxvkPrevFrame.GraphicsPipelines)
+					newPsoDelta = (unsigned)(dxvkNow.GraphicsPipelines - st->dxvkPrevFrame.GraphicsPipelines);
+				st->dxvkPrevFrame = dxvkNow;
+			}
 			if (isLoading) {
 				d.loadingFrames++;
 				if (ft > 0.0) d.loadingMs += ft;
@@ -2120,10 +2538,11 @@ namespace DeepProbe {
 				if (st->hasPendingSplit && prevRenderEndMs > 0.0 && hasPresent) {
 					const double between = renderStartMs - prevRenderEndMs;
 					if (between >= 0.0 && between < 1000.0) {
-						const double pres = (std::min)(presentMs, between);
-						d.sumUpdateMs += between - pres;
+						framePres = (std::min)(presentMs, between);
+						frameUpd = between - framePres;
+						d.sumUpdateMs += frameUpd;
 						d.sumRenderMs += st->pendingRenderMs;
-						d.sumPresentMs += pres;
+						d.sumPresentMs += framePres;
 						d.splitFrames++;
 					}
 				}
@@ -2134,6 +2553,12 @@ namespace DeepProbe {
 					r.ms = (float)ft;
 					r.atMs = renderStartMs;
 					r.scriptTotalMs = (float)scriptMs;
+					r.newPipelines = newPsoDelta;
+					if (!st->frameWorstGpuName.empty()) {
+						strncpy_s(r.gpuPass, st->frameWorstGpuName.c_str(), _TRUNCATE);
+						r.gpuPassMs = (float)st->frameWorstGpuMs;
+					}
+					if (SpikeDetailProvider) SpikeDetailProvider(r.shaderDetail, sizeof(r.shaderDetail));
 					if (st->lastBucketValid) {
 						double best = 0.0;
 						for (UInt32 b = 0; b < CpuSplit::bAICombat; b++) {
@@ -2156,8 +2581,10 @@ namespace DeepProbe {
 				const LONGLONG stall = d.stallQpc, own = d.ownQpc;
 				const double probeMs = (double)((stall - st->lastStallSeen) + (own - st->lastOwnSeen)) * 1000.0 / (double)st->qpcFreq;
 				st->lastStallSeen = stall; st->lastOwnSeen = own;
-				Writer::PushFrame({ (UInt32)f, (float)ft, (float)scriptMs, (float)probeMs, (UInt8)((spike ? 1 : 0) | (isLoading ? 2 : 0)) });
+				Writer::PushFrame({ (UInt32)f, (float)ft, (float)frameUpd, (float)st->pendingRenderMs, (float)framePres, (float)scriptMs, (float)probeMs, (UInt32)newPsoDelta, (UInt8)((spike ? 1 : 0) | (isLoading ? 2 : 0)) });
 			}
+			st->frameWorstGpuName.clear();
+			st->frameWorstGpuMs = 0.0;
 			memset(st->frameModTicks, 0, sizeof(st->frameModTicks));
 		}
 
@@ -2170,10 +2597,13 @@ namespace DeepProbe {
 			LiveView& v = View;
 			const Counters& d = st->d;
 			v.live = st->live;
+			v.exactShaderGpu = st->exactShaderGpu;
 			v.windowSec = windowSec;
 			v.recSec = (nowMs - st->startWallMs) / 1000.0;
 			v.frames = d.frames;
 			v.spikes = d.spikeCount;
+			v.texMemFreeMB = d.texMemFreeMB;
+			v.gdw = d.gdw;
 			v.folder = st->folder;
 			v.missed = d.missed;
 			v.watchdogTrips = (unsigned)d.watchdogTrips;
@@ -2199,12 +2629,18 @@ namespace DeepProbe {
 				memcpy(now.near_, d.nearSamples, sizeof(now.near_));
 				memcpy(now.modTicks, d.modSelfTicks, sizeof(now.modTicks));
 				memcpy(now.bucketSum, d.bucketSumMs, sizeof(now.bucketSum));
+				memcpy(now.gpuPassSumMs, d.gpuPassSumMs, sizeof(now.gpuPassSumMs));
+				memcpy(now.gpuPassSamples, d.gpuPassSamples, sizeof(now.gpuPassSamples));
+				DxvkCompute::ReadProfileRaw(now.dxvk);
 				to = &now;
 				from = nullptr;
 			}
 			static const SecSnap zero = {};
 			const SecSnap& A = from ? *from : zero;
 			const SecSnap& B = *to;
+			if (from && B.dxvk.Frames > A.dxvk.Frames) v.dxvk = DxvkCompute::ComputeProfileDelta(A.dxvk, B.dxvk);
+			else if (!from && st->hasDxvkStart && B.dxvk.Frames > st->dxvkStart.Frames) v.dxvk = DxvkCompute::ComputeProfileDelta(st->dxvkStart, B.dxvk);
+			else v.dxvk = {};
 			const double startMs = from ? A.tMs : st->startWallMs;
 			const unsigned long long startTsc = from ? A.tsc : st->startTsc;
 			const unsigned frames = B.frames - A.frames;
@@ -2271,6 +2707,27 @@ namespace DeepProbe {
 			std::sort(v.stages.begin(), v.stages.end(), [](const LiveStage& a, const LiveStage& b) { return a.ms > b.ms; });
 			if (v.stages.size() > 14) v.stages.resize(14);
 
+			// GPU passes in window
+			v.gpuPasses.clear();
+			v.gpuVegasMs = 0.0;
+			const unsigned gpuCount = (std::min)(d.gpuPassCount, kMaxLiveGpu);
+			for (unsigned i = 0; i < gpuCount; i++) {
+				const unsigned smp = B.gpuPassSamples[i] - A.gpuPassSamples[i];
+				if (!smp) continue;
+				const double sum = B.gpuPassSumMs[i] - A.gpuPassSumMs[i];
+				LiveGpuPass gp;
+				gp.name = d.gpuPassNames[i];
+				gp.samples = smp;
+				gp.perFrameMs = frames ? (sum / frames) : 0.0;
+				gp.avgRunMs = sum / smp;
+				gp.maxMs = d.gpuPassMaxMs[i];
+				gp.isSubPass = IsSubPassName(gp.name);
+				if (!gp.isSubPass) v.gpuVegasMs += gp.perFrameMs;
+				v.gpuPasses.push_back(std::move(gp));
+			}
+			std::sort(v.gpuPasses.begin(), v.gpuPasses.end(), [](const LiveGpuPass& a, const LiveGpuPass& b) { return a.perFrameMs > b.perFrameMs; });
+			if (v.gpuPasses.size() > 24) v.gpuPasses.resize(24);
+
 			// Spikes, newest first
 			v.spikesList.clear();
 			for (auto it = st->spikes.rbegin(); it != st->spikes.rend() && v.spikesList.size() < 12; ++it) {
@@ -2294,7 +2751,220 @@ namespace DeepProbe {
 					char buf[160]; sprintf_s(buf, "%s %.2f ms", st->modNameTable[it->scriptMod].c_str(), it->scriptMs);
 					s.script = buf;
 				}
+				if (it->gpuPass[0] || it->newPipelines) {
+					char buf[128];
+					if (it->gpuPass[0] && it->newPipelines)
+						sprintf_s(buf, "%s %.1fms (pso+%u)", it->gpuPass, it->gpuPassMs, it->newPipelines);
+					else if (it->gpuPass[0])
+						sprintf_s(buf, "%s %.1fms", it->gpuPass, it->gpuPassMs);
+					else
+						sprintf_s(buf, "pso+%u", it->newPipelines);
+					s.extra = buf;
+				}
 				v.spikesList.push_back(std::move(s));
+			}
+		}
+
+		// ---- Batch 3: In-game Effect Impact Sweep ---------------------------------------------------------------------------
+
+		struct SweepItem { EffectRecord* effect = nullptr; std::string name; };
+		struct SweepPhaseResult {
+			double avgMs = 0.0, p50Ms = 0.0, gpuBusyMs = 0.0, renderCpuMs = 0.0;
+			unsigned frames = 0;
+		};
+		struct SweepState {
+			bool active = false, armStop = false, reopenMenu = true;
+			unsigned phase = 0;
+			unsigned settleLeft = 0;
+			static constexpr unsigned kSettleFrames = 15;
+			static constexpr unsigned kMeasureFrames = 45;
+			double prevRenderStartMs = 0.0;
+			double pendingRenderMs = 0.0;
+			double renderCpuSum = 0.0;
+			bool hasPendingRender = false;
+			NVR_EXT_PROFILE dxvkStart = {};
+			bool hasDxvkStart = false;
+			std::vector<float> frameTimes;
+			std::vector<SweepItem> items;
+			std::vector<SweepPhaseResult> results;
+			SweepPhaseResult base = {};
+			EffectRecord* disabledPtr = nullptr;
+			IDirect3DDevice9* device = nullptr;
+		};
+
+		inline SweepState Sweep;
+		inline SweepSummary CachedSweep;
+		inline bool PendingSweepStart = false, PendingSweepReopen = true;
+		inline bool JustFinishedSweep = false, JustFinishedSweepReopen = false;
+
+		inline void RestoreSweepEffect() {
+			if (Sweep.disabledPtr) {
+				Sweep.disabledPtr->Enabled = true;
+				Sweep.disabledPtr = nullptr;
+			}
+		}
+
+		inline bool SkipSweepEffectName(const char* name) {
+			if (!name) return true;
+			return !strcmp(name, "CombineDepth") || !strcmp(name, "Normals") ||
+				!strcmp(name, "Debug") || !strcmp(name, "ImageAdjust") || !strcmp(name, "SkyView");
+		}
+
+		inline void StartSweepNow(IDirect3DDevice9* device) {
+			if (Sweep.active || Active || !TheShaderManager) return;
+			Sweep = SweepState();
+			Sweep.device = device;
+			Sweep.reopenMenu = PendingSweepReopen;
+			for (const auto& kv : TheShaderManager->EffectsNames) {
+				EffectRecord* e = (kv.second && *kv.second) ? *kv.second : nullptr;
+				if (!e || !e->Enabled || !e->Effect || SkipSweepEffectName(e->Name)) continue;
+				if (!e->ShouldRender()) continue;
+				Sweep.items.push_back({ e, kv.first });
+			}
+			if (Sweep.items.empty()) {
+				StatusText = "Sweep skipped: no active toggleable effects found.";
+				if (Sweep.reopenMenu) { JustFinishedSweep = true; JustFinishedSweepReopen = true; }
+				return;
+			}
+			Sweep.active = true;
+			Sweep.phase = 0;
+			Sweep.settleLeft = SweepState::kSettleFrames;
+			DxvkCompute::SetProbeProfiling(true);
+			Writer::Start();
+			StatusText = "Sweeping baseline...";
+			Logger::Log("DEEP PROBE SWEEP: started across %u active effects (keep camera still)", (unsigned)Sweep.items.size());
+		}
+
+		inline void FinishSweepNow(bool canceled) {
+			RestoreSweepEffect();
+			DxvkCompute::SetProbeProfiling(false);
+			const bool reopen = Sweep.reopenMenu;
+			if (!canceled && !Sweep.results.empty()) {
+				SweepSummary sum;
+				sum.valid = true;
+				sum.baseAvgMs = Sweep.base.avgMs;
+				sum.baseP50Ms = Sweep.base.p50Ms;
+				sum.baseGpuBusyMs = Sweep.base.gpuBusyMs;
+				sum.baseRenderCpuMs = Sweep.base.renderCpuMs;
+				sum.baseFrames = Sweep.base.frames;
+				char cell[200] = {}; SafeCopyCellText(cell, sizeof(cell));
+				sum.cellDesc = cell;
+				sum.runtimeDesc = (TheRenderManager && TheRenderManager->D3D9RuntimeDescription()) ? TheRenderManager->D3D9RuntimeDescription() : "?";
+				for (size_t i = 0; i < Sweep.results.size() && i < Sweep.items.size(); i++) {
+					const SweepPhaseResult& r = Sweep.results[i];
+					SweepRow row;
+					row.name = Sweep.items[i].name;
+					row.offAvgMs = r.avgMs;
+					row.offP50Ms = r.p50Ms;
+					row.offGpuBusyMs = r.gpuBusyMs;
+					row.offRenderCpuMs = r.renderCpuMs;
+					row.deltaAvgMs = sum.baseAvgMs - r.avgMs;
+					row.deltaP50Ms = sum.baseP50Ms - r.p50Ms;
+					row.deltaGpuBusyMs = (sum.baseGpuBusyMs > 0.0 && r.gpuBusyMs > 0.0) ? (sum.baseGpuBusyMs - r.gpuBusyMs) : 0.0;
+					row.deltaRenderCpuMs = sum.baseRenderCpuMs - r.renderCpuMs;
+					row.frames = r.frames;
+					sum.rows.push_back(std::move(row));
+				}
+				std::sort(sum.rows.begin(), sum.rows.end(), [](const SweepRow& a, const SweepRow& b) { return a.deltaP50Ms > b.deltaP50Ms; });
+
+				std::string txt;
+				char buf[512];
+				auto appendf = [&](const char* fmt, ...) {
+					va_list args; va_start(args, fmt);
+					_vsnprintf_s(buf, sizeof(buf), _TRUNCATE, fmt, args);
+					va_end(args); txt += buf;
+				};
+				appendf("========================================================================================\n");
+				appendf("%s %s - Effect Impact Sweep Report (in-memory toggles, TOML untouched)\n", Branding::ProductName, Branding::Version);
+				appendf("========================================================================================\n");
+				appendf("Runtime  : %s\n", sum.runtimeDesc.c_str());
+				appendf("Location : %s\n", sum.cellDesc.c_str());
+				appendf("Baseline : avg %.2f ms (%.1f fps) | p50 %.2f ms | GPU busy %.2f ms | Render CPU %.2f ms (%u frames)\n\n",
+					sum.baseAvgMs, sum.baseAvgMs > 0.0 ? 1000.0 / sum.baseAvgMs : 0.0,
+					sum.baseP50Ms, sum.baseGpuBusyMs, sum.baseRenderCpuMs, sum.baseFrames);
+				appendf("%-28s %9s %9s %9s %9s   %9s %9s\n", "Effect", "dP50 ms", "dAvg ms", "dGPU ms", "dCPU ms", "Off p50", "Off GPU");
+				for (const auto& row : sum.rows) {
+					appendf("%-28.28s %+9.3f %+9.3f %+9.3f %+9.3f   %9.2f %9.2f\n",
+						row.name.c_str(), row.deltaP50Ms, row.deltaAvgMs, row.deltaGpuBusyMs, row.deltaRenderCpuMs, row.offP50Ms, row.offGpuBusyMs);
+				}
+				const std::string logsDir = Paths::GameRoot() + "\\" + Paths::LogsFolder;
+				CreateDirectoryA(logsDir.c_str(), nullptr);
+				sum.reportPath = logsDir + "\\DeepProbe_Sweep_" + TimeStampText() + ".txt";
+				sum.reportText = std::move(txt);
+				const std::string outPath = sum.reportPath;
+				const std::string outText = sum.reportText;
+				Writer::Post([outPath, outText]() {
+					Writer::WriteFileAtomic(outPath, outText);
+				});
+				CachedSweep = std::move(sum);
+				StatusText = "Sweep done: " + std::to_string(CachedSweep.rows.size()) + " effects measured.";
+				Logger::Log("DEEP PROBE SWEEP: complete -> %s", CachedSweep.reportPath.c_str());
+			} else if (canceled) {
+				StatusText = "Sweep canceled (all effects restored).";
+			}
+			Sweep.active = false;
+			Sweep.armStop = false;
+			Sweep.items.clear();
+			Sweep.results.clear();
+			Sweep.frameTimes.clear();
+			JustFinishedSweep = true;
+			JustFinishedSweepReopen = reopen;
+		}
+
+		inline void TickSweepBegin(IDirect3DDevice9* device, double renderStartMs) {
+			if (!Sweep.active) return;
+			if (Sweep.armStop) { FinishSweepNow(true); return; }
+			const bool loading = InterfaceManager && InterfaceManager->IsActive(Menu::kMenuType_Loading);
+			if (loading) { Sweep.prevRenderStartMs = 0.0; return; }
+			if (Sweep.prevRenderStartMs <= 0.0) {
+				Sweep.prevRenderStartMs = renderStartMs;
+				return;
+			}
+			const double ft = renderStartMs - Sweep.prevRenderStartMs;
+			Sweep.prevRenderStartMs = renderStartMs;
+			if (ft <= 0.0 || ft >= 1000.0) return;
+
+			if (Sweep.settleLeft > 0) {
+				Sweep.settleLeft--;
+				if (Sweep.settleLeft == 0) {
+					Sweep.frameTimes.clear();
+					Sweep.renderCpuSum = 0.0;
+					Sweep.hasDxvkStart = DxvkCompute::ReadProfileRaw(Sweep.dxvkStart);
+				}
+				return;
+			}
+			Sweep.frameTimes.push_back((float)ft);
+			if (Sweep.hasPendingRender) Sweep.renderCpuSum += Sweep.pendingRenderMs;
+			if (Sweep.frameTimes.size() < SweepState::kMeasureFrames) return;
+
+			SweepPhaseResult res;
+			res.frames = (unsigned)Sweep.frameTimes.size();
+			double sum = 0.0;
+			for (float x : Sweep.frameTimes) sum += x;
+			res.avgMs = sum / res.frames;
+			std::vector<float> sorted = Sweep.frameTimes;
+			std::sort(sorted.begin(), sorted.end());
+			res.p50Ms = sorted[sorted.size() / 2];
+			res.renderCpuMs = Sweep.renderCpuSum / res.frames;
+			NVR_EXT_PROFILE dxvkEnd = {};
+			if (Sweep.hasDxvkStart && DxvkCompute::ReadProfileRaw(dxvkEnd)) {
+				const DxvkCompute::DxvkProfileDelta dd = DxvkCompute::ComputeProfileDelta(Sweep.dxvkStart, dxvkEnd);
+				if (dd.valid) res.gpuBusyMs = dd.gpuBusyMs;
+			}
+
+			if (Sweep.phase == 0) Sweep.base = res;
+			else Sweep.results.push_back(res);
+
+			RestoreSweepEffect();
+			Sweep.phase++;
+			if (Sweep.phase <= Sweep.items.size()) {
+				Sweep.disabledPtr = Sweep.items[Sweep.phase - 1].effect;
+				if (Sweep.disabledPtr) Sweep.disabledPtr->Enabled = false;
+				Sweep.settleLeft = SweepState::kSettleFrames;
+				Sweep.frameTimes.clear();
+				Sweep.renderCpuSum = 0.0;
+			} else {
+				FinishSweepNow(false);
 			}
 		}
 	}
@@ -2303,33 +2973,68 @@ namespace DeepProbe {
 
 	inline bool Active() { return Running.load(std::memory_order_acquire); }
 	inline bool LiveActive() { return Detail::Active && Detail::Active->live; }
+	inline bool ExactShaderGpuActive() { return Detail::Active && Detail::Active->exactShaderGpu; }
+	inline bool SweepActive() { return Detail::Sweep.active; }
 	inline bool CensusActive() { return InCensusFrame; }
 	inline float RemainingSeconds() { return (float)Detail::RemainingSec; }
 	inline float LiveSeconds() { return Detail::Active ? (float)((CpuTimer::NowMs() - Detail::Active->startWallMs) / 1000.0) : 0.0f; }
 
-	inline void RequestStart(double durationSec, bool reopenMenuOnFinish) {
+	inline std::string SweepProgressText() {
+		if (!Detail::Sweep.active) return "";
+		char buf[128];
+		if (Detail::Sweep.phase == 0)
+			sprintf_s(buf, "SWEEP 0/%u: Baseline", (unsigned)Detail::Sweep.items.size());
+		else if (Detail::Sweep.phase <= Detail::Sweep.items.size())
+			sprintf_s(buf, "SWEEP %u/%u: %s", Detail::Sweep.phase, (unsigned)Detail::Sweep.items.size(),
+				Detail::Sweep.items[Detail::Sweep.phase - 1].name.c_str());
+		else
+			sprintf_s(buf, "SWEEP finishing...");
+		return buf;
+	}
+
+	inline void RequestStart(double durationSec, bool reopenMenuOnFinish, bool exactShaderGpu = false) {
+		if (Detail::Sweep.active) return;
 		Detail::PendingDurationSec = durationSec;
 		Detail::PendingReopenMenu = reopenMenuOnFinish;
 		Detail::PendingLive = false;
+		Detail::PendingExactShaders = exactShaderGpu;
 		Detail::PendingStart = true;
 	}
 
-	inline void RequestStartLive() {
+	inline void RequestStartLive(bool exactShaderGpu = false) {
+		if (Detail::Sweep.active) return;
 		Detail::PendingLive = true;
+		Detail::PendingExactShaders = exactShaderGpu;
 		Detail::PendingStart = true;
+	}
+
+	inline void RequestStartSweep(bool reopenMenuOnFinish) {
+		if (Detail::Active || Detail::Sweep.active) return;
+		Detail::PendingSweepReopen = reopenMenuOnFinish;
+		Detail::PendingSweepStart = true;
+	}
+
+	inline void RequestStopSweep() {
+		if (Detail::Sweep.active) Detail::Sweep.armStop = true;
 	}
 
 	inline void RequestStop() {
 		if (Detail::Active) Detail::Active->armStop = true;
+		if (Detail::Sweep.active) Detail::Sweep.armStop = true;
 	}
 
 	// The live-mode key: starts live mode, or stops whatever capture runs.
 	inline void ToggleLive() {
-		if (Detail::Active) RequestStop();
-		else RequestStartLive();
+		if (Detail::Active || Detail::Sweep.active) RequestStop();
+		else RequestStartLive(Detail::PendingExactShaders);
 	}
 
 	inline bool ConsumeJustFinished(bool& shouldReopenMenu) {
+		if (Detail::JustFinishedSweep) {
+			Detail::JustFinishedSweep = false;
+			shouldReopenMenu = Detail::JustFinishedSweepReopen;
+			return true;
+		}
 		if (!Detail::JustFinished) return false;
 		Detail::JustFinished = false;
 		shouldReopenMenu = Detail::JustFinishedReopen;
@@ -2341,6 +3046,7 @@ namespace DeepProbe {
 	inline void SetGameInFront(bool inFront) { Detail::GameInFront = inFront ? 1 : 0; }
 	// Render.cpp: names another running stack sampler (the test build's CpuSampler / ArrivalSampler), or null.
 	inline void SetOtherSamplerCheck(const char* (*check)()) { Detail::OtherSampler = check; }
+	inline void SetSpikeDetailProvider(void (*fn)(char* buffer, size_t size)) { Detail::SpikeDetailProvider = fn; }
 
 	inline void AddUiCost(LONGLONG qpcTicks) { if (Detail::Active) Detail::Active->d.ownQpc += qpcTicks; }
 
@@ -2356,8 +3062,9 @@ namespace DeepProbe {
 		return Detail::View;
 	}
 
-	// The game is closing (its window): stop live mode and give the writer a moment for the final report.
+	// The game is closing (its window): stop live mode / sweep cleanly and give the writer a moment for the final report.
 	inline void OnGameExit() {
+		if (Detail::Sweep.active) Detail::FinishSweepNow(true);
 		if (!Detail::Active) return;
 		const bool live = Detail::Active->live;
 		Detail::StopCapture();
@@ -2365,11 +3072,18 @@ namespace DeepProbe {
 	}
 
 	inline bool TickFrameBegin(IDirect3DDevice9* device, double renderStartMs, double prevRenderEndMs, double presentMs, bool hasPresent) {
-		(void)device;
 		Detail::AdoptResult();
+		if (Detail::PendingSweepStart && !Detail::Active && !Detail::Sweep.active) {
+			Detail::PendingSweepStart = false;
+			Detail::StartSweepNow(device);
+		}
+		if (Detail::Sweep.active) {
+			Detail::TickSweepBegin(device, renderStartMs);
+			return false;
+		}
 		if (Detail::PendingStart && !Detail::Active) {
 			Detail::PendingStart = false;
-			Detail::StartCapture(Detail::PendingDurationSec, Detail::PendingReopenMenu, Detail::PendingLive);
+			Detail::StartCapture(device, Detail::PendingDurationSec, Detail::PendingReopenMenu, Detail::PendingLive, Detail::PendingExactShaders);
 		}
 		Detail::CaptureState* st = Detail::Active;
 		if (!st) return false;
@@ -2415,6 +3129,12 @@ namespace DeepProbe {
 	}
 
 	inline void TickFrameEnd(double renderMs) {
+		if (Detail::Sweep.active) {
+			Detail::Sweep.pendingRenderMs = renderMs;
+			Detail::Sweep.hasPendingRender = true;
+			InCensusFrame = false;
+			return;
+		}
 		Detail::CaptureState* st = Detail::Active;
 		if (!st) { InCensusFrame = false; return; }
 		st->pendingRenderMs = renderMs;
@@ -2425,19 +3145,79 @@ namespace DeepProbe {
 			InCensusFrame = false;
 			st->censusArmed = false;
 			st->censusDone = true;
-			SafeCopyCellText(st->d.cellDesc, sizeof(st->d.cellDesc));
-			SafeSnapshotWorldStats(st->d.activeLights, st->d.totalLights, st->d.actorsHigh, st->d.actorsMidHigh, st->d.actorsMidLow, st->d.actorsLow, st->d.loadedPlugins);
-			MEMORYSTATUSEX ms = { sizeof(ms) };
-			if (GlobalMemoryStatusEx(&ms)) {
-				st->d.vasTotalMB = ms.ullTotalVirtual / 1048576.0;
-				st->d.vasUsedMB = (ms.ullTotalVirtual - ms.ullAvailVirtual) / 1048576.0;
-			}
+			Detail::SnapshotEnvStats(st, st->device);
 			st->d.ownQpc += Detail::QpcNow() - own0;
 		}
 	}
 
-	inline void NoteShaderBind() {
-		if (InCensusFrame && Detail::Active) Detail::Active->d.censusShaderBinds++;
+	inline void NoteShaderSplitCounters(unsigned binds, unsigned pixelChanges, unsigned nvrUploads, unsigned familyChanges, unsigned firstUses, double hookMs) {
+		Detail::CaptureState* st = Detail::Active;
+		if (!st) return;
+		st->d.shaderBindsTotal += binds;
+		st->d.shaderPixelChangesTotal += pixelChanges;
+		st->d.shaderNvrUploadsTotal += nvrUploads;
+		st->d.shaderFamilyChangesTotal += familyChanges;
+		st->d.shaderFirstUsesTotal += firstUses;
+		st->d.shaderHookMsTotal += hookMs;
+	}
+
+	inline void OnShaderSplitSample(const char* contextName, const char* labelName, bool isNvr, double ms) {
+		Detail::CaptureState* st = Detail::Active;
+		if (!st || !labelName || ms <= 0.0) return;
+		const std::string ctx = contextName ? contextName : "?";
+		const std::string nm = labelName;
+		const std::string key = ctx + "\t" + nm + (isNvr ? "\t1" : "\t0");
+		Detail::ShaderGpuStat& g = st->shaderGpu[key];
+		if (!g.frames) {
+			g.context = ctx;
+			g.name = nm;
+			g.isNvr = isNvr;
+		}
+		g.sumMs += ms;
+		if (ms > g.maxMs) g.maxMs = ms;
+		g.frames++;
+	}
+
+	inline void NoteShaderSplitFrame(unsigned marksUsed, bool dropped) {
+		Detail::CaptureState* st = Detail::Active;
+		if (!st) return;
+		if (dropped) st->d.shaderTimelineDropped++;
+		else st->d.shaderTimelineFrames++;
+		if (marksUsed > st->d.shaderTimelineMaxMarks) st->d.shaderTimelineMaxMarks = marksUsed;
+	}
+
+	inline void NoteShaderBind(const void* psKey, const char* psName, const char* vsName, bool psNvr, bool vsNvr, int shaderContext, const NiGeometry* geom, double hookMs) {
+		Detail::CaptureState* st = Detail::Active;
+		if (!st) return;
+		if (InCensusFrame) st->d.censusShaderBinds++;
+		if (!psKey) return;
+		auto it = st->gameShaders.find(psKey);
+		if (it == st->gameShaders.end()) {
+			if (st->gameShaders.size() >= kMaxGameShaders) return;
+			Detail::GameShaderRec& rec = st->gameShaders[psKey];
+			rec.psKey = psKey;
+			rec.psName = (psName && psName[0]) ? psName : "(none)";
+			rec.vsName = (vsName && vsName[0]) ? vsName : "(none)";
+			rec.psNvr = psNvr;
+			rec.vsNvr = vsNvr;
+			rec.binds = 1;
+			rec.hookMs = hookMs;
+			const int cb = (shaderContext >= 0 && shaderContext < 4) ? shaderContext : 4;
+			rec.contextMask = (1u << cb);
+			if (geom) {
+				UInt8 mIdx = 0xFF; char mName[64] = {};
+				SafeExtractDrawOwner(geom, mIdx, mName, sizeof(mName));
+				if (mName[0] && strcmp(mName, "(unnamed)") != 0) rec.sampleMesh = mName;
+			}
+		} else {
+			Detail::GameShaderRec& rec = it->second;
+			rec.binds++;
+			rec.hookMs += hookMs;
+			rec.psNvr = rec.psNvr || psNvr;
+			rec.vsNvr = rec.vsNvr || vsNvr;
+			const int cb = (shaderContext >= 0 && shaderContext < 4) ? shaderContext : 4;
+			rec.contextMask |= (1u << cb);
+		}
 	}
 
 	inline void NoteDraw(const NiGeometry* geom, bool skinned, int shaderContext) {
@@ -2467,4 +3247,5 @@ namespace DeepProbe {
 	inline const std::string& LastReportPath() { return Detail::ReportPath; }
 	inline const std::string& LastStatus() { return Detail::StatusText; }
 	inline const Summary& LastSummary() { return Detail::CachedSummary; }
+	inline const SweepSummary& LastSweep() { return Detail::CachedSweep; }
 }

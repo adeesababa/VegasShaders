@@ -110,6 +110,7 @@ public:
 	const char*				Name;
 	bool					HasRenderedBuffer, HasDepthBuffer;
 	bool					HasTerrainBlendDepth = false;	// UNOFFICIAL: the land shaders with terrain blending compiled in (Terrain.h)
+	bool					IsLand = false;			// 2026-11-12 compiled from TerrainTemplate (Puddles ObjectPuddles off, TerrainBlend compute gate)
 	bool					HasDisplaceDepth = false;		// UNOFFICIAL 2026-10-27: land pixel shaders with displacement ObjectBlend's s6 (Terrain.h)
 	bool					ClearSamplers;
 	bool					PointShadowForward = false;	// UNOFFICIAL: compiled with INTERIOR_SHADOWS (PointShadowForward.h)
@@ -139,7 +140,6 @@ public:
 
 	IDirect3DPixelShader9*	ShaderHandle;
 	int						PuddleDataReg = -2;		// -2 not looked up yet
-	bool					IsLand = false;			// 2026-11-12 compiled from TerrainTemplate (Puddles ObjectPuddles off: only these get standing water)
 
 	static ShaderRecordPixel* Current;	// 2026-11-12 the record NiD3DPixelShaderEx::SetupShader put on the device last (null: the game's shader)
 };

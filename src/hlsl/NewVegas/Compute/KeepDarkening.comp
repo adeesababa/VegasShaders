@@ -65,7 +65,7 @@ vec3 ApplyKeepDarkening(vec3 cScene, float s) {
         cLin = pow(cGam, vec3(2.2));
     }
     vec3 cClamp = clamp(cLin, vec3(0.0), vec3(1.0));
-    vec3 finalC = clamp(s * mix(cClamp, sqrt(cClamp), shadowPower * 0.4), vec3(0.0), vec3(1.0));
+    vec3 finalC = clamp(s * cClamp, vec3(0.0), vec3(1.0));
     finalC = mix(vec3(dot(finalC, vec3(0.2126, 0.7152, 0.0722))), finalC, 1.0 + shadowPower * 0.3);
     finalC += max(cLin - vec3(1.0), vec3(0.0));
     if (fastLin) return max(finalC, vec3(0.0));

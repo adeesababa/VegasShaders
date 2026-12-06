@@ -1,16 +1,20 @@
 #include "Specular.h"
+#include "../../core/RainState.h"	// UNOFFICIAL 2026-11-21 the one rain clock
 #include "../../core/RtPathTrace.h"	// UNOFFICIAL 2026-11-03 PTReplace (Replacing)
 #include "../../core/DxvkCompute.h"	// UNOFFICIAL 2026-10-25 (NVR DXVK)
 #include "../../core/RenderRect.h"	// UNOFFICIAL 2026-10-27 RenderScale v2
 
 void SpecularEffect::UpdateConstants() {
 	// Dry and rain settings, blended by how much it rains.
-	const float rain = TheShaderManager->Effects.Rain->Constants.RainAnimator.GetValue();
+	const float rain = RainState::Rain();	// UNOFFICIAL 2026-11-21 the one rain clock (core/RainState.h; was Precipitations' animator)
 	const LookStruct& dry = Settings.Exterior;
 	const LookStruct& wet = Settings.Rain;
 	Constants.Data.x = std::lerp(dry.SunStrength, wet.SunStrength, rain);
 	Constants.Data.y = std::lerp(dry.Roughness, wet.Roughness, rain);
-	Constants.Data.z = std::lerp(dry.SkyReflections, wet.SkyReflections, rain);
+	// UNOFFICIAL 2026-11-30 unified reflections step 3: suppress legacy screen-space sky reflection overlap when Unified Reflections owns IBL
+	const ReflectionsEffect* refl = TheShaderManager->Effects.Reflections;
+	const bool unifiedOwnsSky = refl && refl->UnifiedIblReach() > 0.0f && refl->Settings.SkyFallback;
+	Constants.Data.z = unifiedOwnsSky ? 0.0f : std::lerp(dry.SkyReflections, wet.SkyReflections, rain);
 	Constants.Data.w = std::lerp(dry.DistanceFade, wet.DistanceFade, rain);
 	Constants.EffectStrength.x = std::lerp(dry.SpecularAA, wet.SpecularAA, rain);
 	Constants.EffectStrength.y = std::lerp(dry.Reflectance, wet.Reflectance, rain);

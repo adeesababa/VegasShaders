@@ -128,22 +128,12 @@ TallGrassShader* TallGrassShader::GetShader() {	// BSShaderManager makes it on f
 // World
 // ---------------------------------------------------------------------------------------------------------------------
 
-// Height of the water that matters for Ref: the plane the player stands in, else the nearest plane in front of the
-// camera (more than ~78 degrees off the view axis does not count), else the cell's own water level. *waterForm gets the
-// cell's water form.
+// Height of the water that matters for Ref: the plane the player stands in, else the spatially nearest plane
+// regardless of camera look direction, else the cell's own water level. *waterForm gets the cell's water form.
 float TES::GetWaterHeight(PlayerCharacter* Ref, SceneGraph* WorldSceneGraph, TESWaterForm** waterForm) {
 	TESObjectCELL* cell = Ref->parentCell;
 	if (cell) *waterForm = cell->GetWaterForm();
-	const D3DXVECTOR3 refPosition = Ref->pos.toD3DXVEC3();
 	float level = cell->GetWaterHeight();
-
-	NiCamera* camera = WorldSceneGraph->camera;
-	if (!camera) return level;
-	const NiMatrix33& view = camera->m_worldTransform.rot;
-	D3DXVECTOR3 forward;
-	forward.x = view.data[0][0];
-	forward.y = view.data[1][0];
-	forward.z = view.data[2][0];
 
 	const DList<WaterGroup> groups = waterManager->waterGroups;
 	if (groups.count == 0) return level;
@@ -157,15 +147,7 @@ float TES::GetWaterHeight(PlayerCharacter* Ref, SceneGraph* WorldSceneGraph, TES
 			NiNode* planeNode = plane->data->GetNode();
 			NiBound* bound = planeNode->GetWorldBound();
 			const float gap = planeNode->GetDistance(&Ref->pos) - bound->Radius;
-			if (Ref->inWater && gap < 0) {		// inside this plane's bound: the best candidate
-				best = gap;
-				level = bound->Center.z;
-				continue;
-			}
-			D3DXVECTOR3 toWater = bound->Center.toD3DXVEC3() - refPosition;
-			D3DXVec3Normalize(&toWater, &toWater);
-			const float facing = D3DXVec3Dot(&toWater, &forward);
-			if (facing > 0.2 && gap < best) {
+			if ((Ref->inWater && gap < 0) || gap < best) {
 				best = gap;
 				level = bound->Center.z;
 			}

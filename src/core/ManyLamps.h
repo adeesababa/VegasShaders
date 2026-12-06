@@ -8,6 +8,8 @@
 #include "PortalVisibility.h"	// UNOFFICIAL 2026-11-24 PortalVisibility (culls hidden-room lamps from froxel table indoors)
 #include "Occlusion.h"
 #include <unordered_map>
+#include <cmath>
+#include <algorithm>
 
 // Ported 2026-10-28 from Conor (mrfury97)'s fork onto P84 v3 (github.com/mrfury97/NVR-Unofficial-Optimized pull request 1, branch
 // manylamps-one-pass, commits 82ef371b 7127ac3d 3e73bf06, GPL-3.0-or-later; user: "seems like a good fit"); notes docs/next/MANYLAMPS-PORT.md.
@@ -431,14 +433,18 @@ namespace ManyLamps {
 			const NiPointLight* source = light ? light->sourceLight : nullptr;
 			if (!source || !light->bPointLight) continue;
 			if (FlashlightLamp::Is(source)) continue;
+			const float px = source->m_worldTransform.pos.x, py = source->m_worldTransform.pos.y, pz = source->m_worldTransform.pos.z;
+			const float reach = source->Spec.r;
+			if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz) || !std::isfinite(reach) || !(reach > 0.0f) || reach > 1.0e6f) continue;
 			if (!TableIndex.insert(light, n)) continue;	// (in the table already)
 			LampTableCore::SceneLamp& l = SceneLamps[n];
+			auto sane = [](float v, float hi) -> float { return std::isfinite(v) ? (std::min)((std::max)(v, 0.0f), hi) : 0.0f; };
 			l.id = light;
-			l.pos[0] = source->m_worldTransform.pos.x; l.pos[1] = source->m_worldTransform.pos.y; l.pos[2] = source->m_worldTransform.pos.z;
-			l.reach = source->Spec.r;
-			l.diff[0] = source->Diff.r; l.diff[1] = source->Diff.g; l.diff[2] = source->Diff.b;
-			l.dimmer = source->Dimmer;
-			l.lod = light->fLODDimmer;
+			l.pos[0] = px; l.pos[1] = py; l.pos[2] = pz;
+			l.reach = reach;
+			l.diff[0] = sane(source->Diff.r, 64.0f); l.diff[1] = sane(source->Diff.g, 64.0f); l.diff[2] = sane(source->Diff.b, 64.0f);
+			l.dimmer = sane(source->Dimmer, 64.0f);
+			l.lod = sane(light->fLODDimmer, 4.0f);
 			// as GetNumberOfActiveNonShadowLights: not switched off for the view (+0x110), not culled, not flagged (+0xEC)
 			const UInt8* raw8 = (const UInt8*)light;
 			l.hidden = (((const UInt8*)source)[0x30] & 1) != 0;	// (2026-11-07) AllLamps: not hidden

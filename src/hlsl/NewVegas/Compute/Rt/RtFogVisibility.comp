@@ -78,9 +78,11 @@ float sunRay(vec3 position) {
 	// rays: unchanged
 	const vec3 a = abs(position) + abs(p.sun.xyz);
 	if (!(a.x < 1.0e30 && a.y < 1.0e30 && a.z < 1.0e30 && dot(p.sun.xyz, p.sun.xyz) > 1.0e-12 && p.trace.x >= 0.0 && p.trace.x < 1.0e30)) return 1.0;
+	const vec3 dEye = position - p.origin.xyz;
+	const uint cullMask = (uint(p.rays.z) & (testAlpha ? 0xFFu : 0xEFu)) & (dot(dEye, dEye) < 6400.0 ? ~0x01u : 0xFFu);
 	rayQueryEXT q;
 	rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT | (testAlpha ? 0u : gl_RayFlagsOpaqueEXT),
-		uint(p.rays.z) & (testAlpha ? 0xFFu : 0xEFu), position, 0.0, p.sun.xyz, p.trace.x);
+		cullMask, position, 0.0, p.sun.xyz, p.trace.x);
 	// (2026-11-07 rtgap-decals) a shadow ray: decals (NVR_RT_CUSTOM_DECAL) never block it (RtAlpha.glsl rtAlphaPassShadow)
 	// (ptaaa-hangfix) at most 256 candidates (rayQueryTerminateEXT: a confirmed one still blocks); a sun ray meets a few dozen at most
 	uint candidates = 0u;

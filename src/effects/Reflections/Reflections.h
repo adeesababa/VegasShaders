@@ -9,7 +9,7 @@ class ReflectionsEffect : public EffectRecord
 public:
 	// UNOFFICIAL 2026-11-12 (memleak) idle targets (core/TextureManager.h, EffectRecord::TargetParkable): the four screen buffers. The water and env-map game shaders declare TESR_ReflectionsBuffer and read it only behind TESR_RTWaterData.x / TESR_ReflReplace.x (0 while off); their cached pointer is cleared at the swap. Not the cube maps, the RT images or the material buffer (made by hand)
 	bool	TargetParkable(const char* SamplerName) override { return !strcmp(SamplerName, "TESR_ReflectionsTrace") || !strcmp(SamplerName, "TESR_ReflectionsBuffer") ||
-		!strcmp(SamplerName, "TESR_ReflectionsTemp") || !strcmp(SamplerName, "TESR_ReflectionsHistory"); }
+		!strcmp(SamplerName, "TESR_ReflectionsTemp") || !strcmp(SamplerName, "TESR_ReflectionsHistory") || !strcmp(SamplerName, "NVR_ReflectionsMeta"); }
 	ReflectionsEffect() : EffectRecord("Reflections") {};
 
 	struct SettingsStruct {
@@ -22,6 +22,13 @@ public:
 		float	MirrorLampHighlight;	// 2026-11-08 (perf-reflfix3): the point lamps' highlight left on mirror / chrome pixels the reflection covers (0..1)
 		float	Mirror;			// 2026-11-05: 0 real stone/tile (F0 0.04) .. 1 a true mirror (F0 1): how much of the reflection shows at any angle
 		float	WetRoughness;	// wet surfaces
+		float	FilmRainScale = 1.0f;	// UNOFFICIAL 2026-11-20 1 / [Shaders.WetnessEffects.Main] MaxRainWetness (cb.film.w, Reflections.glsl FilmWetness)
+		bool	ForwardWetFilm = false;	// UNOFFICIAL 2026-11-22 upstream 1.1.3 merge: upstream's forward wet film (ComputeWetFxFilm) in frames without the G-buffer film
+		bool	DampTrace = true;		// UNOFFICIAL 2026-11-21/30 retired A/B key (damp ground now always uses the unified smooth-normal path)
+		float	WetWalls = 1.0f;		// UNOFFICIAL 2026-11-30 unified reflections step 2: wet walls/slopes share (0 floors only .. 1 all wet surfaces)
+		float	BumpStrength = 1.0f;	// UNOFFICIAL 2026-11-30 unified reflections step 2: normal-map bend strength (0 smooth .. 1 full above DXT codec floor)
+		float	ProbeStrength = 1.0f;	// UNOFFICIAL 2026-11-30 unified reflections step 2: cheap probe-only IBL tier (cube + grid + sky) on rough/all surfaces
+		bool	TraceAllSurfaces = true;// UNOFFICIAL 2026-11-30 unified reflections step 2: true = trace all smooth surfaces; false = floors & wet only (Low preset)
 		float	MaxDistance;	// ray length, game units
 		int		Steps;
 		float	Thickness;		// how thick things count as, for a ray passing behind them
@@ -48,14 +55,18 @@ public:
 		float	GridBrightness;	// its brightness
 		int		MaterialAware;	// UNOFFICIAL 2026-10-20: 1 = the _rmaos materials decide what reflects (core/ReflMaterial.h); 2 = filled, not used (test)
 		float	MaterialReflect;	// how much a smooth known material reflects
+		float	MaterialRoughnessScale;	// UNOFFICIAL 2026-12-01: multiplier on G-buffer / material roughness (1.0 = authored roughness)
 		float	MaterialMaxRoughness;	// known materials at least this rough do not reflect
 		float	ReflectAdd;		// UNOFFICIAL 2026-10-21: 0 the reflection replaces its share of the surface's colour (as before), 1 it is added on top
 		float	SpecularOcclusion;		// UNOFFICIAL 2026-10-21: how much blurred reflections dim where the surface itself is dark (0 off)
 		float	SpecularOcclusionLevel;	// the surface / reflection brightness ratio that keeps all of the reflection
 		float	GlassReflect;	// UNOFFICIAL 2026-10-29 (core/GlassMask.h, Vulkan passes only): how much see-through glass reflects (0 off: nothing hooked)
+		float	GlassRoughness;	// UNOFFICIAL 2026-12-01: reflection roughness on glass windows, bottles and shop fronts (0.01-0.5, default 0.03)
 		bool	MaterialBufferRoughness;	// UNOFFICIAL 2026-10-30 (Vulkan passes only): the floor guess takes TESR_MaterialBuffer's roughness where written
 		bool	CloudSky;		// UNOFFICIAL 2026-10-30 (Vulkan passes only, with VolumetricClouds): the sky fallback shows the clouds (the cloud sky probe)
-		bool	ReplaceForward;	// UNOFFICIAL 2026-11-12: the game's env-map pass leaves out the share of its cube map that last frame's reflection covered (README "Replace, not add")
+		bool	ReplaceForward;	// UNOFFICIAL 2026-11-12: the game's env-map pass leaves out the share of its cube map that last frame's reflection covered (docs/EFFECTS.md "Reflections", "Replace, not add")
+		bool	WaterReflect;	// UNOFFICIAL 2026-12-01 unified water (Vulkan passes, works with or without RT): water pixels reflect via SSR + 3D world cube (or RT when on) into TESR_ReflectionsBuffer
+		bool	WaterSkipPlanar;// UNOFFICIAL 2026-12-01 unified water: skip the game's planar water reflection camera (~0.7 ms CPU), refreshing every WaterPlanarRefresh frames for depth maps
 		float	ReflectivityExterior;	// UNOFFICIAL 2026-10-25 [Shaders.PBR.Main] ReflectivityExterior / Interior: times the dry sheen and
 		float	ReflectivityInterior;	// MaterialReflect (not the rain's wetness); 1 = as before
 		// UNOFFICIAL 2026-10-28 [Shaders.Reflections.RT] (NVR DXVK + the RT core; docs/next/FORK-RT-REFLECTIONS.md): ray queries where the
@@ -128,6 +139,10 @@ public:
 									// holds the water, y 1 = the planar pass is skipped this frame, z its strength, w (2026-11-03) the
 									// traced frame's RenderScale (x; 1 native): Buffer's drawn part, WaterReproject is pre-scaled into it
 		D3DXMATRIX	WaterReproject;	// TESR_RTWaterReproject: camera-relative world now -> the clip space of the frame that traced it
+		D3DXVECTOR4	GBuffer;	// UNOFFICIAL 2026-11-20 UnifiedReflections (TESR_ReflectionsGBuffer, the D3D9 technique with REFL_GBUFFER_ON; the Vulkan
+								// passes' cb.gbuffer): x 1 = the material is the G-buffer's this frame, y z COLOR3's distance match (share, units)
+		D3DXVECTOR4	Film;		// UNOFFICIAL 2026-11-20 unified reflections step 2 (TESR_ReflectionsFilm, the D3D9 technique with REFL_GBUFFER_ON): x 1 =
+								// the film on stage 7, y the wet strength, w 1 / MaxRainWetness (as the Vulkan passes' cb.film)
 		D3DXMATRIX	ReplaceReproject;	// (2026-11-24) TESR_ReflReplaceReproject (ReplaceForward, EnvTemplate.hlsl): the same, into the frame Buffer holds
 	};
 	ConstantsStruct	Constants;
@@ -138,6 +153,7 @@ public:
 	// and (when CubeMode >= 2) a staggered 3D world-geometry cubemap rendered by ShadowManager.
 	static const UINT MaxCubeLevels = 9;	// up to 256 .. 1
 	UINT cubeSize = 128;
+	UINT worldCubeSize = 64;				// decoupled from cubeSize: out-of-view 3D backdrop at 64/128
 	UINT cubeLevels = 8;					// 7 for 64, 8 for 128, 9 for 256
 	struct CubesStruct {
 		IDirect3DCubeTexture9*	Capture[2] = { nullptr, nullptr };
@@ -162,6 +178,8 @@ public:
 		IDirect3DSurface9* TempSurface = nullptr;
 		IDirect3DTexture9* HistoryTexture = nullptr;
 		IDirect3DSurface9* HistorySurface = nullptr;
+		IDirect3DTexture9* MetaTexture = nullptr;
+		IDirect3DSurface9* MetaSurface = nullptr;
 		IDirect3DTexture9* MaterialTexture = nullptr;	// UNOFFICIAL 2026-10-20 MaterialAware: full resolution, made only when compiled in
 		IDirect3DSurface9* MaterialSurface = nullptr;
 	};
@@ -189,6 +207,16 @@ public:
 	bool	CubeReady() const;							// the cube was kept up last frame (what the object shaders read now)
 	void	CaptureMaterial(IDirect3DDevice9* Device);	// UNOFFICIAL 2026-10-20 MaterialAware: the scene's alpha into the material buffer, before any effect draws
 	void	BindMaterial();								// the material buffer on stage 15 for the next passes (ClearPassTextures unbinds it)
+	// UNOFFICIAL 2026-11-20 UnifiedReflections ([Main.Main.Quality], test only; docs/DESIGN.md "Unified reflections design" step 1): this frame's
+	// material is the G-buffer's (core/FdIndirect.h UnifiedReflectionsOn, and the back end that draws can read it). Asked once a frame.
+	bool	GBufferFrame();
+	// MaterialAware's copy is skipped whenever UnifiedReflections reads the G-buffer (and when DeferredFirstPerson captures the viewmodel into
+	// the G-buffer, even with Weapon reflections active).
+	bool	MaterialCopySkipped();
+	// UNOFFICIAL 2026-11-20/30 unified reflections: distance out to which Unified Reflections owns wet surfaces (WetReach) and world G-buffer
+	// indirect IBL (UnifiedIblReach, replacing forward getSurfaceIBL inside DrawDistance without doubling).
+	float	WetReach();
+	float	UnifiedIblReach() const;
 
 	// UNOFFICIAL 2026-10-25 (NVR DXVK): every technique as src\hlsl\NewVegas\Compute\Reflections*.frag (EffectRecord::ExtRender)
 	bool	ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* RenderedSurface, UINT techniqueIndex, bool ClearRenderTarget, IDirect3DSurface9* SourceBuffer) override;
@@ -202,6 +230,14 @@ private:
 	bool				rtTraceFailed = false;	// a pipeline or an image could not be made: the normal trace for the session
 	UINT				rtTraceFrames = 0, rtFallbackFrames = 0;	// for the log: frames traced with RT / RT wanted but the helper had nothing
 	ExtUniformBuffer	extRtUniforms;		// the RtConstants block
+	ID3D9NvrExtPipeline* extBlurXPipe = nullptr;
+	ID3D9NvrExtPipeline* extBlurYPipe = nullptr;
+	bool				extBlurCompTried = false, extBlurCompFailed = false;
+	ID3D9NvrExtPipeline* extCompCompositePipe = nullptr;
+	bool				extCompCompositeTried = false, extCompCompositeFailed = false;
+	IDirect3DTexture9*	extDummyTex = nullptr;
+	IDirect3DSurface9*	extDummySurf = nullptr;
+	bool				metaValidThisFrame = false;
 public:	// (the RT core user in Reflections.cpp reads the images)
 	// UNOFFICIAL 2026-11-02 (the reference path tracer, core/RtPathTrace.cpp): the sky panorama written last (SkyPanorama), null when it
 	// was not written in the last few frames (Reflections off, indoors, SkyPanorama off)
@@ -240,9 +276,13 @@ private:
 	IDirect3DSurface9*	panoSurface[2] = {};
 	int					panoIndex = 0;			// the one written last
 	UINT				panoFrame = 0;			// the FrameNumber it was written in
+	UINT				panoStepFrame = 0;		// FrameNumber of the last RenderSkyPano call (so throttled frames stay continuous)
 	bool				panoReady = false;		// written this frame: the passes after it read it
 	bool				panoDrawing = false;	// inside its own pass (technique 10)
 	bool				panoFailed = false;
+	D3DXVECTOR4			panoLastSky = D3DXVECTOR4(-1.0f, -1.0f, -1.0f, 0.0f);		// UNOFFICIAL 2026-12-01 detect weather/time sky jumps so SkyPanorama + CubeStep flush stale sky
+	D3DXVECTOR4			panoLastHorizon = D3DXVECTOR4(-1.0f, -1.0f, -1.0f, 0.0f);
+	bool				panoSkyJumped = false;
 	ExtPass				extPanoPass;
 	void				RenderSkyPano(IDirect3DDevice9* Device);
 	UINT				rtWaterFrame = 0;		// the FrameNumber whose Buffer holds the water's RT reflection (0 none)
@@ -265,6 +305,11 @@ private:
 	// and the trace's noise frame (TESR_ReflectionsData2.w). The same answers at any point of a frame.
 	void				RtFrameMode(bool& rrRaw, bool& temporal);
 	float				RtNoiseFrame(bool temporal, bool rrRaw) const;
+	UINT				wetReachAsked = 0xFFFFFFFF;	// UNOFFICIAL 2026-11-20 step 2: WetReach's frame and answer
+	float				wetReach = 0.0f;
+	UINT				gbufferAsked = 0xFFFFFFFF;	// UNOFFICIAL 2026-11-20 UnifiedReflections: the FrameNumber GBufferFrame last decided in
+	bool				gbufferOn = false;
+	int					gbufferLogged = 0;	// the last state logged (0 off: nothing logged while it stays off, 1 on, 2 key on but not used)
 	UINT				materialEarlyFrame = 0xFFFFFFFF;	// the FrameNumber RtRideBeforeFrame ran CaptureMaterial in (the chain's own call then returns at once)
 	UINT				rtRideFrame = 0xFFFFFFFF;	// the FrameNumber RtRideBeforeFrame drew RayGen in
 	float				rtRideNoise = 0.0f, rtRideJitter = 0.0f;	// what that RayGen was drawn with (RtTrace checks them again)
@@ -288,8 +333,11 @@ private:
 	void*		cubeCell = nullptr;		// the cell the cube was captured in
 	UINT		cubeFrame = 0;			// FrameNumber of the last cube update
 	UINT		cubeStepFrame = 0;		// FrameNumber of the last CubeStep call (so throttled frames stay continuous)
+	int			cubeFilterFace = 0;		// next cubemap face (0..5) to Karis-GGX prefilter when staggered
+	bool		cubeFilterPending = false;	// true while faces cubeFilterFace..5 still need filtering from Cubes.Capture[captureIndex]
 	D3DXVECTOR3	cubeCamPos = D3DXVECTOR3(0.0f, 0.0f, 0.0f);	// the camera's world position at the last cube update (jump test, distance moved)
 	D3DXVECTOR3	cubeCamFwd = D3DXVECTOR3(0.0f, 1.0f, 0.0f);
+	int			cubeLastSkyFallback = -1;	// (2026-12-03) flush the capture cube immediately when SkyFallback is toggled live
 	bool		cubeWorldPending = false;	// (2026-11-28) the capture restarted before the world cube was complete: it fills the unseen directions once it is
 	UINT		cubeWorldPendingFrame = 0;	// the frame of that restart (given up after 120 frames: a world cube that comes much later does not wipe the capture)
 	int			worldCubeNextFace = 0;	// next staggered cubemap face (0..5) for CubeMode >= 2
@@ -311,5 +359,7 @@ private:
 	UINT		gridFrames = 0, gridUsedFrames = 0;	// for the log: frames drawn with GridFallback on, and of them with a grid to read
 	void	GridStep();							// the light grid's constants and textures for this frame's trace
 	void	CubeStep(IDirect3DDevice9* Device);
-	void	RenderCube(IDirect3DDevice9* Device, bool reset, float movedDecay);
+	void	RenderCube(IDirect3DDevice9* Device, bool reset, float movedDecay, bool filterAll = true);
+	void	RenderCubeFilterFace(IDirect3DDevice9* Device, int face);
+	void	RenderCubeCaptureAndFilterFace(IDirect3DDevice9* Device, int face, float movedDecay);
 };

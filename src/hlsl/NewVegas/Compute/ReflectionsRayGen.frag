@@ -23,13 +23,9 @@ void main() {
     float roughness;
     float amount = Reflectivity(pixelUV, depth, N, roughness);
     if (amount <= 0.0) { o_color = vec4(0.0); o_dir = vec4(0.0); o_ray = vec4(0.0); return; }
-    if (SurfaceWater) {
-        N = normalize(WorldToViewDir(vec3(0.0, 0.0, 1.0)));
-        roughness = RtMirrorJitterRoughness;
-    }
     // UNOFFICIAL 2026-11-08 (perf-reflfix4) MirrorJitter: a mirror pixel's ray leaves from this frame's point of the texel (RtMirrorJitter.glsl;
     // the helper and Resolve move the same point), where that point is the same reflecting surface (else the centre, as before)
-    if (RtOn && rtc.rt5.w > 0.5 && !ViewModelAt(pixelUV) && !SurfaceWater) {   // (2026-11-09: ViewModelAt, any first-person pixel: its depth is not the world's)
+    if (RtOn && rtc.rt5.w > 0.5 && !ViewModelAt(pixelUV)) {   // (2026-11-09: ViewModelAt, any first-person pixel: its depth is not the world's)
         const vec2 j = RtMirrorJitter(rtc.rt5.w, roughness);
         if (j != vec2(0.0)) {
             const vec2 at = pixelUV + j * LowTexel;
@@ -50,6 +46,14 @@ void main() {
     vec3 position = SurfacePosition(pixelUV, depth);   // (2026-10-30: the weapon's own field of view)
     vec3 V = normalize(position);   // eye -> surface
     bool weapon = WeaponAt(pixelUV);   // 2026-10-30 RT weapon reflections: no screen march (it would find the weapon), always a ray
+    // UNOFFICIAL 2026-11-30 step 2: Probe-Only tier skips screen march AND RT rays (Resolve reads cube + light grid + sky along exact mirror R).
+    if (SurfaceProbeOnly && !weapon && abs(RtDebugView - 5.0) > 0.5) {
+        vec3 Rprobe = AboveSurface(pixelUV, position, reflect(V, N));
+        o_color = vec4(0.0);
+        o_dir = vec4(OctEncode(ViewToWorldDir(Rprobe)), 0.0, 0.0);
+        o_ray = vec4(depth, roughness, 0.0, 0.0);
+        return;
+    }
 
     // Spread the reflected direction by the roughness: a GGX half vector round the normal, a new one every frame.
     float a = roughness * roughness;
@@ -84,11 +88,11 @@ void main() {
     }
     // (2026-11-06) a mirror (roughness under 0.03) traces the exact mirror ray, the same every frame (no spread, a fixed march offset
     // below): no noise to average, so ReflectionsTemporal keeps no history there (the history smeared what mirrors show)
-    const bool mirrorPixel = roughness <= 0.0305;
+    const bool mirrorPixel = roughness < 0.03;
     if (mirrorPixel) H = N;
     vec3 R = reflect(V, H);
     if (dot(R, N) <= 0.0) R = reflect(V, N);   // spread below the surface: the plain mirror direction
-    if (!weapon && !SurfaceWater) R = AboveSurface(pixelUV, position, R);   // (2026-11-05/21) never under world surfaces; skip on weapons/flat water
+    if (!weapon) R = AboveSurface(pixelUV, position, R);   // (2026-11-05/21) never under world surfaces; skip on weapons (depth finite differences scatter across curved folds)
 
     // March: steps that grow along the ray (fine near the surface, coarse far off), the first one shifted by the noise.
     float jitter = mirrorPixel ? 0.5 : GradientNoise(vpos + vec2(11.0, 71.0));
@@ -108,7 +112,8 @@ void main() {
             float sceneZ = readDepthLod(at);
             float behind = p.z - sceneZ;
             float thickness = (max(abs(p.z - lastZ), 20.0) * 1.5 + t * 0.03) * ThicknessScale;
-            if (behind > 0.0 && behind < thickness && sceneZ < farZ * 0.98) { hitT = t; searching = false; }
+            bool isSelfWater = SurfaceWater && abs(cb.cameraPosition.z + toWorld(at).z * sceneZ - cb.waterSettings.x) < max(6.0, sceneZ * 0.004);
+            if (!isSelfWater && behind > 0.0 && behind < thickness && sceneZ < farZ * 0.98) { hitT = t; searching = false; }
             else { lastT = t; lastZ = p.z; }
         }
     }

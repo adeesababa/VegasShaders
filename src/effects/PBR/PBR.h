@@ -174,6 +174,7 @@ public:
 		float Reflections = 0.0f;	// [Shaders.PBR.Metal] Reflections, before Reflectivity (UpdateConstants)
 		float Clearcoat = 0.0f;		// [Shaders.PBR.Metal] Clearcoat (2026-11-26): transparent lacquer over metal
 		float Pearlescence = 0.0f;	// [Shaders.PBR.Metal] Pearlescence (2026-11-26): view-angle hue shift on metal
+		bool DebugView = false;		// [Shaders.PBR.Metal] DebugView (2026-11-30: kept separately so MetalLook.w can carry -UnifiedIblReach)
 	};
 	MetalSettingsStruct	MetalSettings;
 

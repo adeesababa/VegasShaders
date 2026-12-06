@@ -41,6 +41,25 @@ void __fastcall RenderFirstPersonHook(Main*, UInt32, NiDX9Renderer*, NiGeometry*
 using RenderReflectionsFn = void(__thiscall*)(WaterManager*, NiCamera*, ShadowSceneNode*);
 extern RenderReflectionsFn RenderReflections;
 void __fastcall RenderReflectionsHook(WaterManager*, UInt32, NiCamera*, ShadowSceneNode*);
+using WaterMTSetupWorldReflFn = void(__thiscall*)(WaterManager*, NiCamera*);
+extern WaterMTSetupWorldReflFn WaterMTSetupWorldRefl;
+void __fastcall WaterMTSetupWorldReflHook(WaterManager* This, UInt32 edx, NiCamera* apCamera);
+using WaterMTRenderWorldReflFn = void(__thiscall*)(WaterManager*);
+extern WaterMTRenderWorldReflFn WaterMTRenderWorldRefl;
+void __fastcall WaterMTRenderWorldReflHook(WaterManager* This, UInt32 edx);
+using WaterMTSetupSkyReflFn = void(__thiscall*)(WaterManager*, NiCamera*);
+extern WaterMTSetupSkyReflFn WaterMTSetupSkyRefl;
+void __fastcall WaterMTSetupSkyReflHook(WaterManager* This, UInt32 edx, NiCamera* apCamera);
+using WaterMTRenderSkyReflFn = void(__thiscall*)(WaterManager*);
+extern WaterMTRenderSkyReflFn WaterMTRenderSkyRefl;
+void __fastcall WaterMTRenderSkyReflHook(WaterManager* This, UInt32 edx);
+using WaterMTSetupSelectiveReflFn = void(__thiscall*)(WaterManager*, NiCamera*, void*, bool);
+extern WaterMTSetupSelectiveReflFn WaterMTSetupSelectiveRefl;
+void __fastcall WaterMTSetupSelectiveReflHook(WaterManager* This, UInt32 edx, NiCamera* apCamera, void* apWaterGroup, bool abLOD);
+using WaterMTRenderSelectiveReflFn = void(__thiscall*)(WaterManager*, void*);
+extern WaterMTRenderSelectiveReflFn WaterMTRenderSelectiveRefl;
+void __fastcall WaterMTRenderSelectiveReflHook(WaterManager* This, UInt32 edx, void* apWaterGroup);
+extern bool gWaterPlanarSkipHooksOk;
 
 using RenderPipboyFn = void(__thiscall*)(Main*, NiGeometry*, NiDX9Renderer*);
 extern RenderPipboyFn RenderPipboy;

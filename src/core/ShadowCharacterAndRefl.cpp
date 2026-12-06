@@ -20,6 +20,7 @@
 #include "NpcCharacterMaps.h"	// UNOFFICIAL 2026-11-08 CharacterShadowMapNpcs
 #include "ViewModelLight.h"	// UNOFFICIAL 2026-11-15 DeferredFirstPerson: the view model map's light transform for the first-person deferred sun pass
 #include "GpuProfiler.h"
+#include "GpuDrivenWorld.h"
 #include "Paths.h"
 #include "ShadowManagerInternal.h"
 using namespace ShadowManagerInternal;
@@ -328,6 +329,7 @@ bool ShadowManager::RenderViewModelShadowMap(NiCamera* FirstPersonCamera) {
 		D3DRS_STENCILFUNC, D3DRS_COLORWRITEENABLE, D3DRS_SCISSORTESTENABLE, D3DRS_CLIPPLANEENABLE, D3DRS_NORMALIZENORMALS, D3DRS_POINTSIZE };
 	DWORD saved[_countof(kStates)];
 	for (int i = 0; i < _countof(kStates); i++) Device->GetRenderState(kStates[i], &saved[i]);
+	const DWORD savedRsZFunc = RenderState->GetRenderState(D3DRS_ZFUNC);
 	// The rest of the device state the draws below change, as the flashlight's MaterialPass keeps it (in the middle of the game's own
 	// draws): shaders, vertex layout, buffers, textures and their sampling, and every shader constant (the skinned pass writes bones
 	// from c9, the game sets some of its constants once per pass).
@@ -463,7 +465,7 @@ bool ShadowManager::RenderViewModelShadowMap(NiCamera* FirstPersonCamera) {
 	RenderPass::FirstPerson = false;
 
 	for (int i = 0; i < _countof(kStates); i++) {
-		RenderState->SetRenderState(kStates[i], saved[i], RenderStateArgs);
+		RenderState->SetRenderState(kStates[i], kStates[i] == D3DRS_ZFUNC ? savedRsZFunc : saved[i], RenderStateArgs);
 		Device->SetRenderState(kStates[i], saved[i]);	// (the cache may already hold it and skip the device)
 	}
 	*PosAdjust = savedPosAdjust;
@@ -518,6 +520,7 @@ void ShadowManager::RenderReflectionCubeAlone(ShadowSceneLight** castLamps, NiPo
 	TheRenderManager->UpdateSceneCameraData();
 	TheRenderManager->SetupSceneCamera();
 	dev->BeginScene();
+	GpuDrivenWorld::BeginShadowFrame();
 	RenderReflectionCubeFace(castLamps, nearLamps);
 	dev->EndScene();
 	dev->SetDepthStencilSurface(savedDepth);
@@ -647,7 +650,7 @@ void ShadowManager::RenderReflectionCubeFace(ShadowSceneLight** castLamps, NiPoi
 		IDirect3DDevice9* dev;
 		NiDX9RenderState* rs;
 		DWORD colorWrite = 0xF, alphaBlend = FALSE, alphaTest = FALSE, zEnable = D3DZB_TRUE, zWrite = TRUE;
-		DWORD zFunc = D3DCMP_LESSEQUAL, cullMode = D3DCULL_CCW, stencilEnable = FALSE, scissorEnable = FALSE;
+		DWORD zFunc = D3DCMP_LESSEQUAL, rsZFunc = D3DCMP_LESSEQUAL, cullMode = D3DCULL_CCW, stencilEnable = FALSE, scissorEnable = FALSE;
 		StateGuard(IDirect3DDevice9* d, NiDX9RenderState* r) : dev(d), rs(r) {
 			dev->GetRenderState(D3DRS_COLORWRITEENABLE, &colorWrite);
 			dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &alphaBlend);
@@ -655,6 +658,7 @@ void ShadowManager::RenderReflectionCubeFace(ShadowSceneLight** castLamps, NiPoi
 			dev->GetRenderState(D3DRS_ZENABLE, &zEnable);
 			dev->GetRenderState(D3DRS_ZWRITEENABLE, &zWrite);
 			dev->GetRenderState(D3DRS_ZFUNC, &zFunc);
+			rsZFunc = rs->GetRenderState(D3DRS_ZFUNC);
 			dev->GetRenderState(D3DRS_CULLMODE, &cullMode);
 			dev->GetRenderState(D3DRS_STENCILENABLE, &stencilEnable);
 			dev->GetRenderState(D3DRS_SCISSORTESTENABLE, &scissorEnable);
@@ -669,7 +673,8 @@ void ShadowManager::RenderReflectionCubeFace(ShadowSceneLight** castLamps, NiPoi
 			both(D3DRS_ALPHATESTENABLE, alphaTest);
 			both(D3DRS_ZENABLE, zEnable);
 			both(D3DRS_ZWRITEENABLE, zWrite);
-			both(D3DRS_ZFUNC, zFunc);
+			rs->SetRenderState(D3DRS_ZFUNC, rsZFunc, RenderStateArgs);
+			dev->SetRenderState(D3DRS_ZFUNC, zFunc);
 			rs->SetRenderState(D3DRS_CULLMODE, cullMode, RenderStateArgs);
 			both(D3DRS_STENCILENABLE, stencilEnable);
 			rs->SetRenderState(D3DRS_SCISSORTESTENABLE, scissorEnable, RenderStateArgs);
@@ -744,7 +749,7 @@ void ShadowManager::RenderReflectionCubeFace(ShadowSceneLight** castLamps, NiPoi
 	dev->SetPixelShaderConstantF(1, (const float*)psConsts, 13);
 
 	dev->SetDepthStencilSurface(refl->Cubes.WorldDepth);
-	const D3DVIEWPORT9 vp = { 0, 0, refl->cubeSize, refl->cubeSize, 0.0f, 1.0f };
+	const D3DVIEWPORT9 vp = { 0, 0, refl->worldCubeSize, refl->worldCubeSize, 0.0f, 1.0f };
 	dev->SetViewport(&vp);
 
 	static const D3DXVECTOR3 FaceDir[6] = {
@@ -769,11 +774,11 @@ void ShadowManager::RenderReflectionCubeFace(ShadowSceneLight** castLamps, NiPoi
 	// the reflections' blur, what goes is a few texels.
 	const bool lean = refl->Settings.CubeLean;
 	reflForms.AlphaEnabled = true;
-	reflForms.Activators = true;
+	reflForms.Activators = !(lean && exterior);
 	reflForms.Actors = !lean;
 	reflForms.Apparatus = !lean;
 	reflForms.Books = !lean;
-	reflForms.Containers = true;
+	reflForms.Containers = !(lean && exterior);
 	reflForms.Doors = true;
 	reflForms.Furniture = true;
 	reflForms.Misc = !lean;
@@ -781,7 +786,7 @@ void ShadowManager::RenderReflectionCubeFace(ShadowSceneLight** castLamps, NiPoi
 	reflForms.Terrain = true;
 	reflForms.Trees = true;
 	reflForms.Lod = exterior;
-	reflForms.MinRadius = lean ? (exterior ? 48.0f : 24.0f) : (exterior ? 12.0f : 6.0f);
+	reflForms.MinRadius = lean ? (exterior ? 96.0f : 24.0f) : (exterior ? 12.0f : 6.0f);
 	reflForms.OrigMinRadius = reflForms.MinRadius;
 
 	NiAVObject* const playerBody = Player->GetNode();
@@ -849,13 +854,28 @@ void ShadowManager::RenderReflectionCubeFace(ShadowSceneLight** castLamps, NiPoi
 		};
 
 		if (exterior && Player->GetWorldSpace()) {
-			AccumChildren(BGSTerrainManager::GetRootLandLODNode(), &reflForms, true, true, &planes);
-			AccumChildren(BGSTerrainManager::GetRootObjectLODNode(), &reflForms, false, true, &planes);
+			if (f != 4) AccumChildren(BGSTerrainManager::GetRootLandLODNode(), &reflForms, true, true, &planes);
+			if (f != 4 && f != 5) AccumChildren(BGSTerrainManager::GetRootObjectLODNode(), &reflForms, false, true, &planes);
 			if (GridCellArray* grid = Tes->gridCellArray) {
 				const UInt32 cellCount = grid->size * grid->size;
 				for (UInt32 c = 0; c < cellCount; ++c) {
 					TESObjectCELL* cell = grid->GetCell(c);
 					if (!cell || cell->IsInterior()) continue;
+					if (cell->coords) {
+						const float minX = (float)cell->coords->x * 4096.0f, maxX = minX + 4096.0f;
+						const float minY = (float)cell->coords->y * 4096.0f, maxY = minY + 4096.0f;
+						const float clampedX = (std::max)(minX, (std::min)(camPos.x, maxX));
+						const float clampedY = (std::max)(minY, (std::min)(camPos.y, maxY));
+						const float cdx = clampedX - camPos.x, cdy = clampedY - camPos.y;
+						const float maxCellR = cullDist + 512.0f;
+						if (cdx * cdx + cdy * cdy > maxCellR * maxCellR) continue;
+						const float minRX = minX - camPos.x, maxRX = maxX - camPos.x;
+						const float minRY = minY - camPos.y, maxRY = maxY - camPos.y;
+						if (f == 0 && (maxRX < -512.0f || minRY > (std::max)(maxRX, 0.0f) + 512.0f || maxRY < -((std::max)(maxRX, 0.0f) + 512.0f))) continue;
+						if (f == 1 && (minRX > 512.0f || minRY > (std::max)(-minRX, 0.0f) + 512.0f || maxRY < -((std::max)(-minRX, 0.0f) + 512.0f))) continue;
+						if (f == 2 && (maxRY < -512.0f || minRX > (std::max)(maxRY, 0.0f) + 512.0f || maxRX < -((std::max)(maxRY, 0.0f) + 512.0f))) continue;
+						if (f == 3 && (minRY > 512.0f || minRX > (std::max)(-minRY, 0.0f) + 512.0f || maxRX < -((std::max)(-minRY, 0.0f) + 512.0f))) continue;
+					}
 					if (NiNode* landRoot = cell->GetChildNode(TESObjectCELL::kCellNode_Land))
 						AccumChildren(landRoot, &reflForms, true, false, &planes);
 					accumCellRefs(cell);
@@ -876,6 +896,8 @@ void ShadowManager::RenderReflectionCubeFace(ShadowSceneLight** castLamps, NiPoi
 				(unsigned)alphaPass->GeometryList.size(), (unsigned)skinnedGeoPass->GeometryList.size(), (unsigned)speedTreePass->GeometryList.size());
 		}
 
+		GpuDrivenWorld::RenderReflCubePass(dev, fx->Constants.ShadowViewProj, psConsts, vp,
+			geometryPass, alphaPass, skinnedGeoPass, RenderPass::TwoSided, SkinnedGeoShadowRenderPass::AlphaTest);
 		RenderAccums();
 		refl->MarkWorldCubeFaceRendered(f);
 		if (dumpThis) {

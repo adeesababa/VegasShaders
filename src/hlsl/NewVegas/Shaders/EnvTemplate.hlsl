@@ -277,6 +277,7 @@ float4 main(PS_INPUT pin) : COLOR0 {
             ? max(EnvLightFade[0].z, lampFade)
             : min(max(EnvLightFade[0].z, lampFade) / EnvLightFade[0].y, 64.0f);
     }
+    refl = max(refl, 0.0f);
     float reflPeak = max(refl.r, max(refl.g, refl.b));
     [flatten] if (reflPeak > 1.0f) {
         float reflExcess = reflPeak - 1.0f;

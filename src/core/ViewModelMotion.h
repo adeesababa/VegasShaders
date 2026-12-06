@@ -63,8 +63,15 @@ namespace ViewModelMotion {
 		return TheFrameRateManager && JitteredFrame == TheFrameRateManager->FrameNumber;
 	}
 	inline bool WantedAtStartup() {
-		SettingManager::Configuration::ConfigNode node;
-		return !TheSettingManager->Config.FillNode(&node, "Shaders.TAA.Main", "WeaponAA") || node.BoolValue;
+		static UInt32 sRev = 0xFFFFFFFFu;
+		static bool sWanted = true;
+		const UInt32 rev = TheSettingManager->SettingsRevision;
+		if (sRev != rev) {
+			SettingManager::Configuration::ConfigNode node;
+			sWanted = !TheSettingManager->Config.FillNode(&node, "Shaders.TAA.Main", "WeaponAA") || node.BoolValue;
+			sRev = rev;
+		}
+		return sWanted;
 	}
 
 	struct CamRecord {

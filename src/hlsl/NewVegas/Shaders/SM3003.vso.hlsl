@@ -64,8 +64,12 @@ VtxVaryings main(VtxAttrs va) {
 
     vr.f_position = mul(ModelViewProj, va.f_position);
 
-    // Fog, from the clip-space xyz distance.
-    float fog_dist = length(vr.f_position.xyz);
+    // Fog, from the clip-space xyz distance (reversed depth flips z).
+    float3 fog_pos = vr.f_position.xyz;
+#ifdef REVERSED_DEPTH
+    fog_pos.z = vr.f_position.w - vr.f_position.z;
+#endif
+    float fog_dist = length(fog_pos);
     float fog_strength = saturate((FogParam.x - fog_dist) / FogParam.y);
     vr.f_fog.rgb = FogColor.rgb;
     vr.f_fog.w = pow(1.0f - fog_strength, FogParam.z);

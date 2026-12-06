@@ -353,28 +353,45 @@ static const MenuGroup kMenuGroups[] = {
 		FogType::None, false, "A grid of light round you, for light that bounces more than once.", nullptr },
 
 	// Shaders.Reflections.Main
-	{ "Shaders.Reflections.Main", "Quality and reach", "MaxDistance, Steps, Thickness, Temporal, BlurRadius, DrawDistance",
-		FogType::None, true, "How far the reflections reach and how steady and smooth they look (more steps cost more).", nullptr },
-	{ "Shaders.Reflections.Main", "When rays find nothing",
-		"SkyFallback, CubeMap, CubeCapture, CubeFade, GridFallback, GridBrightness, CloudSky",
-		FogType::None, false, "What a reflection shows where the screen has nothing to mirror: the sky, a live cube of the surroundings or the light grid.", nullptr },
-	{ "Shaders.Reflections.Main", "Materials",
-		"MaterialAware, MaterialReflect, RoughnessOverrides, MaterialMaxRoughness, MaterialBufferRoughness, GlassReflect",
-		FogType::None, false, "Reflections that follow each surface's own material (polished, rough, metal, glass).", nullptr },
-	{ "Shaders.Reflections.Main", "Blending with the surface", "ReflectAdd, SpecularOcclusion, SpecularOcclusionLevel, ReplaceForward",
-		FogType::None, false, "Whether the reflection replaces or adds to the surface, and darker reflections where the room is dark.", nullptr },
+	{ "Shaders.Reflections.Main", "Surfaces & materials",
+		"MaterialReflect, MaterialRoughnessScale, MaterialMaxRoughness, ProbeStrength, BumpStrength, RoughnessOverrides, MaterialAware, MaterialBufferRoughness",
+		FogType::None, true, "G-buffer material reflections, probe-only IBL tier, and surface normal bump filtering.", nullptr },
+	{ "Shaders.Reflections.Main", "Rain & wet surfaces",
+		"RainWetness, WetWalls, WetRoughness",
+		FogType::None, true, "Reflections on rain-wet roads, slopes and walls (standing puddles use Weather & water > Puddles).", nullptr },
+	{ "Shaders.Reflections.Main", "Water & glass",
+		"WaterReflect, WaterSkipPlanar, GlassReflect, GlassRoughness",
+		FogType::None, true, "Unified SSR + 3D world cubemap water reflections and refractive/reflective glass surfaces.", nullptr },
+	{ "Shaders.Reflections.Main", "Dry floor overrides",
+		"GroundSheen, InteriorFloors, Roughness, Mirror, MirrorSmoothOnly",
+		FogType::None, false, "Optional sheen or showcase mirror overrides on dry roads and indoor floors.", nullptr },
+	{ "Shaders.Reflections.Main", "Ray marching & filtering",
+		"TraceAllSurfaces, Steps, MaxDistance, Thickness, Temporal, BlurRadius, DrawDistance",
+		FogType::None, false, "How far screen-space reflection rays march and how they are filtered over time and space (more steps cost more).", nullptr },
+	{ "Shaders.Reflections.Main", "360-degree environment cube & fallbacks",
+		"CubeMap, CubeMode, CubeStrength, CubeResolution, CubeDistance, CubeFaceInterval, CubeMoveThreshold, CubeRefreshSeconds, CubeLean, CubeCapture, CubeFade, WorldCubeDump, SkyFallback, CloudSky, GridFallback, GridBrightness",
+		FogType::None, false, "Live 3D world cubemap, off-screen surroundings capture, volumetric cloud sky reflection, and indoor light grid fallback.", nullptr },
+	{ "Shaders.Reflections.Main", "Surface blending & highlights",
+		"ReplaceForward, SpecularOcclusion, SpecularOcclusionLevel, ReflectAdd, KeepFlashlight, MirrorLampHighlight",
+		FogType::None, false, "Replacing legacy forward env-maps, flashlight/lamp highlight preservation, and dark-floor dimming.", nullptr },
 
 	// Shaders.Reflections.RT
-	{ "Shaders.Reflections.RT", "What reflections show off screen",
-		"ShadeOffscreen, ScreenTolerance, EstimateBrightness, SunShadows, HitLamps, HitAmbientGrid, HitTextures, GlowBrightness, SkyPanorama",
-		FogType::None, true, "How things behind you or hidden from view are lit and coloured when they show in a reflection.", nullptr },
-	{ "Shaders.Reflections.RT", "Glossy surfaces",
+	{ "Shaders.Reflections.RT", "Ray tracing core",
+		"Enabled, RaysOnly, MaxRoughness, Distance, MetalBounce",
+		FogType::None, true, "Hardware ray-traced reflection toggles, roughness cutoff, ray reach, and secondary metal bounces.", nullptr },
+	{ "Shaders.Reflections.RT", "Off-screen shading",
+		"ShadeOffscreen, ScreenTolerance, EstimateBrightness, SunShadows, HitLamps, HitFlashlight, HitAmbientGrid, HitTextures, GlowBrightness, SkyPanorama",
+		FogType::None, false, "How things behind you or hidden from view are lit and coloured when they show in a reflection.", nullptr },
+	{ "Shaders.Reflections.RT", "Glossy rays & contact",
 		"VisibleNormals, RayReuse, ReuseRoughness, ContactSharpness, ContactSpread, RoughShare, RoughReach",
 		FogType::None, false, "Blurred reflections on worn tiles, satin metal and wet stone: how sharp they stay and how cheap they are.", nullptr },
-	{ "Shaders.Reflections.RT", "Weapon", "Weapon, WeaponHands, WeaponMetal, WeaponRoughness",
+	{ "Shaders.Reflections.RT", "Denoiser & mirror jitter",
+		"Denoiser, DenoiserHistory, DenoiserMirrorHistory, DenoiserBlur, DenoiserAntiLag, MirrorJitter, MirrorJitterHistory, RideMainExchange, FollowRenderScale",
+		FogType::None, false, "Temporal/spatial denoising of ray-traced reflections and sub-pixel mirror super-resolution.", nullptr },
+	{ "Shaders.Reflections.RT", "First-person weapon", "Weapon, WeaponMetal, WeaponRoughness, WeaponHands",
 		FogType::None, false, "Your first-person weapon reflects the live surroundings cube (or the ray-traced scene when RT is on).", nullptr },
-	{ "Shaders.Reflections.RT", "Water", "Water, WaterSkipPlanar, WaterPlanarRefresh, WaterRoughness",
-		FogType::None, false, "Water reflects the ray traced scene instead of the game's own water reflection.", nullptr },
+	{ "Shaders.Reflections.RT", "Water", "WaterRoughness, Water, WaterSkipPlanar, WaterPlanarRefresh",
+		FogType::None, false, "Water reflection roughness and legacy planar water controls.", nullptr },
 
 	// Shaders.Sandstorm.Main
 	{ "Shaders.Sandstorm.Main", "Dust shape", "HeightFalloff, Billowing, NoiseScale, StreakStrength",
@@ -410,14 +427,6 @@ static const MenuGroup kMenuGroups[] = {
 	{ "Shaders.AmbientLight.Main", "Screen bounce light",
 		"ComputeGI, ComputeGIStrength, ComputeGIThickness, ComputeGIThinOcclusion, ComputeGIQuality, ComputeGITest",
 		FogType::None, false, "Light bounced from what is on screen (needs the DXVK fork).", nullptr },
-
-	// Shaders.WetWorld.Main
-	{ "Shaders.WetWorld.Main", "Wet ground that lasts",
-		"Persistent, PersistentWetTime, PersistentDryTime, PersistentPuddleFill, PersistentPuddleDry, PersistentShade, PersistentMapSize, "
-		"PersistentMapResolution, PersistentDebugView",
-		FogType::None, false, "Wet ground and puddles are kept spot by spot round you and dry slowly, faster in the sun.", nullptr },
-	{ "Shaders.WetWorld.Main", "Not used", "PuddleCoeff_R, PuddleCoeff_G, PuddleCoeff_B, PuddleSpecularMultiplier",
-		FogType::None, false, "These settings do nothing.", nullptr },
 
 	// Shaders.Grass.GPUGrass
 	{ "Shaders.Grass.GPUGrass", "Distance and detail",
@@ -576,6 +585,7 @@ static void RenderShaderHeaderSwitch(const std::string& shaderName) {
 	const char* shader = shaderName.c_str();
 	const SettingManager::MenuSwitch kind = TheSettingManager->GetMenuShaderSwitch(shader);
 	if (kind == SettingManager::MenuSwitch::None) return;	// UNOFFICIAL 2026-10-19: an entry without a switch gets none
+	if (RainWetnessLinked(shaderName)) return;	// UNOFFICIAL 2026-11-20: switched with Rain wetness
 	bool on = TheSettingManager->GetMenuShaderEnabled(shader);
 	const bool forced = TheSettingManager->IsShaderForced(shader);
 
@@ -1044,6 +1054,8 @@ static bool IsMovedShaderEntry(const std::string& name) {
 static std::string MenuEntryLabel(const std::string& name) {
 	if (name == "HDR") return "HDR (freeze warning)##HDR";
 	if (name == "TAA") return "TAA / FSR / DLSS##TAA";
+	// UNOFFICIAL 2026-11-20 deferred wetness step 3: the one switch for rain wetness (RainWetnessLinked)
+	if (name == "WetnessEffects" && TheSettingManager->RainWetnessOneSwitch()) return "Rain wetness##WetnessEffects";
 	if (name == "SunFar") return "SunFar (mountain and flat-cloud shadow pass)##SunFar";
 	// UNOFFICIAL 2026-11-07 (user: "why is the exterior setting underneath interior"): the two shadow effects are named after the game's
 	// old split, but ShadowsInteriors is the LAMPS' shadows (indoors and, with its RT section, street lamps outdoors at night) and
@@ -1755,7 +1767,7 @@ static const DebugViewKey kDebugViews[] = {
 	{ "Shaders.Terrain.Blending", "DebugView", "Terrain blending" },
 	{ "Shaders.Terrain.Blending", "Debug", "Terrain blending (debug)" },
 	{ "Shaders.Terrain.Displacement", "DebugView", "Terrain displacement" },
-	{ "Shaders.WetWorld.Main", "PersistentDebugView", "Wet world" },
+	{ "Shaders.SnowAccumulation.Main", "PersistentDebugView", "Snow cover map" },
 	{ "Shaders.WetnessEffects.HudRaindrops", "DebugView", "Raindrops on screen" },
 	{ "Shaders.WetnessEffects.Reflections", "DebugView", "Wet reflections" },
 	{ "Main.Main.Quality", "MsaaEdgeDebugView", "MSAA edge fix" },
@@ -2355,7 +2367,7 @@ static void RenderDebugSettingsPage() {
 		{ "Shaders.Grass.GPUGrass", "DebugView", "GPU grass (DebugView)", DbgKind::IntZero },
 		{ "Shaders.Grass.Interaction", "Debug", "Grass interaction (Debug)", DbgKind::BoolFalse },
 		{ "Shaders.SnowAccumulation.Main", "CapturedNormalsDebugView", "Snow normals (CapturedNormalsDebugView)", DbgKind::IntZero },
-		{ "Shaders.WetWorld.Main", "PersistentDebugView", "Wet world persistent (PersistentDebugView)", DbgKind::IntZero },
+		{ "Shaders.SnowAccumulation.Main", "PersistentDebugView", "Wet / snow cover persistent (PersistentDebugView)", DbgKind::IntZero },	// (moved from WetWorld, settings step 96)
 		{ "Shaders.WetnessEffects.Debug", "ShowCover", "Wetness cover (ShowCover)", DbgKind::BoolFalse },
 		{ "Shaders.WetnessEffects.Debug", "WetnessOverride", "Wetness override", DbgKind::FloatNegOne },
 		{ "Shaders.WetnessEffects.Debug", "PuddleOverride", "Puddle override", DbgKind::FloatNegOne },
@@ -2573,8 +2585,8 @@ static void RenderUnderDevelopmentPage() {
 		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "RealSunPath", false, "Physical sun arc");
 		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunNoonElevation", false, "Solar noon elevation (deg)");
 		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunAzimuthOffset", false, "Compass azimuth offset (deg)");
-		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunSheen", false, "Sunlight micro-rough sheen");
-		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunSheenRoughness", false, "Sun sheen lobe width");
+		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunSheen", false, "Rough diffuse & sheen (EON + Charlie)");
+		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunSheenRoughness", false, "Sheen micro-fiber width");
 	}
 }
 
@@ -2825,6 +2837,15 @@ static void CategoryFooter() {
 // 1. Lighting & AO
 static int ReflectionsMode() { return !EffectOn("Reflections") ? 0 : RtOn("Shaders.Reflections.RT", "Enabled") ? 2 : 1; }	// 2026-11-26 (unsaved marks): the picker's mode
 
+static void DrawSimpleChoiceNamed(const char* section, const char* label) {
+	for (const SimpleRow& r : kSimpleRows) {
+		if (!r.Key && !strcmp(r.Section, section) && !strcmp(r.Label, label)) {
+			DrawSimpleChoice(r);
+			return;
+		}
+	}
+}
+
 static void RenderCatLighting() {
 	PageTitle("Lighting & AO", "Ambient occlusion, sky occlusion, bounce light (GI), reflections, PBR materials, specular highlights, and flashlight.");
 	DrawPtNote("AmbientLight");
@@ -2909,9 +2930,9 @@ static void RenderCatLighting() {
 		DrawSimpleEffectCard("Specular", "Specular highlights", { "Exterior", "Rain" }, "Sun glints and sky sheen on surfaces.");
 
 		ImGui::TableNextColumn();
-		// Reflections mode picker + card
+		// Reflections mode picker + structured card
 		{
-			static const char* const kReflModes[] = { "Off", "Screen-space reflections (SSR)", "Screen-space + Ray-traced (RTX + DXVK)" };
+			static const char* const kReflModes[] = { "Off", "Unified (SSR + 3D Cube)", "Unified + Ray-Traced (RTX)" };
 			const int reflMode = ReflectionsMode();	// 2026-11-26 (unsaved marks)
 			ImGui::PushStyleColor(ImGuiCol_Text, MenuSkin::Heading(0.25f));
 			MenuWidgets::Title("Reflections", 1.08f);
@@ -2929,13 +2950,43 @@ static void RenderCatLighting() {
 			}
 			if (reflMode > 0) {
 				s_inCategoryPage = true;
-				DrawVisualItem({ "Shaders.Reflections.Main", nullptr, nullptr }, false);
-				if (reflMode == 1 && MenuWidgets::SubHeader("Weapon reflections###cat_refl_weapon", true, ScopeMarked("Shaders.Reflections.RT:Weapon, Shaders.Reflections.RT:WeaponHands, Shaders.Reflections.RT:WeaponMetal, Shaders.Reflections.RT:WeaponRoughness"))) {	// 2026-11-25 (unsaved marks)
-					DrawVisualItem({ "Shaders.Reflections.RT", "Weapon, WeaponHands, WeaponMetal, WeaponRoughness", nullptr }, false);
+				DrawSimpleChoiceNamed("Shaders.Reflections.Main", "Quality");
+				DrawSimpleChoiceNamed("Shaders.Reflections.Main", "Floor style");
+
+				if (MenuWidgets::SubHeader("Surfaces & materials###cat_refl_surf", true,
+						ScopeMarked("Shaders.Reflections.Main:MaterialReflect, Shaders.Reflections.Main:MaterialRoughnessScale, Shaders.Reflections.Main:ProbeStrength, Shaders.Reflections.Main:BumpStrength, Shaders.Reflections.Main:DrawDistance"))) {
+					DrawVisualItem({ "Shaders.Reflections.Main", "MaterialReflect, MaterialRoughnessScale, ProbeStrength, BumpStrength, DrawDistance", nullptr }, false);
 				}
-				if (reflMode == 2 && MenuWidgets::SubHeader("Ray-traced reflections###cat_refl_rt", true, UnsavedSettings::Section("Shaders.Reflections.RT"))) {
+				if (MenuWidgets::SubHeader("Rain & wet surfaces###cat_refl_wet", true,
+						ScopeMarked("Shaders.Reflections.Main:RainWetness, Shaders.Reflections.Main:WetWalls, Shaders.Reflections.Main:WetRoughness, Shaders.Puddles.Main:Roughness"))) {
+					DrawVisualItem({ "Shaders.Reflections.Main", "RainWetness, WetWalls, WetRoughness", nullptr }, false);
+					DrawVisualItem({ "Shaders.Puddles.Main", "Roughness", nullptr }, false);
+				}
+				if (MenuWidgets::SubHeader("Water & glass###cat_refl_water", true,
+						ScopeMarked("Shaders.Reflections.Main:WaterReflect, Shaders.Reflections.Main:WaterSkipPlanar, Shaders.Reflections.RT:WaterRoughness, Shaders.Reflections.Main:GlassReflect, Shaders.Reflections.Main:GlassRoughness"))) {
+					DrawVisualItem({ "Shaders.Reflections.Main", "WaterReflect, WaterSkipPlanar", nullptr }, false);
+					DrawVisualItem({ "Shaders.Reflections.RT", "WaterRoughness", nullptr }, false);
+					DrawVisualItem({ "Shaders.Reflections.Main", "GlassReflect, GlassRoughness", nullptr }, false);
+				}
+				if (MenuWidgets::SubHeader("First-person weapon###cat_refl_weapon", false,
+						ScopeMarked("Shaders.Reflections.RT:Weapon, Shaders.Reflections.RT:WeaponHands, Shaders.Reflections.RT:WeaponMetal, Shaders.Reflections.RT:WeaponRoughness"))) {
+					DrawVisualItem({ "Shaders.Reflections.RT", "Weapon, WeaponMetal, WeaponRoughness, WeaponHands", nullptr }, false);
+				}
+				const bool dryActive = SettingF("Shaders.Reflections.Main", "GroundSheen") > 0.0f ||
+					SettingF("Shaders.Reflections.Main", "InteriorFloors") > 0.0f ||
+					SettingF("Shaders.Reflections.Main", "Mirror") > 0.0f;
+				if (MenuWidgets::SubHeader("Dry floor overrides###cat_refl_dry", dryActive,
+						ScopeMarked("Shaders.Reflections.Main:GroundSheen, Shaders.Reflections.Main:InteriorFloors, Shaders.Reflections.Main:Roughness, Shaders.Reflections.Main:Mirror"))) {
+					DrawVisualItem({ "Shaders.Reflections.Main", "GroundSheen, InteriorFloors, Roughness, Mirror", nullptr }, false);
+				}
+				if (MenuWidgets::SubHeader("360-degree environment cube###cat_refl_cube", false,
+						ScopeMarked("Shaders.Reflections.Main:CubeMode, Shaders.Reflections.Main:CubeStrength, Shaders.Reflections.Main:CubeResolution"))) {
+					DrawVisualItem({ "Shaders.Reflections.Main", "CubeMode, CubeStrength, CubeResolution", nullptr }, false);
+				}
+				if (reflMode == 2 && MenuWidgets::SubHeader("Ray tracing (RTX)###cat_refl_rt", true,
+						ScopeMarked("Shaders.Reflections.RT:MaxRoughness, Shaders.Reflections.RT:Enabled"))) {
 					DrawRtStatusLine("Status", RtReflectionsLine());
-					DrawVisualItem({ "Shaders.Reflections.RT", nullptr, nullptr }, false);
+					DrawSimpleChoiceNamed("Shaders.Reflections.RT", "RT ray roughness cutoff");
 				}
 				s_inCategoryPage = false;
 			}
@@ -3090,24 +3141,24 @@ static void RenderCatSky() {
 }
 
 // 4. Weather & water
-static int WetnessMode() { return EffectOn("WetnessEffects") ? 1 : EffectOn("WetWorld") ? 2 : 0; }	// 2026-11-26 (unsaved marks): the picker's mode
+static int WetnessMode() { return EffectOn("WetnessEffects") ? 1 : 0; }	// 2026-11-26 (unsaved marks): the picker's mode
 
 static void RenderCatWeather() {
 	PageTitle("Weather & water", "Rain, snow, surface wetness, puddles, and water shaders.");
 
 	// Competing wetness picker
 	if (MenuWidgets::SubHeader("Wetness system###cat_wet_mode", true, ModeMarked("wet", WetnessMode))) {	// 2026-11-25 (unsaved marks)
-		static const char* const kWetModes[] = { "Off", "WetnessEffects + Puddles (recommended)", "Legacy WetWorld" };
+		// (2026-11-22 upstream 1.1.3 merge: no "Legacy WetWorld" choice; WetWorld was removed 2026-11-21)
+		static const char* const kWetModes[] = { "Off", "WetnessEffects + Puddles (recommended)" };
 		const int wetMode = WetnessMode();	// 2026-11-26 (unsaved marks)
 		ImGui::PushID("cat_wet");
 		const float ww = MenuWidgets::RowBegin("Rain wetness", MenuWidgets::ResetSlotWidth(), ModeMarked("wet", WetnessMode));
 		ImGui::SetNextItemWidth(ww);
-		const int picked = NamePicker("##wet", kWetModes[wetMode], kWetModes, 3, wetMode);
+		const int picked = NamePicker("##wet", kWetModes[wetMode], kWetModes, 2, wetMode);
 		ImGui::PopID();
 		if (picked >= 0 && picked != wetMode) {
 			PickerWrites writes("wet", WetnessMode);	// 2026-11-26 (unsaved marks)
 			SetShaderEnabled("WetnessEffects", picked == 1);
-			SetShaderEnabled("WetWorld", picked == 2);
 			TheSettingManager->LoadSettings();
 		}
 		RestartBadge("Shaders.WetnessEffects.Status", "Enabled");
@@ -3122,9 +3173,6 @@ static void RenderCatWeather() {
 		if (EffectOn("WetnessEffects")) {
 			DrawSimpleEffectCard("WetnessEffects", "Wetness & raindrops", { "Main", "Raindrops", "HudRaindrops" });
 			DrawSimpleEffectCard("Puddles", "Puddles", { "Main" }, "Dynamic rain puddles with ripples (needs restart to toggle).");
-		}
-		else if (EffectOn("WetWorld")) {
-			DrawSimpleEffectCard("WetWorld", "Legacy WetWorld", { "Main" });
 		}
 
 		ImGui::TableNextColumn();

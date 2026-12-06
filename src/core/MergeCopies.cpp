@@ -1,6 +1,7 @@
 // UNOFFICIAL 2026-11-14 MergeCopies: see MergeCopies.h (what, where, the self-check) and docs/next/FD-MERGE-RESULTS.md.
 // Engine addresses: read in the exe; names from WallSoGB's symbol map of FalloutNV.exe.
 #include "MergeCopies.h"
+#include "GpuDrivenWorld.h"
 #include "GBufferCensus.h"
 #include "PassSort.h"
 #include <unordered_map>
@@ -212,7 +213,7 @@ namespace {
 				for (unsigned b = 0; b < 5; b++) {
 					for (UInt32* node = *(UInt32**)(group + b * 0x14 + 4); node; node = (UInt32*)node[0]) {
 						const UInt8* pass = (const UInt8*)node[2];
-						if (!pass) { Run.push_back(nullptr); RunKeys.push_back(0); continue; }
+						if (!pass || GpuDrivenWorld::ShouldSkipPass(pass)) { Run.push_back(nullptr); RunKeys.push_back(0); continue; }
 						SEntries++;
 						UInt64 key = 0;
 						bool ok = true;

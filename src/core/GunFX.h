@@ -29,7 +29,6 @@ namespace GunFX {
 
 	inline constexpr int kMaxSmokeSegs = 96;
 	inline constexpr int kMaxHazeBlobs = 24;
-	inline constexpr int kMaxBullets = 12;
 	inline constexpr int kMaxSparks = 32;
 	inline constexpr float kGravityZ = -386.0f;
 
@@ -75,12 +74,6 @@ namespace GunFX {
 	};
 	static_assert(sizeof(GpuHazeBlob) == 32, "GpuHazeBlob std140 mismatch");
 
-	struct GpuBullet {
-		float originAge[4];
-		float dirStr[4];
-	};
-	static_assert(sizeof(GpuBullet) == 32, "GpuBullet std140 mismatch");
-
 	struct GpuSpark {
 		float pA_rad[4];
 		float pB_life[4];
@@ -89,11 +82,11 @@ namespace GunFX {
 
 	struct VolumeConstants {
 		int   viewport[4];
-		int   counts[4];     // smokeCount, hazeCount, bulletCount, sparkCount
+		int   counts[4];     // smokeCount, hazeCount, reserved, sparkCount
 		int   flags[4];      // hasVmDepth, hasWeaponMask, hasDistortCopy, debugView
 		float cam[6][4];
 		float eyeDepth[4];   // eye.xyz, farZ
-		float params[4];     // smokeBrightness, smokeOpacity, timeSec, bulletLife
+		float params[4];     // smokeBrightness, smokeOpacity, timeSec, unused
 		float sunDir[4];     // toSun.xyz, isExterior (0/1)
 		float sunColor[4];   // sunCol.rgb, playerMoveFactor (0..1)
 		float gamma[4];      // gamma, 1/gamma, isLinear, noiseAmount
@@ -105,10 +98,9 @@ namespace GunFX {
 		float hazeParams[4]; // heatHazePx, barrelViewDepth, blastPx, blastRadiusPx
 		GpuSmokeSeg smoke[kMaxSmokeSegs];
 		GpuHazeBlob haze[kMaxHazeBlobs];
-		GpuBullet   bullets[kMaxBullets];
 		GpuSpark    sparks[kMaxSparks];
 	};
-	static_assert(sizeof(VolumeConstants) == 7232, "GunFX::VolumeConstants std140 mismatch");
+	static_assert(sizeof(VolumeConstants) == 6848, "GunFX::VolumeConstants std140 mismatch");
 
 	// ---- Simulation State ----
 	struct PendingEvent {
@@ -125,6 +117,7 @@ namespace GunFX {
 		float density;
 		double bornAt;
 		float life;
+		float seed;
 		int   style;
 		bool  linked;
 	};
@@ -143,13 +136,6 @@ namespace GunFX {
 		float  seed = 0.0f;
 		double bornAt = 0.0;
 		double life = 34.0;
-	};
-
-	struct BulletState {
-		float  origin[3] = {};
-		float  dir[3] = {};
-		float  radius = 8.5f;
-		double bornAt = 0.0;
 	};
 
 	struct SparkState {
@@ -177,12 +163,17 @@ namespace GunFX {
 	// GPU compute resources
 	inline IDirect3DDevice9* CreatedDevice = nullptr;
 	inline ID3D9NvrExtPipeline* SurfacePipe = nullptr;
+	inline ID3D9NvrExtPipeline* SmokeHalfPipe = nullptr;
 	inline ID3D9NvrExtPipeline* VolumePipe = nullptr;
 	inline ID3D9NvrExtBuffer* SurfaceUbo = nullptr;
 	inline ID3D9NvrExtBuffer* VolumeUbo = nullptr;
 	inline IDirect3DTexture9* SceneCopyTex = nullptr;
 	inline IDirect3DSurface9* SceneCopySurf = nullptr;
 	inline D3DSURFACE_DESC SceneCopyDesc = {};
+	inline IDirect3DTexture9* SmokeHalfTex = nullptr;
+	inline IDirect3DSurface9* SmokeHalfSurf = nullptr;
+	inline UINT SmokeHalfW = 0;
+	inline UINT SmokeHalfH = 0;
 	inline IDirect3DTexture9* DummyRtTex = nullptr;
 	inline IDirect3DSurface9* DummyRtSurf = nullptr;
 	inline bool InitTried = false;
@@ -226,6 +217,7 @@ namespace GunFX {
 	inline double PuffBurstUntil = -1e9;
 	inline int    PuffBurstPending = 0;
 	inline double LastPuffEmit = 0.0;
+	inline double LastPuffMain = -1e9;
 	inline UInt32 PuffSeed = 0;
 
 	// First-person camera barrel overlay snapshot for PreTonemap GunVolume
@@ -238,7 +230,6 @@ namespace GunFX {
 	inline SmokeChain PuffChain;
 	inline SmokeChain EjectChain;
 	inline std::vector<HazeState> HazeBlobs;
-	inline std::vector<BulletState> Bullets;
 	inline std::vector<SparkState> Sparks;
 	inline bool ResetPending = false;
 	inline int LoggedFpGlow = 0;
@@ -335,10 +326,10 @@ namespace GunFX {
 		PuffChain.nodes.clear();
 		EjectChain.nodes.clear();
 		HazeBlobs.clear();
-		Bullets.clear();
 		Sparks.clear();
 		EjectBurstPending = 0; EjectBurstUntil = -1e9;
 		PuffBurstPending = 0; PuffBurstUntil = -1e9;
+		LastPuffMain = -1e9;
 		LastFlashSim = -1e9;
 		LastBlastSim = -1e9;
 		HaveFpHazeLine = false;
@@ -810,7 +801,7 @@ namespace GunFX {
 		return nullptr;
 	}
 
-	inline void AddSmokeNode(SmokeChain& chain, int style, const float* pos, const float* vel, float rad, float dens, float life, double now, bool linkToPrev, size_t maxNodes = 48) {
+	inline void AddSmokeNode(SmokeChain& chain, int style, const float* pos, const float* vel, float rad, float dens, float life, double now, bool linkToPrev, size_t maxNodes = 48, float seed = -1.0f) {
 		SmokeNode sn = {};
 		sn.pos[0] = pos[0]; sn.pos[1] = pos[1]; sn.pos[2] = pos[2];
 		sn.vel[0] = vel[0]; sn.vel[1] = vel[1]; sn.vel[2] = vel[2];
@@ -818,6 +809,7 @@ namespace GunFX {
 		sn.density = dens;
 		sn.bornAt = now;
 		sn.life = life;
+		sn.seed = (seed >= 0.0f) ? seed : Hash01((UInt32)(now * 997.0) + (UInt32)chain.nodes.size() * 37u) * 62.831853f;
 		sn.style = style;
 		sn.linked = linkToPrev && !chain.nodes.empty() && chain.nodes.back().style == style;
 		chain.style = style;
@@ -850,7 +842,6 @@ namespace GunFX {
 		const bool ejectOn = sm->GetSettingI("Shaders.GunFX.Main", "EjectionSmoke") != 0;
 		const bool volOn = sm->GetSettingI("Shaders.GunFX.Main", "VolumetricSmoke") != 0;
 		const bool roomHazeOn = sm->GetSettingI("Shaders.GunFX.Main", "RoomHaze") != 0;
-		const bool tunnelsOn = sm->GetSettingI("Shaders.GunFX.Main", "BulletTunnels") != 0;
 		const bool flashOn = sm->GetSettingI("Shaders.GunFX.Main", "FlashBounce") != 0;
 		const bool blastOn = sm->GetSettingI("Shaders.GunFX.Main", "MuzzleBlast") != 0;
 		const bool sparksOn = sm->GetSettingI("Shaders.GunFX.Main", "Sparks") != 0;
@@ -959,72 +950,81 @@ namespace GunFX {
 				if (blastOn) LastBlastSim = now;
 
 				if (volOn && puffOn && smokeDensScale > 0.01f) {
-					PuffBurstUntil = (std::max)(PuffBurstUntil, now + 0.050);
-					PuffBurstPending = (std::min)(PuffBurstPending + 2, 4);
-					PuffSeed = wId * 13u + (UInt32)(now * 1000.0) + (UInt32)i * 11u;
+					PuffBurstUntil = (std::max)(PuffBurstUntil, now + 0.055);
+					PuffBurstPending = (std::min)(PuffBurstPending + 1, 2);
+					if ((now - LastPuffMain) >= 0.052) {
+						LastPuffMain = now;
+						PuffSeed = wId * 13u + (UInt32)(now * 1000.0) + (UInt32)i * 11u;
 
-					// Orthogonal basis around barrel forward axis
-					float ref[3] = { 0.0f, 0.0f, 1.0f };
-					if (fabsf(fwd[2]) > 0.9f) { ref[0] = 1.0f; ref[1] = 0.0f; ref[2] = 0.0f; }
-					float rgt[3] = {
-						fwd[1] * ref[2] - fwd[2] * ref[1],
-						fwd[2] * ref[0] - fwd[0] * ref[2],
-						fwd[0] * ref[1] - fwd[1] * ref[0]
-					};
-					const float rLen = sqrtf(rgt[0] * rgt[0] + rgt[1] * rgt[1] + rgt[2] * rgt[2] + 1.0e-6f);
-					rgt[0] /= rLen; rgt[1] /= rLen; rgt[2] /= rLen;
-					const float upB[3] = {
-						rgt[1] * fwd[2] - rgt[2] * fwd[1],
-						rgt[2] * fwd[0] - rgt[0] * fwd[2],
-						rgt[0] * fwd[1] - rgt[1] * fwd[0]
-					};
+						// Orthogonal basis around barrel forward axis
+						float ref[3] = { 0.0f, 0.0f, 1.0f };
+						if (fabsf(fwd[2]) > 0.9f) { ref[0] = 1.0f; ref[1] = 0.0f; ref[2] = 0.0f; }
+						float rgt[3] = {
+							fwd[1] * ref[2] - fwd[2] * ref[1],
+							fwd[2] * ref[0] - fwd[0] * ref[2],
+							fwd[0] * ref[1] - fwd[1] * ref[0]
+						};
+						const float rLen = sqrtf(rgt[0] * rgt[0] + rgt[1] * rgt[1] + rgt[2] * rgt[2] + 1.0e-6f);
+						rgt[0] /= rLen; rgt[1] /= rLen; rgt[2] /= rLen;
+						const float upB[3] = {
+							rgt[1] * fwd[2] - rgt[2] * fwd[1],
+							rgt[2] * fwd[0] - rgt[0] * fwd[2],
+							rgt[0] * fwd[1] - rgt[1] * fwd[0]
+						};
 
-					// 1. Forward decelerating propellant core (style 0, brakes violently into billowing cloud)
-					const float spd0 = 40.0f + 10.0f * Hash01(PuffSeed + 1u);
-					const float spd1 = 48.0f + 10.0f * Hash01(PuffSeed + 2u);
-					const float p0[3] = { mW[0] + fwd[0] * 1.5f, mW[1] + fwd[1] * 1.5f, mW[2] + fwd[2] * 1.5f };
-					const float p1[3] = { mW[0] + fwd[0] * 2.8f, mW[1] + fwd[1] * 2.8f, mW[2] + fwd[2] * 2.8f + 0.15f };
-					const float v0[3] = {
-						GunVel[0] * 0.35f + fwd[0] * spd0 + (Hash01(PuffSeed + 3u) - 0.5f) * 4.5f,
-						GunVel[1] * 0.35f + fwd[1] * spd0 + (Hash01(PuffSeed + 4u) - 0.5f) * 4.5f,
-						GunVel[2] * 0.35f + fwd[2] * spd0 + 3.0f
-					};
-					const float v1[3] = {
-						GunVel[0] * 0.35f + fwd[0] * spd1 + (Hash01(PuffSeed + 5u) - 0.5f) * 5.5f,
-						GunVel[1] * 0.35f + fwd[1] * spd1 + (Hash01(PuffSeed + 6u) - 0.5f) * 5.5f,
-						GunVel[2] * 0.35f + fwd[2] * spd1 + 3.5f
-					};
-					AddSmokeNode(PuffChain, 0, p0, v0, 1.05f, 0.52f + 0.06f * Hash01(PuffSeed + 7u), 0.72f, now, false, 72);
-					AddSmokeNode(PuffChain, 0, p1, v1, 1.35f, 0.46f + 0.06f * Hash01(PuffSeed + 8u), 0.85f, now, false, 72);
+						// 1. Forward decelerating propellant core (style 0, brakes violently into billowing cloud)
+						const float spd0 = 40.0f + 10.0f * Hash01(PuffSeed + 1u);
+						const float spd1 = 48.0f + 10.0f * Hash01(PuffSeed + 2u);
+						const float p0[3] = { mW[0] + fwd[0] * 1.5f, mW[1] + fwd[1] * 1.5f, mW[2] + fwd[2] * 1.5f };
+						const float p1[3] = { mW[0] + fwd[0] * 2.8f, mW[1] + fwd[1] * 2.8f, mW[2] + fwd[2] * 2.8f + 0.15f };
+						const float v0[3] = {
+							GunVel[0] * 0.35f + fwd[0] * spd0 + (Hash01(PuffSeed + 3u) - 0.5f) * 4.5f,
+							GunVel[1] * 0.35f + fwd[1] * spd0 + (Hash01(PuffSeed + 4u) - 0.5f) * 4.5f,
+							GunVel[2] * 0.35f + fwd[2] * spd0 + 3.0f
+						};
+						const float v1[3] = {
+							GunVel[0] * 0.35f + fwd[0] * spd1 + (Hash01(PuffSeed + 5u) - 0.5f) * 5.5f,
+							GunVel[1] * 0.35f + fwd[1] * spd1 + (Hash01(PuffSeed + 6u) - 0.5f) * 5.5f,
+							GunVel[2] * 0.35f + fwd[2] * spd1 + 3.5f
+						};
+						AddSmokeNode(PuffChain, 0, p0, v0, 1.10f, 0.54f + 0.06f * Hash01(PuffSeed + 7u), 0.72f, now, false, 64);
+						AddSmokeNode(PuffChain, 0, p1, v1, 1.40f, 0.48f + 0.06f * Hash01(PuffSeed + 8u), 0.85f, now, false, 64);
 
-					// 2. Radial vortex-ring lobes (style 3, detached expanding muzzle eddies)
-					const float phi0 = Hash01(PuffSeed + 10u) * 6.2831853f;
-					for (int k = 0; k < 3; k++) {
-						const float ang = phi0 + (float)k * 2.0943951f + (Hash01(PuffSeed + 11u + (UInt32)k) - 0.5f) * 0.55f;
-						const float ca = cosf(ang), sa = sinf(ang);
-						const float radDir[3] = {
-							rgt[0] * ca + upB[0] * sa,
-							rgt[1] * ca + upB[1] * sa,
-							rgt[2] * ca + upB[2] * sa
-						};
-						const float vFwd = 18.0f + 12.0f * Hash01(PuffSeed + 20u + (UInt32)k);
-						const float vRad = 14.0f + 8.0f * Hash01(PuffSeed + 30u + (UInt32)k);
-						const float lp[3] = {
-							mW[0] + fwd[0] * 1.4f + radDir[0] * 0.55f,
-							mW[1] + fwd[1] * 1.4f + radDir[1] * 0.55f,
-							mW[2] + fwd[2] * 1.4f + radDir[2] * 0.55f
-						};
-						const float lv[3] = {
-							GunVel[0] * 0.35f + fwd[0] * vFwd + radDir[0] * vRad,
-							GunVel[1] * 0.35f + fwd[1] * vFwd + radDir[1] * vRad,
-							GunVel[2] * 0.35f + fwd[2] * vFwd + radDir[2] * vRad + 2.5f
-						};
-						const float lRad = 0.85f + 0.28f * Hash01(PuffSeed + 40u + (UInt32)k);
-						const float lDens = 0.34f + 0.09f * Hash01(PuffSeed + 50u + (UInt32)k);
-						const float lLife = 0.78f + 0.24f * Hash01(PuffSeed + 60u + (UInt32)k);
-						AddSmokeNode(PuffChain, 3, lp, lv, lRad, lDens, lLife, now, false, 72);
+						// 2. Radial vortex-ring lobes (style 3, detached expanding muzzle eddies)
+						const float phi0 = Hash01(PuffSeed + 10u) * 6.2831853f;
+						const int nLobes = (cadenceScale < 0.50f) ? 2 : 3;
+						for (int k = 0; k < nLobes; k++) {
+							const float ang = phi0 + (float)k * (6.2831853f / (float)nLobes) + (Hash01(PuffSeed + 11u + (UInt32)k) - 0.5f) * 0.55f;
+							const float ca = cosf(ang), sa = sinf(ang);
+							const float radDir[3] = {
+								rgt[0] * ca + upB[0] * sa,
+								rgt[1] * ca + upB[1] * sa,
+								rgt[2] * ca + upB[2] * sa
+							};
+							const float vFwd = 18.0f + 12.0f * Hash01(PuffSeed + 20u + (UInt32)k);
+							const float vRad = 14.0f + 8.0f * Hash01(PuffSeed + 30u + (UInt32)k);
+							const float lp[3] = {
+								mW[0] + fwd[0] * 1.4f + radDir[0] * 0.55f,
+								mW[1] + fwd[1] * 1.4f + radDir[1] * 0.55f,
+								mW[2] + fwd[2] * 1.4f + radDir[2] * 0.55f
+							};
+							const float lv[3] = {
+								GunVel[0] * 0.35f + fwd[0] * vFwd + radDir[0] * vRad,
+								GunVel[1] * 0.35f + fwd[1] * vFwd + radDir[1] * vRad,
+								GunVel[2] * 0.35f + fwd[2] * vFwd + radDir[2] * vRad + 2.5f
+							};
+							const float lRad = 0.90f + 0.28f * Hash01(PuffSeed + 40u + (UInt32)k);
+							const float lDens = 0.36f + 0.09f * Hash01(PuffSeed + 50u + (UInt32)k);
+							const float lLife = 0.78f + 0.24f * Hash01(PuffSeed + 60u + (UInt32)k);
+							AddSmokeNode(PuffChain, 3, lp, lv, lRad, lDens, lLife, now, false, 64);
+						}
+						LastPuffEmit = now;
+					} else if (!PuffChain.nodes.empty()) {
+						// Rapid full-auto coalescing: reinforce recent muzzle puff instead of spamming overlapping capsules
+						SmokeNode& recent = PuffChain.nodes.back();
+						recent.density = (std::min)(0.78f, recent.density + 0.06f);
+						recent.radius  = (std::min)(4.2f, recent.radius + 0.14f);
 					}
-					LastPuffEmit = now;
 				}
 
 				if (volOn && roomHazeOn && smokeDensScale > 0.01f) {
@@ -1062,22 +1062,9 @@ namespace GunFX {
 					}
 				}
 
-				if (volOn && tunnelsOn && TheRenderManager) {
-					BulletState bs = {};
-					bs.bornAt = now;
-					bs.origin[0] = mW[0]; bs.origin[1] = mW[1]; bs.origin[2] = mW[2];
-					bs.dir[0] = TheRenderManager->CameraForward.x;
-					bs.dir[1] = TheRenderManager->CameraForward.y;
-					bs.dir[2] = TheRenderManager->CameraForward.z;
-					const float dLen = sqrtf(bs.dir[0] * bs.dir[0] + bs.dir[1] * bs.dir[1] + bs.dir[2] * bs.dir[2] + 1e-6f);
-					bs.dir[0] /= dLen; bs.dir[1] /= dLen; bs.dir[2] /= dLen;
-					bs.radius = 9.0f;
-					Bullets.push_back(bs);
-					if (Bullets.size() > (size_t)kMaxBullets) Bullets.erase(Bullets.begin());
-				}
-
 				if (sparksOn && !energy) {
-					for (int s = 0; s < 5; s++) {
+					const int nSparks = (cadenceScale < 0.50f) ? 3 : 5;
+					for (int s = 0; s < nSparks; s++) {
 						const UInt32 hSeed = wId * 97u + (UInt32)s * 31u + (UInt32)(now * 120.0);
 						const float jx = (Hash01(hSeed + 1u) - 0.5f) * 0.55f;
 						const float jy = (Hash01(hSeed + 2u) - 0.5f) * 0.55f;
@@ -1112,12 +1099,16 @@ namespace GunFX {
 
 	inline void ReleaseResources() {
 		DxvkCompute::Drop(SurfacePipe);
+		DxvkCompute::Drop(SmokeHalfPipe);
 		DxvkCompute::Drop(VolumePipe);
 		DxvkCompute::Drop(SurfaceUbo);
 		DxvkCompute::Drop(VolumeUbo);
 		if (SceneCopySurf) { SceneCopySurf->Release(); SceneCopySurf = nullptr; }
 		if (SceneCopyTex) { SceneCopyTex->Release(); SceneCopyTex = nullptr; }
 		SceneCopyDesc = {};
+		if (SmokeHalfSurf) { SmokeHalfSurf->Release(); SmokeHalfSurf = nullptr; }
+		if (SmokeHalfTex) { SmokeHalfTex->Release(); SmokeHalfTex = nullptr; }
+		SmokeHalfW = 0; SmokeHalfH = 0;
 		if (DummyRtSurf) { DummyRtSurf->Release(); DummyRtSurf = nullptr; }
 		if (DummyRtTex) { DummyRtTex->Release(); DummyRtTex = nullptr; }
 		CreatedDevice = nullptr;
@@ -1135,9 +1126,9 @@ namespace GunFX {
 			if (InitTried) return false;
 			InitTried = true;
 
-			if (!DxvkCompute::HasSpirv("GunSurface") || !DxvkCompute::HasSpirv("GunVolume")) {
+			if (!DxvkCompute::HasSpirv("GunSurface") || !DxvkCompute::HasSpirv("GunSmokeHalf") || !DxvkCompute::HasSpirv("GunVolume")) {
 				InitFailed = true;
-				Logger::Log("[WARNING] UNOFFICIAL GunFX: missing Compute\\GunSurface.spv or GunVolume.spv; disabled");
+				Logger::Log("[WARNING] UNOFFICIAL GunFX: missing Compute\\GunSurface.spv, GunSmokeHalf.spv or GunVolume.spv; disabled");
 				return false;
 			}
 
@@ -1154,6 +1145,18 @@ namespace GunFX {
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        1, NVR_EXT_VIEW_2D, FALSE, 4 }, // noiseSampler
 			};
 
+			static const NVR_EXT_BINDING_DESC kSmokeHalfBindings[] = {
+				{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE,  0, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_depth
+				{ 1, 1, NVR_EXT_BIND_SAMPLED_IMAGE,  1, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_vmDepth
+				{ 1, 2, NVR_EXT_BIND_SAMPLED_IMAGE,  2, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_weaponMask
+				{ 1, 3, NVR_EXT_BIND_SAMPLED_IMAGE,  3, NVR_EXT_VIEW_3D, FALSE, 0 }, // t_noise
+				{ 1, 4, NVR_EXT_BIND_STORAGE_IMAGE,  4, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_smokeHalf
+				{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 }, // VolumeUBO
+				{ 0, 0, NVR_EXT_BIND_SAMPLER,        0, NVR_EXT_VIEW_2D, FALSE, 0 }, // pointSampler
+				{ 0, 0, NVR_EXT_BIND_SAMPLER,        1, NVR_EXT_VIEW_2D, FALSE, 4 }, // linearSampler
+				{ 0, 0, NVR_EXT_BIND_SAMPLER,        2, NVR_EXT_VIEW_2D, FALSE, 8 }, // noiseSampler
+			};
+
 			static const NVR_EXT_BINDING_DESC kVolBindings[] = {
 				{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE,  0, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_depth (CombinedDepth)
 				{ 1, 1, NVR_EXT_BIND_SAMPLED_IMAGE,  1, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_vmDepth (DepthTextureViewModel)
@@ -1161,22 +1164,24 @@ namespace GunFX {
 				{ 1, 3, NVR_EXT_BIND_SAMPLED_IMAGE,  3, NVR_EXT_VIEW_3D, FALSE, 0 }, // t_noise
 				{ 1, 4, NVR_EXT_BIND_SAMPLED_IMAGE,  4, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_sceneCopy
 				{ 1, 5, NVR_EXT_BIND_STORAGE_IMAGE,  5, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_scene
+				{ 1, 6, NVR_EXT_BIND_SAMPLED_IMAGE,  6, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_smokeHalf
 				{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 }, // VolumeUBO
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        0, NVR_EXT_VIEW_2D, FALSE, 0 }, // pointSampler
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        1, NVR_EXT_VIEW_2D, FALSE, 4 }, // linearSampler
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        2, NVR_EXT_VIEW_2D, FALSE, 8 }, // noiseSampler
 			};
 
-			SurfacePipe = DxvkCompute::CreatePipeline("GunSurface", kSurfBindings, _countof(kSurfBindings), sizeof(SurfacePush), true);
-			VolumePipe  = DxvkCompute::CreatePipeline("GunVolume",  kVolBindings,  _countof(kVolBindings),  sizeof(VolumePush),  true);
-			SurfaceUbo  = DxvkCompute::CreateBuffer(sizeof(SurfaceConstants), NVR_EXT_BUFFER_UNIFORM | NVR_EXT_BUFFER_TRANSFER_DST, "GunFX Surface UBO");
-			VolumeUbo   = DxvkCompute::CreateBuffer(sizeof(VolumeConstants),  NVR_EXT_BUFFER_UNIFORM | NVR_EXT_BUFFER_TRANSFER_DST, "GunFX Volume UBO");
+			SurfacePipe   = DxvkCompute::CreatePipeline("GunSurface",   kSurfBindings,      _countof(kSurfBindings),      sizeof(SurfacePush), true);
+			SmokeHalfPipe = DxvkCompute::CreatePipeline("GunSmokeHalf", kSmokeHalfBindings, _countof(kSmokeHalfBindings), sizeof(VolumePush),  true);
+			VolumePipe    = DxvkCompute::CreatePipeline("GunVolume",    kVolBindings,       _countof(kVolBindings),       sizeof(VolumePush),  true);
+			SurfaceUbo    = DxvkCompute::CreateBuffer(sizeof(SurfaceConstants), NVR_EXT_BUFFER_UNIFORM | NVR_EXT_BUFFER_TRANSFER_DST, "GunFX Surface UBO");
+			VolumeUbo     = DxvkCompute::CreateBuffer(sizeof(VolumeConstants),  NVR_EXT_BUFFER_UNIFORM | NVR_EXT_BUFFER_TRANSFER_DST, "GunFX Volume UBO");
 
 			if (FAILED(d->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &DummyRtTex, nullptr)) ||
 				FAILED(DummyRtTex->GetSurfaceLevel(0, &DummyRtSurf))) {
 				DummyRtTex = nullptr; DummyRtSurf = nullptr;
 			}
-			if (!SurfacePipe || !VolumePipe || !SurfaceUbo || !VolumeUbo || !DummyRtSurf) {
+			if (!SurfacePipe || !SmokeHalfPipe || !VolumePipe || !SurfaceUbo || !VolumeUbo || !DummyRtSurf) {
 				ReleaseResources();
 				InitFailed = true;
 				Logger::Log("[WARNING] UNOFFICIAL GunFX: Vulkan compute resources could not be allocated; disabled");
@@ -1184,6 +1189,20 @@ namespace GunFX {
 			}
 			CreatedDevice = d;
 		}
+		return true;
+	}
+
+	inline bool EnsureSmokeHalf(IDirect3DDevice9* d, UINT w, UINT h) {
+		if (SmokeHalfTex && SmokeHalfW == w && SmokeHalfH == h) return true;
+		if (SmokeHalfSurf) { SmokeHalfSurf->Release(); SmokeHalfSurf = nullptr; }
+		if (SmokeHalfTex) { SmokeHalfTex->Release(); SmokeHalfTex = nullptr; }
+		if (FAILED(d->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &SmokeHalfTex, nullptr)) ||
+			FAILED(SmokeHalfTex->GetSurfaceLevel(0, &SmokeHalfSurf))) {
+			if (SmokeHalfTex) { SmokeHalfTex->Release(); SmokeHalfTex = nullptr; }
+			SmokeHalfW = 0; SmokeHalfH = 0;
+			return false;
+		}
+		SmokeHalfW = w; SmokeHalfH = h;
 		return true;
 	}
 
@@ -1228,7 +1247,7 @@ namespace GunFX {
 			const int st = it->style;
 			float drag = 7.5f, buoy = 6.2f, radGrow = 4.2f, radCap = 5.6f, turbBase = 5.5f;
 			if (st == 1) {
-				drag = 0.90f; buoy = 11.5f; radGrow = 1.75f; radCap = 2.4f; turbBase = 9.5f;
+				drag = 0.85f; buoy = 12.0f; radGrow = 3.8f; radCap = 13.5f; turbBase = 10.5f;
 			} else if (st == 2) {
 				drag = 6.2f; buoy = 8.5f; radGrow = 2.4f; radCap = 3.0f; turbBase = 5.0f;
 			} else if (st == 3) {
@@ -1242,15 +1261,15 @@ namespace GunFX {
 			float effRadGrow = radGrow;
 			float windCouple = 0.55f;
 			if (st == 1) {
-				if (uAge < 0.14f) {
-					turbEnv = 0.03f * (uAge / 0.14f);
-					effRadGrow = 0.12f;
-					windCouple = 0.12f;
+				if (uAge < 0.12f) {
+					turbEnv = 0.05f * (uAge / 0.12f);
+					effRadGrow = 0.35f;
+					windCouple = 0.14f;
 				} else {
-					const float tRamp = std::clamp((uAge - 0.14f) / 0.52f, 0.0f, 1.0f);
+					const float tRamp = std::clamp((uAge - 0.12f) / 0.45f, 0.0f, 1.0f);
 					turbEnv = tRamp * tRamp * (3.0f - 2.0f * tRamp);
-					effRadGrow = 0.15f + radGrow * turbEnv;
-					windCouple = 0.15f + 0.65f * turbEnv;
+					effRadGrow = 0.35f + radGrow * turbEnv;
+					windCouple = 0.18f + 0.68f * turbEnv;
 				}
 			} else {
 				const float tRamp = std::clamp((uAge - 0.08f) / 0.50f, 0.0f, 1.0f);
@@ -1266,20 +1285,42 @@ namespace GunFX {
 			const float turbAmp = turbBase * turbEnv;
 
 			float helixX = 0.0f, helixY = 0.0f;
-			if (st == 1 && uAge >= 0.14f) {
-				const float hPhase = uAge * 13.5f + it->pos[2] * 0.35f + (float)fmod(it->bornAt * 5.3, 6.2831853);
-				const float hAmp = 4.2f * turbEnv;
-				helixX = cosf(hPhase) * hAmp;
-				helixY = sinf(hPhase) * hAmp;
+			if (st == 1 && uAge >= 0.12f) {
+				const float hPhase = uAge * 12.0f + it->pos[2] * 0.32f + it->seed;
+				const float hAmp = 5.4f * turbEnv;
+				helixX = cosf(hPhase) * hAmp + sinf(it->seed * 2.3f + age * 2.1f) * 2.4f * turbEnv;
+				helixY = sinf(hPhase) * hAmp + cosf(it->seed * 1.9f - age * 1.8f) * 2.4f * turbEnv;
 			}
 
 			it->vel[0] = it->vel[0] * damp + ((wind[0] - it->vel[0]) * windCouple + curlX * turbAmp + helixX) * dt;
 			it->vel[1] = it->vel[1] * damp + ((wind[1] - it->vel[1]) * windCouple + curlY * turbAmp + helixY) * dt;
-			it->vel[2] = it->vel[2] * damp + (buoy * (1.0f - 0.60f * uAge) + curlZ * turbAmp * 0.55f) * dt;
+			it->vel[2] = it->vel[2] * damp + (buoy * (1.0f - 0.55f * uAge) + curlZ * turbAmp * 0.65f) * dt;
 			it->pos[0] += it->vel[0] * dt;
 			it->pos[1] += it->vel[1] * dt;
 			it->pos[2] += it->vel[2] * dt;
+			const float prevRad = (std::max)(it->radius, 0.1f);
 			it->radius = (std::min)(radCap, it->radius + effRadGrow * dt);
+			if (st == 1 && it->radius > prevRad) {
+				// Gentle mass-conserving diffusion dilution as billowing wisps expand
+				const float dil = powf(prevRad / it->radius, 0.32f);
+				it->density = (std::max)(0.05f, it->density * dil);
+			}
+			// Dynamic Rayleigh-Taylor break-up: shear and eddies snap the barrel wisp into drifting pockets
+			if (st == 1 && it != ch.nodes.begin() && it->linked) {
+				const SmokeNode& prev = *(it - 1);
+				const float dxS = it->pos[0] - prev.pos[0];
+				const float dyS = it->pos[1] - prev.pos[1];
+				const float dzS = it->pos[2] - prev.pos[2];
+				const float segLen2 = dxS * dxS + dyS * dyS + dzS * dzS;
+				const float breakU = 0.28f + 0.22f * (0.5f + 0.5f * sinf(it->seed * 1.7f));
+				if (segLen2 > 56.25f || (uAge > breakU && segLen2 > 9.0f)) {
+					it->linked = false;
+					const float kickPh = it->seed + age * 2.2f;
+					it->vel[0] += cosf(kickPh) * 4.5f;
+					it->vel[1] += sinf(kickPh) * 4.5f;
+					it->vel[2] += 2.8f;
+				}
+			}
 
 			// Physical weapon-SDF flow deflection & zero-clipping guard
 			if (HaveWorldMuzzle && (st == 2 || age > 0.03f)) {
@@ -1472,8 +1513,8 @@ namespace GunFX {
 		const float smokeDens = std::clamp(sm->GetSettingF("Shaders.GunFX.Main", "SmokeDensity"), 0.0f, 3.0f);
 
 		if (volOn && drawnWeap && GunAllowed(drawnWeap) && smokeDens > 0.01f) {
-			// Follow-up muzzle puff nodes synced to shot
-			if ((PuffBurstPending > 0 || now < PuffBurstUntil) && HaveWorldMuzzle && (now - LastPuffEmit) >= 0.022) {
+			// Follow-up muzzle puff nodes synced to shot (throttled for rapid-fire performance)
+			if ((PuffBurstPending > 0 || now < PuffBurstUntil) && HaveWorldMuzzle && (now - LastPuffEmit) >= 0.035) {
 				LastPuffEmit = now;
 				if (PuffBurstPending > 0) PuffBurstPending--;
 				PuffSeed += 17u;
@@ -1486,7 +1527,7 @@ namespace GunFX {
 					GunVel[2] * 0.35f + fwd[2] * spd + 3.5f
 				};
 				const float densP = 0.44f + 0.08f * Hash01(PuffSeed + 5u);
-				AddSmokeNode(PuffChain, 0, pos, vel, 1.12f + Hash01(PuffSeed + 4u) * 0.42f, densP, 0.80f, now, false, 72);
+				AddSmokeNode(PuffChain, 0, pos, vel, 1.15f + Hash01(PuffSeed + 4u) * 0.42f, densP, 0.80f, now, false, 64);
 			}
 
 			// Follow-up ejection port nodes synced to the actual ShellCasingNode position & outward vent normal
@@ -1512,34 +1553,34 @@ namespace GunFX {
 				}
 			}
 
-			// Continuous hot-barrel laminar wisp & cigarette after-fire trail
-			if (HaveWorldMuzzle && (now - LastMuzzleEmit) >= 0.045) {
+			// Continuous diffusing barrel wisp & breaking-off cigarette after-fire plume
+			if (HaveWorldMuzzle && (now - LastMuzzleEmit) >= 0.048) {
 				LastMuzzleEmit = now;
-				WispSwayPhase += 0.28f;
+				WispSwayPhase += 0.34f;
 				const bool firingWindow = timeSinceShot < 0.55f;
-				const float wispInt = std::clamp((CurHeat - 0.9f) / 8.0f, 0.0f, 1.0f);
-				const float trailInt = std::clamp((CurHeat - 0.6f) / 7.0f, 0.0f, 1.0f);
+				const float wispInt = std::clamp((CurHeat - 0.65f) / 7.5f, 0.0f, 1.0f);
+				const float trailInt = std::clamp((CurHeat - 0.45f) / 6.5f, 0.0f, 1.0f);
 				const float fwd[3] = { -WorldRearAxis[0], -WorldRearAxis[1], -WorldRearAxis[2] };
 				const float spawnPos[3] = { WorldMuzzle[0] + fwd[0] * 0.6f, WorldMuzzle[1] + fwd[1] * 0.6f, WorldMuzzle[2] + fwd[2] * 0.6f };
-				const float swX = sinf(WispSwayPhase) * 0.95f;
-				const float swY = cosf(WispSwayPhase * 0.77f) * 0.95f;
+				const float swX = sinf(WispSwayPhase) * 1.65f + cosf(WispSwayPhase * 1.73f) * 0.85f;
+				const float swY = cosf(WispSwayPhase * 0.77f) * 1.65f - sinf(WispSwayPhase * 1.39f) * 0.85f;
 				if (heatSmokeOn && firingWindow && wispInt > 0.02f) {
 					const float vUp[3] = {
-						GunVel[0] * 0.2f + fwd[0] * 5.0f + swX,
-						GunVel[1] * 0.2f + fwd[1] * 5.0f + swY,
-						GunVel[2] * 0.2f + fwd[2] * 5.0f + 9.5f
+						GunVel[0] * 0.25f + fwd[0] * 6.5f + swX,
+						GunVel[1] * 0.25f + fwd[1] * 6.5f + swY,
+						GunVel[2] * 0.25f + fwd[2] * 6.5f + 10.5f
 					};
-					const float heatDens = (0.34f + 0.12f * wispInt) * std::clamp(0.35f + 0.65f * wispInt, 0.0f, 1.0f);
-					AddSmokeNode(HeatChain, 1, spawnPos, vUp, 0.30f + 0.14f * wispInt, heatDens, 2.2f, now, true, 48);
+					const float heatDens = (0.50f + 0.20f * wispInt) * std::clamp(0.45f + 0.55f * wispInt, 0.0f, 1.0f);
+					AddSmokeNode(HeatChain, 1, spawnPos, vUp, 0.62f + 0.28f * wispInt, heatDens, 2.6f, now, true, 48);
 				}
 				if (trailOn && !firingWindow && trailInt > 0.02f) {
 					const float vTrail[3] = {
-						GunVel[0] * 0.2f + fwd[0] * 4.2f + swX * 1.1f,
-						GunVel[1] * 0.2f + fwd[1] * 4.2f + swY * 1.1f,
-						GunVel[2] * 0.2f + fwd[2] * 4.2f + 8.5f
+						GunVel[0] * 0.25f + fwd[0] * 5.0f + swX * 1.2f,
+						GunVel[1] * 0.25f + fwd[1] * 5.0f + swY * 1.2f,
+						GunVel[2] * 0.25f + fwd[2] * 5.0f + 9.8f
 					};
-					const float trailDens = (0.38f + 0.14f * trailInt) * std::clamp(0.45f + 0.55f * trailInt, 0.0f, 1.0f);
-					AddSmokeNode(TrailChain, 1, spawnPos, vTrail, 0.28f + 0.14f * trailInt, trailDens, 3.0f, now, true, 48);
+					const float trailDens = (0.54f + 0.22f * trailInt) * std::clamp(0.50f + 0.50f * trailInt, 0.0f, 1.0f);
+					AddSmokeNode(TrailChain, 1, spawnPos, vTrail, 0.58f + 0.30f * trailInt, trailDens, 4.6f, now, true, 48);
 				}
 			}
 		}
@@ -1568,11 +1609,6 @@ namespace GunFX {
 				it->pos[1] += it->vel[1] * dt;
 				it->pos[2] += it->vel[2] * dt;
 				++it;
-			}
-			for (auto it = Bullets.begin(); it != Bullets.end();) {
-				const float age = (float)(now - it->bornAt);
-				if (age < 0.0f || age >= 1.45f) it = Bullets.erase(it);
-				else ++it;
 			}
 			for (auto it = Sparks.begin(); it != Sparks.end();) {
 				const float age = (float)(now - it->bornAt);
@@ -1616,7 +1652,7 @@ namespace GunFX {
 				if (a.style == b.style) {
 					const float dx = b.pos[0] - a.pos[0], dy = b.pos[1] - a.pos[1], dz = b.pos[2] - a.pos[2];
 					const float dist2 = dx * dx + dy * dy + dz * dz;
-					const float maxSeg = (b.style == 1) ? 144.0f : 324.0f;
+					const float maxSeg = (b.style == 1) ? 256.0f : 324.0f;
 					if (dist2 <= maxSeg) {
 						const float ageA = std::clamp((float)((now - a.bornAt) / (std::max)(a.life, 0.05f)), 0.0f, 1.0f);
 						const float fadeA = SmokeEnvelope(ageA, a.style);
@@ -1635,14 +1671,16 @@ namespace GunFX {
 				}
 			}
 
-			// Detached puff (style 0/2/3) or unlinked node emits a compact velocity-aligned puff capsule
-			if (!b.linked && b.style != 1 && fadeB > 0.01f) {
+			// Detached puff (style 0/2/3) or broken-off drifting wisp pocket (style 1) emits a soft velocity-aligned capsule
+			if (fadeB > 0.01f) {
 				const float spd = sqrtf(b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1] + b.vel[2] * b.vel[2]);
 				float vx = 0.0f, vy = 0.0f, vz = 1.0f;
 				if (spd > 0.25f) {
 					vx = b.vel[0] / spd; vy = b.vel[1] / spd; vz = b.vel[2] / spd;
 				}
-				const float stretch = std::clamp(spd * 0.028f, 0.08f, b.radius * 0.95f);
+				const float stretch = (b.style == 1)
+					? std::clamp(spd * 0.045f, 0.25f, b.radius * 1.15f)
+					: std::clamp(spd * 0.028f, 0.08f, b.radius * 0.95f);
 				GpuSmokeSeg gs = {};
 				gs.pA_rA[0] = b.pos[0] - vx * stretch;
 				gs.pA_rA[1] = b.pos[1] - vy * stretch;
@@ -1709,16 +1747,7 @@ namespace GunFX {
 			g.densAgeSeed[2] = hb.seed;
 		}
 		cb.counts[1] = hc;
-
-		int bc = 0;
-		for (const BulletState& b : Bullets) {
-			if (bc >= kMaxBullets) break;
-			GpuBullet& gb = cb.bullets[bc++];
-			gb.originAge[0] = b.origin[0]; gb.originAge[1] = b.origin[1]; gb.originAge[2] = b.origin[2];
-			gb.originAge[3] = (float)(now - b.bornAt);
-			gb.dirStr[0] = b.dir[0]; gb.dirStr[1] = b.dir[1]; gb.dirStr[2] = b.dir[2]; gb.dirStr[3] = b.radius;
-		}
-		cb.counts[2] = bc;
+		cb.counts[2] = 0;
 
 		int sc = 0;
 		for (const SparkState& sp : Sparks) {
@@ -1808,9 +1837,38 @@ namespace GunFX {
 		IDirect3DBaseTexture9* gbufMat  = CapturedNormals::MaterialTexture ? static_cast<IDirect3DBaseTexture9*>(CapturedNormals::MaterialTexture) : depthBind;
 		IDirect3DBaseTexture9* maskTex  = weaponMaskTex ? weaponMaskTex : depthBind;
 
+		RECT surfBox = box;
+		const float hotLen = 4.0f + 12.0f * std::clamp(CurHeat / 8.0f, 0.0f, 1.0f);
+		if (flashInt <= 0.005f && dbg != 1 && haveMuzzleLocal) {
+			float camF[6][4];
+			memcpy(camF, camFrame, sizeof(camF));
+			const float rearPt[3] = {
+				muzzleLocal[0] + rearLocal[0] * hotLen,
+				muzzleLocal[1] + rearLocal[1] * hotLen,
+				muzzleLocal[2] + rearLocal[2] * hotLen
+			};
+			float u0, v0, vz0, u1, v1, vz1;
+			if (ProjectCameraPoint(camF, eye, muzzleLocal, u0, v0, vz0) && ProjectCameraPoint(camF, eye, rearPt, u1, v1, vz1) && vz0 > 1.5f && vz1 > 1.5f) {
+				const float vpW = (float)(box.right - box.left);
+				const float vpH = (float)(box.bottom - box.top);
+				const float rPad = 10.0f;
+				const float rx0 = (rPad / (std::max)(vz0 * fabsf(camF[0][3]), 0.1f)) * (0.5f * vpW) + 18.0f;
+				const float ry0 = (rPad / (std::max)(vz0 * fabsf(camF[1][3]), 0.1f)) * (0.5f * vpH) + 18.0f;
+				const float rx1 = (rPad / (std::max)(vz1 * fabsf(camF[0][3]), 0.1f)) * (0.5f * vpW) + 18.0f;
+				const float ry1 = (rPad / (std::max)(vz1 * fabsf(camF[1][3]), 0.1f)) * (0.5f * vpH) + 18.0f;
+				const float cx0 = (float)box.left + u0 * vpW, cy0 = (float)box.top + v0 * vpH;
+				const float cx1 = (float)box.left + u1 * vpW, cy1 = (float)box.top + v1 * vpH;
+				surfBox.left   = (std::max)(box.left,   (LONG)floorf((std::min)(cx0 - rx0, cx1 - rx1)));
+				surfBox.top    = (std::max)(box.top,    (LONG)floorf((std::min)(cy0 - ry0, cy1 - ry1)));
+				surfBox.right  = (std::min)(box.right,  (LONG)ceilf((std::max)(cx0 + rx0, cx1 + rx1)));
+				surfBox.bottom = (std::min)(box.bottom, (LONG)ceilf((std::max)(cy0 + ry0, cy1 + ry1)));
+				if (surfBox.right <= surfBox.left || surfBox.bottom <= surfBox.top) return;
+			}
+		}
+
 		SurfaceConstants sCb = {};
-		sCb.viewport[0] = (int)box.left; sCb.viewport[1] = (int)box.top;
-		sCb.viewport[2] = (int)(box.right - box.left); sCb.viewport[3] = (int)(box.bottom - box.top);
+		sCb.viewport[0] = (int)surfBox.left; sCb.viewport[1] = (int)surfBox.top;
+		sCb.viewport[2] = (int)(surfBox.right - surfBox.left); sCb.viewport[3] = (int)(surfBox.bottom - surfBox.top);
 		sCb.flags[0] = isFp ? 1 : 0;
 		sCb.flags[1] = weaponMaskTex ? 1 : 0;
 		sCb.flags[2] = (hasGBuffer && CapturedNormals::Texture && CapturedNormals::AlbedoTexture && CapturedNormals::MaterialTexture) ? 1 : 0;
@@ -1821,7 +1879,7 @@ namespace GunFX {
 		sCb.barrelMuzzle[0] = muzzleLocal[0]; sCb.barrelMuzzle[1] = muzzleLocal[1]; sCb.barrelMuzzle[2] = muzzleLocal[2];
 		sCb.barrelMuzzle[3] = effectiveHeat;
 		sCb.barrelAxis[0] = rearLocal[0]; sCb.barrelAxis[1] = rearLocal[1]; sCb.barrelAxis[2] = rearLocal[2];
-		sCb.barrelAxis[3] = 4.0f + 12.0f * std::clamp(CurHeat / 8.0f, 0.0f, 1.0f);
+		sCb.barrelAxis[3] = hotLen;
 		sCb.barrelShape[0] = isFp ? 5.0f : 5.5f;
 		sCb.barrelShape[1] = 7.5f;
 		sCb.barrelShape[2] = glowStr;
@@ -1863,8 +1921,8 @@ namespace GunFX {
 			disp.pBindings = bindings;
 			disp.pPushData = &push;
 			disp.PushDataSize = sizeof(push);
-			disp.GroupsX = ((UINT)(box.right - box.left) + 7u) / 8u;
-			disp.GroupsY = ((UINT)(box.bottom - box.top) + 7u) / 8u;
+			disp.GroupsX = ((UINT)(surfBox.right - surfBox.left) + 7u) / 8u;
+			disp.GroupsY = ((UINT)(surfBox.bottom - surfBox.top) + 7u) / 8u;
 			disp.GroupsZ = 1u;
 			DxvkCompute::PreLoad(bindings, _countof(bindings));
 			ext->Dispatch(&disp);
@@ -2207,7 +2265,7 @@ namespace GunFX {
 		volCb.params[0] = 0.85f;
 		volCb.params[1] = std::clamp(sm->GetSettingF("Shaders.GunFX.Main", "SmokeDensity"), 0.0f, 3.0f);
 		volCb.params[2] = timeSec;
-		volCb.params[3] = 1.45f;
+		volCb.params[3] = 0.0f;
 		FillLighting(volCb, !TheShaderManager || TheShaderManager->GameState.isExterior);
 		volCb.gamma[0] = 2.2f; volCb.gamma[1] = 1.0f / 2.2f; volCb.gamma[2] = 1.0f; volCb.gamma[3] = 0.65f;
 		volCb.flashPosInt[0] = LastFlashPos[0]; volCb.flashPosInt[1] = LastFlashPos[1]; volCb.flashPosInt[2] = LastFlashPos[2];
@@ -2224,7 +2282,39 @@ namespace GunFX {
 			static GpuTimer volTimer("GunFX volume & haze");
 			GpuProfileScope gpu(volTimer, d);
 			d->SetRenderTarget(0, DummyRtSurf);
+
+			const bool hasSmoke = (volCb.counts[0] > 0 || volCb.counts[1] > 0);
+			const UINT halfW = ((UINT)(box.right - box.left) + 1u) / 2u;
+			const UINT halfH = ((UINT)(box.bottom - box.top) + 1u) / 2u;
+			const bool haveHalf = hasSmoke && EnsureSmokeHalf(d, halfW, halfH);
+			if (haveHalf) {
+				NVR_EXT_RESOURCE_BINDING halfBindings[] = {
+					{ 0, NVR_EXT_BIND_SAMPLED_IMAGE,  combinedDepthTex, 0, 0, 0, FALSE },
+					{ 1, NVR_EXT_BIND_SAMPLED_IMAGE,  vmDepthBind,      0, 0, 0, FALSE },
+					{ 2, NVR_EXT_BIND_SAMPLED_IMAGE,  maskTex,          0, 0, 0, FALSE },
+					{ 3, NVR_EXT_BIND_SAMPLED_IMAGE,  noiseVol,         0, 0, 0, FALSE },
+					{ 4, NVR_EXT_BIND_STORAGE_IMAGE,  SmokeHalfTex,     0, 0, 0, FALSE },
+					{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, VolumeUbo,        0, 0, sizeof(volCb), FALSE },
+					{ 0, NVR_EXT_BIND_SAMPLER,        pointSamp,        0, 0, 0, FALSE },
+					{ 1, NVR_EXT_BIND_SAMPLER,        linearSamp,       0, 0, 0, FALSE },
+					{ 2, NVR_EXT_BIND_SAMPLER,        noiseSamp,        0, 0, 0, FALSE },
+				};
+				VolumePush pushH = {};
+				NVR_EXT_DISPATCH_DESC dispH = {};
+				dispH.pPipeline = SmokeHalfPipe;
+				dispH.BindingCount = _countof(halfBindings);
+				dispH.pBindings = halfBindings;
+				dispH.pPushData = &pushH;
+				dispH.PushDataSize = sizeof(pushH);
+				dispH.GroupsX = (halfW + 7u) / 8u;
+				dispH.GroupsY = (halfH + 7u) / 8u;
+				dispH.GroupsZ = 1u;
+				DxvkCompute::PreLoad(halfBindings, _countof(halfBindings));
+				ext->Dispatch(&dispH);
+			}
+
 			IDirect3DBaseTexture9* copyTex = haveCopy ? static_cast<IDirect3DBaseTexture9*>(SceneCopyTex) : combinedDepthTex;
+			IDirect3DBaseTexture9* halfTex = haveHalf ? static_cast<IDirect3DBaseTexture9*>(SmokeHalfTex) : combinedDepthTex;
 			NVR_EXT_RESOURCE_BINDING bindings[] = {
 				{ 0, NVR_EXT_BIND_SAMPLED_IMAGE,  combinedDepthTex, 0, 0, 0, FALSE },
 				{ 1, NVR_EXT_BIND_SAMPLED_IMAGE,  vmDepthBind,      0, 0, 0, FALSE },
@@ -2232,6 +2322,7 @@ namespace GunFX {
 				{ 3, NVR_EXT_BIND_SAMPLED_IMAGE,  noiseVol,         0, 0, 0, FALSE },
 				{ 4, NVR_EXT_BIND_SAMPLED_IMAGE,  copyTex,          0, 0, 0, FALSE },
 				{ 5, NVR_EXT_BIND_STORAGE_IMAGE,  hdrTarget,        0, 0, 0, FALSE },
+				{ 6, NVR_EXT_BIND_SAMPLED_IMAGE,  halfTex,          0, 0, 0, FALSE },
 				{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, VolumeUbo,        0, 0, sizeof(volCb), FALSE },
 				{ 0, NVR_EXT_BIND_SAMPLER,        pointSamp,        0, 0, 0, FALSE },
 				{ 1, NVR_EXT_BIND_SAMPLER,        linearSamp,       0, 0, 0, FALSE },

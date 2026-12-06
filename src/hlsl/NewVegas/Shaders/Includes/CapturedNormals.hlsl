@@ -25,9 +25,9 @@
         n *= rsqrt(len2);
         n *= dot(n, worldPos) > 0.0f ? -1.0f : 1.0f;	// the side the camera sees (two-sided cards, cloth)
         #if defined(SKIN) || defined(CAPTURED_ACTOR)
-            return float4(ShadowEncodeNormal(n), length(worldPos), 2.0f);
+            return float4(ShadowEncodeNormal(n), min(length(worldPos), 65000.0f), 2.0f);
         #else
-            return float4(ShadowEncodeNormal(n), length(worldPos), 1.0f);
+            return float4(ShadowEncodeNormal(n), min(length(worldPos), 65000.0f), 1.0f);
         #endif
     }
 
@@ -40,9 +40,14 @@
     // n lies behind the triangle as the camera sees it (two-sided cards and cloth seen from behind); where the triangle is edge-on (no
     // usable face) the view test, as before.
     float CapturedTriangleFlip(float3 n, float3 p, float3 face) {
+        const float ff = dot(face, face);
         const float side = dot(face, p);	// < 0: the face as wound points at the camera
-        const bool usable = side * side > 1.0e-8f * dot(face, face) * dot(p, p);
-        return (usable ? dot(n, face) * side : dot(n, p)) > 0.0f ? -1.0f : 1.0f;
+        const float nf = dot(n, face);
+        const bool usable = side * side > 1.0e-8f * ff * dot(p, p);
+        // Vertical crossed-card foliage / tree LODs carry bent upward normals lying in the triangle's plane (nf ~ 0):
+        // leave them unflipped instead of letting float / derivative / TAA-jitter noise flip them upside down.
+        const float test = usable ? (nf * nf > 0.01f * dot(n, n) * ff ? nf * side : -1.0f) : dot(n, p);
+        return test > 0.0f ? -1.0f : 1.0f;
     }
     // CapturedNormalOut with the triangle's side (above). ddx / ddy: call at the pixel shader's top level only. The object and parallax
     // records; the land keeps CapturedNormalOut (a heightfield's normal does not point away from a camera that sees its top).
@@ -52,9 +57,9 @@
         [flatten] if (len2 < 1.0e-6f) return CAPTURED_NORMAL_INVALID;
         n *= rsqrt(len2) * flip;
         #if defined(SKIN) || defined(CAPTURED_ACTOR)
-            return float4(ShadowEncodeNormal(n), length(worldPos), 2.0f);
+            return float4(ShadowEncodeNormal(n), min(length(worldPos), 65000.0f), 2.0f);
         #else
-            return float4(ShadowEncodeNormal(n), length(worldPos), 1.0f);
+            return float4(ShadowEncodeNormal(n), min(length(worldPos), 65000.0f), 1.0f);
         #endif
     }
 
@@ -175,10 +180,13 @@
             float3 CapturedDerivNormalFront(float3 p, float2 uv, float3 nVertex, float3 tn, bool allowBack) {
                 const float3 dp1 = ddx(p), dp2 = ddy(p);
                 const float3 face = cross(dp1, dp2);
+                const float3 nu = nVertex * rsqrt(max(dot(nVertex, nVertex), 1.0e-20f));
+                const float ff = dot(face, face);
                 const float side = dot(face, p);	// (CapturedTriangleFlip's test written out: its "usable" is needed here too)
-                const bool usable = side * side > 1.0e-8f * dot(face, face) * dot(p, p);
-                const float behind = dot(nVertex, face) * side;	// > 0: the vertex normal lies behind the triangle as the camera sees it
-                const float3 n0 = nVertex * (rsqrt(max(dot(nVertex, nVertex), 1.0e-20f)) * ((usable ? behind : dot(nVertex, p)) > 0.0f ? -1.0f : 1.0f));
+                const float nf = dot(nu, face);
+                const bool usable = side * side > 1.0e-8f * ff * dot(p, p);
+                const float behind = nf * nf > 0.01f * ff ? nf * side : -1.0f;	// > 0: the vertex normal lies clearly behind the triangle as the camera sees it
+                const float3 n0 = nu * ((usable ? behind : dot(nu, p)) > 0.0f ? -1.0f : 1.0f);
                 return CapturedDerivFrame(dp1, dp2, uv, n0, (allowBack && usable && behind > 0.0f) ? -n0 : n0, tn);
             }
         #else

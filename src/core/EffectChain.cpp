@@ -162,6 +162,7 @@
 #include "PointShadowSlots.h"
 #include "PointShadowForward.h"
 #include "DeferredLamps.h"	// UNOFFICIAL 2026-11-16 fd-batchA item 2 (LampShadowsDrawn)
+#include "DeferredWetness.h"	// UNOFFICIAL 2026-11-20 DeferredWetness::Fallback before PreStep_RtCore
 #include "CapsuleShadows.h"	// UNOFFICIAL 2026-10-31 CapsuleShadows
 #include "BackDepth.h"	// UNOFFICIAL 2026-10-31 BackDepth
 #include "EffectSelfTest.h"
@@ -335,7 +336,9 @@ void ShaderManager::PreStep_RtCore(ChainContext& ctx) {
 		// Frame, not between Frame and Replace: Frame's exchange collects anything still open first (RtCore's safety net), which would
 		// leave this call nothing to do.
 		// UNOFFICIAL 2026-11-11 [Shaders.Reflections.RT] RideMainExchange (off: returns at once): RT reflections' RayGen drawn now, so its
-		// rays go with Frame's exchange below instead of a second round trip from the Reflections step
+		// rays go with Frame's exchange below instead of a second round trip from the Reflections step.
+		// Run DeferredWetness::Fallback first so RideMainExchange and ReflectionsComposite read the exact same wet film.
+		if (!TAAEffect::UpscaledBeforeEffects()) DeferredWetness::Fallback(Device, ctx.RenderTarget, true);
 		Effects.Reflections->RtRideBeforeFrame(Device, ctx.RenderTarget);
 		RtPathTrace::CollectBeforeShow(Device);
 		RtCore::Frame(Device);
@@ -637,7 +640,7 @@ void ShaderManager::PreStep_CompositePlan(ChainContext& ctx) {
 	VolumetricFogEffect* Fog = Effects.VolumetricFog;
 	const bool shadowApplies = GameState.isExterior && wouldRender(Effects.ShadowsExteriors);
 	const bool aoApplies = wouldRender(AO);
-	const bool effectsBetween = wouldRender(Effects.SnowAccumulation) || wouldRender(Effects.WetWorld) ||
+	const bool effectsBetween = wouldRender(Effects.SnowAccumulation) ||
 		wouldRender(Effects.Specular) || wouldRender(Effects.Underwater) ||
 		wouldRender(Effects.BounceLight) || wouldRender(Effects.Reflections) || ambientLight; // must see the scene with its shadows and AO applied
 	// UNOFFICIAL 2026-10-18 InteriorShadowFold ([Main.Main.Performance]; evidence\intshadow-LOG.md): indoors with the forward lamp
@@ -749,9 +752,8 @@ void ShaderManager::PreStep_ShadowApply(ChainContext& ctx) {
 void ShaderManager::PreStep_CoverMapUpdate(ChainContext& ctx) {
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
-	// UNOFFICIAL 2026-10-27 Persistent wetness and snow (CoverMap.h): the cover map's update (its own targets), before its readers
-	// SnowAccumulation and WetWorld; then they draw with its technique while it holds data. Both settings off: nothing here runs.
-	if (TheCoverMap && (TheCoverMap->Settings.wet || TheCoverMap->Settings.snow)) {
+	// UNOFFICIAL 2026-10-27 Persistent snow (CoverMap.h): the cover map's update before SnowAccumulation.
+	if (TheCoverMap && TheCoverMap->Settings.snow) {
 		static GpuTimer coverMapTimer("Cover map update");
 		GpuProfileScope gpu(coverMapTimer, Device);
 		TheCoverMap->RenderUpdate(Device, RenderTarget);
@@ -842,7 +844,7 @@ void ShaderManager::PreStep_SpecularBouncePlan(ChainContext& ctx) {
 	// between them (the wet world and the flashlight read and change the image there).
 	const bool specularRenders = wouldRender(Effects.Specular) && Effects.Specular->Textures.LightSurface;
 	// (Not with the bounce light's NeonSpill on: its own combine has the spill's debug views and street smoothing.)
-	const bool bounceIntoSpecular = specularRenders && wouldRender(Effects.BounceLight) && !wouldRender(Effects.WetWorld) &&
+	const bool bounceIntoSpecular = specularRenders && wouldRender(Effects.BounceLight) &&
 		Effects.Specular->CanTakeBounce() && !Effects.BounceLight->SpillOn() &&
 		!Effects.BounceLight->HardEdgesOn();
 	ctx.specularRenders = specularRenders;
@@ -928,16 +930,6 @@ void ShaderManager::PreStep_WetFlashlightSpecularUnderwater(ChainContext& ctx) {
 		}
 		Effects.HudRaindrops->UpdateWetness(Device);
 		Device->SetRenderTarget(0, RenderTarget);
-		// UNOFFICIAL 2026-11-04 Wetness Effects ([Shaders.WetnessEffects.Status], restart): the surface shaders make the world wet in its
-		// place, so WetWorld's screen pass is not drawn. Its rain tracking (UpdateConstants) still runs: the persistent wet cover, PBR's
-		// rain and the heat haze read it.
-		if (!(Shaders.Wetness && Shaders.Wetness->Enabled)) {
-			Effects.WetWorld->BindShadingNormals(Device);	// (2026-11-18 DeferredBumpedNormals: stage 15, cleared after)
-			Effects.WetWorld->Render(Device, RenderTarget, TheTextureManager->RenderedSurface,
-				TheCoverMap ? TheCoverMap->WetTechnique(Effects.WetWorld, Effects.WetWorld->MainTechnique()) : Effects.WetWorld->MainTechnique(), false, SourceSurface);
-			Effects.WetWorld->ClearPassTextures();
-			PixelInspector::AfterFrame(Effects.WetWorld);
-		}
 		// (2026-11-04: the flashlight and its beam shaft were drawn here; the flashlight is the deferred light now, core/FlashlightDeferred.h)
 		// Specular's two quarter-resolution steps (the blocks' normals, then the light they reflect) into its own buffers,
 		// then its main technique adds that to the image in the chain.
@@ -1462,8 +1454,15 @@ void ShaderManager::PostStep_SMAA(ChainContext& ctx) {
 	// UNOFFICIAL 2026-11-12 [Shaders.SMAA.Main] WithTAA (off): TAA is on by default now (FSR 3.1 at native size under the DXVK build, its own
 	// resolve on plain Direct3D 9). SMAA stays enabled as the fallback and stands aside while TAA runs: one anti-aliasing at a time.
 	if (Effects.TAA && Effects.TAA->Enabled) {
-		SettingManager::Configuration::ConfigNode node;
-		if (!(TheSettingManager->Config.FillNode(&node, "Shaders.SMAA.Main", "WithTAA") && node.BoolValue)) return;
+		static UInt32 sWithTaaRev = 0xFFFFFFFFu;
+		static bool sWithTaa = false;
+		const UInt32 rev = TheSettingManager->SettingsRevision;
+		if (sWithTaaRev != rev) {
+			SettingManager::Configuration::ConfigNode node;
+			sWithTaa = TheSettingManager->Config.FillNode(&node, "Shaders.SMAA.Main", "WithTAA") && node.BoolValue;
+			sWithTaaRev = rev;
+		}
+		if (!sWithTaa) return;
 	}
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
@@ -1476,6 +1475,8 @@ void ShaderManager::PostStep_SMAA(ChainContext& ctx) {
 
 void ShaderManager::PostStep_FXAA(ChainContext& ctx) {
 	static GpuTimer fxaaTimer("FXAA");
+	// One anti-aliasing at a time: stand aside while TAA runs, matching PostStep_SMAA.
+	if (Effects.TAA && Effects.TAA->Enabled) return;
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
 	IDirect3DSurface9* SourceSurface = ctx.SourceSurface;
@@ -1686,8 +1687,11 @@ void EffectChain::Run(ShaderManager* manager, Stage stage, ChainContext& ctx) {
 	TheTextureManager->TargetsFrame();	// UNOFFICIAL 2026-11-12 (memleak) idle targets: an effect switched on since the frame began
 	const Step* steps = stage == PreTonemap ? PreTonemapSteps : PostTonemapSteps;
 	const size_t count = stage == PreTonemap ? _countof(PreTonemapSteps) : _countof(PostTonemapSteps);
+	void (*stepCb)(const char*, double) = OnStepCpu;
 	for (size_t i = 0; i < count && !ctx.stop; i++) {
 		SessionLog::StageScope stage(steps[i].name);	// UNOFFICIAL 2026-11-07 (perf-ptcost): the step's name for the CRASH and STALL lines
+		const double t0 = stepCb ? CpuTimer::NowMs() : 0.0;
 		(manager->*steps[i].function)(ctx);
+		if (stepCb) stepCb(steps[i].name, CpuTimer::NowMs() - t0);
 	}
 }

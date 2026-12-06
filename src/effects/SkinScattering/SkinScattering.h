@@ -87,6 +87,8 @@ public:
 	DWORD		SavedWriteMask2 = 0xF;
 
 	void	BeginFrame();
+	void	NoteSkinGeometry(const NiGeometry* geometry);
+	bool	ActiveBoundsRect(UINT rw, UINT rh, RECT& out) const;
 	void	BindForSkinDraw(NiD3DPixelShaderEx* PixelShader);
 	bool	BindForGameHighlights(NiD3DPixelShaderEx* PixelShader);
 	void	Unbind();
@@ -105,6 +107,20 @@ public:
 	ExtPass				extPass;
 	ID3D9NvrExtBuffer*	extUniforms = nullptr;
 	bool				extUniformsTried = false;
+	ID3D9NvrExtPipeline* extComputePass = nullptr;
+	ID3D9NvrExtBuffer*	extComputeUniforms = nullptr;
+	bool				extComputeTried = false, extComputeFailed = false;
+	IDirect3DTexture9*	extTempTex = nullptr;
+	IDirect3DSurface9*	extTempSurf = nullptr;
+	IDirect3DTexture9*	extOutTex = nullptr;
+	IDirect3DSurface9*	extOutSurf = nullptr;
+	IDirect3DTexture9*	extDummyTex = nullptr;
+	IDirect3DSurface9*	extDummySurf = nullptr;
+	D3DSURFACE_DESC		extScratchDesc = {};
+	bool				HasSkinBounds = false;
+	bool				SawSkinGeom = false;
+	bool				FullScreenBounds = false;
+	int					BoundsMinX = 0, BoundsMinY = 0, BoundsMaxX = 0, BoundsMaxY = 0;
 
 private:
 	std::unordered_map<IDirect3DPixelShader9*, std::pair<UINT, bool>> WritesColor1;   // BindForGameHighlights: per pixel shader, its bytecode size and whether it writes COLOR1

@@ -86,7 +86,6 @@ namespace StalePresetValues {
 		{ "Shaders.Reflections.RT", "RideMainExchange", 0.0f, 92 },
 		{ "Shaders.Reflections.RT", "FollowRenderScale", 0.0f, 92 },
 		{ "Shaders.Reflections.Main", "ReplaceForward", 0.0f, 92 },
-		{ "Shaders.WetWorld.Main", "ReflectionsOwnPuddles", 0.0f, 92 },
 		{ "Shaders.PBR.Main", "VanillaBridgeDielectricMax", 0.08f, 94 },
 		{ "Main.Main.RayTracing", "ActorFlushPerSpace", 0.0f, 95 },
 		{ "Shaders.ShadowsExteriors.Main", "NightMinDarkness", 0.35f, 97 },
@@ -99,6 +98,10 @@ namespace StalePresetValues {
 		{ "Main.Main.Performance", "NvrDxvkAmbientLight", 0.0f, 103 },
 		{ "Main.Main.Performance", "AvgLumaCompute", 0.0f, 103 },
 		{ "Main.Main.Performance", "NvrDxvkClouds", 0.0f, 103 },
+		{ "Main.Main.Performance", "GpuDrivenWorld", 0.0f, 107 },
+		{ "Main.Main.Performance", "Occlusion", 0.0f, 107 },
+		{ "Main.Main.Performance", "IOWorker2", 0.0f, 107 },
+		{ "Shaders.ShadowsExteriors.Main", "TwoSidedCasters", 0.0f, 107 },
 	};
 
 	// Keys that moved (UpdateOldDefaults 61 and 67): the value goes to the new key. [Shaders.VolumetricLight.Main] NightStrength (64) has

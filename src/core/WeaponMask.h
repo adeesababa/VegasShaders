@@ -30,6 +30,7 @@ namespace WeaponMask {
 	inline bool Tagging = false;			// the first-person pass in progress tags its draws
 	inline UInt32 ReadyFrame = 0xFFFFFFFFu;	// the frame whose first-person pass left a mask
 	inline NiNode* WeaponNode = nullptr;	// this pass's: the first-person skin info's
+	inline bool WeaponExpected = false;		// true only when a drawn weapon is actively expected under WeaponNode (not holstered/unarmed)
 	inline IDirect3DSurface9* MaskMS = nullptr;	// the multisampled mask the quad is drawn into (with the game's MSAA)
 	inline IDirect3DTexture9* Texture = nullptr;	// the mask the reflection passes read (TESR_WeaponMask)
 	inline IDirect3DSurface9* TextureSurface = nullptr;
@@ -37,7 +38,7 @@ namespace WeaponMask {
 	inline IDirect3DPixelShader9* BlackPS = nullptr;
 	inline IDirect3DStateBlock9* State = nullptr;
 	inline D3DSURFACE_DESC Made = {};
-	inline UInt32 PassWeaponDraws = 0, PassOtherDraws = 0, PassSeeThroughDraws = 0, Passes = 0, LoggedPasses = 0;
+	inline UInt32 PassWeaponDraws = 0, PassOtherDraws = 0, PassSeeThroughDraws = 0, PassPipboyDraws = 0, Passes = 0, LoggedPasses = 0;
 	inline UInt32 LastWeaponDraws = 0xFFFFFFFFu, LastOtherDraws = 0xFFFFFFFFu, LoggedChanges = 0;	// (a line whenever a pass's counts differ from the last one's, at most 12)
 	inline constexpr DWORD kBit = 0x80;		// the stencil bit (the game's own are left alone: the writes and the clear take this one only)
 
@@ -157,12 +158,18 @@ namespace WeaponMask {
 		if ((!Wanted && !ExtraWanted) || Failed || !HooksOn || !d) return;
 		SkinInfo* skin = Player ? Player->firstPersonSkinInfo : nullptr;
 		WeaponNode = skin ? skin->WeaponNode : nullptr;
+		// WeaponNode is the skeleton's permanent Weapon bone (non-null even when unarmed, holstered, or raising the Pip-Boy):
+		// only treat 0 weapon draws as an unparented custom weapon when a weapon is genuinely drawn and not culled.
+		const bool weaponOut = Player && Player->process && Player->process->IsWeaponOut();
+		const bool hasWeaponForm = skin && skin->WeaponForm != nullptr;
+		const bool weaponNodeVisible = WeaponNode && !(WeaponNode->m_flags & NiAVObject::NiFlags::APP_CULLED);
+		WeaponExpected = weaponOut && hasWeaponForm && weaponNodeVisible;
 		{
 			Scope s(d);
 			if (!s.ok) return;
 			s.Quad(D3DCMP_ALWAYS, 0, 0xFF, kBit, D3DSTENCILOP_REPLACE, 0, BlackPS);	// ref 0 into the bit, everywhere; nothing else written
 		}
-		PassWeaponDraws = PassOtherDraws = PassSeeThroughDraws = 0;
+		PassWeaponDraws = PassOtherDraws = PassSeeThroughDraws = PassPipboyDraws = 0;
 		Tagging = true;
 	}
 
@@ -170,11 +177,24 @@ namespace WeaponMask {
 	// device agree again.
 	struct DrawState { bool tagged = false; DWORD func = 0, pass = 0, fail = 0, zfail = 0, ref = 0, write = 0; };
 
-	inline bool InWeapon(NiGeometry* geometry) {
-		if (!WeaponNode) return false;
-		NiAVObject* node = geometry;
-		for (int depth = 0; node && depth < 32; ++depth, node = node->m_parent) if (node == WeaponNode) return true;
+	inline bool HasPipBoyName(const char* s) {
+		if (!s) return false;
+		for (; *s; ++s) {
+			if ((s[0] == 'p' || s[0] == 'P') && (s[1] == 'i' || s[1] == 'I') && (s[2] == 'p' || s[2] == 'P') &&
+				(s[3] == 'b' || s[3] == 'B') && (s[4] == 'o' || s[4] == 'O') && (s[5] == 'y' || s[5] == 'Y')) return true;
+		}
 		return false;
+	}
+
+	inline bool InWeapon(NiGeometry* geometry, bool& isPipboy) {
+		isPipboy = false;
+		bool weapon = false;
+		NiAVObject* node = geometry;
+		for (int depth = 0; node && depth < 32; ++depth, node = node->m_parent) {
+			if (WeaponNode && node == WeaponNode) weapon = true;
+			if (!isPipboy && HasPipBoyName(node->m_pcName)) isPipboy = true;
+		}
+		return weapon;
 	}
 
 	// (2026-11-24 / P9 fix) Only depth-writing opaque/weapon draws tag the weapon mask: draws without depth write (sun glare quads,
@@ -210,7 +230,9 @@ namespace WeaponMask {
 		if (!Tagging || !d) return;
 		DWORD enabled = TRUE;
 		if (FAILED(d->GetRenderState(D3DRS_STENCILENABLE, &enabled)) || enabled) return;	// the draw's own stencil test: left as it is
-		const bool weapon = InWeapon(geometry);
+		bool isPipboy = false;
+		const bool weapon = InWeapon(geometry, isPipboy);
+		if (isPipboy) PassPipboyDraws++;
 		const DrawKind kind = KindOf(d, geometry);
 		NameDraw(geometry, weapon, kind);
 		if (!Tags(weapon, kind)) { PassSeeThroughDraws++; return; }	// see-through: leaves the tags under it as they are
@@ -253,8 +275,8 @@ namespace WeaponMask {
 			}
 			return;
 		}
-		if (WeaponNode && PassWeaponDraws == 0 && PassOtherDraws > 0) {
-			// A weapon is equipped (WeaponNode present) but custom/modded weapon geometry did not land under WeaponNode:
+		if (WeaponExpected && PassPipboyDraws == 0 && PassWeaponDraws == 0 && PassOtherDraws > 0) {
+			// A weapon is actively drawn (not holstered, not raising/lowering the Pip-Boy) but custom/modded weapon geometry did not land under WeaponNode:
 			// do not publish an all-black mask that would mute weapon reflections; clear stencil bit and fall back to unmasked.
 			Scope s(d);
 			if (s.ok) s.Quad(D3DCMP_ALWAYS, 0, 0xFF, kBit, D3DSTENCILOP_REPLACE, 0, BlackPS);

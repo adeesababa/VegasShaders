@@ -41,7 +41,7 @@ PS_OUTPUT main(PS_INPUT IN) {
         const bool isBillboard = IN.vertexLight.w < 1.5f;
         float3 shadowPos = IN.shadowWorldPos.xyz;
         if (isBillboard) {
-            const float det = dQx.x * dQy.y - dQx.y * dQx.x;
+            const float det = dQx.x * dQy.y - dQx.y * dQy.x;
             if (abs(det) > 1.0e-7f) {
                 const float invDet = 1.0f / det;
                 const float3 Eu = (dPx * dQy.y - dPy * dQx.y) * invDet;

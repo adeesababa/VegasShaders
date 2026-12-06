@@ -118,5 +118,6 @@ public:
 	void	SetBatchConstants(NiGeometry* Geometry, bool Static);
 	// Every grass shape the game draws (the hooked per-geometry setup).
 	static void	InstallHooks();
+	static IDirect3DTexture9* FindNormalMap(const NiSourceTexture* Diffuse);
 	void	OnGrassShape(NiGeometry* Geometry);
 };

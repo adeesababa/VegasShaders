@@ -82,10 +82,46 @@ unsigned ShadowManager::SunOcclusionMask(NiAVObject* Node, const NiBound* Bound,
 	return Occlusion::SweptCovered(Node, centre, r, dir, length) ? mask & ~fresh : mask;
 }
 
+namespace {
+	UInt8 SunFormKindMask[256] = {};
+	float SunMinRadius[4] = {};
+}
+
 void ShadowManager::WalkSunCascades(unsigned mask) {
 	for (int c = 0; c < 4; c++) SunCasters[c].clear();
 	WalkSunDynamic = false;
 	if (!mask) return;
+
+	for (int k = 0; k < 256; k++) SunFormKindMask[k] = 0u;
+	for (unsigned rest = mask, c; rest; ) {
+		rest = ForEachSunCascade(rest, c);
+		const ShadowsExteriorEffect::FormsStruct* f = SunForms[c];
+		const UInt8 bit = (UInt8)(1u << c);
+		SunMinRadius[c] = f->MinRadius;
+		for (int k = 0; k < 256; k++) {
+			typedef TESForm::FormType Kind;
+			bool allow = true;
+			switch (k) {
+			case Kind::kFormType_Land:               allow = false; break;
+			case Kind::kFormType_Activator:          allow = f->Activators; break;
+			case Kind::kFormType_Apparatus:          allow = f->Apparatus; break;
+			case Kind::kFormType_Book:               allow = f->Books; break;
+			case Kind::kFormType_Container:          allow = f->Containers; break;
+			case Kind::kFormType_Door:               allow = f->Doors; break;
+			case Kind::kFormType_Misc:               allow = f->Misc; break;
+			case Kind::kFormType_Tree:               allow = f->Trees; break;
+			case Kind::kFormType_Furniture:          allow = f->Furniture; break;
+			case Kind::kFormType_NPC:
+			case Kind::kFormType_Creature:
+			case Kind::kFormType_LeveledCreature:    allow = f->Actors; break;
+			case Kind::kFormType_Stat:
+			case Kind::kFormType_StaticCollection:
+			case Kind::kFormType_MoveableStatic:     allow = f->Statics; break;
+			default:                                 allow = true; break;
+			}
+			if (allow) SunFormKindMask[k] |= bit;
+		}
+	}
 
 	// The LOD sections are walked only when some cascade in the mask uses LOD forms.
 	unsigned lodMask = 0;
@@ -121,25 +157,36 @@ void ShadowManager::WalkSunCell(TESObjectCELL* Cell, unsigned mask) {
 	}
 
 	for (TList<TESObjectREFR>::Entry* entry = &Cell->objectList.First; entry; entry = entry->next) {
-		// GetRefNode per cascade: its form filter is the cascade's own (the node, when there is one, is the same).
-		NiNode* refNode = nullptr;
-		unsigned inMask = 0;
-		for (unsigned rest = mask, c; rest; ) {
-			rest = ForEachSunCascade(rest, c);
-			NiNode* node = GetRefNode(entry->item, SunForms[c]);
-			if (!node) continue;
-			refNode = node;
-			if (node->WithinFrustum(SunPlanes[c])) inMask |= 1u << c;
+		TESObjectREFR* const ref = entry->item;
+		if (!ref || (ref->flags & TESForm::FormFlags::kFormFlags_NotCastShadows) != 0 || !ref->baseForm) continue;
+		unsigned candMask = (unsigned)SunFormKindMask[ref->baseForm->formType] & mask;
+		if (!candMask) continue;
+		NiNode* const refNode = ref->GetNode();
+		if (!refNode || (refNode->m_flags & NiAVObject::NiFlags::APP_CULLED) != 0) continue;
+		const NiBound* const refBound = refNode->GetWorldBound();
+		if (refBound) {
+			const float r = refBound->Radius;
+			for (unsigned rest = candMask, c; rest; ) {
+				rest = ForEachSunCascade(rest, c);
+				if (r < SunMinRadius[c]) candMask &= ~(1u << c);
+			}
+			if (!candMask) continue;
 		}
-		if (inMask && refNode) inMask = SunCastMask(refNode->GetWorldBound(), inMask);	// UNOFFICIAL 2026-11-04 CasterCulling
-		if (!inMask || IsRefracting(entry->item)) continue;
-		if (refNode) inMask = SunOcclusionMask(refNode, refNode->GetWorldBound(), inMask);	// UNOFFICIAL 2026-11-29 Occlusion
+		unsigned inMask = 0;
+		for (unsigned rest = candMask, c; rest; ) {
+			rest = ForEachSunCascade(rest, c);
+			if (refNode->WithinFrustum(SunPlanes[c])) inMask |= 1u << c;
+		}
+		if (!inMask) continue;
+		inMask = SunCastMask(refBound, inMask);	// UNOFFICIAL 2026-11-04 CasterCulling
+		if (!inMask || IsRefracting(ref)) continue;
+		inMask = SunOcclusionMask(refNode, refBound, inMask);	// UNOFFICIAL 2026-11-29 Occlusion
 		if (!inMask) continue;
 #if NVR_TEST_TOOLS
-		OrthoProbe::CurrentRef = entry->item;
+		OrthoProbe::CurrentRef = ref;
 #endif
-		WalkSunDynamic = entry->item && entry->item->baseForm ? RefMovesByKind(entry->item, refNode, false) : false;
-		WalkSunIsTree = entry->item && entry->item->baseForm && entry->item->baseForm->formType == TESForm::FormType::kFormType_Tree;
+		WalkSunDynamic = RefMovesByKind(ref, refNode, false);
+		WalkSunIsTree = ref->baseForm->formType == TESForm::FormType::kFormType_Tree;
 		WalkSunChildren(refNode, inMask, false, false);
 		WalkSunIsTree = false;
 		WalkSunDynamic = false;

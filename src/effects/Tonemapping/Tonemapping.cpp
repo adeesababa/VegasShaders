@@ -47,7 +47,7 @@ void TonemappingShaders::UpdateConstants() {
 	Constants.HDRData.x = sm->GameState.isExterior ? s.Main.TonemappingMode : s.Interiors.TonemappingMode;
 	Constants.HDRData.y = mix(&ValuesStruct::Exposure);
 	Constants.HDRData.z = mix(&ValuesStruct::Saturation);
-	Constants.HDRData.w = mix(&ValuesStruct::Gamma);
+	Constants.HDRData.w = max(0.05f, mix(&ValuesStruct::Gamma));
 
 	Constants.LotteData = D3DXVECTOR4(mix(&ValuesStruct::TonemapContrast), mix(&ValuesStruct::TonemapBrightness),
 		mix(&ValuesStruct::TonemapMidpoint), mix(&ValuesStruct::TonemapShoulder));

@@ -288,7 +288,7 @@ namespace {
 	// (2026-11-07 ptaaa-emissive: two sets of w x h x 6 words, was x 4: an emissive sample's triangle and barycentrics)
 	unsigned long long CacheBaseWords(UINT w, UINT h) { return ((12ull * w * h + 4095ull) / 4096ull) * 4096ull; }
 	// (2026-11-07 ptaaa-emissive) PTEmissive's blocks + triangle list after the radiance cache's table (RtEmissiveRow.h kScratchWords)
-	unsigned long long EmissiveBaseWords(UINT w, UINT h, int cacheLog2) { return CacheBaseWords(w, h) + (16ull << cacheLog2); }
+	unsigned long long EmissiveBaseWords(UINT w, UINT h, int cacheLog2) { return CacheBaseWords(w, h) + (8ull << cacheLog2); }
 	// UNOFFICIAL 2026-11-19 (Phase 3B): 3-pass PT split region (6 words/px intermediate temporal reservoirs + 16 words/px primary payload)
 	unsigned long long SplitBaseWords(UINT w, UINT h, int cacheLog2) { return ((EmissiveBaseWords(w, h, cacheLog2) + (unsigned long long)RtEmissiveRow::kScratchWords + 4095ull) / 4096ull) * 4096ull; }
 	unsigned long long SplitNeedWords(UINT w, UINT h) { return 22ull * w * h; }

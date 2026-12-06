@@ -36,6 +36,7 @@
 #include "WaterMask.h"	// UNOFFICIAL 2026-11-12 PTGrassOwnPixel: grass without records goes into the path tracer's mask of the game's own pixels
 #include "GpuProfiler.h"	// UNOFFICIAL ShadowContrast step timer	// UNOFFICIAL 2026-10-29 lean hook: AfterStateBlock
 #include "RtCore.h"	// UNOFFICIAL 2026-11-15 RT master switches (RtCore::Gated: the grass records for the RT GI)
+#include "VmCoat.h"
 
 namespace RtPathTrace { bool Replacing(); }	// UNOFFICIAL 2026-11-12 (core/RtPathTrace.h): the foliage records are written only while it is true
 
@@ -180,8 +181,19 @@ namespace CapturedNormals {
 	}
 	// a [Main.Main.Quality] switch, live; a missing key = on
 	inline bool QualityKeyOn(const char* key) {
+		struct Entry { const char* key; bool val; };
+		static Entry sCache[16] = {};
+		static int sCount = 0;
+		static UInt32 sRev = 0xFFFFFFFFu;
+		const UInt32 rev = TheSettingManager->SettingsRevision;
+		if (sRev != rev) { sCount = 0; sRev = rev; }
+		for (int i = 0; i < sCount; i++) {
+			if (sCache[i].key == key || std::strcmp(sCache[i].key, key) == 0) return sCache[i].val;
+		}
 		SettingManager::Configuration::ConfigNode node;
-		return !TheSettingManager->Config.FillNode(&node, "Main.Main.Quality", key) || node.BoolValue;
+		const bool val = !TheSettingManager->Config.FillNode(&node, "Main.Main.Quality", key) || node.BoolValue;
+		if (sCount < 16) { sCache[sCount++] = { key, val }; }
+		return val;
 	}
 
 	// UNOFFICIAL 2026-11-07 (ptaaa-firstperson; docs/next/RT-PATH-TRACING.md "ptaaa-firstperson") the first-person view model's G-buffer for
@@ -200,6 +212,15 @@ namespace CapturedNormals {
 	inline float VmContrastSaved = 0.0f;
 	inline IDirect3DTexture9* VmSkinTex = nullptr;  inline IDirect3DSurface9* VmSkinSurface = nullptr;
 	inline IDirect3DPixelShader9* VmSkinFillPS = nullptr;
+	// UNOFFICIAL 2026-12-03: clear stale world G-buffer texels under opaque depth-writing non-G-buffer view-model meshes
+	// (e.g. pipboyscreen:0 / ScreenLit:8 using unlit NOLIGHTTEX.pso, unlit sights, scope glass). Uses stencil bit 0x40
+	// (unused during RenderFirstPerson; DeferredFirstPerson::End overwrites 0x40 afterwards; WeaponMask owns 0x80, GearWeather 0x3F).
+	inline constexpr DWORD kVmGbufStencilBit = 0x40u;
+	inline bool VmStencilOk = false, VmStActive = false, VmClearMrtFailed = false;
+	inline DWORD VmStSaved[7] = {};
+	inline IDirect3DPixelShader9* VmClearMrtPS = nullptr;
+	inline IDirect3DStateBlock9* VmClearSB = nullptr;
+	inline IDirect3DDevice9* VmClearSBDev = nullptr;
 	// UNOFFICIAL 2026-11-26 FirstPersonNativeScale + DeferredFirstPerson: dedicated full-size G-buffer targets swapped in for the view-model span.
 	inline IDirect3DTexture9* VmNativeTex = nullptr;     inline IDirect3DSurface9* VmNativeSurf = nullptr;
 	inline IDirect3DTexture9* VmNativeMatTex = nullptr;  inline IDirect3DSurface9* VmNativeMatSurf = nullptr;
@@ -383,6 +404,10 @@ namespace CapturedNormals {
 		if (PassApplySB) { PassApplySB->Release(); PassApplySB = nullptr; }
 		PassSBDevice = nullptr;
 		PassSBFailed = false;
+		if (VmClearSB) { VmClearSB->Release(); VmClearSB = nullptr; }
+		if (VmClearMrtPS) { VmClearMrtPS->Release(); VmClearMrtPS = nullptr; }
+		VmClearSBDev = nullptr;
+		VmClearMrtFailed = false;
 	}
 	inline bool EnsurePassStateBlocks(IDirect3DDevice9* d) {
 		if (!d) return false;
@@ -1083,6 +1108,7 @@ namespace CapturedNormals {
 	}
 
 	inline void Release() {
+		VmCoat::Release();
 		PopVmNativeGBuffer();
 		ReleasePassStateBlocks();
 		LastClearedW = LastClearedH = 0;
@@ -1466,6 +1492,16 @@ namespace CapturedNormals {
 	}
 
 	inline void AfterDraw(IDirect3DDevice9* d) {
+		if (VmStActive) {
+			VmStActive = false;
+			d->SetRenderState(D3DRS_STENCILENABLE, VmStSaved[0]);
+			d->SetRenderState(D3DRS_STENCILFUNC, VmStSaved[1]);
+			d->SetRenderState(D3DRS_STENCILPASS, VmStSaved[2]);
+			d->SetRenderState(D3DRS_STENCILFAIL, VmStSaved[3]);
+			d->SetRenderState(D3DRS_STENCILZFAIL, VmStSaved[4]);
+			d->SetRenderState(D3DRS_STENCILREF, VmStSaved[5]);
+			d->SetRenderState(D3DRS_STENCILWRITEMASK, VmStSaved[6]);
+		}
 		if (CoverageActive) { CoverageActive = false; d->SetPixelShaderConstantF(211, CoverageSaved, 1); }	// UNOFFICIAL 2026-11-12 CapturedCoverage
 		if (!BlendedAlphaActive) return;
 		BlendedAlphaActive = false;
@@ -1626,6 +1662,42 @@ namespace CapturedNormals {
 			}
 			else if (ours) SetMask(d, D3DRS_COLORWRITEENABLE1, 0);
 		}
+		// UNOFFICIAL 2026-12-03: tag stencil bit 0x40 during VmSpan (1 = G-buffer writer, 0 = opaque depth-writing non-writer such as
+		// pipboyscreen:0 / ScreenLit:8 / unlit sights) so EndViewModelSpan clears stale world G-buffer texels beneath non-writer view-model pixels.
+		if (VmSpan && VmStencilOk) {
+			const DWORD cMask = StateNow(d, D3DRS_COLORWRITEENABLE, 0xF);
+			const DWORD zWrite = StateNow(d, D3DRS_ZWRITEENABLE, TRUE);
+			const DWORD blend = StateNow(d, D3DRS_ALPHABLENDENABLE, FALSE);
+			if ((cMask & 7) && zWrite && (write || !blend)) {
+				DWORD zEnable = D3DZB_TRUE;
+				d->GetRenderState(D3DRS_ZENABLE, &zEnable);
+				if (zEnable != D3DZB_FALSE) {
+					d->GetRenderState(D3DRS_STENCILENABLE, &VmStSaved[0]);
+					d->GetRenderState(D3DRS_STENCILFUNC, &VmStSaved[1]);
+					d->GetRenderState(D3DRS_STENCILPASS, &VmStSaved[2]);
+					d->GetRenderState(D3DRS_STENCILFAIL, &VmStSaved[3]);
+					d->GetRenderState(D3DRS_STENCILZFAIL, &VmStSaved[4]);
+					d->GetRenderState(D3DRS_STENCILREF, &VmStSaved[5]);
+					d->GetRenderState(D3DRS_STENCILWRITEMASK, &VmStSaved[6]);
+					if (!VmStSaved[0]) {
+						d->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_ALWAYS);
+						d->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_REPLACE);
+						d->SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP);
+						d->SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
+						d->SetRenderState(D3DRS_STENCILREF, write ? kVmGbufStencilBit : 0u);
+						d->SetRenderState(D3DRS_STENCILWRITEMASK, kVmGbufStencilBit);
+						d->SetRenderState(D3DRS_STENCILENABLE, TRUE);
+						VmStActive = true;
+					}
+					else if (VmStSaved[1] == D3DCMP_ALWAYS && VmStSaved[2] == D3DSTENCILOP_REPLACE &&
+						VmStSaved[3] == D3DSTENCILOP_KEEP && VmStSaved[4] == D3DSTENCILOP_KEEP) {
+						d->SetRenderState(D3DRS_STENCILWRITEMASK, VmStSaved[6] | kVmGbufStencilBit);
+						d->SetRenderState(D3DRS_STENCILREF, write ? (VmStSaved[5] | kVmGbufStencilBit) : (VmStSaved[5] & ~kVmGbufStencilBit));
+						VmStActive = true;
+					}
+				}
+			}
+		}
 	}
 
 	// UNOFFICIAL 2026-10-29 ShadowContrast (see ContrastStrength): after the main list, the scene x 1 - strength x lost / (lit + lost), lost =
@@ -1737,6 +1809,8 @@ namespace CapturedNormals {
 		const HRESULT r = MergeCopies::DrawAction && MergeCopies::Inner((void*)NextDIP) ? MergeCopies::AtDraw(d, NextDIP, t, b, mi, nv, s, pc) : NextDIP(d, t, b, mi, nv, s, pc);
 		if (census) GBufferCensus::After(d);
 		AfterDraw(d);	// (2026-11-11 BlendedAlpha)
+		if ((InSpan || VmSpan) && VmCoat::CurrentCoatTex && SUCCEEDED(r))
+			VmCoat::CaptureDraw(d, Texture, VmSpan, [&]() { return NextDIP(d, t, b, mi, nv, s, pc); });
 		if (GrassPass && GrassOwnOk && SUCCEEDED(r)) GrassOwnDraw(d, [&]() { return NextDIP(d, t, b, mi, nv, s, pc); });	// UNOFFICIAL 2026-11-12 PTGrassOwnPixel
 		return r;
 	}
@@ -1983,6 +2057,7 @@ namespace CapturedNormals {
 		Drawn = false;
 		LastPS = nullptr;
 		SharedDrawState::Valid = Lean();	// UNOFFICIAL SharedDrawState: what LinearScene may read until EndSpan
+		VmCoat::BeginWorldSpan(TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0u);
 	}
 
 	inline void EndSpan(IDirect3DDevice9* d) {
@@ -2076,8 +2151,139 @@ namespace CapturedNormals {
 		d->SetPixelShaderConstantF(0, saved, 1);
 	}
 
+	inline bool VmHasStencil(D3DFORMAT f) { return f == (D3DFORMAT)MAKEFOURCC('I', 'N', 'T', 'Z') || f == D3DFMT_D24S8 || f == D3DFMT_D24FS8; }
+
+	inline bool EnsureVmClearResources(IDirect3DDevice9* d) {
+		if (!d || VmClearMrtFailed) return false;
+		if (VmClearSBDev && VmClearSBDev != d) {
+			if (VmClearSB) { VmClearSB->Release(); VmClearSB = nullptr; }
+			if (VmClearMrtPS) { VmClearMrtPS->Release(); VmClearMrtPS = nullptr; }
+			VmClearSBDev = nullptr;
+		}
+		if (!VmClearSB) {
+			if (FAILED(d->CreateStateBlock(D3DSBT_ALL, &VmClearSB)) || !VmClearSB) { VmClearMrtFailed = true; return false; }
+			VmClearSBDev = d;
+		}
+		if (!VmClearMrtPS) {
+			static const char* kPS =
+				"struct Out { float4 c0 : COLOR0; float4 c1 : COLOR1; float4 c2 : COLOR2; };"
+				"Out main() { Out o; o.c0 = 0.0; o.c1 = 0.0; o.c2 = 0.0; return o; }";
+			VmClearMrtPS = FullScreenShader(d, kPS, "CapturedNormals VmClearMrt", VmClearMrtFailed);
+			if (!VmClearMrtPS) return false;
+		}
+		return true;
+	}
+
+	inline void VmClearStencilBit(IDirect3DDevice9* d, const D3DVIEWPORT9& vp) {
+		const float x0 = (float)vp.X - 0.5f, y0 = (float)vp.Y - 0.5f;
+		const float x1 = (float)(vp.X + vp.Width) - 0.5f, y1 = (float)(vp.Y + vp.Height) - 0.5f;
+		const float quad[4][6] = { { x0, y0, 0.5f, 1.0f, 0, 0 }, { x1, y0, 0.5f, 1.0f, 1, 0 }, { x0, y1, 0.5f, 1.0f, 0, 1 }, { x1, y1, 0.5f, 1.0f, 1, 1 } };
+		d->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+		d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+		d->SetRenderState(D3DRS_STENCILENABLE, TRUE);
+		d->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_ALWAYS);
+		d->SetRenderState(D3DRS_STENCILREF, 0);
+		d->SetRenderState(D3DRS_STENCILMASK, 0xFF);
+		d->SetRenderState(D3DRS_STENCILWRITEMASK, kVmGbufStencilBit);
+		d->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_REPLACE);
+		d->SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP);
+		d->SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
+		d->SetRenderState(D3DRS_TWOSIDEDSTENCILMODE, FALSE);
+		d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+		d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+		d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+		d->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+		d->SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
+		d->SetRenderState(D3DRS_FOGENABLE, FALSE);
+		d->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+		d->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+		d->SetRenderState(D3DRS_COLORWRITEENABLE1, 0);
+		d->SetRenderState(D3DRS_COLORWRITEENABLE2, 0);
+		d->SetViewport(&vp);
+		d->SetVertexShader(nullptr);
+		d->SetPixelShader(VmClearMrtPS);
+		d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+		d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(quad[0]));
+	}
+
+	inline bool VmStencilBegin(IDirect3DDevice9* d) {
+		IDirect3DSurface9* ds = nullptr;
+		if (FAILED(d->GetDepthStencilSurface(&ds)) || !ds) return false;
+		D3DSURFACE_DESC dd = {};
+		const bool hasStencil = SUCCEEDED(ds->GetDesc(&dd)) && VmHasStencil(dd.Format);
+		ds->Release();
+		if (!hasStencil || !EnsureVmClearResources(d)) return false;
+		D3DVIEWPORT9 vp = {}; d->GetViewport(&vp);
+		IDirect3DSurface9* extra[3] = {};
+		for (DWORD i = 1; i < 4; i++) if (SUCCEEDED(d->GetRenderTarget(i, &extra[i - 1])) && extra[i - 1]) d->SetRenderTarget(i, nullptr);
+		VmClearSB->Capture();
+		VmClearStencilBit(d, vp);
+		for (DWORD i = 1; i < 4; i++) if (extra[i - 1]) { d->SetRenderTarget(i, extra[i - 1]); extra[i - 1]->Release(); }
+		d->SetViewport(&vp);
+		VmClearSB->Apply();
+		if (PassSums::AfterStateBlock) PassSums::AfterStateBlock(d);
+		return true;
+	}
+
+	inline void VmClearNonWriters(IDirect3DDevice9* d, bool reversedZ) {
+		if (!VmStencilOk) return;
+		VmStencilOk = false;
+		IDirect3DSurface9* rtN = DrawSurface();
+		if (!rtN || !VmClearSB || !VmClearMrtPS) return;
+		IDirect3DSurface9* savedRt[4] = {};
+		for (DWORD i = 0; i < 4; i++) d->GetRenderTarget(i, &savedRt[i]);
+		IDirect3DSurface9* depth = nullptr;
+		d->GetDepthStencilSurface(&depth);
+		D3DVIEWPORT9 vp = {}; d->GetViewport(&vp);
+		VmClearSB->Capture();
+		IDirect3DSurface9* rtM = MaterialCompiled ? MaterialDrawSurface() : nullptr;
+		IDirect3DSurface9* rtA = AlbedoCompiled ? AlbedoDrawSurface() : nullptr;
+		d->SetRenderTarget(0, rtN);
+		d->SetRenderTarget(1, rtM);
+		d->SetRenderTarget(2, rtA);
+		d->SetRenderTarget(3, nullptr);
+		d->SetViewport(&vp);
+		const float x0 = (float)vp.X - 0.5f, y0 = (float)vp.Y - 0.5f;
+		const float x1 = (float)(vp.X + vp.Width) - 0.5f, y1 = (float)(vp.Y + vp.Height) - 0.5f;
+		const float z = reversedZ ? 1.0e-5f : 1.0f - 1.0e-5f;
+		const float quad[4][6] = { { x0, y0, z, 1.0f, 0, 0 }, { x1, y0, z, 1.0f, 1, 0 }, { x0, y1, z, 1.0f, 0, 1 }, { x1, y1, z, 1.0f, 1, 1 } };
+		d->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+		d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+		d->SetRenderState(D3DRS_ZFUNC, reversedZ ? D3DCMP_LESS : D3DCMP_GREATER);
+		d->SetRenderState(D3DRS_STENCILENABLE, TRUE);
+		d->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_EQUAL);
+		d->SetRenderState(D3DRS_STENCILREF, 0);
+		d->SetRenderState(D3DRS_STENCILMASK, kVmGbufStencilBit);
+		d->SetRenderState(D3DRS_STENCILWRITEMASK, 0);
+		d->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_KEEP);
+		d->SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP);
+		d->SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
+		d->SetRenderState(D3DRS_TWOSIDEDSTENCILMODE, FALSE);
+		d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+		d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+		d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+		d->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+		d->SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
+		d->SetRenderState(D3DRS_FOGENABLE, FALSE);
+		d->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+		d->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+		d->SetRenderState(D3DRS_COLORWRITEENABLE1, rtM ? 0xF : 0);
+		d->SetRenderState(D3DRS_COLORWRITEENABLE2, rtA ? 0xF : 0);
+		d->SetVertexShader(nullptr);
+		d->SetPixelShader(VmClearMrtPS);
+		d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+		d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(quad[0]));
+		VmClearStencilBit(d, vp);
+		for (DWORD i = 0; i < 4; i++) { d->SetRenderTarget(i, savedRt[i]); if (savedRt[i]) savedRt[i]->Release(); }
+		if (depth) { d->SetDepthStencilSurface(depth); depth->Release(); }
+		d->SetViewport(&vp);
+		VmClearSB->Apply();
+		if (PassSums::AfterStateBlock) PassSums::AfterStateBlock(d);
+	}
+
 	// Render.cpp RenderFirstPersonHook, right round the game's first-person render
 	inline void BeginViewModelSpan(IDirect3DDevice9* d) {
+		VmCoat::BeginViewModelSpan(TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0u);
 		if (GrassLateBound) GrassLateEnd(d);	// UNOFFICIAL 2026-11-12 (the world's late grass is over)
 		GrassArmed = GrassLateOk = false;
 		GrassOwnOk = false;	// (PTGrassOwnPixel)
@@ -2116,6 +2322,7 @@ namespace CapturedNormals {
 				ClearSurface(d, VmSkinSurface, t.Width, t.Height, D3DCOLOR_ARGB(0, 0, 0, 0), vmForceFull);
 			}
 		}
+		VmStencilOk = VmStencilBegin(d);
 		EnsureHooked(d);
 		if (LeanWanted && DxvkCompute::HasExtension()) { HookTracking(d); Resync(d); }
 		else Tracked = false;
@@ -2131,7 +2338,7 @@ namespace CapturedNormals {
 		SharedDrawState::Valid = Lean();
 	}
 
-	inline void EndViewModelSpan(IDirect3DDevice9* d, UInt32 frame) {
+	inline void EndViewModelSpan(IDirect3DDevice9* d, UInt32 frame, bool reversedZ = true) {
 		if (!VmSpan) return;
 		IDirect3DSurface9* rt3 = nullptr;
 		if (SUCCEEDED(d->GetRenderTarget(3, &rt3)) && rt3) rt3->Release();
@@ -2146,6 +2353,8 @@ namespace CapturedNormals {
 		SharedDrawState::Valid = false;
 		ContrastStrength = VmContrastSaved;
 		ContrastDrawn = false;
+		if (!Failed) VmClearNonWriters(d, reversedZ);
+		else VmStencilOk = false;
 		if (Writes != VmWritesBefore && !Failed) {
 			if (MaterialTexture && MaterialCompiled && VmForwardSkinDrawn) SkinFill(d);	// the hands' material (class 6) from their captured normals' alpha (the world's again: the same values)
 			if (VmSkinDrawn) VmSkinFill(d);

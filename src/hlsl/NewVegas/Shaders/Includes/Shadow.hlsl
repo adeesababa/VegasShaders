@@ -941,11 +941,15 @@ float3 ShadowLookupNormal(float3 flatNormal, float4 smoothNormal) {
     return ((TESR_ShadowForwardData.y > 0.0f || OBJECT_SMOOTH_NORMALS) && SHADOW_VS_PRESENT(smoothNormal.w) && len2 > 0.01f) ? smoothNormal.xyz * rsqrt(len2) : flatNormal;
 }
 
-// The vertex shader side: the vertex normal in camera-relative world space, by the same projection round trip as
-// GetShadowWorldPos, two units along the normal (whatever space the draw's matrix takes the vertex from: skinned or not).
+// The vertex shader side: the vertex normal in camera-relative world space, by the same linear clip-to-world
+// projection as GetShadowWorldPos, transformed directly as a direction (w = 0) instead of differencing
+// (position + 2*N) - position, which lost precision at LOD distances and injected TAA jitter into bent normals.
 float4 GetShadowSmoothNormal(float4x4 modelViewProj, float3 position, float3 normal, float3 shadowWorldPos) {
-    float3 along = GetShadowWorldPos(mul(modelViewProj, float4(position + 2.0f * normalize(normal), 1.0f)));
-    return float4(normalize(along - shadowWorldPos), SHADOW_VS_SENTINEL);
+    float4 dClip = mul(modelViewProj, float4(normal, 0.0f));
+    float3 dView = mul(float4(dClip.x, dClip.y, 0.0f, dClip.w), TESR_InvProjectionTransform).xyz;
+    float3 worldN = mul(float4(dView, 0.0f), TESR_InvViewTransform).xyz;
+    float len2 = dot(worldN, worldN);
+    return float4(len2 > 1.0e-12f ? worldN * rsqrt(len2) : 0.0f, SHADOW_VS_SENTINEL);
 }
 
 // UNOFFICIAL 2026-10-24 SmoothObjectNormals ([Shaders.PBR.Main] SmoothObjectNormals, restart: OBJECT_SMOOTH_NORMALS from

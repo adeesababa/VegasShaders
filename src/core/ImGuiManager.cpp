@@ -23,6 +23,7 @@
 #include "RtAmbient.h"
 #include "RtFogVisibility.h"	// UNOFFICIAL 2026-11-13: the Ray tracing page's "Light shafts" status line
 #include "PtApplies.h"	// UNOFFICIAL 2026-11-12: what each effect does while the path traced picture replaces the scene (the notes)
+#include "GpuDrivenWorld.h"
 #include "../effects/Reflections/Reflections.h"
 #include "../effects/AmbientOcclusion/AmbientOcclusion.h"
 #include "../effects/AmbientLight/AmbientLight.h"
@@ -89,7 +90,9 @@ namespace {
 		bool deepProbeOpen = false;		// UNOFFICIAL 2026-11-21: Help > Performance probe...
 		int deepProbeDuration = 10;
 		bool deepProbeAutoClose = true;
+		bool deepProbeExactShaders = false;
 		double probeCopiedAt = -1.0;
+		double sweepCopiedAt = -1.0;
 		// The value each setting had when it was first drawn since the menu opened: section -> key -> text (the ~ buttons)
 		std::unordered_map<std::string, std::unordered_map<std::string, std::string>> sessionValues;
 	};
@@ -371,6 +374,7 @@ void ImGuiManager::Initialize() {
 
 void ImGuiManager::Shutdown() {
 	Occlusion::ReleaseResources();
+	GpuDrivenWorld::ReleaseResources();
 	if (TheShaderManager && TheShaderManager->Effects.VolumetricClouds) TheShaderManager->Effects.VolumetricClouds->OnDeviceLost();
 	CompileProgress::Finish();
 	if (!gOverlay.ready) return;
@@ -476,8 +480,10 @@ static void PollProbeKey() {
 		if (request != 0) {
 			TheSettingManager->SetSetting("Main.Develop.PerformanceProbe", "LiveRequest", 0);
 			if (request == 1 && !DeepProbe::LiveActive()) DeepProbe::RequestStartLive();
-			else if (request == 2 && DeepProbe::Active()) DeepProbe::RequestStop();
+			else if (request == 2 && (DeepProbe::Active() || DeepProbe::SweepActive())) DeepProbe::RequestStop();
 			else if (request == 3 && !DeepProbe::Active()) DeepProbe::RequestStart(20.0, false);	// a timed 20 s capture (the bench)
+			else if (request == 4 && !DeepProbe::Active()) DeepProbe::RequestStart(10.0, false, true);	// exact per-shader GPU 10 s capture
+			else if (request == 5 && !DeepProbe::Active() && !DeepProbe::SweepActive()) DeepProbe::RequestStartSweep(false);
 		}
 	}
 	HWND front = GetForegroundWindow();
@@ -605,6 +611,7 @@ static bool FollowDeviceState() {
 			DistantLandProto::ReleaseDefaultPool();
 			MaterialSSSProto::ReleaseDefaultPool();
 			Occlusion::ReleaseResources();
+			GpuDrivenWorld::ReleaseResources();
 			if (TheShaderManager && TheShaderManager->Effects.VolumetricClouds) TheShaderManager->Effects.VolumetricClouds->OnDeviceLost();
 		}
 		gOverlay.deviceLost = true;
@@ -1084,6 +1091,34 @@ static void RenderOcclusionDebug() {
 	dl->AddText(ImVec2(21.0f, 48.0f), falseCnt > 0 ? IM_COL32(255, 90, 90, 255) : IM_COL32(160, 240, 180, 255), label);
 }
 
+static void RenderGpuWorldDebug() {
+	if (GpuDrivenWorld::DebugMode <= 0) return;
+	ImDrawList* dl = ImGui::GetForegroundDrawList();
+	if (!dl) return;
+	const auto& st = GpuDrivenWorld::GetStats();
+	char label[256];
+	sprintf_s(label, "GpuDrivenWorld [%s | %s] claimed:%u (skin:%u) p1:%u+%u p2:%u+%u frustum:%u hiz:%u meshes:%u tex:%u sh:%u(%u) cb:%u fb:%u",
+		st.available ? "vk" : "unavail", st.active ? "ON" : "idle",
+		st.claimed, st.skinnedClaimed, st.pass1Back, st.pass1TwoSided, st.pass2Back, st.pass2TwoSided,
+		st.frustumCulled, st.hizOccluded, st.cachedMeshes, st.textureSlots, st.shadowClaimed, st.shadowFallback, st.cubeClaimed, st.fallbackPasses);
+	const float y = Occlusion::DebugOverlay ? 72.0f : 44.0f;
+	dl->AddRectFilled(ImVec2(14.0f, y), ImVec2(14.0f + ImGui::CalcTextSize(label).x + 14.0f, y + 22.0f), IM_COL32(12, 14, 18, 190), 3.0f);
+	dl->AddText(ImVec2(21.0f, y + 4.0f), st.active ? IM_COL32(100, 230, 255, 255) : IM_COL32(255, 190, 90, 255), label);
+
+	if (st.active || st.fallbackPasses > 0u) {
+		char fbLine[384];
+		int pos = sprintf_s(fbLine, "begin:%.2fms texReg:%u(hit:%u) | fb:", st.beginMs, st.texRegCalls, st.texCacheHits);
+		for (unsigned i = 0; i < GpuDrivenWorld::FbReasonCount && pos > 0 && pos < (int)sizeof(fbLine) - 24; i++) {
+			if (st.fallbackReasons[i]) {
+				pos += sprintf_s(fbLine + pos, sizeof(fbLine) - (size_t)pos, " %s=%u", GpuDrivenWorld::FallbackReasonNames[i], st.fallbackReasons[i]);
+			}
+		}
+		const float y2 = y + 24.0f;
+		dl->AddRectFilled(ImVec2(14.0f, y2), ImVec2(14.0f + ImGui::CalcTextSize(fbLine).x + 14.0f, y2 + 22.0f), IM_COL32(12, 14, 18, 190), 3.0f);
+		dl->AddText(ImVec2(21.0f, y2 + 4.0f), IM_COL32(230, 215, 160, 255), fbLine);
+	}
+}
+
 static void DrawMenuFrame() {
 	if (InterfaceManager->IsActive(Menu::MenuType::kMenuType_Main)) {	// the game's main menu: only the hint
 		RenderMainMenuToast();
@@ -1093,6 +1128,7 @@ static void DrawMenuFrame() {
 	}
 	RenderProfilerIndicator();
 	RenderOcclusionDebug();
+	RenderGpuWorldDebug();
 	RenderTwinDllWarning(false);
 	RenderInstallNotice(false);
 	bool reopenProbe = false;

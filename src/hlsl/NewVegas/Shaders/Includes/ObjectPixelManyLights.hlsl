@@ -351,19 +351,40 @@ PS_OUTPUT main(PS_INPUT IN) {
         float3 scLost = 0.0f;	// UNOFFICIAL ShadowContrast: the light the lamps' shadows take here (SC_SPLIT)
     #endif
     #ifdef METAL
+    #if defined(RMAOS) && !defined(NVR_SLOT_TIGHT)
+    [branch] if (metallic > 0.02f || RMAOS_ACTIVE)
+    #else
     [branch] if (metallic > 0.02f)
+    #endif
     {
         float3 viewNorm4 = normalize(viewDir);
         float ndv4 = saturate(dot(normal.xyz, viewNorm4));
         float dielKS4 = 0.0f;
         #if defined(RMAOS) && !defined(NVR_SLOT_TIGHT)
-            [branch] if (RMAOS_ACTIVE) dielKS4 = getDielectricEnvBRDF(lightRoughness, ndv4);
+            [branch] if (RMAOS_ACTIVE
+            #ifdef NVR_LIGHT_DEFERRED
+                && TESR_SharpSky.w <= 0.5f
+            #endif
+            ) dielKS4 = getDielectricEnvBRDF(lightRoughness, ndv4);
         #endif
         #define LIGHT_FINISH lightRoughness, metallic
         #include "includes/ManyLightsDirect.hlsl"
         #undef LIGHT_FINISH
+        #ifdef NVR_LIGHT_DEFERRED
+        float unifiedKeep4 = 1.0f;
+        [branch] if (TESR_PBRMetalLook.w < -1.0f) {
+            const float uReach = -TESR_PBRMetalLook.w;
+            unifiedKeep4 = SHADOW_WP_VALID(IN) ? smoothstep(0.7f * uReach, uReach, length(SHADOW_WP_LOAD(IN))) : 0.0f;
+        }
+        dielKS4 *= unifiedKeep4;
         lighting += getAmbientLighting(AmbientColor.rgb, baseColor.rgb * (1.0f - metallic) * (1.0f - dielKS4), skyNormal,
                                        SHADOW_WP_VALID(IN) ? 1.0f : 0.0f);
+        [branch] if (TESR_SharpSky.w <= 0.5f && unifiedKeep4 > 0.001f)
+        #else
+        lighting += getAmbientLighting(AmbientColor.rgb, baseColor.rgb * (1.0f - metallic) * (1.0f - dielKS4), skyNormal,
+                                       SHADOW_WP_VALID(IN) ? 1.0f : 0.0f);
+        #endif
+        {
         #if defined(NVR_LIVE_CUBE) && !defined(NVR_SLOT_TIGHT)
             #if CAPTURED_NORMALS_ON >= 4
                 float3 metalWorldNormal4 = dot(gbShadingNormal, gbShadingNormal) > 1.0e-4f ? normalize(gbShadingNormal) : skyNormal;
@@ -373,12 +394,23 @@ PS_OUTPUT main(PS_INPUT IN) {
             float metalWpValid4 = SHADOW_WP_VALID(IN) ? 1.0f : 0.0f;
             float3 metalWp4 = SHADOW_WP_LOAD(IN);
             float upReflect4 = metalWpValid4 > 0.0f ? reflect(normalize(metalWp4), metalWorldNormal4).z : 0.0f;
+            #ifdef NVR_LIGHT_DEFERRED
+            lighting += getSurfaceIBL(AmbientColor.rgb, baseColor.rgb, lightRoughness, ndv4, upReflect4, metalWpValid4,
+                                      metalWp4, metalWorldNormal4, skyNormal, saturate(viewNorm4.z), metallic, dielKS4) * unifiedKeep4;
+            #else
             lighting += getSurfaceIBL(AmbientColor.rgb, baseColor.rgb, lightRoughness, ndv4, upReflect4, metalWpValid4,
                                       metalWp4, metalWorldNormal4, skyNormal, saturate(viewNorm4.z), metallic, dielKS4);
+            #endif
         #else
+            #ifdef NVR_LIGHT_DEFERRED
+            lighting += getSurfaceIBL(AmbientColor.rgb, baseColor.rgb, lightRoughness, ndv4, 0.0f, 0.0f,
+                                      (0.0f).xxx, (0.0f).xxx, (0.0f).xxx, saturate(viewNorm4.z), metallic, dielKS4) * unifiedKeep4;
+            #else
             lighting += getSurfaceIBL(AmbientColor.rgb, baseColor.rgb, lightRoughness, ndv4, 0.0f, 0.0f,
                                       (0.0f).xxx, (0.0f).xxx, (0.0f).xxx, saturate(viewNorm4.z), metallic, dielKS4);
+            #endif
         #endif
+        }
     }
     else
     #endif

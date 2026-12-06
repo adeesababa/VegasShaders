@@ -233,8 +233,12 @@ VS_OUTPUT main(VS_INPUT vin) {
     #endif
 
     #ifdef FOG_COLOR
-        // Vanilla's fog, from the clip-space distance.
-        const float fogLeft = saturate((FogParam.x - length(vout.clipPos.xyz)) / FogParam.y);
+        // Vanilla's fog, from the clip-space distance (reversed depth flips z).
+        float3 fogPos = vout.clipPos.xyz;
+        #ifdef REVERSED_DEPTH
+            fogPos.z = vout.clipPos.w - vout.clipPos.z;
+        #endif
+        const float fogLeft = saturate((FogParam.x - length(fogPos)) / FogParam.y);
         vout.fogOut = float4(FogColor, pow(1.0f - fogLeft, FogParam.z));
         vout.vcolor = vin.vcolor;
     #endif

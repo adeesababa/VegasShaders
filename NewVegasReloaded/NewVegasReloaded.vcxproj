@@ -158,6 +158,7 @@
     <ClCompile Include="..\src\core\SessionLog.cpp" />
     <ClCompile Include="..\src\core\GBufferCensus.cpp" />
     <ClCompile Include="..\src\core\MergeCopies.cpp" />
+    <ClCompile Include="..\src\core\GpuDrivenWorld.cpp" />
     <ClCompile Include="..\src\core\Paths.cpp" />
     <ClCompile Include="..\src\core\HookConflict.cpp" />
     <ClCompile Include="..\src\core\InstallCheck.cpp" />
@@ -242,7 +243,6 @@
     <ClCompile Include="..\src\effects\VolumetricFog\VolumetricFog.cpp" />
     <ClCompile Include="..\src\effects\Water\Water.cpp" />
     <ClCompile Include="..\src\effects\WaterLens\WaterLens.cpp" />
-    <ClCompile Include="..\src\effects\WetWorld\WetWorld.cpp" />
     <ClCompile Include="..\src\effects\CoverMap\CoverMap.cpp" />
     <ClCompile Include="..\lib\Detours\detours.cpp" />
     <ClCompile Include="..\lib\Detours\disasm.cpp" />
@@ -330,6 +330,7 @@
     <ClInclude Include="..\src\core\HookConflict.h" />
     <ClInclude Include="..\src\core\InstallCheck.h" />
     <ClInclude Include="..\src\core\NvrDxvkExt.h" />
+    <ClInclude Include="..\src\core\GpuDrivenWorld.h" />
     <ClInclude Include="..\src\core\GpuProfiler.h" />
     <ClInclude Include="..\src\core\ScreenSpaceShadows.h" />
     <ClInclude Include="..\src\core\BendDispatch.h" />
@@ -428,7 +429,6 @@
     <ClInclude Include="..\src\effects\VolumetricFog\VolumetricFog.h" />
     <ClInclude Include="..\src\effects\Water\Water.h" />
     <ClInclude Include="..\src\effects\WaterLens\WaterLens.h" />
-    <ClInclude Include="..\src\effects\WetWorld\WetWorld.h" />
     <ClInclude Include="..\src\effects\CoverMap\CoverMap.h" />
     <ClInclude Include="..\lib\Bink\bink.h" />
     <ClInclude Include="..\lib\Bink\radbase.h" />

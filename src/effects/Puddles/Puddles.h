@@ -14,6 +14,7 @@ public:
 		float	Coverage, Size, FillHours, DryHours, NightDrying;
 		float	Roughness, Darkening, EdgeSoftness, SlopeStart, SlopeFull, Cavity, WetRing;
 		float	Ripples;	// (2026-11-18: Streaks, StreakWidth, StreakSpeed removed with the wall streaks)
+		float	Mirror;		// 2026-11-26 [0-1] mirror puddles: standing water mirrors sharp like WetRoughness
 		bool	ReflectionPuddles;
 		bool	ObjectPuddles;	// false: standing water and soaked rims on the land only
 		float	LevelOverride;	// -1 off
