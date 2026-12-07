@@ -5,10 +5,23 @@ namespace TerrainErosion {
 	static const char* kSection = "Shaders.Terrain.Erosion";
 	static D3DXVECTOR4 sData = {};	// x gully depth (0 off), y widest gully spacing (units), z gully floor darkening
 	static D3DXVECTOR4 sRange = {};	// x near distance, y far distance, z near strength, w far detail
+	static D3DXVECTOR4 sOuterTerrainClip = D3DXVECTOR4(0.0f, 0.0f, 0.0f, 0.0f);
 
 	void Initialize() {
 		TheShaderManager->RegisterConstant("TESR_TerrainErosionData", &sData);
 		TheShaderManager->RegisterConstant("TESR_TerrainErosionRange", &sRange);
+		TheShaderManager->RegisterConstant("TESR_OuterTerrainClip", &sOuterTerrainClip);
+	}
+
+	void SetOuterTerrainClip(const float rect[4]) {
+		if (rect) {
+			sOuterTerrainClip.x = rect[0];
+			sOuterTerrainClip.y = rect[1];
+			sOuterTerrainClip.z = rect[2];
+			sOuterTerrainClip.w = rect[3];
+		} else {
+			sOuterTerrainClip = D3DXVECTOR4(0.0f, 0.0f, 0.0f, 0.0f);
+		}
 	}
 
 	void Update() {

@@ -120,16 +120,40 @@ struct PS_OUTPUT {
 #if defined(OBJ_ALPHA_HASH) && !defined(NVR_LAMP_SUMS)
 PS_OUTPUT main(PS_INPUT IN ALPHA_HASH_VPOS_PARAM) {	// UNOFFICIAL 2026-11-03 SmoothCutouts: the pixel, for the noise
     #define OBJ_HASH_VPOS ALPHA_HASH_VPOS_VALUE
+    #define OBJ_OUTER_VPOS ALPHA_HASH_VPOS_VALUE
+#elif !defined(NVR_SLOT_TIGHT) && !defined(NVR_LAMP_SUMS)
+    #if defined(NVR_SM4) && NVR_SM4
+PS_OUTPUT main(PS_INPUT IN, float4 outerVPos4 : VPOS) {
+    #define OBJ_OUTER_VPOS (outerVPos4.xy - 0.5f)
+    #else
+PS_OUTPUT main(PS_INPUT IN, float2 outerVPos : VPOS) {
+    #define OBJ_OUTER_VPOS outerVPos
+    #endif
 #else
 PS_OUTPUT main(PS_INPUT IN) {
     #if defined(OBJ_ALPHA_HASH)
         #define OBJ_HASH_VPOS NVR_IN_VPOS	// LampSums has it already
+    #endif
+    #if defined(NVR_LAMP_SUMS)
+        #define OBJ_OUTER_VPOS NVR_IN_VPOS
     #endif
 #endif
     #if SHADOW_CONTRAST_ON
         float3 scLost = 0.0f;	// UNOFFICIAL ShadowContrast: the light the lamps' shadows take here (SC_SPLIT)
     #endif
     PS_OUTPUT pout;
+#if !defined(NVR_SLOT_TIGHT)
+    if (NVR_OuterLodClip.x > 0.0f && SHADOW_VS_PRESENT(IN.shadowWorldPos.w)) {
+        float dOuter = (NVR_OuterLodClip.x - length(IN.shadowWorldPos.xy)) * NVR_OuterLodClip.y;
+        if (dOuter >= 1.0f) {
+            clip(-1.0f);
+        } else if (dOuter > 0.0f) {
+            float2 pIgn = floor(OBJ_OUTER_VPOS) + NVR_OuterLodClip.z;
+            float nIgn = frac(52.9829189f * frac(dot(pIgn, float2(0.06711056f, 0.00583715f))));
+            if (nIgn < dOuter) clip(-1.0f);
+        }
+    }
+#endif
 #ifndef NVR_LIGHT_DEFERRED	// (the lighting-free record: no lamp, so no flashlight cone)
     [branch] if (NVR_FlashLamp[0].x > 0.5f) flashLampCone = FlashLampCone(IN.shadowWorldPos.xyz, SHADOW_VS_PRESENT(IN.shadowWorldPos.w));	// UNOFFICIAL 2026-11-04
 #endif

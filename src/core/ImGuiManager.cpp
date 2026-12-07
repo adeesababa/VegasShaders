@@ -24,6 +24,7 @@
 #include "RtFogVisibility.h"	// UNOFFICIAL 2026-11-13: the Ray tracing page's "Light shafts" status line
 #include "PtApplies.h"	// UNOFFICIAL 2026-11-12: what each effect does while the path traced picture replaces the scene (the notes)
 #include "GpuDrivenWorld.h"
+#include "AssetBank.h"
 #include "../effects/Reflections/Reflections.h"
 #include "../effects/AmbientOcclusion/AmbientOcclusion.h"
 #include "../effects/AmbientLight/AmbientLight.h"
@@ -299,6 +300,7 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 	// through the game's message pump on its main thread, outside a frame. (A WM_CLOSE the game then ignored leaves RT off.)
 	if (msg == WM_CLOSE || msg == WM_DESTROY || (msg == WM_ENDSESSION && wParam)) {
 		RtCore::Shutdown(msg == WM_CLOSE ? "the game window is closing (WM_CLOSE)" : msg == WM_DESTROY ? "the game window is closing (WM_DESTROY)" : "Windows is ending the session");
+		AssetBank::Shutdown();
 		DeepProbe::OnGameExit();	// UNOFFICIAL 2026-11-28: live mode's final report (the writer gets at most 1 s)
 	}
 
@@ -375,6 +377,7 @@ void ImGuiManager::Initialize() {
 void ImGuiManager::Shutdown() {
 	Occlusion::ReleaseResources();
 	GpuDrivenWorld::ReleaseResources();
+	AssetBank::Shutdown();
 	if (TheShaderManager && TheShaderManager->Effects.VolumetricClouds) TheShaderManager->Effects.VolumetricClouds->OnDeviceLost();
 	CompileProgress::Finish();
 	if (!gOverlay.ready) return;
@@ -612,6 +615,7 @@ static bool FollowDeviceState() {
 			MaterialSSSProto::ReleaseDefaultPool();
 			Occlusion::ReleaseResources();
 			GpuDrivenWorld::ReleaseResources();
+			AssetBank::Shutdown();
 			if (TheShaderManager && TheShaderManager->Effects.VolumetricClouds) TheShaderManager->Effects.VolumetricClouds->OnDeviceLost();
 		}
 		gOverlay.deviceLost = true;

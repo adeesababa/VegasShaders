@@ -30,6 +30,7 @@ namespace ReactiveMask {
 	inline IDirect3DSurface9* Surface = nullptr;
 	inline IDirect3DPixelShader9* PS = nullptr;
 	inline IDirect3DPixelShader9* CountPS = nullptr;
+	inline IDirect3DPixelShader9* WetFilmPS = nullptr;
 	inline IDirect3DQuery9* Query = nullptr;
 	inline UINT Width = 0, Height = 0;
 	inline D3DFORMAT Format = D3DFMT_UNKNOWN;
@@ -39,6 +40,7 @@ namespace ReactiveMask {
 	inline bool WantCopies = false;
 	inline UInt32 CopiesFrame = 0;
 	inline UInt32 ReadyFrame = 0;		// FrameNumber the mask was made in
+	inline UInt32 WetFilmFrame = 0;		// FrameNumber wet/puddle film was folded into the mask
 	inline bool Failed = false;
 	inline UInt32 StatFrames = 0, StatMade = 0, StatCounted = 0;
 	inline double StatShare = 0.0;
@@ -47,7 +49,7 @@ namespace ReactiveMask {
 	inline float Scale() { return (std::max)(0.0f, TheSettingManager->GetSettingF("Shaders.TAA.FSR", "ReactiveMask")); }
 	inline UInt32 FrameNumber() { return TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0; }
 	// This frame's mask is made (the readers' switch).
-	inline bool Ready() { return !Failed && Texture && ReadyFrame == FrameNumber() && Scale() > 0.0f; }
+	inline bool Ready() { return !Failed && Texture && ReadyFrame == FrameNumber() && (Scale() > 0.0f || WetFilmFrame == FrameNumber()); }
 
 	inline void Release() {
 		for (IUnknown** p : { (IUnknown**)&OpaqueSurface, (IUnknown**)&Opaque, (IUnknown**)&FinalSurface, (IUnknown**)&Final, (IUnknown**)&Surface, (IUnknown**)&Texture })
@@ -209,5 +211,91 @@ namespace ReactiveMask {
 				StatFrames = StatMade = 0;
 			}
 		}
+	}
+
+	// Fold smooth wet / puddle mirror film (DeferredWetness::FilmTexture) into ReactiveMask::Texture
+	// via MAX blend so FSR / TSR under RenderScale < 1 do not smear puddle reflections with ground motion vectors.
+	inline void AddWetFilm(IDirect3DDevice9* d, IDirect3DTexture9* filmTex, UINT drawW, UINT drawH) {
+		if (!d || !filmTex || Failed || WetFilmFrame == FrameNumber()) return;
+		D3DSURFACE_DESC ft = {};
+		if (FAILED(filmTex->GetLevelDesc(0, &ft)) || !ft.Width || !ft.Height) return;
+		if (!Texture || Width != ft.Width || Height != ft.Height) {
+			D3DSURFACE_DESC t = ft;
+			if (!Ensure(d, t)) return;
+		}
+		if (!WetFilmPS) {
+			static const char* kWetPS =
+				"sampler2D F : register(s0);"
+				"float4 main(float2 uv : TEXCOORD0) : COLOR0 {"
+				"  float4 f = tex2D(F, uv);"
+				"  float gloss = f.g > 0.001f ? saturate(frac(f.r) / 0.99f) : 0.0f;"
+				"  float smooth = saturate(1.0f - f.g * 3.0f);"
+				"  float r = saturate(gloss * smooth * 1.35f);"
+				"  return float4(r, r, r, 1.0f); }";
+			ID3DXBuffer* code = nullptr; ID3DXBuffer* errors = nullptr;
+			const bool ok = SUCCEEDED(D3DXCompileShader(kWetPS, (UINT)strlen(kWetPS), NULL, NULL, "main", "ps_2_0", 0, &code, &errors, NULL)) && code &&
+				SUCCEEDED(d->CreatePixelShader((const DWORD*)code->GetBufferPointer(), &WetFilmPS));
+			if (code) code->Release();
+			if (errors) errors->Release();
+			if (!ok) return;
+		}
+		const bool hadBase = (ReadyFrame == FrameNumber() && Scale() > 0.0f);
+		if (!hadBase) d->ColorFill(Surface, NULL, 0);
+
+		NiDX9RenderState* state = TheRenderManager->renderState;
+		IDirect3DSurface9* rt0 = nullptr; IDirect3DSurface9* zs = nullptr;
+		IDirect3DVertexShader9* vs = nullptr; IDirect3DPixelShader9* ps = nullptr;
+		IDirect3DVertexDeclaration9* decl = nullptr; DWORD fvf = 0;
+		IDirect3DBaseTexture9* tex0 = nullptr; D3DVIEWPORT9 vp = {};
+		d->GetRenderTarget(0, &rt0); d->GetDepthStencilSurface(&zs);
+		d->GetVertexShader(&vs); d->GetPixelShader(&ps); d->GetVertexDeclaration(&decl); d->GetFVF(&fvf);
+		d->GetTexture(0, &tex0); d->GetViewport(&vp);
+
+		static const D3DRENDERSTATETYPE kRS[] = { D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ALPHABLENDENABLE, D3DRS_BLENDOP,
+			D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_ALPHATESTENABLE, D3DRS_STENCILENABLE, D3DRS_SCISSORTESTENABLE,
+			D3DRS_CULLMODE, D3DRS_COLORWRITEENABLE, D3DRS_FILLMODE, D3DRS_SRGBWRITEENABLE, D3DRS_FOGENABLE, D3DRS_CLIPPLANEENABLE };
+		const DWORD want[] = { FALSE, FALSE, hadBase ? TRUE : FALSE, D3DBLENDOP_MAX,
+			D3DBLEND_ONE, D3DBLEND_ONE, FALSE, FALSE, FALSE,
+			D3DCULL_NONE, 0xFu, D3DFILL_SOLID, FALSE, FALSE, 0 };
+		DWORD savedRS[sizeof(kRS) / sizeof(kRS[0])];
+		for (unsigned i = 0; i < sizeof(kRS) / sizeof(kRS[0]); i++) {
+			if (FAILED(d->GetRenderState(kRS[i], &savedRS[i]))) savedRS[i] = want[i];
+			if (savedRS[i] != want[i]) d->SetRenderState(kRS[i], want[i]);
+		}
+		static const D3DSAMPLERSTATETYPE kSS[] = { D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER, D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_SRGBTEXTURE };
+		const DWORD wantS[] = { D3DTEXF_POINT, D3DTEXF_POINT, D3DTEXF_NONE, D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP, FALSE };
+		DWORD savedS[sizeof(kSS) / sizeof(kSS[0])];
+		for (unsigned i = 0; i < sizeof(kSS) / sizeof(kSS[0]); i++) {
+			if (FAILED(d->GetSamplerState(0, kSS[i], &savedS[i]))) savedS[i] = wantS[i];
+			if (savedS[i] != wantS[i]) d->SetSamplerState(0, kSS[i], wantS[i]);
+		}
+
+		const UINT rw = (drawW > 0 && drawW <= Width) ? drawW : Width;
+		const UINT rh = (drawH > 0 && drawH <= Height) ? drawH : Height;
+		d->SetRenderTarget(0, Surface);
+		d->SetDepthStencilSurface(NULL);
+		const D3DVIEWPORT9 rectVp = { 0, 0, rw, rh, 0.0f, 1.0f };
+		d->SetViewport(&rectVp);
+		state->SetVertexShader(NULL, false);
+		state->SetPixelShader(WetFilmPS, false);
+		d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+		d->SetTexture(0, filmTex);
+		struct V { float x, y, z, w, u, v; };
+		const float wf = (float)rw, hf = (float)rh;
+		const float u1 = wf / (float)Width, v1 = hf / (float)Height;
+		const V quad[4] = { { -0.5f, -0.5f, 0, 1, 0, 0 }, { wf - 0.5f, -0.5f, 0, 1, u1, 0 }, { -0.5f, hf - 0.5f, 0, 1, 0, v1 }, { wf - 0.5f, hf - 0.5f, 0, 1, u1, v1 } };
+		d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(V));
+		ReadyFrame = FrameNumber();
+		WetFilmFrame = FrameNumber();
+
+		for (unsigned i = 0; i < sizeof(kSS) / sizeof(kSS[0]); i++) if (savedS[i] != wantS[i]) d->SetSamplerState(0, kSS[i], savedS[i]);
+		for (unsigned i = 0; i < sizeof(kRS) / sizeof(kRS[0]); i++) if (savedRS[i] != want[i]) d->SetRenderState(kRS[i], savedRS[i]);
+		d->SetRenderTarget(0, rt0); if (rt0) rt0->Release();
+		d->SetDepthStencilSurface(zs); if (zs) zs->Release();
+		d->SetViewport(&vp);
+		d->SetTexture(0, tex0); if (tex0) tex0->Release();
+		if (decl) { d->SetVertexDeclaration(decl); decl->Release(); } else d->SetFVF(fvf);
+		state->SetVertexShader(vs, false); if (vs) vs->Release();
+		state->SetPixelShader(ps, false); if (ps) ps->Release();
 	}
 }

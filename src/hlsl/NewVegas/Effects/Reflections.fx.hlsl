@@ -120,6 +120,7 @@ static bool SurfaceGBuffer = false;  // set by Reflectivity: the material is the
 // MaxRainWetness. As the Vulkan passes' cb.film.
 float4 TESR_ReflectionsFilm;
 sampler2D NVR_ReflectionsFilm : register(s7) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = POINT; MINFILTER = POINT; MIPFILTER = NONE; };
+sampler2D NVR_ReflectionsTemporalFilm : register(s10) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = POINT; MINFILTER = POINT; MIPFILTER = NONE; };
 #endif
 texture NoTexture;   // never set: unbinds a technique's own render target from its sampler
 
@@ -905,7 +906,18 @@ float4 TracePS(VSOUT IN, float2 vpos : VPOS) : COLOR0 {
 float4 TemporalPS(VSOUT IN, float2 vpos : VPOS) : COLOR0 {
 	float2 uv = (vpos + 0.5) * LowTexel;
 	float4 current = tex2Dlod(TESR_ReflectionsTrace, float4(uv, 0, 0));
-	float depth = readDepthLod(uv - 0.5 * (LowTexel - TESR_ReciprocalResolution.xy));
+	float2 pixelUV = uv - 0.5 * (LowTexel - TESR_ReciprocalResolution.xy);
+	float depth = readDepthLod(pixelUV);
+	float histScale = 1.0;
+#if REFL_GBUFFER_ON
+	[branch] if (TESR_ReflectionsFilm.x > 0.5) {
+		float4 f = tex2Dlod(NVR_ReflectionsTemporalFilm, float4(pixelUV, 0, 0));
+		float filmGloss = f.g > 0.001 ? saturate(frac(f.r) / 0.99) : 0.0;
+		if (filmGloss > 0.05)
+			histScale *= lerp(1.0, smoothstep(0.06, 0.16, f.g), saturate(filmGloss * 2.0));
+	}
+	[branch] if (histScale < 0.01) return current;
+#endif
 
 	bool hasValid = current.a > 1.0e-4;
 	float3 curC = hasValid ? max(current.rgb / current.a, 0.0) : 0.0;
@@ -943,7 +955,7 @@ float4 TemporalPS(VSOUT IN, float2 vpos : VPOS) : COLOR0 {
 	} else {
 		history = 0.0;
 	}
-	return lerp(current, history, HistoryWeight * inside);
+	return lerp(current, history, HistoryWeight * inside * histScale);
 }
 
 // ---- 2 / 4: Blur X / Blur Y, half resolution ----

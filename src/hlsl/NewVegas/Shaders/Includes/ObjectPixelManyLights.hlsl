@@ -105,9 +105,19 @@ PS_OUTPUT main(PS_INPUT IN, float2 mlVPos : VPOS) {	// UNOFFICIAL 2026-10-30 Clu
     #if defined(OBJ_ALPHA_HASH)
         #define OBJ_HASH_VPOS mlVPos
     #endif
+    #define OBJ_OUTER_VPOS mlVPos
 #elif defined(OBJ_ALPHA_HASH) && !(defined(NVR_SM4) && NVR_SM4 && (defined(NVR_LAMP_SUMS) || defined(OBJ_PS_SPOSITION)))
 PS_OUTPUT main(PS_INPUT IN ALPHA_HASH_VPOS_PARAM) {	// UNOFFICIAL 2026-11-03 SmoothCutouts: the pixel, for the noise
     #define OBJ_HASH_VPOS ALPHA_HASH_VPOS_VALUE
+    #define OBJ_OUTER_VPOS ALPHA_HASH_VPOS_VALUE
+#elif !defined(NVR_SLOT_TIGHT) && !(defined(NVR_SM4) && NVR_SM4 && defined(OBJ_PS_SPOSITION))
+    #if defined(NVR_SM4) && NVR_SM4
+PS_OUTPUT main(PS_INPUT IN, float4 outerVPos4 : VPOS) {
+    #define OBJ_OUTER_VPOS (outerVPos4.xy - 0.5f)
+    #else
+PS_OUTPUT main(PS_INPUT IN, float2 outerVPos : VPOS) {
+    #define OBJ_OUTER_VPOS outerVPos
+    #endif
 #else
 PS_OUTPUT main(PS_INPUT IN) {
     #if defined(OBJ_ALPHA_HASH) && defined(OBJ_PS_SPOSITION)
@@ -115,8 +125,26 @@ PS_OUTPUT main(PS_INPUT IN) {
     #elif defined(OBJ_ALPHA_HASH)
         #define OBJ_HASH_VPOS NVR_IN_VPOS	// (2026-11-14 mrfury97) the no-limits build with LampSums: one SV_Position (IN.vpos4)
     #endif
+    #if defined(NVR_SM4) && NVR_SM4 && defined(OBJ_PS_SPOSITION)
+        #define OBJ_OUTER_VPOS (IN.sPosition.xy - 0.5f)
+    #elif defined(NVR_LAMP_SUMS)
+        #define OBJ_OUTER_VPOS NVR_IN_VPOS
+    #endif
 #endif
     PS_OUTPUT pout;
+#if !defined(NVR_SLOT_TIGHT)
+    if (NVR_OuterLodClip.x > 0.0f && SHADOW_WP_VALID(IN)) {
+        float3 olp = SHADOW_WP_LOAD(IN);
+        float dOuter = (NVR_OuterLodClip.x - length(olp.xy)) * NVR_OuterLodClip.y;
+        if (dOuter >= 1.0f) {
+            clip(-1.0f);
+        } else if (dOuter > 0.0f) {
+            float2 pIgn = floor(OBJ_OUTER_VPOS) + NVR_OuterLodClip.z;
+            float nIgn = frac(52.9829189f * frac(dot(pIgn, float2(0.06711056f, 0.00583715f))));
+            if (nIgn < dOuter) clip(-1.0f);
+        }
+    }
+#endif
 #ifndef NVR_LIGHT_DEFERRED	// (the lighting-free record: no lamp, so no flashlight cone)
     [branch] if (NVR_FlashLamp[0].x > 0.5f) flashLampCone = FlashLampCone(SHADOW_WP_LOAD(IN), SHADOW_WP_VALID(IN));	// UNOFFICIAL 2026-11-04
 #endif

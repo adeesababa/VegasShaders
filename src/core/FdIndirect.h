@@ -48,8 +48,8 @@ namespace FdIndirect {
 	// shading normals (with distance fade and grazing silhouette softening) to Reflections (SSR, Vulkan & RT), WetnessReflections, WetWorld,
 	// and DLSS Ray Reconstruction guide normals. AO, bounce light and shadows keep the smooth normals buffer so they never shimmer or self-shadow.
 	inline bool BumpedNormalsOn() { return Base() && MaterialNow() && Key("DeferredBumpedNormals"); }
-	inline constexpr float kBumpFadeStart = 1500.0f;	// game units (~21 m): full normal-map bump detail up to here
-	inline constexpr float kBumpFadeEnd = 4000.0f;		// game units (~57 m): smoothly relaxed to smooth normal past here (no distant aliasing)
+	inline constexpr float kBumpFadeStart = 3500.0f;	// game units: full normal-map bump detail up to here
+	inline constexpr float kBumpFadeEnd = 10000.0f;		// game units: smoothly relaxed to smooth normal past here (outer-ring continuity)
 
 	// One render target, remade when the size or format it must have changes.
 	struct Target {

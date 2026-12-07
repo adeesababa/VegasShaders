@@ -36,11 +36,16 @@ uniform float4 TESR_RTWaterData : register(c40); // x 1 = last frame's RT reflec
 uniform row_major float4x4 TESR_RTWaterReproject : register(c41); // camera-relative world now -> that frame's clip space
 uniform sampler2D TESR_ReflectionsBuffer : register(s7) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = LINEAR; MINFILTER = LINEAR; MIPFILTER = NONE; };
 uniform samplerCUBE TESR_ReflectionsEnv : register(s8) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; ADDRESSW = CLAMP; MAGFILTER = LINEAR; MINFILTER = LINEAR; MIPFILTER = LINEAR; };
+uniform float4 TESR_OuterTerrainClip : register(c45);	// UNOFFICIAL OuterRingLod: circular horizon cutout matching GpuDrivenWorld outer water
 
 #include "Includes/Helpers.hlsl"
 #include "Includes/Water.hlsl"
 
-PS_OUTPUT main(PS_INPUT pa) {
+#if defined(NVR_SM4) && NVR_SM4
+PS_OUTPUT main(PS_INPUT pa, float4 outerVPos4 : VPOS) {
+#else
+PS_OUTPUT main(PS_INPUT pa, float2 outerVPos : VPOS) {
+#endif
     PS_OUTPUT pr;
 
     float4 lin_sun_color = linearize(SunColor); //linearise
@@ -51,6 +56,21 @@ PS_OUTPUT main(PS_INPUT pa) {
     float3 eye_vector = EyePos.xyz - pa.LTEXCOORD_0.xyz; // vector of camera position to point being shaded
     float3 eye_direction = normalize(eye_vector);         // normalized eye to world vector (for lighting)
     float flat_dist = length(eye_vector.xy);              // surface distance to eye
+    if (TESR_OuterTerrainClip.x > 0.0f) {
+        float dOuter = (TESR_OuterTerrainClip.x - flat_dist) * TESR_OuterTerrainClip.y;
+        if (dOuter >= 1.0f) {
+            clip(-1.0f);
+        } else if (dOuter > 0.0f) {
+#if defined(NVR_SM4) && NVR_SM4
+            float2 wOuterVPos = outerVPos4.xy - 0.5f;
+#else
+            float2 wOuterVPos = outerVPos;
+#endif
+            float2 pIgn = floor(wOuterVPos) + TESR_OuterTerrainClip.z;
+            float nIgn = frac(52.9829189f * frac(dot(pIgn, float2(0.06711056f, 0.00583715f))));
+            if (nIgn < dOuter) clip(-1.0f);
+        }
+    }
     float eye_range = length(eye_vector);                    // depth distance to eye
 
     // calculate fog coeffs

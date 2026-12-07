@@ -15,6 +15,7 @@ layout(location = 2) out vec4 v_tangent;
 layout(location = 3) out vec2 v_uv;
 layout(location = 4) out vec4 v_color;
 layout(location = 5) flat out uint v_instIdx;
+layout(location = 6) out vec4 v_splat;
 
 vec3 TransformVec(vec3 v, vec4 r0, vec4 r1, vec4 r2) {
     return vec3(dot(r0.xyz, v), dot(r1.xyz, v), dot(r2.xyz, v));
@@ -23,10 +24,10 @@ vec3 TransformVec(vec3 v, vec4 r0, vec4 r1, vec4 r2) {
 void main() {
     const uint instIdx = uint(gl_InstanceIndex);
     const uint vtxIdx  = uint(gl_VertexIndex);
-    if (instIdx >= uint(f.misc.x + 0.5) || vtxIdx >= 2097152u) {
+    if (instIdx >= uint(f.misc.x + 0.5) || vtxIdx >= 16777216u) {
         gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
         v_worldPos = vec3(0.0); v_smoothNormal = vec3(0.0, 0.0, 1.0);
-        v_tangent = vec4(0.0); v_uv = vec2(0.0); v_color = vec4(0.0); v_instIdx = 0u;
+        v_tangent = vec4(0.0); v_uv = vec2(0.0); v_color = vec4(0.0); v_instIdx = 0u; v_splat = vec4(1.0, 0.0, 0.0, 0.0);
         return;
     }
     const GpuWorldInstance inst = instances[instIdx];
@@ -73,7 +74,13 @@ void main() {
 
     // Match DXVK's D3D9 half-pixel center convention (+0.5 px in X and Y in active render viewport)
     const vec2 halfPxClip = vec2(1.0 / max(f.viewport.x, 1.0), 1.0 / max(f.viewport.y, 1.0)) * clip.w;
-    gl_Position = vec4(clip.x + halfPxClip.x, -clip.y + halfPxClip.y, clip.z, clip.w);
+    float finalZ = clip.z;
+    if (f.camWorldPos.w > 0.5 && inst.bmax.w < 0.0) {
+        // Push handing-off outer terrain & outer objects slightly further from camera so newly loaded inner 5x5 geometry wins Z cleanly without fighting
+        const float zNudge = (f.terrainAmbient.w > 0.5) ? -2.5e-5 : 2.5e-5;
+        finalZ += zNudge * clip.w;
+    }
+    gl_Position = vec4(clip.x + halfPxClip.x, -clip.y + halfPxClip.y, finalZ, clip.w);
 
     v_worldPos     = wp;
     v_smoothNormal = TransformVec(vert.norm_v.xyz, r0, r1, r2);
@@ -88,4 +95,10 @@ void main() {
         float(c          & 0xFFu) / 255.0,
         float((c >> 24u) & 0xFFu) / 255.0);
     v_instIdx = instIdx;
+    const uint sw = vert.extra.y;
+    v_splat = vec4(
+        float(sw          & 0xFFu),
+        float((sw >> 8u)  & 0xFFu),
+        float((sw >> 16u) & 0xFFu),
+        float((sw >> 24u) & 0xFFu)) * (1.0 / 255.0);
 }

@@ -1,3 +1,9 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: adeesababa <263047020+adeesababa@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 12:34:00 -0500
+Subject: [PATCH] NVR: HDR blitter fallback descriptors and metadata guards
+
+---
 diff --git a/src/d3d9/d3d9_nvr_hdr.cpp b/src/d3d9/d3d9_nvr_hdr.cpp
 index b263228..5ad615e 100755
 --- a/src/d3d9/d3d9_nvr_hdr.cpp

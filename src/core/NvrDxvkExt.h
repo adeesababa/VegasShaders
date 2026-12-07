@@ -1336,3 +1336,63 @@ ID3D9NvrExtBindless : public IUnknown {
 __CRT_UUID_DECL(ID3D9NvrExtBindless,         0x6e2b0f3a,0x9c14,0x4d57,0x8a,0x41,0xb2,0xf0,0xc7,0xa9,0xd3,0x38);
 __CRT_UUID_DECL(ID3D9NvrExtBindlessPipeline, 0x6e2b0f3a,0x9c14,0x4d57,0x8a,0x41,0xb2,0xf0,0xc7,0xa9,0xd3,0x39);
 #endif
+
+/**
+ * UNOFFICIAL 2026-12-06 (1.10-assetbank): import external Win32 Vulkan images & buffers
+ * created by the 64-bit helper process, bind them to 1.9-gpuworld bindless slots (with slot
+ * free/reuse), and attach D3D9 texture overrides without consuming 32-bit VA.
+ * Query ID3D9NvrExtAsset from ID3D9NvrExt or IDirect3DDevice9 with QueryInterface.
+ */
+struct NVR_EXT_IMPORT_IMAGE_DESC {
+  UINT        VkFormat;
+  UINT        Width;
+  UINT        Height;
+  UINT        MipLevels;
+  UINT        Usage;
+  UINT        Flags;
+  UINT        Layout;          // initial/expected VkImageLayout (e.g. VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+  UINT        MemoryTypeIndex;
+  UINT64      AllocationSize;
+  BOOL        Dedicated;
+  BOOL        AllowSrgbView;   // TRUE -> enable VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT + { UNORM, SRGB } format list
+  HANDLE      Handle;          // OPAQUE_WIN32 NT handle; caller retains ownership and must CloseHandle after return
+  const char* pDebugName;
+};
+
+struct NVR_EXT_IMPORT_BUFFER_DESC {
+  UINT64      Size;
+  UINT64      AllocationSize;
+  UINT        Usage;           // VkBufferUsageFlags
+  UINT        MemoryTypeIndex;
+  BOOL        DeviceAddress;
+  BOOL        Dedicated;
+  HANDLE      Handle;          // OPAQUE_WIN32 NT handle; caller retains ownership and must CloseHandle after return
+  const char* pDebugName;
+};
+
+MIDL_INTERFACE("6e2b0f3a-9c14-4d57-8a41-b2f0c7a9d33a")
+ID3D9NvrExtAsset : public IUnknown {
+  virtual HRESULT STDMETHODCALLTYPE ImportSharedImage(
+    const NVR_EXT_IMPORT_IMAGE_DESC*  pDesc,
+          ID3D9NvrExtSharedImage**    ppImage) = 0;
+
+  virtual HRESULT STDMETHODCALLTYPE ImportSharedBuffer(
+    const NVR_EXT_IMPORT_BUFFER_DESC* pDesc,
+          ID3D9NvrExtBuffer**         ppBuffer) = 0;
+
+  virtual HRESULT STDMETHODCALLTYPE RegisterSharedImage(
+          ID3D9NvrExtSharedImage*     pImage,
+          BOOL                        Srgb,
+          UINT*                       pSlot) = 0;
+
+  virtual HRESULT STDMETHODCALLTYPE UnregisterBindlessSlot(
+          UINT                        Slot) = 0;
+
+  virtual HRESULT STDMETHODCALLTYPE SetTextureOverride(
+          IDirect3DBaseTexture9*      pTexture,
+          ID3D9NvrExtSharedImage*     pOverrideImage) = 0;
+};
+
+#ifndef _MSC_VER
+__CRT_UUID_DECL(ID3D9NvrExtAsset, 0x6e2b0f3a,0x9c14,0x4d57,0x8a,0x41,0xb2,0xf0,0xc7,0xa9,0xd3,0x3a);
+#endif

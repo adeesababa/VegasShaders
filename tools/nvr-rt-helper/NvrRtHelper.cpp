@@ -38,6 +38,7 @@
 #include <cstdio>
 #include <cstddef>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <string>
 #include <thread>
@@ -46,6 +47,7 @@
 #include <vector>
 
 #include "NvrRtProtocol.h"
+#include "NvrAssetProtocol.h"
 #include "NvrRtCapture.h"	// UNOFFICIAL 2026-11-03 frame capture / replay (claude/rt-replay)
 #include "RtArenaGuard.h"	// kRtArenaGuardSpv (RtArenaGuard.comp)
 #include "RtNormals.h"	// kRtNormalsSpv (RtNormals.comp): smooth vertex normals (2026-11-07 perf-reflfix)
@@ -195,6 +197,8 @@ namespace {
 		const char*			matchedBy = "";
 		bool				bindless = false;		// (2026-11-07, protocol 7) descriptor indexing: real textures (NvrRtTextures.inl)
 		bool				partiallyBound = false;
+		bool				hasRt = false;
+		bool				hasBda = false;
 		float				anisotropy = 1.0f;		// samplerAnisotropy: the device's max, 1 = off	// how the game's GPU was found: "adapter LUID" / "device UUID" / "first RT GPU (probe)"
 		PFN_vkImportSemaphoreWin32HandleKHR			importSemaphoreWin32Handle = nullptr;
 		PFN_vkCreateAccelerationStructureKHR		createAs = nullptr;
@@ -214,29 +218,42 @@ namespace {
 	};
 
 	// Whether a physical device can run the helper; why not in `why`.
-	bool DeviceUsable(VkPhysicalDevice d, std::string& why) {
+	bool DeviceUsable(VkPhysicalDevice d, std::string& why, bool requireRt = true) {
 		uint32_t count = 0;
 		vkEnumerateDeviceExtensionProperties(d, nullptr, &count, nullptr);
 		std::vector<VkExtensionProperties> exts(count);
 		vkEnumerateDeviceExtensionProperties(d, nullptr, &count, exts.data());
-		const char* required[] = { VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, VK_KHR_RAY_QUERY_EXTENSION_NAME,
-			VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME, VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME };
-		for (const char* name : required)
+		const char* baseRequired[] = {
+			VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
+			VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME
+		};
+		for (const char* name : baseRequired)
 			if (!HasExtension(exts, name)) { why = std::string("no ") + name; return false; }
+		if (requireRt) {
+			const char* rtRequired[] = {
+				VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+				VK_KHR_RAY_QUERY_EXTENSION_NAME,
+				VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME
+			};
+			for (const char* name : rtRequired)
+				if (!HasExtension(exts, name)) { why = std::string("no ") + name; return false; }
+		}
 		VkPhysicalDeviceRayQueryFeaturesKHR rq = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
 		VkPhysicalDeviceAccelerationStructureFeaturesKHR as = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, &rq };
-		VkPhysicalDeviceVulkan12Features f12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &as };
+		VkPhysicalDeviceVulkan12Features f12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, requireRt ? (void*)&as : nullptr };
 		VkPhysicalDeviceFeatures2 f = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12 };
 		vkGetPhysicalDeviceFeatures2(d, &f);
-		if (!rq.rayQuery) { why = "rayQuery feature off"; return false; }
-		if (!as.accelerationStructure) { why = "accelerationStructure feature off"; return false; }
-		if (!f12.bufferDeviceAddress) { why = "no bufferDeviceAddress"; return false; }
 		if (!f12.timelineSemaphore) { why = "no timeline semaphores"; return false; }
+		if (requireRt) {
+			if (!rq.rayQuery) { why = "rayQuery feature off"; return false; }
+			if (!as.accelerationStructure) { why = "accelerationStructure feature off"; return false; }
+			if (!f12.bufferDeviceAddress) { why = "no bufferDeviceAddress"; return false; }
+		}
 		return true;
 	}
 
 	// luid / uuid: the game's GPU; null: the first usable one (probe).
-	bool CreateVulkanDevice(VulkanDevice& vk, const uint8_t* luid, bool luidValid, const uint8_t* uuid) {
+	bool CreateVulkanDevice(VulkanDevice& vk, const uint8_t* luid, bool luidValid, const uint8_t* uuid, bool requireRt = true) {
 		uint32_t loaderVersion = VK_API_VERSION_1_0;
 		PFN_vkEnumerateInstanceVersion enumerateVersion = (PFN_vkEnumerateInstanceVersion)vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion");
 		if (enumerateVersion) enumerateVersion(&loaderVersion);
@@ -271,15 +288,15 @@ namespace {
 			VkPhysicalDeviceProperties2 props = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &ids };
 			vkGetPhysicalDeviceProperties2(d, &props);
 			std::string why;
-			const bool usable = DeviceUsable(d, why);
+			const bool usable = DeviceUsable(d, why, requireRt);
 			bool match;
 			const char* how;
 			if (luid && luidValid && ids.deviceLUIDValid) { match = !memcmp(ids.deviceLUID, luid, VK_LUID_SIZE); how = "adapter LUID"; }
 			else if (uuid) { match = !memcmp(ids.deviceUUID, uuid, VK_UUID_SIZE); how = "device UUID"; }
-			else { match = usable; how = "first RT GPU (probe)"; }
+			else { match = usable; how = requireRt ? "first RT GPU (probe)" : "first AssetServer GPU (probe)"; }
 			Log("Vulkan device: %s (vendor 0x%04X, API %u.%u.%u): %s%s", props.properties.deviceName, props.properties.vendorID,
 				VK_VERSION_MAJOR(props.properties.apiVersion), VK_VERSION_MINOR(props.properties.apiVersion), VK_VERSION_PATCH(props.properties.apiVersion),
-				usable ? "ray tracing OK" : why.c_str(), match && !vk.physical ? "  <- this one" : "");
+				usable ? (requireRt ? "ray tracing OK" : "AssetServer OK") : why.c_str(), match && !vk.physical ? "  <- this one" : "");
 			if (match && !vk.physical) {
 				vk.matchedBy = how;
 				if (!usable) whyNot = std::string(props.properties.deviceName) + ": " + why;
@@ -290,10 +307,12 @@ namespace {
 			}
 		}
 		if (!vk.physical) { Status("Vulkan: the GPU the game uses was not found among %u Vulkan devices", count); return false; }
-		if (!whyNot.empty()) { Status("no ray tracing on the game's GPU (%s, found by %s): the RT effects stay off", whyNot.c_str(), vk.matchedBy); return false; }
+		if (!whyNot.empty()) { Status("%s on the game's GPU (%s, found by %s)", requireRt ? "no ray tracing" : "AssetServer unsupported", whyNot.c_str(), vk.matchedBy); return false; }
 
-		VkPhysicalDeviceProperties2 props2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &vk.asProperties };
-		vkGetPhysicalDeviceProperties2(vk.physical, &props2);
+		if (requireRt) {
+			VkPhysicalDeviceProperties2 props2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &vk.asProperties };
+			vkGetPhysicalDeviceProperties2(vk.physical, &props2);
+		}
 		vkGetPhysicalDeviceMemoryProperties(vk.physical, &vk.memory);
 
 		count = 0;
@@ -310,15 +329,22 @@ namespace {
 		}
 		if (!found) { Status("Vulkan: no graphics + compute queue"); return false; }
 
-		std::vector<const char*> enabled = { VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, VK_KHR_RAY_QUERY_EXTENSION_NAME, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
-			VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME, VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME };
+		std::vector<const char*> enabled = {
+			VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
+			VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME
+		};
+		if (requireRt) {
+			enabled.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+			enabled.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+			enabled.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+		}
 
 		// UNOFFICIAL 2026-11-07 (ptaaa-omm) VK_EXT_opacity_micromap where the device has it (RTX 40 / 50 and other drivers that expose it;
 		// it needs VK_KHR_synchronization2 under Vulkan 1.2): alpha-tested geometry's known-solid micro-triangles resolved in hardware
 		// (NvrRtOmm.inl). Missing: nothing changes (the shaders' alpha test as before).
 		VkPhysicalDeviceOpacityMicromapFeaturesEXT ommSupported = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT };
 		bool ommExt = false, sync2Ext = false;
-		{
+		if (requireRt) {
 			uint32_t n = 0;
 			vkEnumerateDeviceExtensionProperties(vk.physical, nullptr, &n, nullptr);
 			std::vector<VkExtensionProperties> exts(n);
@@ -327,10 +353,12 @@ namespace {
 			sync2Ext = HasExtension(exts, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
 		}
 
-		VkPhysicalDeviceVulkan12Features supported12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, ommExt ? &ommSupported : nullptr };
+		VkPhysicalDeviceVulkan12Features supported12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, (requireRt && ommExt) ? &ommSupported : nullptr };
 		VkPhysicalDeviceFeatures2 supported = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &supported12 };
 		vkGetPhysicalDeviceFeatures2(vk.physical, &supported);
-		vk.omm = ommExt && sync2Ext && ommSupported.micromap == VK_TRUE;
+		vk.hasRt = requireRt;
+		vk.hasBda = supported12.bufferDeviceAddress == VK_TRUE;
+		vk.omm = requireRt && ommExt && sync2Ext && ommSupported.micromap == VK_TRUE;
 		if (vk.omm) {
 			VkPhysicalDeviceOpacityMicromapPropertiesEXT ommProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_PROPERTIES_EXT };
 			VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &ommProps };
@@ -342,9 +370,11 @@ namespace {
 			enabled.push_back(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME);
 			enabled.push_back(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
 		}
-		Log("opacity micromaps: VK_EXT_opacity_micromap %s, VK_KHR_synchronization2 %s, feature micromap %s, max 4-state subdivision level %u: %s",
-			ommExt ? "yes" : "no", sync2Ext ? "yes" : "no", ommSupported.micromap ? "yes" : "no", vk.ommMaxLevel,
-			vk.omm ? "enabled (alpha-tested geometry can get micromaps: NvrRtOmm.inl)" : "not available (the shaders' alpha test as before)");
+		if (requireRt) {
+			Log("opacity micromaps: VK_EXT_opacity_micromap %s, VK_KHR_synchronization2 %s, feature micromap %s, max 4-state subdivision level %u: %s",
+				ommExt ? "yes" : "no", sync2Ext ? "yes" : "no", ommSupported.micromap ? "yes" : "no", vk.ommMaxLevel,
+				vk.omm ? "enabled (alpha-tested geometry can get micromaps: NvrRtOmm.inl)" : "not available (the shaders' alpha test as before)");
+		}
 
 		VkPhysicalDeviceOpacityMicromapFeaturesEXT ommEnable = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT };
 		ommEnable.micromap = VK_TRUE;
@@ -352,9 +382,9 @@ namespace {
 		rq.rayQuery = VK_TRUE;
 		VkPhysicalDeviceAccelerationStructureFeaturesKHR as = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, &rq };
 		as.accelerationStructure = VK_TRUE;
-		VkPhysicalDeviceVulkan12Features features12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &as };
+		VkPhysicalDeviceVulkan12Features features12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, requireRt ? (void*)&as : nullptr };
 		features12.timelineSemaphore = VK_TRUE;
-		features12.bufferDeviceAddress = VK_TRUE;
+		features12.bufferDeviceAddress = (requireRt || vk.hasBda) ? VK_TRUE : VK_FALSE;
 		features12.hostQueryReset = supported12.hostQueryReset;
 		features12.descriptorBindingPartiallyBound = supported12.descriptorBindingPartiallyBound;
 		// (2026-11-07, protocol 7) real textures: an array of the game's textures, written while earlier frames are in flight
@@ -413,30 +443,38 @@ namespace {
 		if (supported.features.samplerAnisotropy) vk.anisotropy = vk.properties.limits.maxSamplerAnisotropy;
 		vkGetDeviceQueue(vk.device, vk.queueFamily, 0, &vk.queue);
 		vk.importSemaphoreWin32Handle = (PFN_vkImportSemaphoreWin32HandleKHR)vkGetDeviceProcAddr(vk.device, "vkImportSemaphoreWin32HandleKHR");
-		vk.createAs = (PFN_vkCreateAccelerationStructureKHR)vkGetDeviceProcAddr(vk.device, "vkCreateAccelerationStructureKHR");
-		vk.destroyAs = (PFN_vkDestroyAccelerationStructureKHR)vkGetDeviceProcAddr(vk.device, "vkDestroyAccelerationStructureKHR");
-		vk.buildSizes = (PFN_vkGetAccelerationStructureBuildSizesKHR)vkGetDeviceProcAddr(vk.device, "vkGetAccelerationStructureBuildSizesKHR");
-		vk.asAddress = (PFN_vkGetAccelerationStructureDeviceAddressKHR)vkGetDeviceProcAddr(vk.device, "vkGetAccelerationStructureDeviceAddressKHR");
-		vk.cmdBuildAs = (PFN_vkCmdBuildAccelerationStructuresKHR)vkGetDeviceProcAddr(vk.device, "vkCmdBuildAccelerationStructuresKHR");
-		vk.cmdWriteAsProperties = (PFN_vkCmdWriteAccelerationStructuresPropertiesKHR)vkGetDeviceProcAddr(vk.device, "vkCmdWriteAccelerationStructuresPropertiesKHR");
-		vk.cmdCopyAs = (PFN_vkCmdCopyAccelerationStructureKHR)vkGetDeviceProcAddr(vk.device, "vkCmdCopyAccelerationStructureKHR");
-		if (!vk.importSemaphoreWin32Handle || !vk.createAs || !vk.destroyAs || !vk.buildSizes || !vk.asAddress || !vk.cmdBuildAs) {
-			Status("Vulkan: entry points missing");
+		if (!vk.importSemaphoreWin32Handle) {
+			Status("Vulkan: vkImportSemaphoreWin32HandleKHR missing");
 			return false;
 		}
-		if (vk.omm) {	// (2026-11-07, ptaaa-omm)
-			vk.createMicromap = (PFN_vkCreateMicromapEXT)vkGetDeviceProcAddr(vk.device, "vkCreateMicromapEXT");
-			vk.destroyMicromap = (PFN_vkDestroyMicromapEXT)vkGetDeviceProcAddr(vk.device, "vkDestroyMicromapEXT");
-			vk.cmdBuildMicromaps = (PFN_vkCmdBuildMicromapsEXT)vkGetDeviceProcAddr(vk.device, "vkCmdBuildMicromapsEXT");
-			vk.micromapBuildSizes = (PFN_vkGetMicromapBuildSizesEXT)vkGetDeviceProcAddr(vk.device, "vkGetMicromapBuildSizesEXT");
-			if (!vk.createMicromap || !vk.destroyMicromap || !vk.cmdBuildMicromaps || !vk.micromapBuildSizes) {
-				Log("opacity micromaps: the extension's entry points are missing: off");
-				vk.omm = false;
+		if (requireRt) {
+			vk.createAs = (PFN_vkCreateAccelerationStructureKHR)vkGetDeviceProcAddr(vk.device, "vkCreateAccelerationStructureKHR");
+			vk.destroyAs = (PFN_vkDestroyAccelerationStructureKHR)vkGetDeviceProcAddr(vk.device, "vkDestroyAccelerationStructureKHR");
+			vk.buildSizes = (PFN_vkGetAccelerationStructureBuildSizesKHR)vkGetDeviceProcAddr(vk.device, "vkGetAccelerationStructureBuildSizesKHR");
+			vk.asAddress = (PFN_vkGetAccelerationStructureDeviceAddressKHR)vkGetDeviceProcAddr(vk.device, "vkGetAccelerationStructureDeviceAddressKHR");
+			vk.cmdBuildAs = (PFN_vkCmdBuildAccelerationStructuresKHR)vkGetDeviceProcAddr(vk.device, "vkCmdBuildAccelerationStructuresKHR");
+			vk.cmdWriteAsProperties = (PFN_vkCmdWriteAccelerationStructuresPropertiesKHR)vkGetDeviceProcAddr(vk.device, "vkCmdWriteAccelerationStructuresPropertiesKHR");
+			vk.cmdCopyAs = (PFN_vkCmdCopyAccelerationStructureKHR)vkGetDeviceProcAddr(vk.device, "vkCmdCopyAccelerationStructureKHR");
+			if (!vk.createAs || !vk.destroyAs || !vk.buildSizes || !vk.asAddress || !vk.cmdBuildAs) {
+				Status("Vulkan: RT entry points missing");
+				return false;
 			}
+			if (vk.omm) {	// (2026-11-07, ptaaa-omm)
+				vk.createMicromap = (PFN_vkCreateMicromapEXT)vkGetDeviceProcAddr(vk.device, "vkCreateMicromapEXT");
+				vk.destroyMicromap = (PFN_vkDestroyMicromapEXT)vkGetDeviceProcAddr(vk.device, "vkDestroyMicromapEXT");
+				vk.cmdBuildMicromaps = (PFN_vkCmdBuildMicromapsEXT)vkGetDeviceProcAddr(vk.device, "vkCmdBuildMicromapsEXT");
+				vk.micromapBuildSizes = (PFN_vkGetMicromapBuildSizesEXT)vkGetDeviceProcAddr(vk.device, "vkGetMicromapBuildSizesEXT");
+				if (!vk.createMicromap || !vk.destroyMicromap || !vk.cmdBuildMicromaps || !vk.micromapBuildSizes) {
+					Log("opacity micromaps: the extension's entry points are missing: off");
+					vk.omm = false;
+				}
+			}
+			Log("device: %s, max %llu instances, %llu triangles a geometry, scratch alignment %u", vk.properties.deviceName,
+				(unsigned long long)vk.asProperties.maxInstanceCount, (unsigned long long)vk.asProperties.maxPrimitiveCount,
+				vk.asProperties.minAccelerationStructureScratchOffsetAlignment);
+		} else {
+			Log("device (AssetServer): %s (BDA=%s)", vk.properties.deviceName, vk.hasBda ? "yes" : "no");
 		}
-		Log("device: %s, max %llu instances, %llu triangles a geometry, scratch alignment %u", vk.properties.deviceName,
-			(unsigned long long)vk.asProperties.maxInstanceCount, (unsigned long long)vk.asProperties.maxPrimitiveCount,
-			vk.asProperties.minAccelerationStructureScratchOffsetAlignment);
 		return true;
 	}
 
@@ -454,10 +492,11 @@ namespace {
 		void*			mapped = nullptr;
 	};
 
-	bool CreateBuffer(const VulkanDevice& vk, VkDeviceSize size, VkBufferUsageFlags usage, bool hostVisible, Buffer& out) {
+	bool CreateBuffer(const VulkanDevice& vk, VkDeviceSize size, VkBufferUsageFlags usage, bool hostVisible, Buffer& out, bool deviceAddress = true) {
+		const bool useBda = deviceAddress && vk.hasBda;
 		VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
 		info.size = std::max<VkDeviceSize>(size, 256);
-		info.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+		info.usage = usage | (useBda ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0u);
 		VK_CHECK(vkCreateBuffer(vk.device, &info, nullptr, &out.buffer), "vkCreateBuffer");
 		VkMemoryRequirements req = {};
 		vkGetBufferMemoryRequirements(vk.device, out.buffer, &req);
@@ -467,14 +506,18 @@ namespace {
 		if (type < 0) { Status("Vulkan: no memory type for a buffer"); return false; }
 		VkMemoryAllocateFlagsInfo flags = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO };
 		flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-		VkMemoryAllocateInfo alloc = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags };
+		VkMemoryAllocateInfo alloc = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, useBda ? &flags : nullptr };
 		alloc.allocationSize = req.size;
 		alloc.memoryTypeIndex = (uint32_t)type;
 		VK_CHECK(vkAllocateMemory(vk.device, &alloc, nullptr, &out.memory), "vkAllocateMemory (buffer)");
 		VK_CHECK(vkBindBufferMemory(vk.device, out.buffer, out.memory, 0), "vkBindBufferMemory");
-		VkBufferDeviceAddressInfo addressInfo = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
-		addressInfo.buffer = out.buffer;
-		out.address = vkGetBufferDeviceAddress(vk.device, &addressInfo);
+		if (useBda) {
+			VkBufferDeviceAddressInfo addressInfo = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
+			addressInfo.buffer = out.buffer;
+			out.address = vkGetBufferDeviceAddress(vk.device, &addressInfo);
+		} else {
+			out.address = 0;
+		}
 		out.size = info.size;
 		if (hostVisible) VK_CHECK(vkMapMemory(vk.device, out.memory, 0, VK_WHOLE_SIZE, 0, &out.mapped), "vkMapMemory");
 		return true;
@@ -2689,24 +2732,41 @@ namespace {
 	int RunProbe() {
 		g_console = true;
 		OpenLog(L"NvrRtHelper-probe.log");
-		Log("NvrRtHelper probe (protocol %u, shared block %u bytes)", NVR_RT_PROTOCOL_VERSION, (unsigned)sizeof(NvrRtShared));
-		VulkanDevice vk;
-		if (!CreateVulkanDevice(vk, nullptr, false, nullptr)) { Log("probe: no GPU here can run the ray tracing helper"); return 1; }
-		Log("probe: the helper can run on %s", vk.properties.deviceName);
+		Log("NvrRtHelper probe (RT protocol %u, shared block %u bytes; AssetServer protocol %u)",
+			NVR_RT_PROTOCOL_VERSION, (unsigned)sizeof(NvrRtShared), NVR_ASSET_PROTOCOL_VERSION);
+		bool rtOk = false, assetOk = false;
 		{
-			uint32_t n = 0;
-			vkEnumerateDeviceExtensionProperties(vk.physical, nullptr, &n, nullptr);
-			std::vector<VkExtensionProperties> exts(n);
-			vkEnumerateDeviceExtensionProperties(vk.physical, nullptr, &n, exts.data());
-			Log("probe: VK_KHR_ray_tracing_position_fetch %s, VK_KHR_ray_tracing_pipeline %s, VK_EXT_opacity_micromap %s (%s)", HasExtension(exts, "VK_KHR_ray_tracing_position_fetch") ? "yes" : "no",
-				HasExtension(exts, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME) ? "yes" : "no", HasExtension(exts, VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME) ? "yes" : "no",
-				vk.omm ? "usable: alpha-tested geometry can get micromaps" : "not usable here: the shaders' alpha test as before");
+			VulkanDevice vkAsset;
+			assetOk = CreateVulkanDevice(vkAsset, nullptr, false, nullptr, false);
+			Log("probe: AssetServer: %s%s%s", assetOk ? "supported" : "unsupported",
+				assetOk ? " on " : "", assetOk ? vkAsset.properties.deviceName : "");
+			if (assetOk) {
+				vkDestroyDevice(vkAsset.device, nullptr);
+				vkDestroyInstance(vkAsset.instance, nullptr);
+			}
 		}
-		vkDestroyDevice(vk.device, nullptr);
-		vkDestroyInstance(vk.instance, nullptr);
-		return 0;
+		{
+			VulkanDevice vk;
+			if (!CreateVulkanDevice(vk, nullptr, false, nullptr, true)) {
+				Log("probe: RT: unsupported (no GPU here can run the ray tracing helper)");
+			} else {
+				rtOk = true;
+				Log("probe: RT: supported on %s", vk.properties.deviceName);
+				uint32_t n = 0;
+				vkEnumerateDeviceExtensionProperties(vk.physical, nullptr, &n, nullptr);
+				std::vector<VkExtensionProperties> exts(n);
+				vkEnumerateDeviceExtensionProperties(vk.physical, nullptr, &n, exts.data());
+				Log("probe: VK_KHR_ray_tracing_position_fetch %s, VK_KHR_ray_tracing_pipeline %s, VK_EXT_opacity_micromap %s (%s)", HasExtension(exts, "VK_KHR_ray_tracing_position_fetch") ? "yes" : "no",
+					HasExtension(exts, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME) ? "yes" : "no", HasExtension(exts, VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME) ? "yes" : "no",
+					vk.omm ? "usable: alpha-tested geometry can get micromaps" : "not usable here: the shaders' alpha test as before");
+				vkDestroyDevice(vk.device, nullptr);
+				vkDestroyInstance(vk.instance, nullptr);
+			}
+		}
+		return (rtOk || assetOk) ? 0 : 1;
 	}
 
+#include "NvrAssetServer.inl"	// UNOFFICIAL 2026-12-06 (1.10-assetbank): RunAssetServer, --asset-server
 #include "NvrRtReplay.inl"	// UNOFFICIAL 2026-11-03 (claude/rt-replay): RunReplay, --replay <capture>
 }
 
@@ -2727,6 +2787,7 @@ int wmain(int argc, wchar_t** argv) {
 		g_timerResult = begin ? (int)begin(1) : -1;
 	}
 	for (int i = 1; i < argc; i++) if (!wcscmp(argv[i], L"--serial-pipelines")) g_serialPipelines = true;	// (2026-11-11) as NVR_RT_HELPER_SERIAL: the start's pipelines one after another
+	for (int i = 1; i < argc; i++) if (!wcscmp(argv[i], L"--asset-server")) return NvrAsset::RunAssetServer(argc, argv, logName);
 	for (int i = 1; i < argc; i++) {
 		if (!wcscmp(argv[i], L"--shm") && i + 1 < argc) return RunHelper(argv[i + 1], logName);
 		if (!wcscmp(argv[i], L"--probe")) return RunProbe();

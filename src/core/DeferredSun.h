@@ -47,6 +47,7 @@ namespace DeferredSun {
 	// highlight fade rebuilt from the pixel's distance. (CanopyShadow, ParallaxShadow and MicroShadow are applied by the records: PBR.cpp.)
 	inline bool LandCrackShadow = true, AuthoredHighlight = true, HighlightFade = true, MatchSunDisc = false;
 	inline int RealSunPath = 0;
+	inline bool PhysicalSun = true, PhysicalSunArc = true;
 	inline float SunSheen = 0.0f, SunSheenRoughness = 0.78f;
 	inline float SmoothStep01(float edge0, float edge1, float x) {
 		float t = (x - edge0) / (edge1 - edge0);
@@ -74,7 +75,7 @@ namespace DeferredSun {
 		has = len > 1.0e-6f;
 		if (has) toSun /= len;
 		if (!TheShaderManager || !TheShaderManager->GameState.isExterior) return 0.0f;
-		const float dayBlend = (MatchSunDisc || RealSunPath > 0) ? SmoothStep01(0.45f, 0.65f, TheShaderManager->GameState.dayLight) : 0.0f;
+		const float dayBlend = (MatchSunDisc || RealSunPath > 0 || (PhysicalSun && PhysicalSunArc)) ? SmoothStep01(0.45f, 0.65f, TheShaderManager->GameState.dayLight) : 0.0f;
 		const float nightBlend = SmoothStep01(0.50f, 0.35f, TheShaderManager->GameState.dayLight);
 		const float dirBlend = dayBlend > nightBlend ? dayBlend : nightBlend;
 		if (dirBlend <= 0.0f) return 0.0f;
@@ -216,6 +217,7 @@ namespace DeferredSun {
 		UInt32 revision = 0;
 		bool enabled = false, shadows = true, landCrackShadow = true, authoredHighlight = true;
 		bool matchSunDisc = false, highlightFade = true, specFadeLive = true, grassShadowFix = false;
+		bool physicalSun = true, physicalSunArc = true;
 		int debugView = 0, nvrDxvkDeferred = 1, smithMode = 0, realSunPath = 0;
 		float sunSheen = 0.0f, sunSheenRoughness = 0.78f;
 		bool shadowDetailEnabled = true;
@@ -237,6 +239,11 @@ namespace DeferredSun {
 			gSettings.authoredHighlight = TheSettingManager->GetSettingI(kSection, "AuthoredHighlight") != 0;
 			gSettings.matchSunDisc = TheSettingManager->GetSettingI(kSection, "MatchSunDisc") != 0;
 			gSettings.realSunPath = TheSettingManager->GetSettingI(kSection, "RealSunPath");
+			{
+				SettingManager::Configuration::ConfigNode node;
+				gSettings.physicalSun = TheSettingManager->Config.FillNode(&node, kSection, "PhysicalSun") ? node.BoolValue : true;
+				gSettings.physicalSunArc = TheSettingManager->Config.FillNode(&node, kSection, "PhysicalSunArc") ? node.BoolValue : true;
+			}
 			gSettings.sunSheen = TheSettingManager->GetSettingF(kSection, "SunSheen");
 			gSettings.sunSheenRoughness = TheSettingManager->GetSettingF(kSection, "SunSheenRoughness");
 			SunColorFromLight = TheSettingManager->GetSettingI(kSection, "SunColorFromLight") != 0;	// (2026-11-24 fd-complete batch 8)
@@ -434,6 +441,8 @@ namespace DeferredSun {
 		AuthoredHighlight = cfg.authoredHighlight;
 		MatchSunDisc = cfg.matchSunDisc;
 		RealSunPath = cfg.realSunPath;
+		PhysicalSun = cfg.physicalSun;
+		PhysicalSunArc = cfg.physicalSunArc;
 		SunSheen = cfg.sunSheen;
 		SunSheenRoughness = cfg.sunSheenRoughness;
 		if (SpecFadeCompiled < 0) SpecFadeCompiled = cfg.specFadeLive ? 1 : 0;
@@ -589,7 +598,7 @@ namespace DeferredSun {
 			float dsShadowDetail[4];          // 105: (BumpedSkylight, WarmBounce, SkySheen, MicroCavity)
 			float pbrIbl[4];                  // 106: PBR v2 IBL (cubeWeight, maxMip, metalReflScale, invCubeStrength)
 			float pbrAmb[4];                  // 107: PBR v2 linear cell ambient.rgb + dielReflScale
-			float pbrReflHandoff[4];          // 108: (worldReflWeight, maxRough, 0, 0) for Reflections <-> PBR v2 IBL handoff
+			float pbrReflHandoff[4];          // 108: (worldReflWeight, maxRough, drawDist, 0) for Reflections <-> PBR v2 IBL handoff
 			float terrainRel[4];              // 109 (2026-11-28) TESR_TerrainShadowData, edges camera-relative (xy), z 1 / width, w strength
 			float terrainRange[4];            // 110 TESR_TerrainShadowRange
 			float terrainParams[4];           // 111 x 1 / height, y camera z, z unused, w Contrast
@@ -898,12 +907,15 @@ namespace DeferredSun {
 			const float reflScale = (TheShaderManager && TheShaderManager->Shaders.PBR)
 				? (isExt ? TheShaderManager->Shaders.PBR->ReflectivitySettings.Exterior : TheShaderManager->Shaders.PBR->ReflectivitySettings.Interior)
 				: 1.0f;
+			const float drawDist = (std::max)(refl->Settings.DrawDistance, 500.0f);
 			if (refl->UnifiedIblReach() > 0.0f) {
 				cb.pbrReflHandoff[0] = (std::clamp)((std::max)(refl->Settings.MaterialReflect, refl->Settings.ProbeStrength) * reflScale, 0.0f, 1.0f);
 				cb.pbrReflHandoff[1] = 1.0f;
+				cb.pbrReflHandoff[2] = drawDist;
 			} else if (refl->Enabled && refl->Settings.MaterialAware == 1 && refl->Settings.MaterialReflect > 0.0f) {
 				cb.pbrReflHandoff[0] = std::clamp(refl->Settings.MaterialReflect * reflScale, 0.0f, 1.0f);
 				cb.pbrReflHandoff[1] = std::clamp(refl->Settings.MaterialMaxRoughness, 0.05f, 1.0f);
+				cb.pbrReflHandoff[2] = drawDist;
 			}
 		}
 		if (FAILED(ext->UpdateBuffer(ComputeUbo, 0, (UINT)offsetof(ComputeConstants, pbrDfg), &cb))) return false;

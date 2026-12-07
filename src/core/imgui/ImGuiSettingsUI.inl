@@ -2564,6 +2564,8 @@ static const std::unordered_map<std::string, FloatRange> kFloatSliders = {
 	{ "Shaders.Skin.Scattering.AlbedoDetail", { 0.0f, 1.0f, "%.2f" } },
 	{ "Shaders.ShadowsExteriors.Deferred.SunNoonElevation", { 20.0f, 75.0f, "%.1f" } },
 	{ "Shaders.ShadowsExteriors.Deferred.SunAzimuthOffset", { -180.0f, 180.0f, "%.0f" } },
+	{ "Shaders.ShadowsExteriors.Deferred.PhysicalSunStrength", { 0.0f, 2.5f, "%.2f" } },
+	{ "Shaders.ShadowsExteriors.Deferred.PhysicalSunAmbientBalance", { 0.25f, 1.0f, "%.2f" } },
 	{ "Shaders.ShadowsExteriors.Deferred.SunSheen", { 0.0f, 2.0f, "%.2f" } },
 	{ "Shaders.ShadowsExteriors.Deferred.SunSheenRoughness", { 0.45f, 0.95f, "%.2f" } },
 	// Unified Reflections sliders

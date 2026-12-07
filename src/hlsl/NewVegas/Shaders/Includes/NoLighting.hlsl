@@ -16,8 +16,8 @@
 
 #ifdef VS
 
+#include "includes/Shadow.hlsl"
 #ifdef PSYS
-    #include "includes/Shadow.hlsl"
     #define PARTICLE_VS
     #include "includes/ParticleLight.hlsl"
 #endif
@@ -105,7 +105,7 @@ VS_OUTPUT main(VS_INPUT IN) {
     OUT.vertexLight = float4(ParticleVertexLight(worldPos), 2.0f);
     OUT.depthSize = float4(position.w, IN.size * NVR_SoftSize.y, IN.uv.xy);
 #else
-    OUT.shadowWorldPos = 0.0f;
+    OUT.shadowWorldPos = float4(GetShadowWorldPos(position), 0.0f);
     OUT.vertexLight = 0.0f;
     OUT.depthSize = float4(position.w, NVR_SoftSize.x, 0.5f, 0.5f);
 #endif
@@ -119,6 +119,7 @@ VS_OUTPUT main(VS_INPUT IN) {
 float4 MaterialColor : register(c0);
 float4 Toggles : register(c1);  // x: fog fades to black (premultiplied), y: fog fades to white (additive)
 float4 FogColor : register(c2);
+float4 NVR_OuterLodClip : register(c95);
 
 #ifdef TEX
 sampler2D DiffuseMap : register(s0);
@@ -129,6 +130,7 @@ struct PS_INPUT {
 #ifdef VC
     float4 color : COLOR0;
 #endif
+    float4 shadowWorldPos : TEXCOORD1;
     float2 depthSize : TEXCOORD3;
     float2 screenPos : VPOS;
 };
@@ -139,6 +141,17 @@ struct PS_OUTPUT {
 
 PS_OUTPUT main(PS_INPUT IN) {
     PS_OUTPUT OUT;
+
+    if (NVR_OuterLodClip.x > 0.0f) {
+        float dOuter = (NVR_OuterLodClip.x - length(IN.shadowWorldPos.xy)) * NVR_OuterLodClip.y;
+        if (dOuter >= 1.0f) {
+            clip(-1.0f);
+        } else if (dOuter > 0.0f) {
+            float2 pIgn = floor(IN.screenPos.xy) + NVR_OuterLodClip.z;
+            float nIgn = frac(52.9829189f * frac(dot(pIgn, float2(0.06711056f, 0.00583715f))));
+            if (nIgn < dOuter) clip(-1.0f);
+        }
+    }
 
 #ifdef TEX
     float4 base = tex2D(DiffuseMap, IN.uv.xy);

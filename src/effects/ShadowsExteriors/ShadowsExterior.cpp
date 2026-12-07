@@ -237,21 +237,23 @@ static void ReadShadowForms(ShadowsExteriorEffect::FormsStruct& forms, const cha
 static void PresetShadowForms(ShadowsExteriorEffect::FormsStruct& forms, int type, int quality) {
 	const bool cascadeOrLod = ShadowsExteriorEffect::MapFar <= type && type <= ShadowsExteriorEffect::MapLod;
 	const bool isOrtho = type == ShadowsExteriorEffect::MapOrtho;
+	SettingManager::Configuration::ConfigNode outerNode;
+	const bool outerOn = TheSettingManager && TheSettingManager->Config.FillNode(&outerNode, "Main.Main.Performance", "GpuDrivenWorldOuterRing") && outerNode.IntValue >= 7;
 	forms.AlphaEnabled = !isOrtho;
-	forms.Activators = type < ShadowsExteriorEffect::MapLod;
+	forms.Activators = (type < ShadowsExteriorEffect::MapLod) || (outerOn && type == ShadowsExteriorEffect::MapLod);
 	forms.Actors = type < ShadowsExteriorEffect::MapLod;
 	forms.Apparatus = false;
 	forms.Books = type < ShadowsExteriorEffect::MapFar;
-	forms.Containers = type < ShadowsExteriorEffect::MapLod;
+	forms.Containers = (type < ShadowsExteriorEffect::MapLod) || (outerOn && type == ShadowsExteriorEffect::MapLod);
 	forms.Doors = !isOrtho;
-	forms.Furniture = type < ShadowsExteriorEffect::MapLod;
+	forms.Furniture = (type < ShadowsExteriorEffect::MapLod) || (outerOn && type == ShadowsExteriorEffect::MapLod);
 	forms.Misc = true;
 	forms.Statics = true;
 	forms.Terrain = true;
 	forms.Trees = true;
 	forms.Lod = quality >= 2;
-	forms.MinRadius = cascadeOrLod ? 10.0f : 1.0f;
-	forms.OrigMinRadius = cascadeOrLod ? 10.0f : 1.0f;
+	forms.MinRadius = cascadeOrLod ? (outerOn ? 2.5f : 10.0f) : 1.0f;
+	forms.OrigMinRadius = forms.MinRadius;
 }
 
 bool ShadowsExteriorEffect::UpdateSettingsFromQuality(int quality) {
@@ -307,24 +309,26 @@ bool ShadowsExteriorEffect::UpdateSettingsFromQuality(int quality) {
 		// cascades, and the Lod cascade without actors, activators, furniture and misc objects (too small to show that far out). LOD casters
 		// are enabled in all four cascades (matching PresetShadowForms), because distant mountain Terrain LOD still casts across Near/Middle at low sun.
 		const char* forms = "Shaders.ShadowsExteriors.Forms";
+		SettingManager::Configuration::ConfigNode outerNode;
+		const bool outerOn = TheSettingManager && TheSettingManager->Config.FillNode(&outerNode, "Main.Main.Performance", "GpuDrivenWorldOuterRing") && outerNode.IntValue >= 7;
 		for (int type = 0; type <= MapLod; type++) {
 			FormsStruct& f = ShadowMaps[type].Forms;
 			const bool farCascade = type >= MapFar;
 			const bool lod = type == MapLod;
 			f.AlphaEnabled = ShadowSettingI(forms, "AlphaEnabled");
-			f.Activators = !lod && ShadowSettingI(forms, "Activators");
+			f.Activators = (!lod || outerOn) && ShadowSettingI(forms, "Activators");
 			f.Actors = !lod && ShadowSettingI(forms, "Actors");
 			f.Apparatus = ShadowSettingI(forms, "Apparatus");
 			f.Books = ShadowSettingI(forms, "Books");
-			f.Containers = ShadowSettingI(forms, "Containers");
+			f.Containers = (!lod || outerOn) && ShadowSettingI(forms, "Containers");
 			f.Doors = ShadowSettingI(forms, "Doors");
-			f.Furniture = !lod && ShadowSettingI(forms, "Furniture");
+			f.Furniture = (!lod || outerOn) && ShadowSettingI(forms, "Furniture");
 			f.Misc = !lod && ShadowSettingI(forms, "Misc");
 			f.Statics = ShadowSettingI(forms, "Statics");
 			f.Terrain = ShadowSettingI(forms, "Terrain");
 			f.Trees = ShadowSettingI(forms, "Trees");
 			f.Lod = ShadowSettingI(forms, "Lod");
-			f.MinRadius = ShadowSettingF(forms, "MinRadius") * (farCascade ? 10.0f : 1.0f);
+			f.MinRadius = ShadowSettingF(forms, "MinRadius") * (farCascade ? (outerOn ? 2.5f : 10.0f) : 1.0f);
 			f.OrigMinRadius = f.MinRadius;
 		}
 	}

@@ -1,4 +1,5 @@
 #include "PBR.h"
+#include "../Sky/Sky.h"
 #include "../../core/PassSums.h"
 #include "../../core/CapturedNormals.h"	// UNOFFICIAL 2026-10-29 ShadowContrast (the game's lamp passes)
 #include "../../core/LinearPreDecode.h"
@@ -409,6 +410,8 @@ void PBRShaders::UpdateConstants() {
 	Constants.Data.w = std::lerp(
 		TheShaderManager->GetTransitionValue(Settings.Default.AmbientScale, Settings.Night.AmbientScale, Settings.Interiors.AmbientScale),
 		TheShaderManager->GetTransitionValue(Settings.Rain.AmbientScale, Settings.NightRain.AmbientScale, Settings.Default.AmbientScale), rainFactor);
+	if (TheShaderManager->GameState.isExterior && TheShaderManager->Shaders.Sky)
+		Constants.Data.w *= TheShaderManager->Shaders.Sky->physicalSunAmbientMul;
 
 	// UNOFFICIAL 2026-10-17 LinearPreDecode (Object.hlsl TESR_LinearScales): the strengths LinScale decoded per pixel, decoded here once
 	// (LinScale: pow(max(s, 0), gamma) when gamma > 1).

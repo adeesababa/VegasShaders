@@ -1,4 +1,5 @@
 #include "Terrain.h"
+#include "../Sky/Sky.h"
 #include "../../core/GpuProfiler.h"
 #include "../../core/DxvkCompute.h"	// UNOFFICIAL 2026-10-27 (NVR DXVK 1.7-displace): DisplaceTick
 #include "../../core/DisplaceShadows.h"	// UNOFFICIAL 2026-10-27 displacement shadows: the land's draws taken, the depth copy's camera
@@ -311,6 +312,8 @@ void TerrainShaders::UpdateConstants() {
 
 	Constants.Data.z = weather(&TerrainSettings::LightScale);
 	Constants.Data.w = weather(&TerrainSettings::AmbientScale);
+	if (TheShaderManager->Shaders.Sky)
+		Constants.Data.w *= TheShaderManager->Shaders.Sky->physicalSunAmbientMul;
 
 	ParallaxConstants.Data.x = ParallaxSettings.Enabled;
 	// UNOFFICIAL 2026-10-16 (night cost study, work/bench/foundations/nightcost): the parallax self-shadows darken only the

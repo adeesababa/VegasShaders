@@ -267,6 +267,7 @@ void main() {
     float still = (1.0 - clamp(velPx * 2.5, 0.0, 1.0)) * (1.0 - clamp(reactive * 2.0, 0.0, 1.0));
     float lock = still * histConf;
     float gamma = mix(1.0, mix(max(cb.jitter.w * 1.5, 1.5), 3.0, lock), still);
+    gamma = mix(gamma, 0.85, smoothstep(0.30, 0.90, reactive));
 
     vec3 aabbMin = mix(min3, minC, motionT);
     vec3 aabbMax = mix(max3, maxC, motionT);
@@ -283,7 +284,8 @@ void main() {
     float alphaWarm = clamp(1.0 - cb.jitter.z, 0.10, 0.22) * mix(0.35, 1.0, hitW);
     float alphaSteady = mix(0.008, 0.045, hitW);
     float baseAlpha = mix(alphaWarm, alphaSteady, lock);
-    float alpha = clamp(mix(baseAlpha, 0.30, motionT) + reactive * 0.65 + clipAmt * 0.35, 0.008, 1.0);
+    float reactFloor = smoothstep(0.45, 0.95, reactive) * 0.96;
+    float alpha = clamp(max(mix(baseAlpha, 0.30, motionT) + reactive * 0.65, reactFloor) + clipAmt * 0.35, 0.008, 1.0);
     if (isWeapon) alpha = max(alpha, 0.15);
 
     vec3 blended = mix(histY, curY, alpha);

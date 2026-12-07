@@ -118,12 +118,18 @@ float4 AmbientColor : register(c1);	// rgb ambient light; a 1 = opaque, no alpha
 float4 PSLightColor : register(c3);	// the sun's colour
 
 float4 LandLODSpec : register(c38);	// distant land specular
+float4 TESR_OuterTerrainClip : register(c183);	// UNOFFICIAL OuterRingLod: active when outer real-splat terrain replaces vanilla LOD
 
 
 static const float fNoiseScale = 0.8f, fNoiseOffset = 0.55f;	// detail noise
 
 PS_OUTPUT main(PS_INPUT pin) {
     PS_OUTPUT po;
+
+    // When OuterRingLod provides real splat-textured terrain right outside uGridsToLoad,
+    // skip the blurry vanilla LOD handover overlay so inner-edge terrain stays full-res.
+    if (TESR_OuterTerrainClip.x > 0.0f)
+        clip(-1.0f);
 
     float3 viewDir = normalize(pin.eyePos.xyz - pin.localPos.xyz);
 

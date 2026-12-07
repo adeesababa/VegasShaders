@@ -39,6 +39,7 @@
 #include "../../core/ObjectMotion.h"	// UNOFFICIAL 2026-10-29 ObjectMotion
 #include "../../core/ViewModelMotion.h"	// UNOFFICIAL 2026-11-21 ViewModelMotion
 #include "../../core/ReactiveMask.h"	// UNOFFICIAL 2026-10-30 ReactiveMask
+#include "../../core/DeferredWetness.h"	// UNOFFICIAL: fold smooth puddle/wet-mirror film into ReactiveMask
 #include "../../core/ScopeOverlay.h"	// UNOFFICIAL 2026-11-12 [Main.Main.Scope] KeepRenderScale
 #include "../../core/RrRectPlan.h"	// UNOFFICIAL 2026-11-07 (perf-rr) the render size's maths, shared with RR's plan
 #include "../../core/ReShadeIntegration.h"
@@ -821,6 +822,12 @@ bool TAAEffect::UpscaleRun(IDirect3DDevice9* Device, bool resolveDepth, bool has
 			fail("the low-resolution picture could not be copied");
 			return false;
 		}
+	}
+
+	// Fold smooth puddle / wet-mirror film into ReactiveMask so TSR / FSR 3.1 under RenderScale < 1
+	// do not smear mirror reflections using the flat ground's motion vectors.
+	if (DeferredWetness::FilmReady()) {
+		ReactiveMask::AddWetFilm(Device, DeferredWetness::FilmTexture, renderWidth, renderHeight);
 	}
 
 	// Fast Compute TSR path when Upscaler == 0 (FSR) and DebugView == 0

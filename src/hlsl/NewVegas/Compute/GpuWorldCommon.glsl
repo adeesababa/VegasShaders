@@ -13,7 +13,7 @@ struct GpuWorldInstance {
     vec4  row1;       // cam-rel object->world affine row 1
     vec4  row2;       // cam-rel object->world affine row 2
     vec4  bmin;       // xyz = object-space AABB min, w = alphaRef (0..1)
-    vec4  bmax;       // xyz = object-space AABB max, w = specFade
+    vec4  bmax;       // xyz = object-space AABB max, w = instance fade alpha (0..1, 1.0 = solid)
     uvec4 geom;       // x = firstIndex, y = indexCount, z = vertexOffset, w = flags
     uvec4 tex;        // x = diffuseSlot, y = normalSlot, z = glowSlot, w = envMaskSlot
     vec4  matParams;  // x = rule roughMin (<0: none), y = envStrength (or rule metal), z = emitR, w = emitG
@@ -48,7 +48,16 @@ struct GpuWorldFrame {
     vec4  viewport;        // x = rectW, y = rectH, z = depthTexW, w = depthTexH
     vec4  pbrEnv;          // x = glowScale (TESR_LinearScales.w), y = metalLookBare, z = metalLookPolished, w = pbrMetalStrength
     vec4  alphaHash;       // AlphaHash::Constant (x=mode, y=noiseOffset, z=edgeWidth+16*style, w=farCoverage)
-    vec4  texParams;       // x = mipBias (TAAEffect::WorldMipBias(), <= 0), y = alphaHashLive (0/1), z = 0, w = 0
+    vec4  texParams;       // x = mipBias (TAAEffect::WorldMipBias(), <= 0), y = alphaHashLive (0/1), z = waterTimeSec, w = waterReflectivity
+    vec4  terrainSkySH[9]; // TESR_SkyIrradianceTerrain[0..8]
+    vec4  terrainData;     // x = LinScale(Data.w), y = Data.y (roughScale), z = LinScale(SkyData.x), w = ExtraData.y (saturation)
+    vec4  terrainAmbient;  // rgb = linearized sunAmbient, w = reversedDepth (1.0/0.0)
+    vec4  terrainMacro;    // TESR_TerrainMacroData (x=strength, y=1/size, z=brightness, w=tint)
+    vec4  camWorldPos;     // xyz = sCamOrigin, w = isOuterPass (1.0 outer, 0.0 near)
+    vec4  outerObjClip;    // x = outerObjRadius (0 off), y = invFeather, z = ditherFrameOff, w = active
+    vec4  outerTerClip;    // x = outerTerRadius (0 off), y = invFeather, z = ditherFrameOff, w = active
+    vec4  outerGrassFade;  // x = innerStart, y = innerEnd, z = outerStart, w = outerEnd
+    vec4  vanillaBridge;   // x = amount (0..1, 0 off), y = overMaps (0/1), z = dielectricMax, w = unused
 };
 
 // geom.w flags:
@@ -80,3 +89,6 @@ struct GpuWorldFrame {
 #define GW_FLAG_ENV_MAPPED     0x4000u
 #define GW_FLAG_HAS_GLOW       0x8000u
 #define GW_FLAG_SKINNED        0x00010000u
+#define GW_FLAG_OUTER_GRASS    0x00020000u
+#define GW_FLAG_OUTER_BUSH     0x00040000u
+#define GW_FLAG_OUTER_WATER    0x00080000u

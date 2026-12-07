@@ -436,7 +436,7 @@ static void LogReflShaderFiles() {
 	// (2026-11-24) written by tools\nvr-dxvk\refl-hashes.py, which compile-compute.sh runs after every build: by hand it went stale (1.1.3 and
 	// 1.1.4 shipped 10 of these 11 old, so every log called the build's own files OLD and Install check showed 1 to fix). Edit the names only.
 	static const Want wants[] = {
-		{ "ReflectionsComposite", 0xAFB9B957u }, { "ReflectionsRTResolve", 0x3F0D3DA0u }, { "ReflectionsRayGen", 0xF1698C44u }, { "ReflectionsTemporal", 0xFCE429EAu },
+		{ "ReflectionsComposite", 0xAFB9B957u }, { "ReflectionsRTResolve", 0x3F0D3DA0u }, { "ReflectionsRayGen", 0xF1698C44u }, { "ReflectionsTemporal", 0xFBDAEB6Cu },
 		{ "ReflectionsCapture", 0x88CF1A90u }, { "ReflectionsFilter", 0x596AF2BAu },
 		{ "RtReflDenoiseOursReproject", 0x68822988u }, { "Rt\\ReflectionsRT", 0x5DB278C7u },
 		{ "Rt\\ReflectionsRTAlpha", 0xDE40151Fu }, { "Rt\\ReflectionsRTTex", 0x5B941841u }, { "Rt\\ReflectionsRTTexGlow", 0xCADF2215u },
@@ -1221,9 +1221,15 @@ void ReflectionsEffect::RenderBuffers(IDirect3DDevice9* Device) {
 		// UNOFFICIAL 2026-10-29 ObjectMotion: its buffer on stage 11 for Temporal only (the ortho map's stage; the trace above has read it,
 		// and the composite's SetCT binds the ortho map again). TemporalPS reads it while TESR_ObjectMotionData.x is 1.
 		if (ObjectMotion::Data.x > 0.0f && ObjectMotion::Texture) SetPassTexture(11, ObjectMotion::Texture);
-		if (Constants.Film.x > 0.0f) SetPassTexture(7, nullptr);	// (2026-11-20 step 2: the history's own stage for Temporal; the film back after)
+		if (Constants.Film.x > 0.0f) {
+			SetPassTexture(7, nullptr);	// (2026-11-20 step 2: the history's own stage for Temporal; the film back after)
+			SetPassTexture(10, DeferredWetness::FilmTexture);
+		}
 		pass(Textures.TempSurface, 3);
-		if (Constants.Film.x > 0.0f) SetPassTexture(7, DeferredWetness::FilmTexture);
+		if (Constants.Film.x > 0.0f) {
+			SetPassTexture(10, nullptr);
+			SetPassTexture(7, DeferredWetness::FilmTexture);
+		}
 		Device->StretchRect(Textures.TempSurface, halfClip, Textures.HistorySurface, halfClip, D3DTEXF_NONE);
 	}
 	if (denoised) {}

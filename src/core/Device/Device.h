@@ -65,7 +65,6 @@
 	M(HRESULT, GetLightEnable, (DWORD Index, BOOL* pEnable), (Index, pEnable)) \
 	M(HRESULT, SetClipPlane, (DWORD Index, CONST float* pPlane), (Index, pPlane)) \
 	M(HRESULT, GetClipPlane, (DWORD Index, float* pPlane), (Index, pPlane)) \
-	M(HRESULT, SetRenderState, (D3DRENDERSTATETYPE State, DWORD Value), (State, Value)) \
 	M(HRESULT, GetRenderState, (D3DRENDERSTATETYPE State, DWORD* pValue), (State, pValue)) \
 	M(HRESULT, CreateStateBlock, (D3DSTATEBLOCKTYPE Type, IDirect3DStateBlock9** ppSB), (Type, ppSB)) \
 	M(HRESULT, BeginStateBlock, (), ()) \
@@ -152,6 +151,7 @@ public:
 	// Not forwarded as-is: Device.cpp gives these their own bodies.
 	STDMETHOD_(ULONG, Release)(THIS);
 	STDMETHOD(GetDirect3D)(THIS_ IDirect3D9** ppD3D9);
+	STDMETHOD(SetRenderState)(THIS_ D3DRENDERSTATETYPE State, DWORD Value);
 
 	TESR_D3D9_FORWARDS(TESR_D3D9_DECLARE, TESR_D3D9_DECLARE)
 

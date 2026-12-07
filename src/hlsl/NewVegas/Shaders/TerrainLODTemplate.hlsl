@@ -116,7 +116,11 @@ VS_OUTPUT main(VS_INPUT vin) {
 struct PS_INPUT	// vertex to pixel
 {
     float4 fogTerm : COLOR1;
-    float4 clipPos : POSITION;
+#if defined(NVR_SM4) && NVR_SM4
+    float4 outerVPos4 : VPOS;
+#else
+    float2 outerVPos : VPOS;
+#endif
     float2 landUV : TEXCOORD0;
     float3 sunDir : TEXCOORD1_centroid;
     float3 localPos : TEXCOORD2_centroid;
@@ -147,6 +151,25 @@ float4 PSLightColor : register(c3);	// the sun's colour
 float4 LODTexParams : register(c31);	// LOD tile texture offset / scale
 
 float4 LandLODSpec : register(c38);	// distant land specular
+float4 TESR_OuterTerrainClip : register(c183);	// UNOFFICIAL OuterRingLod: camera-relative XY rect clipping vanilla/xLODGen LOD terrain inside outer ring
+
+// UNOFFICIAL 2026-12-06: lightweight analytical value-noise height + xy gradient for horizon LOD terrain detail
+float3 LodValueNoiseGrad(float2 p) {
+    float2 i = floor(p);
+    float2 f = p - i;
+    float2 u = f * f * (3.0f - 2.0f * f);
+    float2 du = 6.0f * f * (1.0f - f);
+    float a = ErosionHash(i + float2(0.0f, 0.0f)).x;
+    float b = ErosionHash(i + float2(1.0f, 0.0f)).x;
+    float c = ErosionHash(i + float2(0.0f, 1.0f)).x;
+    float d = ErosionHash(i + float2(1.0f, 1.0f)).x;
+    float k1 = b - a;
+    float k2 = c - a;
+    float k3 = a - b - c + d;
+    float h  = a + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
+    float2 g = du * float2(k1 + k3 * u.y, k2 + k3 * u.x);
+    return float3(g, h - 0.5f);
+}
 
 
 // The game's LOD tile constants: uv scale (1/128), its quantised form (127/128), half a texel (1/256), detail noise scale and offset.
@@ -155,6 +178,22 @@ static const float fNoiseScale = 0.8f, fNoiseOffset = 0.55f;
 
 PS_OUTPUT main(PS_INPUT pin) {
     PS_OUTPUT po;
+
+    if (TESR_OuterTerrainClip.x > 0.0f) {
+        float dOuter = (TESR_OuterTerrainClip.x - length(pin.shadowPos.xy)) * TESR_OuterTerrainClip.y;
+        if (dOuter >= 1.0f) {
+            clip(-1.0f);
+        } else if (dOuter > 0.0f) {
+#if defined(NVR_SM4) && NVR_SM4
+            float2 outerVPos = pin.outerVPos4.xy - 0.5f;
+#else
+            float2 outerVPos = pin.outerVPos;
+#endif
+            float2 pIgn = floor(outerVPos) + TESR_OuterTerrainClip.z;
+            float nIgn = frac(52.9829189f * frac(dot(pIgn, float2(0.06711056f, 0.00583715f))));
+            if (nIgn < dOuter) clip(-1.0f);
+        }
+    }
 
     const float2 lodGradX = ddx(pin.landUV);
     const float2 lodGradY = ddy(pin.landUV);
@@ -191,6 +230,25 @@ PS_OUTPUT main(PS_INPUT pin) {
         float cavity;
         nrm.xyz = GetErodedNormal(nrm.xyz, pin.shadowPos, footprint, cavity);
         albedo *= 1.0f - cavity * TESR_TerrainErosionData.z;
+    }
+
+    // UNOFFICIAL 2026-12-06: world-space, slope-aware horizon micro-detail (footprint-faded, 0 extra samplers)
+    {
+        float2 wxy = pin.shadowPos.xy + TESR_CameraPosition.xy;
+        float wz   = pin.shadowPos.z  + TESR_CameraPosition.z;
+        float slope = saturate((1.0f - nrm.z) * 2.4f);
+        float fade0 = saturate(160.0f / (2.5f * footprint) - 0.35f);
+        float fade1 = saturate(40.0f  / (2.5f * footprint) - 0.35f);
+        if (fade0 > 0.001f) {
+            float3 n0 = LodValueNoiseGrad(wxy * (1.0f / 160.0f));
+            float3 n1 = (fade1 > 0.001f) ? LodValueNoiseGrad(wxy * (1.0f / 40.0f)) : float3(0.0f, 0.0f, 0.0f);
+            float strata = sin(wz * 0.045f + n0.z * 3.5f) * slope * fade0;
+            float amp = lerp(0.18f, 0.36f, slope);
+            float2 detGrad = (n0.xy * (amp * fade0) + n1.xy * (amp * 0.55f * fade1));
+            nrm.xyz = normalize(nrm.xyz + float3(-detGrad.x, -detGrad.y, strata * 0.14f));
+            float detH = n0.z * fade0 * 0.65f + n1.z * fade1 * 0.35f + strata * 0.25f;
+            albedo *= saturate(1.0f + detH * lerp(0.12f, 0.22f, slope));
+        }
     }
 
     float3 viewDir = normalize(pin.eyePos.xyz - pin.localPos.xyz);

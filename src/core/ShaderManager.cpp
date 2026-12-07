@@ -1140,12 +1140,16 @@ void ShaderManager::UpdateConstants() {
 	// so switching RealSunPath 1/2 <-> 0 or entering interiors/night reverts cleanly without stale coordinates.
 	static UInt32 sunPathRev = ~0u;
 	static int realSunPathCfg = 0;
+	static bool physSunCfg = true, physSunArcCfg = true;
 	static float sunNoonElevCfg = 45.0f, sunAzimuthOffCfg = 0.0f;
 	if (TheSettingManager && sunPathRev != TheSettingManager->SettingsRevision) {
 		sunPathRev = TheSettingManager->SettingsRevision;
 		realSunPathCfg = TheSettingManager->GetSettingI("Shaders.ShadowsExteriors.Deferred", "RealSunPath");
 		sunNoonElevCfg = TheSettingManager->GetSettingF("Shaders.ShadowsExteriors.Deferred", "SunNoonElevation");
 		sunAzimuthOffCfg = TheSettingManager->GetSettingF("Shaders.ShadowsExteriors.Deferred", "SunAzimuthOffset");
+		SettingManager::Configuration::ConfigNode node;
+		physSunCfg = TheSettingManager->Config.FillNode(&node, "Shaders.ShadowsExteriors.Deferred", "PhysicalSun") ? node.BoolValue : true;
+		physSunArcCfg = TheSettingManager->Config.FillNode(&node, "Shaders.ShadowsExteriors.Deferred", "PhysicalSunArc") ? node.BoolValue : true;
 	}
 	static NiPoint3 gameSunPos = {}, writtenSunPos = {};
 	static bool haveWrittenSunPos = false;
@@ -1212,7 +1216,8 @@ void ShaderManager::UpdateConstants() {
 	float moonDist = 0.0f, moonRad = 0.0f;
 	const bool followMoonDisc = GameState.isExterior && GameState.dayLight <= 0.5f &&
 		VolumetricCloudsEffect::MoonPlace(theSky, moonDir, moonDist, moonRad) && moonDir.z > 0.05f;
-	const bool realSunActive = !followMoonDisc && realSunPathCfg > 0 && GameState.isExterior && GameState.dayLight > 0.45f;
+	const int effectiveSunPath = realSunPathCfg > 0 ? realSunPathCfg : ((physSunCfg && physSunArcCfg) ? 1 : 0);
+	const bool realSunActive = !followMoonDisc && effectiveSunPath > 0 && GameState.isExterior && GameState.dayLight > 0.45f;
 	if (!realSunActive && haveWrittenSunPos) {
 		applySunNodePos(gameSunPos);
 		haveWrittenSunPos = false;
@@ -1234,7 +1239,7 @@ void ShaderManager::UpdateConstants() {
 		float u = (gameHour - riseMid) / daySpan;
 		u = u < 0.0f ? 0.0f : (u > 1.0f ? 1.0f : u);
 		float noonDeg = sunNoonElevCfg < 20.0f ? 20.0f : (sunNoonElevCfg > 75.0f ? 75.0f : sunNoonElevCfg);
-		if (realSunPathCfg >= 2) {
+		if (effectiveSunPath >= 2) {
 			TimeGlobals* tg = TimeGlobals::Get();
 			if (tg && tg->GameMonth && tg->GameDay) {
 				const float dayOfYear = tg->GameMonth->data * 30.4375f + tg->GameDay->data;

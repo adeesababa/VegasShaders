@@ -1,6 +1,7 @@
 #include "Sky.h"
 #include "../../core/FrameWorker.h"	// UNOFFICIAL 2026-11-03 SkyOnWorker
 #include "../../core/TestTools.h"	// NVR_TEST_TOOLS (SkyOnWorkerCheck)
+#include "../../core/RainState.h"
 #include <cstddef>
 
 
@@ -8,6 +9,10 @@
 static float SettingOr(const char* section, const char* key, float fallback) {
 	SettingManager::Configuration::ConfigNode node;
 	return TheSettingManager->Config.FillNode(&node, section, key) ? node.FloatValue : fallback;
+}
+static bool BoolSettingOr(const char* section, const char* key, bool fallback) {
+	SettingManager::Configuration::ConfigNode node;
+	return TheSettingManager->Config.FillNode(&node, section, key) ? node.BoolValue : fallback;
 }
 
 void SkyShaders::RegisterConstants() {
@@ -669,6 +674,11 @@ void SkyShaders::UpdateSettings() {
 	Settings.TintKeepsBrightness = SettingOr(skySection, "TintKeepsBrightness", 1.0f) != 0.0f;
 	Settings.ColorLook = SettingOr(skySection, "ColorLook", 1.0f) != 0.0f;	// UNOFFICIAL 2026-10-28 (missing key = on)
 
+	const char* const deferredSunSection = "Shaders.ShadowsExteriors.Deferred";
+	Settings.PhysicalSun = BoolSettingOr(deferredSunSection, "PhysicalSun", true);
+	Settings.PhysicalSunStrength = std::clamp(SettingOr(deferredSunSection, "PhysicalSunStrength", 1.0f), 0.0f, 2.5f);
+	Settings.PhysicalSunAmbientBalance = std::clamp(SettingOr(deferredSunSection, "PhysicalSunAmbientBalance", 0.60f), 0.25f, 1.0f);
+
 	// UNOFFICIAL physical sky (Effects/Includes/Atmosphere.hlsl). Enabled is read at startup too (ShaderRecord compiles it in).
 	auto& physical = PhysicalSettings;
 	physical.Enabled = TheSettingManager->GetSettingI(physicalSection, "Enabled") != 0;
@@ -699,22 +709,66 @@ void SkyShaders::UpdateSettings() {
 // shaders and NVR's effects (TESR_SunColor) light by the same moon. The game sets the light again whenever the weather or hour
 // moves it: a colour that is not the one written last time is the game's new value (this runs twice a frame). Outdoors only, and
 // by the day/night curve, so the sun and interiors are untouched; 1 writes the game's own colour back.
+// UNOFFICIAL 2026-10-25 MoonBrightness & 2026-12-07 PhysicalSun: unified controller over Tes->directionalLight->Diff
+// and TESR_SunColor with a single saved/restored baseline so neither mode clobbers the other and toggling off restores
+// the engine's exact colour immediately.
 void SkyShaders::UpdateMoonlight() {
 	static NiColor gameColor = {}, written = {};
 	static bool haveWritten = false;
+	physicalSunAmbientMul = 1.0f;
 	NiDirectionalLight* light = Tes ? Tes->directionalLight : nullptr;
 	if (!light) return;
-	const float scale = TheShaderManager->GetTransitionValue(1.0f, Settings.MoonBrightness, 1.0f);
+	const float nightScale = TheShaderManager->GetTransitionValue(1.0f, Settings.MoonBrightness, 1.0f);
 	if (!haveWritten || light->Diff.r != written.r || light->Diff.g != written.g || light->Diff.b != written.b) {
-		if (scale == 1.0f) { haveWritten = false; return; }	// nothing of ours is in the light
 		gameColor = light->Diff;
 	}
-	light->Diff.r = gameColor.r * scale;
-	light->Diff.g = gameColor.g * scale;
-	light->Diff.b = gameColor.b * scale;
+
+	float mulR = nightScale, mulG = nightScale, mulB = nightScale;
+	const ShaderManager* const sm = TheShaderManager;
+	if (Settings.PhysicalSun && sm && sm->GameState.isExterior && sm->GameState.dayLight > 0.15f) {
+		const float dayT = std::clamp((sm->GameState.dayLight - 0.15f) / 0.55f, 0.0f, 1.0f);
+		const float dayW = dayT * dayT * (3.0f - 2.0f * dayT);
+		const float clearW = std::clamp(1.0f - RainState::Factor() * 0.85f, 0.15f, 1.0f);
+		const float gameLuma = PhysAtmosphere::Luma(D3DXVECTOR3(gameColor.r, gameColor.g, gameColor.b));
+		const float sunLumW = std::clamp(gameLuma * 1.4f, 0.0f, 1.0f);
+		const float w = dayW * clearW * sunLumW;
+		if (w > 1.0e-5f) {
+			const float sinEl = std::clamp(sm->ShaderConst.SunDir.z, 0.02f, 1.0f);
+			const float haze = PhysicalSettings.Enabled ? PhysicalSettings.Haze : 1.0f;
+			const D3DXVECTOR3 T = PhysAtmosphere::Exp(-PhysAtmosphere::SunDepth(PhysAtmosphere::Ground + 300.0f, sinEl, haze));
+			const D3DXVECTOR3 Tref = PhysAtmosphere::Exp(-PhysAtmosphere::SunDepth(PhysAtmosphere::Ground + 300.0f, 0.866f, haze));
+			const float tLuma = (std::max)(PhysAtmosphere::Luma(T), 1.0e-4f);
+			const float tRefLuma = (std::max)(PhysAtmosphere::Luma(Tref), 1.0e-4f);
+			const D3DXVECTOR3 tChrom = T * (1.0f / tLuma);
+			const D3DXVECTOR3 gChrom = (gameLuma > 1.0e-4f)
+				? D3DXVECTOR3(gameColor.r / gameLuma, gameColor.g / gameLuma, gameColor.b / gameLuma)
+				: D3DXVECTOR3(1.0f, 1.0f, 1.0f);
+			const D3DXVECTOR3 outChrom = gChrom + (tChrom - gChrom) * (0.55f * w);
+			const float elevAtten = powf(std::clamp(tLuma / tRefLuma, 0.15f, 1.25f), 0.35f);
+			const float boost = 1.0f + (std::clamp((1.0f + 0.55f * Settings.PhysicalSunStrength) * elevAtten, 0.55f, 2.4f) - 1.0f) * w;
+			const float targetR = std::clamp(gameLuma * boost * outChrom.x, 0.0f, 3.0f);
+			const float targetG = std::clamp(gameLuma * boost * outChrom.y, 0.0f, 3.0f);
+			const float targetB = std::clamp(gameLuma * boost * outChrom.z, 0.0f, 3.0f);
+			mulR = nightScale * (gameColor.r > 1.0e-4f ? (targetR / gameColor.r) : boost);
+			mulG = nightScale * (gameColor.g > 1.0e-4f ? (targetG / gameColor.g) : boost);
+			mulB = nightScale * (gameColor.b > 1.0e-4f ? (targetB / gameColor.b) : boost);
+			physicalSunAmbientMul = 1.0f + (std::clamp(Settings.PhysicalSunAmbientBalance, 0.25f, 1.0f) - 1.0f) * w;
+		}
+	}
+
+	if (fabsf(mulR - 1.0f) < 1.0e-5f && fabsf(mulG - 1.0f) < 1.0e-5f && fabsf(mulB - 1.0f) < 1.0e-5f) {
+		if (haveWritten) {
+			light->Diff = gameColor;
+			haveWritten = false;
+		}
+		return;
+	}
+	light->Diff.r = gameColor.r * mulR;
+	light->Diff.g = gameColor.g * mulG;
+	light->Diff.b = gameColor.b * mulB;
 	written = light->Diff;
 	haveWritten = true;
-	TheShaderManager->ShaderConst.sunColor.x *= scale;
-	TheShaderManager->ShaderConst.sunColor.y *= scale;
-	TheShaderManager->ShaderConst.sunColor.z *= scale;
+	TheShaderManager->ShaderConst.sunColor.x *= mulR;
+	TheShaderManager->ShaderConst.sunColor.y *= mulG;
+	TheShaderManager->ShaderConst.sunColor.z *= mulB;
 }

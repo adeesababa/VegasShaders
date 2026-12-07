@@ -36,7 +36,7 @@ void main() {
         probeOnly = SurfaceProbeOnly;
         isVm = ViewModelAt(pixelUV);
     }
-    if (amount <= 0.0 || probeOnly || roughness < 0.03 || (centerWeapon && (pc.pass & 4u) != 0u)) {
+    if (amount <= 0.0 || probeOnly || roughness < 0.06 || (centerWeapon && (pc.pass & 4u) != 0u)) {
         o_color = current;
         return;
     }
@@ -88,5 +88,6 @@ void main() {
     } else {
         history = vec4(0.0);
     }
-    o_color = mix(current, history, HistoryWeight * inside);
+    float roughHist = smoothstep(0.06, 0.16, roughness);
+    o_color = mix(current, history, HistoryWeight * inside * roughHist);
 }

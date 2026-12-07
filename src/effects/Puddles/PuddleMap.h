@@ -80,6 +80,16 @@ namespace PuddleMap {
 		DxvkCompute::Drop(Pipeline);
 	}
 
+	inline void ResetState() {
+		HasData = false;
+		Near = D3DXVECTOR4(0.0f, 0.0f, 0.0f, 0.0f);
+		Far  = D3DXVECTOR4(0.0f, 0.0f, 0.0f, 0.0f);
+		Built[0][0] = Built[0][1] = Built[1][0] = Built[1][1] = 0.0f;
+		BuiltCameraZ = 0.0f;
+		BuiltInvSize = -1.0f;
+		BuiltQuality = -1.0f;
+	}
+
 	// 2026-11-12 diagnostic: the frame after the first build, the near cascade's texels round the camera are read back once and logged
 	// (field, top height relative to the build's camera z, wander), with the camera's own height: what the map holds, in numbers.
 	inline UINT ReadbackAfter = 0;

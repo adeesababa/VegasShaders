@@ -67,6 +67,7 @@ public:
 
 	// UNOFFICIAL 2026-11-21 the one rain clock (core/RainState.h): Wetness, PuddleWetness, Raining and RainTime
 	// follow the weather, and TESR_WetnessData holds them. Once a frame, from RainState::Tick, on or off.
+	void	ResetState() { Wetness = 0.0f; PuddleWetness = 0.0f; Raining = 0.0f; RainTime = 0.0; Constants.Data = D3DXVECTOR4(0.0f, 0.0f, 0.0f, 0.0f); Constants.Flags = D3DXVECTOR4(0.0f, 0.0f, 0.0f, 0.0f); }
 	void	TickWeather();
 	void	UpdateConstants();
 	void	RegisterConstants();

@@ -1,4 +1,5 @@
 // Sun shadow cascade walk, mover tracking, and stats (extracted from ShadowManager.cpp).
+#include "OuterRingLod.h"
 #include "SkinBones.h"	// 2026-11-18: a skin's bone slots may be stale
 #include "ClothWind.h"	// UNOFFICIAL 2026-11-21: sync c248 tracking across ViewModelShadowMap constant restore
 #include "SunFadeDeferred.h"	// UNOFFICIAL 2026-11-21: static/dynamic split during DeferredFade
@@ -124,8 +125,13 @@ void ShadowManager::WalkSunCascades(unsigned mask) {
 	}
 
 	// The LOD sections are walked only when some cascade in the mask uses LOD forms.
+	// Skip low-poly vanilla LOD shadow casters when OuterRingLod is active (its 11x11..33x33 ring
+	// already covers Cascade 3; otherwise coarse LOD meshes cast false self-shadows onto real rocks
+	// that pop out when crossing into Cascade 2).
 	unsigned lodMask = 0;
-	for (unsigned rest = mask, c; rest; ) { rest = ForEachSunCascade(rest, c); if (SunForms[c]->Lod) lodMask |= 1u << c; }
+	if (!OuterRingLod::IsObjClipActive()) {
+		for (unsigned rest = mask, c; rest; ) { rest = ForEachSunCascade(rest, c); if (SunForms[c]->Lod) lodMask |= 1u << c; }
+	}
 	if (lodMask) {
 		WalkSunChildren(BGSTerrainManager::GetRootLandLODNode(), lodMask, true, true);
 		WalkSunChildren(BGSTerrainManager::GetRootObjectLODNode(), lodMask, false, true);
@@ -267,7 +273,7 @@ void ShadowManager::WalkSunChildren(NiAVObject* Root, unsigned mask, bool isLand
 			if (cm && isLand && !isLOD) cm = SunOcclusionMask(child, child->GetWorldBound(), cm);	// UNOFFICIAL 2026-11-29 Occlusion: land squares
 			if (!cm) continue;
 
-			if (!WalkSunIsTree && child->IsFadeNode() && static_cast<BSFadeNode*>(child)->FadeAlpha < TheShaderManager->Effects.ShadowsExteriors->Settings.ShadowMaps.CasterFadeMin) { FrameJournal::FadeDrops++; continue; } // stop rendering fadenodes below a certain opacity (UNOFFICIAL 2026-10-28: CasterFadeMin)
+			if (!WalkSunIsTree && !GpuDrivenWorld::IsOuterActive() && child->IsFadeNode() && static_cast<BSFadeNode*>(child)->FadeAlpha < TheShaderManager->Effects.ShadowsExteriors->Settings.ShadowMaps.CasterFadeMin) { FrameJournal::FadeDrops++; continue; } // stop rendering fadenodes below a certain opacity (UNOFFICIAL 2026-10-28: CasterFadeMin)
 			if (skipLoadedLod && IsLodInLoadedCells(child)) continue; // object LOD inside the loaded cells
 			queueOrTake(child, cm, isLand && isLOD);
 		}

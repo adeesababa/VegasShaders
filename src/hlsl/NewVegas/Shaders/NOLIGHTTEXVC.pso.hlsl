@@ -13,6 +13,7 @@
 float4 MaterialColor : register(c0);
 float4 Toggles : register(c1);  // x: fog fades to black (premultiplied), y: fog fades to white (additive)
 float4 FogColor : register(c2);
+float4 NVR_OuterLodClip : register(c95);
 
 sampler2D DiffuseMap : register(s0);
 
@@ -33,6 +34,17 @@ struct PS_OUTPUT {
 
 PS_OUTPUT main(PS_INPUT IN) {
     PS_OUTPUT OUT;
+
+    if (NVR_OuterLodClip.x > 0.0f) {
+        float dOuter = (NVR_OuterLodClip.x - length(IN.shadowWorldPos.xy)) * NVR_OuterLodClip.y;
+        if (dOuter >= 1.0f) {
+            clip(-1.0f);
+        } else if (dOuter > 0.0f) {
+            float2 pIgn = floor(IN.screenPos.xy) + NVR_OuterLodClip.z;
+            float nIgn = frac(52.9829189f * frac(dot(pIgn, float2(0.06711056f, 0.00583715f))));
+            if (nIgn < dOuter) clip(-1.0f);
+        }
+    }
 
     const float3 dPx = ddx(IN.shadowWorldPos.xyz);
     const float3 dPy = ddy(IN.shadowWorldPos.xyz);

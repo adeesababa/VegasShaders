@@ -47,6 +47,9 @@
 #include "../../core/PassSort.h"	// UNOFFICIAL 2026-11-14 PassSort (test only): pass 0xFC sorted by mesh before the main list (FD-BATCH-DESIGN.md iv)
 #include "../../core/MergeCopies.h"	// UNOFFICIAL 2026-11-14 MergeCopies (test only): pass 0xFC copies as one instanced draw (FD-MERGE-RESULTS.md)
 #include "../../core/GpuDrivenWorld.h"	// UNOFFICIAL 2026-12-03 GpuDrivenWorld: hybrid Vulkan bindless + vkCmdDrawIndexedIndirectCount static world renderer
+#include "../../core/AssetBank.h"	// UNOFFICIAL 2026-12-06 1.10-assetbank: 64-bit Vulkan asset & memory server client
+#include "../../core/OuterRingLod.h"	// UNOFFICIAL 2026-12-06 1.10-assetbank: static outer-ring LOD manager
+#include "../../core/TextureOffload.h"	// UNOFFICIAL 2026-12-06 1.10-assetbank: opt-in 4K static world texture proxy offload
 #include "../../core/DeferredLamps.h"	// UNOFFICIAL 2026-10-31 DeferredLamps: the lamps of the deferred pixels in one pass
 #include "../../core/DeferredRenderer.h"	// UNOFFICIAL 2026-11-14 full deferred renderer phase 2 ([Main.Main.Quality] DeferredRenderer)
 #include "../../core/DeferredSkin.h"	// UNOFFICIAL 2026-11-15 phase 4 skin (DeferredSkinBlur's fill after the light passes)
@@ -985,6 +988,8 @@ void __fastcall RenderHook(Main* This, UInt32 edx, BSRenderedTexture* RenderedTe
 	PrepareSceneCameras();
 	TerrainErosion::Update();   // [Shaders.Terrain.Erosion]
 
+	AssetBank::Tick(TheRenderManager->device);	// UNOFFICIAL 2026-12-06 1.10-assetbank: poll 64-bit helper completions & sync semaphores
+	TextureOffload::BeginFrame(TheRenderManager->device, TheFrameRateManager ? (uint32_t)TheFrameRateManager->FrameNumber : 0u);
 	RmaosDraw::Upload();	// UNOFFICIAL _rmaos maps: the files read since last frame, made into textures (a few a frame)
 
 	//if (SettingsMain->Develop.TraceShaders && InterfaceManager->IsActive(Menu::MenuType::kMenuType_None) && Global->OnKeyDown(SettingsMain->Develop.TraceShaders) && DWNode::Get() == NULL) DWNode::Create();
@@ -1997,9 +2002,15 @@ namespace RmaosDraw {
 	// LastSeenMs: UNOFFICIAL 2026-11-12, the texture's size over all mip levels, when a draw last used it (BudgetClockMs) and when a
 	// draw last asked for this path at all (FrameNowMs))
 	struct Map { std::string File; IDirect3DTexture9* Texture = nullptr; bool Missing = false; bool Queued = false; double ArrivedMs = 0.0;
+		bool InBsa = false; ID3D9NvrExtSharedImage* SharedImg = nullptr; uint64_t RemoteId = 0;
 		std::string CoatFile; IDirect3DTexture9* CoatTexture = nullptr; bool CoatMissing = false; bool CoatQueued = false; unsigned long long CoatBytes = 0;
+		bool CoatInBsa = false; ID3D9NvrExtSharedImage* CoatSharedImg = nullptr; uint64_t CoatRemoteId = 0;
 		float ReflRough = -1.0f; unsigned ReflGeneration = 0;	// UNOFFICIAL 2026-10-21 RoughnessOverrides (core/ReflMaterial.h), cached per map
 		unsigned long long Bytes = 0; double LastDrawMs = 0.0, LastSeenMs = 0.0; };
+	struct PendingAsset { uint64_t ReqId = 0; Map* Target = nullptr; bool IsCoat = false; std::string File; bool InBsa = false; };
+	static std::vector<PendingAsset> PendingAssets;
+	static int LoadedAssetBank = 0;
+	static bool ShutdownRegistered = false;
 	static std::unordered_map<std::string, Map> ByPath;			// normalised diffuse path -> its map
 	struct Entry { std::string Path; Map* Found; unsigned Tag = 0; };	// Tag: UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x), LeanHooks::TexSame
 	static std::unordered_map<const NiSourceTexture*, Entry> ByTexture;
@@ -2103,10 +2114,18 @@ namespace RmaosDraw {
 			for (const std::string& stem : stems) candidates.push_back("textures\\pbr\\" + stem.substr(9) + "_rmaos.dds");
 		for (const std::string& c : candidates) {
 			const std::string file = "Data\\" + c;
-			if (!Exists(file)) continue;
-			map.File = file;
-			map.Missing = false;
-			break;
+			if (Exists(file)) {
+				map.File = file;
+				map.Missing = false;
+				map.InBsa = false;
+				break;
+			}
+			if (AssetBank::HasBsaSidecar(c)) {
+				map.File = file;
+				map.Missing = false;
+				map.InBsa = true;
+				break;
+			}
 		}
 		map.CoatMissing = true;
 		{
@@ -2116,11 +2135,20 @@ namespace RmaosDraw {
 				for (const std::string& stem : stems) coatCandidates.push_back("textures\\pbr\\" + stem.substr(9) + "_coat.dds");
 			for (const std::string& c : coatCandidates) {
 				const std::string file = "Data\\" + c;
-				if (!Exists(file)) continue;
-				map.CoatFile = file;
-				map.CoatMissing = false;
-				Logger::Log("[Rmaos] coat sidecar: %s -> %s", path.c_str(), file.c_str());
-				break;
+				if (Exists(file)) {
+					map.CoatFile = file;
+					map.CoatMissing = false;
+					map.CoatInBsa = false;
+					Logger::Log("[Rmaos] coat sidecar: %s -> %s", path.c_str(), file.c_str());
+					break;
+				}
+				if (AssetBank::HasBsaSidecar(c)) {
+					map.CoatFile = file;
+					map.CoatMissing = false;
+					map.CoatInBsa = true;
+					Logger::Log("[Rmaos] coat sidecar (BSA): %s -> %s", path.c_str(), file.c_str());
+					break;
+				}
 			}
 		}
 		if (log) Logger::Log("[Rmaos] %s -> %s", path.c_str(), map.Missing ? "none" : map.File.c_str());
@@ -2190,8 +2218,9 @@ namespace RmaosDraw {
 	// blocks and the effects' GetTexture saves hold their own reference. A stage that could not be read counts as holding it if it is 2.
 	static void Drop(Map& map, Stages& stages) {
 		NiDX9RenderState* state = TheRenderManager->renderState;
-		auto dropTex = [&](IDirect3DTexture9*& tex, unsigned long long& bytes) {
+		auto dropTex = [&](IDirect3DTexture9*& tex, unsigned long long& bytes, ID3D9NvrExtSharedImage*& sharedImg, uint64_t& remoteId) {
 			if (!tex) return;
+			GpuDrivenWorld::ForgetRawTexture(tex);
 			for (DWORD stage = 0; stage < 16; stage++) {
 				const bool onDevice = stages.Known[stage] ? stages.Bound[stage] == tex : stage == 2;
 				if (!onDevice && state->unk10A0[stage] != (UInt32)tex) continue;
@@ -2199,6 +2228,16 @@ namespace RmaosDraw {
 				state->NoteDeviceTexture(stage, nullptr);
 				stages.Bound[stage] = nullptr;
 				stages.Known[stage] = true;
+			}
+			if (sharedImg) {
+				if (auto* asset = AssetBank::GetExtAsset())
+					asset->SetTextureOverride(tex, nullptr);
+				sharedImg->Release();
+				sharedImg = nullptr;
+			}
+			if (remoteId) {
+				AssetBank::ReleaseRemoteResource(remoteId);
+				remoteId = 0;
 			}
 			tex->Release();
 			tex = nullptr;
@@ -2208,10 +2247,63 @@ namespace RmaosDraw {
 			Loaded--;
 			Released++;
 		};
-		dropTex(map.Texture, map.Bytes);
-		dropTex(map.CoatTexture, map.CoatBytes);
+		dropTex(map.Texture, map.Bytes, map.SharedImg, map.RemoteId);
+		dropTex(map.CoatTexture, map.CoatBytes, map.CoatSharedImg, map.CoatRemoteId);
 		map.Queued = false;
 		map.CoatQueued = false;
+	}
+
+	static void ShutdownAssetBank() {
+		PendingAssets.clear();
+		auto* asset = AssetBank::GetExtAsset();
+		for (Map* map : Held) {
+			if (!map) continue;
+			auto clean = [&](IDirect3DTexture9* tex, ID3D9NvrExtSharedImage*& sharedImg, uint64_t& remoteId) {
+				if (tex) GpuDrivenWorld::ForgetRawTexture(tex);
+				if (sharedImg) {
+					if (asset && tex) asset->SetTextureOverride(tex, nullptr);
+					sharedImg->Release();
+					sharedImg = nullptr;
+				}
+				if (remoteId) {
+					AssetBank::ReleaseRemoteResource(remoteId);
+					remoteId = 0;
+				}
+			};
+			clean(map->Texture, map->SharedImg, map->RemoteId);
+			clean(map->CoatTexture, map->CoatSharedImg, map->CoatRemoteId);
+		}
+	}
+
+	static void QueueFile(Map* map, bool isCoat) {
+		if (!map) return;
+		if (!ShutdownRegistered) {
+			ShutdownRegistered = true;
+			AssetBank::RegisterShutdownCallback(ShutdownAssetBank);
+		}
+		bool& queued = isCoat ? map->CoatQueued : map->Queued;
+		const std::string& file = isCoat ? map->CoatFile : map->File;
+		const bool inBsa = isCoat ? map->CoatInBsa : map->InBsa;
+
+		if (AssetBank::IsReady()) {
+			std::string relPath = (file.size() > 5 && _strnicmp(file.c_str(), "Data\\", 5) == 0) ? file.substr(5) : file;
+			NvrAssetRequest req = {};
+			req.op    = NVR_ASSET_OP_LOAD_TEXTURE;
+			req.flags = NVR_ASSET_TEX_ALLOW_BSA | NVR_ASSET_TEX_PREFER_LOOSE | NVR_ASSET_TEX_HIGH_PRIORITY;
+			strncpy_s(req.relPath, sizeof(req.relPath), relPath.c_str(), _TRUNCATE);
+			const uint64_t reqId = AssetBank::SubmitRequest(req);
+			if (reqId) {
+				queued = true;
+				PendingAssets.push_back({ reqId, map, isCoat, file, inBsa });
+			}
+			return;
+		}
+		if (inBsa) return;
+		queued = true;
+		std::lock_guard<std::mutex> hold(Lock);
+		if (!WorkerStarted) { WorkerStarted = true; std::thread(Worker).detach(); }
+		ToRead.push_back({ map, file, {}, {}, isCoat });
+		Wake.notify_one();
 	}
 
 	// UNOFFICIAL 2026-11-12 BudgetMB / KeepSeconds ([Shaders.PBR.Rmaos], live, read once a second; a build whose defaults lack the keys:
@@ -2233,30 +2325,36 @@ namespace RmaosDraw {
 			KeepSeconds = TheSettingManager->Config.FillNode(&node, "Shaders.PBR.Rmaos", "KeepSeconds") ? std::clamp(node.FloatValue, 1.0f, 3600.0f) : 30.0f;
 			if (budget != BudgetMB) { BudgetMB = budget; Trimming = false; ToldBudget = false; ToldAllInUse = false; }	// a new budget: its lines again
 			if (BudgetMB > 0) {
-				MEMORYSTATUSEX ms = { sizeof(ms) };
-				const double usedMB = GlobalMemoryStatusEx(&ms) ? (ms.ullTotalVirtual - ms.ullAvailVirtual) / 1048576.0 : 0.0;
-				int nextTier = VaPressureTier;
-				if (usedMB >= 3400.0) nextTier = 2;
-				else if (VaPressureTier >= 2) {
-					if (usedMB < 2900.0) nextTier = 0;
-					else if (usedMB < 3300.0) nextTier = 1;
-				}
-				else if (usedMB >= 3000.0) nextTier = 1;
-				else if (VaPressureTier == 1 && usedMB < 2900.0) nextTier = 0;
+				if (AssetBank::IsReady()) {
+					VaPressureTier = 0;
+					EffectiveBudgetMB = BudgetMB;
+					EffectiveKeepSeconds = KeepSeconds;
+				} else {
+					MEMORYSTATUSEX ms = { sizeof(ms) };
+					const double usedMB = GlobalMemoryStatusEx(&ms) ? (ms.ullTotalVirtual - ms.ullAvailVirtual) / 1048576.0 : 0.0;
+					int nextTier = VaPressureTier;
+					if (usedMB >= 3400.0) nextTier = 2;
+					else if (VaPressureTier >= 2) {
+						if (usedMB < 2900.0) nextTier = 0;
+						else if (usedMB < 3300.0) nextTier = 1;
+					}
+					else if (usedMB >= 3000.0) nextTier = 1;
+					else if (VaPressureTier == 1 && usedMB < 2900.0) nextTier = 0;
 
-				const int effBudget = nextTier >= 2 ? (std::min)(BudgetMB, 192) : nextTier == 1 ? (std::min)(BudgetMB, 256) : BudgetMB;
-				const float effKeep = nextTier >= 2 ? (std::min)(KeepSeconds, 8.0f) : nextTier == 1 ? (std::min)(KeepSeconds, 15.0f) : KeepSeconds;
-				if (nextTier != VaPressureTier) {
-					Logger::Log(nextTier > 0
-						? "UNOFFICIAL Rmaos budget: 32-bit address space %.0f MB -> working set tightened to %d MB / %.0f s"
-						: "UNOFFICIAL Rmaos budget: 32-bit address space %.0f MB -> working set restored to %d MB / %.0f s",
-						usedMB, effBudget, effKeep);
-					ToldAllInUse = false;
-					if (effBudget < EffectiveBudgetMB) { Trimming = false; ScanAtMs = 0.0; }
-					VaPressureTier = nextTier;
+					const int effBudget = nextTier >= 2 ? (std::min)(BudgetMB, 192) : nextTier == 1 ? (std::min)(BudgetMB, 256) : BudgetMB;
+					const float effKeep = nextTier >= 2 ? (std::min)(KeepSeconds, 8.0f) : nextTier == 1 ? (std::min)(KeepSeconds, 15.0f) : KeepSeconds;
+					if (nextTier != VaPressureTier) {
+						Logger::Log(nextTier > 0
+							? "UNOFFICIAL Rmaos budget: 32-bit address space %.0f MB -> working set tightened to %d MB / %.0f s"
+							: "UNOFFICIAL Rmaos budget: 32-bit address space %.0f MB -> working set restored to %d MB / %.0f s",
+							usedMB, effBudget, effKeep);
+						ToldAllInUse = false;
+						if (effBudget < EffectiveBudgetMB) { Trimming = false; ScanAtMs = 0.0; }
+						VaPressureTier = nextTier;
+					}
+					EffectiveBudgetMB = effBudget;
+					EffectiveKeepSeconds = effKeep;
 				}
-				EffectiveBudgetMB = effBudget;
-				EffectiveKeepSeconds = effKeep;
 			}
 			else {
 				VaPressureTier = 0;
@@ -2335,6 +2433,80 @@ namespace RmaosDraw {
 		const double start = CpuTimer::NowMs();
 		FrameNowMs = start;
 		int uploaded = 0;
+		for (size_t i = 0; i < PendingAssets.size(); ) {
+			AssetBank::CompletionItem item = {};
+			if (!AssetBank::TryTakeCompletion(PendingAssets[i].ReqId, item)) {
+				i++;
+				continue;
+			}
+			PendingAsset p = std::move(PendingAssets[i]);
+			PendingAssets[i] = std::move(PendingAssets.back());
+			PendingAssets.pop_back();
+
+			Map& target = *p.Target;
+			IDirect3DTexture9*& dstTex = p.IsCoat ? target.CoatTexture : target.Texture;
+			unsigned long long& dstBytes = p.IsCoat ? target.CoatBytes : target.Bytes;
+			ID3D9NvrExtSharedImage*& dstShared = p.IsCoat ? target.CoatSharedImg : target.SharedImg;
+			uint64_t& dstRemote = p.IsCoat ? target.CoatRemoteId : target.RemoteId;
+			bool& dstQueued = p.IsCoat ? target.CoatQueued : target.Queued;
+			bool& dstMissing = p.IsCoat ? target.CoatMissing : target.Missing;
+
+			if (item.comp.status == 0 && item.image) {
+				if (dstTex) {
+					item.image->Release();
+					if (item.comp.resourceId) AssetBank::ReleaseRemoteResource(item.comp.resourceId);
+					dstQueued = false;
+					continue;
+				}
+				IDirect3DTexture9* stub = nullptr;
+				auto* asset = AssetBank::GetExtAsset();
+				const HRESULT hrStub = TheRenderManager->device->CreateTexture(1, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &stub, nullptr);
+				const HRESULT hrOvr = (SUCCEEDED(hrStub) && stub && asset) ? asset->SetTextureOverride(stub, item.image) : E_FAIL;
+				if (SUCCEEDED(hrStub) && SUCCEEDED(hrOvr)) {
+					dstQueued = false;
+					const bool alreadyHeld = p.IsCoat ? (target.Texture != nullptr) : (target.CoatTexture != nullptr);
+					dstTex = stub;
+					dstShared = item.image;
+					dstRemote = item.comp.resourceId;
+					dstBytes = item.comp.allocationSize;
+					if (!p.IsCoat) target.ArrivedMs = CpuTimer::NowMs();
+					target.LastDrawMs = BudgetClockMs;
+					Loaded++;
+					HeldBytes += dstBytes;
+					if (!alreadyHeld) Held.push_back(&target);
+					if (LoadedAssetBank < 40) {
+						LoadedAssetBank++;
+						Logger::Log("[Rmaos] 64-bit AssetBank: %s (%ux%u mips=%u vkFmt=%u, %.1f KB VRAM, 0B 32-bit VA, src=%s)%s",
+							p.File.c_str(), item.comp.width, item.comp.height, item.comp.mipLevels, item.comp.vkFormat,
+							(double)dstBytes / 1024.0, item.comp.detail,
+							LoadedAssetBank == 40 ? " (the last such line this session)" : "");
+					}
+					uploaded++;
+				} else {
+					if (stub) stub->Release();
+					item.image->Release();
+					if (item.comp.resourceId) AssetBank::ReleaseRemoteResource(item.comp.resourceId);
+					if (!p.InBsa) {
+						std::lock_guard<std::mutex> hold(Lock);
+						if (!WorkerStarted) { WorkerStarted = true; std::thread(Worker).detach(); }
+						ToRead.push_back({ &target, p.File, {}, {}, p.IsCoat });
+						Wake.notify_one();
+					} else {
+						dstQueued = false;
+						dstMissing = true;
+					}
+				}
+			} else if (item.comp.status == -3 && !p.InBsa) {
+				std::lock_guard<std::mutex> hold(Lock);
+				if (!WorkerStarted) { WorkerStarted = true; std::thread(Worker).detach(); }
+				ToRead.push_back({ &target, p.File, {}, {}, p.IsCoat });
+				Wake.notify_one();
+			} else {
+				dstQueued = false;
+				dstMissing = true;
+				Logger::Log("[Rmaos] AssetBank could not load %s (status=%d: %s)", p.File.c_str(), item.comp.status, item.comp.detail);
+			}
+		}
 		for (int n = 0; budget > 0.0f ? (n == 0 || CpuTimer::NowMs() - start < budget) : n < 2; n++) {
 			Job job;
 			{
@@ -2496,20 +2668,10 @@ namespace RmaosDraw {
 		if (map) map->LastSeenMs = FrameNowMs;	// UNOFFICIAL 2026-11-12 (Forget)
 		// UNOFFICIAL 2026-11-12: only with the live switch on. The maps used to start loading with On off too (only their use below
 		// read it), filling memory for nothing. Switched on later, they load at the next draw, as at a first sight.
-		if (map && !map->Missing && !map->Texture && !map->Queued && pbr && pbr->RmaosSettings.On) {
-			map->Queued = true;
-			std::lock_guard<std::mutex> hold(Lock);
-			if (!WorkerStarted) { WorkerStarted = true; std::thread(Worker).detach(); }
-			ToRead.push_back({ map, map->File, {} });
-			Wake.notify_one();
-		}
-		if (map && !map->CoatMissing && !map->CoatTexture && !map->CoatQueued && pbr && pbr->RmaosSettings.On) {
-			map->CoatQueued = true;
-			std::lock_guard<std::mutex> hold(Lock);
-			if (!WorkerStarted) { WorkerStarted = true; std::thread(Worker).detach(); }
-			ToRead.push_back({ map, map->CoatFile, {}, {}, true });
-			Wake.notify_one();
-		}
+		if (map && !map->Missing && !map->Texture && !map->Queued && pbr && pbr->RmaosSettings.On)
+			QueueFile(map, false);
+		if (map && !map->CoatMissing && !map->CoatTexture && !map->CoatQueued && pbr && pbr->RmaosSettings.On)
+			QueueFile(map, true);
 		const bool on = map && map->Texture && pbr && pbr->RmaosSettings.On;
 		const bool coatOn = map && map->CoatTexture && pbr && pbr->RmaosSettings.On;
 		if (on || coatOn) { map->LastDrawMs = BudgetClockMs; BudgetDraws++; }	// UNOFFICIAL 2026-11-12 BudgetMB: in use (Trim releases the longest unseen)
@@ -2629,24 +2791,14 @@ namespace RmaosDraw {
 		if (!map) return false;
 		map->LastSeenMs = FrameNowMs;
 		if (!map->CoatMissing) {
-			if (!map->CoatTexture && !map->CoatQueued) {
-				map->CoatQueued = true;
-				std::lock_guard<std::mutex> hold(Lock);
-				if (!WorkerStarted) { WorkerStarted = true; std::thread(Worker).detach(); }
-				ToRead.push_back({ map, map->CoatFile, {}, {}, true });
-				Wake.notify_one();
-			}
+			if (!map->CoatTexture && !map->CoatQueued)
+				QueueFile(map, true);
 			return false; // Coat textures stay on D3D9 until CoatMissing is confirmed
 		}
 		if (map->Missing) return false;
 		if (!map->Texture) {
-			if (!map->Queued) {
-				map->Queued = true;
-				std::lock_guard<std::mutex> hold(Lock);
-				if (!WorkerStarted) { WorkerStarted = true; std::thread(Worker).detach(); }
-				ToRead.push_back({ map, map->File, {} });
-				Wake.notify_one();
-			}
+			if (!map->Queued)
+				QueueFile(map, false);
 			return false; // Streaming in; wait until uploaded
 		}
 		if (FadeSeconds > 0.0f && (FrameNowMs - map->ArrivedMs) < 1000.0 * (double)FadeSeconds) return false;
@@ -3535,7 +3687,7 @@ namespace GrassFirst {
 		auto runMainWorldPass = [&]() {
 			const bool prof = MainListProf::Active;
 			if (prof) MainListProf::PreSum += MainListProf::DiffMs(MainListProf::tHookStart, MainListProf::Now());
-			if (GpuDrivenWorld::Active) {
+			if (gpuWorld.on && GpuDrivenWorld::ShouldRenderWorld()) {
 				LARGE_INTEGER t0 = prof ? MainListProf::Now() : LARGE_INTEGER{};
 				ShaderSplit::MarkStage("GPU WORLD");
 				GpuDrivenWorld::RenderWorld(TheRenderManager->device);
@@ -5153,6 +5305,7 @@ static void GpuWorldQueryMaterial(NiGeometry* geometry, const NiSourceTexture* d
 				out.roughMin = rule.RoughMin;
 				out.roughMax = rule.RoughMax;
 			}
+			out.replaceAuthored = rule.ReplaceAuthored;
 		}
 	}
 }
@@ -5354,6 +5507,62 @@ static bool IsFirstPersonWeaponGeometry(const NiAVObject* geo) {
 	return false;
 }
 
+static float OuterLodDitherOffset() {
+	TAAEffect* taa = TheShaderManager ? TheShaderManager->Effects.TAA : nullptr;
+	if (!taa || !taa->IsJitterActive()) return 0.0f;
+	const UInt32 fn = TheFrameRateManager ? TheFrameRateManager->FrameNumber : AlphaHash::Frame;
+	return 5.588238f * (float)(fn % 64u);
+}
+
+static void OuterRingResolveMaterial(const char* diffPath, uint32_t flags, float envMapScale, bool hasEnvMask, float specPower, bool isEmissive, OuterRingLod::OuterMatResolved& out) {
+	out = {};
+	out.noHighlightGlobal = CapturedNormals::NoHighlightFlag && CapturedNormals::PtCodesCompiled;
+	RmaosDraw::EnsureChecked();
+	out.envLive   = RmaosDraw::EnvData::Compiled && RmaosDraw::EnvData::Live;
+	out.envAmount = RmaosDraw::EnvData::Amount;
+	out.envNoMask = RmaosDraw::EnvData::NoMask;
+
+	if (!MaterialRulesDraw::Loaded) MaterialRulesDraw::Load();
+	PBRShaders* pbr = TheShaderManager ? TheShaderManager->Shaders.PBR : nullptr;
+	if (pbr) {
+		out.rmaosOn           = pbr->RmaosSettings.On && RmaosDraw::Compiled;
+		out.rmaosAoStrength   = pbr->RmaosSettings.OcclusionNow;
+		out.rmaosMetalFromMap = pbr->RmaosSettings.MetalFromMap;
+	}
+	if (!diffPath || !diffPath[0]) return;
+
+	const std::string normPath = MaterialRules::Normalize(diffPath);
+	const MaterialRules::MatchResult base = MaterialRulesDraw::Table.MatchDetailed(normPath);
+	MaterialRules::MeshSignals sig = {};
+	sig.HasEnvMap   = (flags & 0x4000u) != 0u;
+	sig.HasEnvMask  = hasEnvMask;
+	sig.EnvMapScale = sig.HasEnvMap ? std::clamp(envMapScale, 0.0f, 4.0f) : 0.0f;
+	sig.HasSpecular = (flags & 0x0004u) != 0u;
+	sig.HasMaterial = true;
+	sig.Glossiness  = specPower;
+	sig.SpecularLuma = sig.HasSpecular ? 0.5f : 0.0f;
+	sig.IsEmissive  = isEmissive;
+
+	const int ruleIdx = MaterialRulesDraw::Table.RefineWithMesh(base, sig, nullptr, 0, false);
+	if (ruleIdx > 0) {
+		out.hasRule = true;
+		const MaterialRules::Rule& rule = MaterialRulesDraw::Table.Get(ruleIdx);
+		const int sssModel = MaterialRules::SssModelId(rule.Sss);
+		if (sssModel > 0 && sssModel <= 15) out.matClass = (uint8_t)sssModel;
+		if (pbr && pbr->MaterialRulesSettings.Enabled) {
+			if (pbr->MaterialRulesSettings.MetalOn && rule.Metal != MaterialRules::MetalOff)
+				out.metal = rule.Strength;
+			if (rule.RoughMin >= 0.0f) {
+				out.roughMin = rule.RoughMin;
+				out.roughMax = rule.RoughMax;
+			}
+			out.replaceAuthored = rule.ReplaceAuthored;
+		}
+	}
+}
+
+static bool sOuterLodClipSet = false;
+
 void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32 Arg4) {
 	OnePassDepth::HookSeen = true;
 	if (OnePassDepth::InDepth) { DepthOnlyStandard(Pass, Arg2, Arg3, Arg4); return; }	// UNOFFICIAL LampsDepthFirst, step 1
@@ -5429,9 +5638,66 @@ void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32
 		// UNOFFICIAL 2026-11-14 MergeCopies (test only, core/MergeCopies.h): a planned pass-0xFC entry of the world's main list: the first of
 		// its group drawn with its copies as one instanced draw, a merged copy's engine setup skipped (every NVR step above and below still
 		// runs for it), or the self-check
+		if (ShaderSplit::CurrentContext == ShaderSplit::World && GpuDrivenWorld::IsOuterActive()) {
+			const PointShadowForward::RenderPassView* rpvFade = (const PointShadowForward::RenderPassView*)Pass;
+			if (rpvFade && rpvFade->geometry && !rpvFade->geometry->skinInstance) {
+				BSShaderProperty* bssFade = static_cast<BSShaderProperty*>(rpvFade->geometry->GetProperty(NiProperty::PropertyType::kType_Shade));
+				const bool isLodOrBillboard = bssFade && (((bssFade->ulFlags[1] & 0x4u) != 0u) || ((bssFade->ulFlags[0] & BSShaderProperty::Tree_Billboard) != 0u));
+				if (!isLodOrBillboard) {
+					if (bssFade && bssFade->fFadeAlpha > 0.001f && bssFade->fFadeAlpha < 1.0f) bssFade->fFadeAlpha = 1.0f;
+					const UInt32 refFid = GpuDrivenWorld::ResolveGeometryRefFid(rpvFade->geometry);
+					if (refFid != 0u && GpuDrivenWorld::IsOuterRefCovered(refFid))
+						GpuDrivenWorld::NotifyNearRefDrawn(refFid);
+				}
+			}
+		}
 		DeferredRenderer::BeforeDraw(Pass, (ShaderSplit::CurrentContext == ShaderSplit::World || DeferredRenderer::ViewModelRoot), TheRenderManager->device);	// UNOFFICIAL 2026-11-14 fd-fixes: a blended draw takes the forward record
 		if (DeferredRenderer::SwappedFrom) RmaosDraw::AfterBind();
 		if (DeepProbe::CensusActive()) DeepProbe::NoteDraw(((const PointShadowForward::RenderPassView*)Pass)->geometry, false, (int)ShaderSplit::CurrentContext);
+		{
+			const PointShadowForward::RenderPassView* rpv = (const PointShadowForward::RenderPassView*)Pass;
+			const BSShaderProperty* bss = (ShaderSplit::CurrentContext == ShaderSplit::World && rpv && rpv->geometry)
+				? static_cast<const BSShaderProperty*>(rpv->geometry->GetProperty(NiProperty::PropertyType::kType_Shade))
+				: nullptr;
+			float clipBox[4] = {};
+			const bool clipObjLod = bss && (bss->ulFlags[1] & 0x4u) && GpuDrivenWorld::IsOuterActive() &&
+			    OuterRingLod::GetActiveLodClipParams(OuterLodDitherOffset(), clipBox);
+			const bool clipTreeLod = !clipObjLod && bss && (bss->ulFlags[0] & BSShaderProperty::Tree_Billboard) && GpuDrivenWorld::IsOuterActive() &&
+			    OuterRingLod::GetActiveTreeBillboardClipParams(OuterLodDitherOffset(), clipBox);
+			if (clipObjLod || clipTreeLod) {
+				TheRenderManager->device->SetPixelShaderConstantF(95, clipBox, 1);
+				sOuterLodClipSet = true;
+				static bool sLoggedClip = false;
+				if (!sLoggedClip && clipObjLod) {
+					sLoggedClip = true;
+					Logger::Log("UNOFFICIAL OuterRingLod: first Object LOD draw feathered via c95 (pass=0x%03X r=%.0f invF=%.6f)",
+						(unsigned)rpv->passEnum, clipBox[0], clipBox[1]);
+				}
+				static bool sLoggedTreeClip = false;
+				if (!sLoggedTreeClip && clipTreeLod) {
+					sLoggedTreeClip = true;
+					Logger::Log("UNOFFICIAL OuterRingLod: first Tree_Billboard LOD draw feathered via c95 (pass=0x%03X r=%.0f invF=%.6f)",
+						(unsigned)rpv->passEnum, clipBox[0], clipBox[1]);
+				}
+			} else if (sOuterLodClipSet) {
+				static constexpr float kZeroClip[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+				TheRenderManager->device->SetPixelShaderConstantF(95, kZeroClip, 1);
+				sOuterLodClipSet = false;
+			}
+			if (bss && !rpv->geometry->skinInstance && !HangsOnSkeleton(rpv->geometry)) {
+				const UInt32 propVtbl = *(const UInt32*)bss;
+				if ((propVtbl == 0x10AE0D0u || propVtbl == 0x10B9910u) &&
+					!(bss->ulFlags[0] & (BSShaderProperty::Landscape | BSShaderProperty::FaceGen | BSShaderProperty::Hair | BSShaderProperty::Model_Space_Normals | BSShaderProperty::Tree_Billboard))) {
+					const BSShaderPPLightingProperty* lighting = (const BSShaderPPLightingProperty*)bss;
+					if (lighting->ppTextures[0] && lighting->ppTextures[0][0])
+						TextureOffload::ObserveWorldTexture(TheRenderManager->device, lighting->ppTextures[0][0]);
+					if (lighting->ppTextures[1] && lighting->ppTextures[1][0])
+						TextureOffload::ObserveWorldTexture(TheRenderManager->device, lighting->ppTextures[1][0]);
+					if (lighting->ppTextures[2] && lighting->ppTextures[2][0])
+						TextureOffload::ObserveWorldTexture(TheRenderManager->device, lighting->ppTextures[2][0]);
+				}
+			}
+		}
 		if (MergeCopies::InList) MergeCopies::Entry(Pass, Arg2, Arg3, Arg4, RenderPassStandard);
 		else RenderPassStandard(Pass, Arg2, Arg3, Arg4);
 	}
@@ -6271,7 +6537,35 @@ void __fastcall RenderWorldSceneGraphHook(Main* This, UInt32 edx, Sun* SkySun, U
 		UINT ahW = 0, ahH = 0; D3DXVECTOR2 ahJitter(0.0f, 0.0f);	// (2026-11-16 HashStyle auto: an upscaler resolves this scene)
 		const bool ahUpscaler = TAA && (TAAEffect::WorldDrawnSmall(ahW, ahH, ahJitter) || TAA->UsesUpscaler());
 		AlphaHash::BeginWorld(TheRenderManager->device, FrameWorldCalls == 1, TAA && TAA->IsJitterActive(), TAA ? TAA->WorldMipBias() : 0.0f, ahUpscaler);	// (2026-11-16 FarCoverage: + the mip bias)
+		{
+			static bool sOuterMatInit = false;
+			if (!sOuterMatInit) {
+				sOuterMatInit = true;
+				OuterRingLod::SetMaterialResolver(&OuterRingResolveMaterial);
+			}
+			static constexpr float kZeroClip[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+			TheRenderManager->device->SetPixelShaderConstantF(95, kZeroClip, 1);
+			sOuterLodClipSet = false;
+			float tClip[4] = {};
+			TerrainErosion::SetOuterTerrainClip(
+				(GpuDrivenWorld::IsOuterActive() && OuterRingLod::GetActiveTerrainClipParams(OuterLodDitherOffset(), tClip)) ? tClip : nullptr);
+		}
+		float fallbackSavedLodAdj = 0.0f;
+		const bool fallbackLodLock = !Occlusion::Installed && GpuDrivenWorld::IsOuterActive() && WorldSceneGraph && WorldSceneGraph->camera;
+		if (fallbackLodLock) {
+			fallbackSavedLodAdj = WorldSceneGraph->camera->LODAdjust;
+			WorldSceneGraph->camera->LODAdjust = 0.05f;
+		}
 		RenderWorldSceneGraph(This, SkySun, IsFirstPerson, WireFrame, Arg4);
+		if (fallbackLodLock && WorldSceneGraph && WorldSceneGraph->camera) {
+			WorldSceneGraph->camera->LODAdjust = fallbackSavedLodAdj;
+		}
+		TerrainErosion::SetOuterTerrainClip(nullptr);
+		if (sOuterLodClipSet) {
+			static constexpr float kZeroClip[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+			TheRenderManager->device->SetPixelShaderConstantF(95, kZeroClip, 1);
+			sOuterLodClipSet = false;
+		}
 		AlphaHash::EndWorld(TheRenderManager->device);
 		ReflMaterial::EndWorld(TheRenderManager->renderState, TheRenderManager->device);
 		SandstormGlass::EndWorld();

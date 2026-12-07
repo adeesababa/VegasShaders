@@ -25,6 +25,7 @@
 #include "../../core/GpuProfiler.h"
 #include "../../core/Upscaler.h"
 #include "../../core/ReactiveMask.h"	// UNOFFICIAL 2026-10-30 ReactiveMask: FSR's reactive mask from the world's alpha draws
+#include "../../core/DeferredWetness.h"
 #include "../../core/ObjectMotion.h"	// UNOFFICIAL 2026-10-29 ObjectMotion: FSR's motion vectors for what moved itself
 #include "../../core/ViewModelMotion.h"	// UNOFFICIAL 2026-11-21 ViewModelMotion: 1st-person AA motion vectors
 #include "../../core/RenderRect.h"	// UNOFFICIAL 2026-10-30 DLSS Ray Reconstruction (no RR in rect frames)
@@ -277,6 +278,9 @@ bool TAAEffect::FSRDraw(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarge
 	const bool vmMotion = ViewModelMotion::Ready();	// UNOFFICIAL 2026-11-21: extra.z = FSRPrep.comp's switch for t_vmmotion
 	const bool vmJittered = ViewModelMotion::JitteredThisFrame();
 	const float weaponFallback = (FSRSettings.Upscaler == 1 && vmMotion) ? Upscaler::DlssWeaponMaskValue() : FSRSettings.WeaponReactive;
+	if (DeferredWetness::FilmReady()) {
+		ReactiveMask::AddWetFilm(Device, DeferredWetness::FilmTexture, (UINT)width, (UINT)height);
+	}
 	const bool reactive = ReactiveMask::Ready();	// UNOFFICIAL 2026-10-30
 	FillNativePrepConstants(prep, projection, view, Constants.PrevViewTransform, *cameraData, Constants.PrevProjection,
 		Constants.CameraDelta, width, height, reset, weaponFallback, objectMotion, reactive, vmMotion);
@@ -603,6 +607,9 @@ bool TAAEffect::PreTonemapNativeAA(IDirect3DDevice9* Device, IDirect3DSurface9* 
 	const bool vmMotion = ViewModelMotion::Ready();
 	const bool vmJittered = ViewModelMotion::JitteredThisFrame();
 	const float weaponFallback = (FSRSettings.Upscaler == 1 && vmMotion) ? Upscaler::DlssWeaponMaskValue() : FSRSettings.WeaponReactive;
+	if (DeferredWetness::FilmReady()) {
+		ReactiveMask::AddWetFilm(Device, DeferredWetness::FilmTexture, (UINT)width, (UINT)height);
+	}
 	const bool reactive = ReactiveMask::Ready();
 
 	FSRPrepConstants prep = {};

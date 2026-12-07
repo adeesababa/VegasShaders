@@ -22,6 +22,10 @@ typedef bool (__thiscall* IniSettingCall)(INISettingCollection*, GameSetting*);
 IniSettingCall ReadSetting = reinterpret_cast<IniSettingCall>(Hooks::ReadSetting);
 IniSettingCall WriteSetting = reinterpret_cast<IniSettingCall>(Hooks::WriteSetting);
 
+namespace GpuDrivenWorld {
+	void RegisterGrassIniSetting(GameSetting* setting);
+}
+
 namespace {
 	struct ForcedIni { const char* key; int value; };
 
@@ -38,7 +42,9 @@ namespace {
 	const char* const kKeptFromWrite[] = {
 		"fNearDistance:Display", "fNear1stPersonDistance:Display",
 		"fDefaultFOV:Display", "fDefaultWorldFOV:Display", "fDefault1stPersonFOV:Display", "fPipboy1stPersonFOV:Display",
-		"fLODFadeOutMultActors:LOD", "fLODFadeOutMultItems:LOD", "fLODFadeOutMultObjects:LOD",
+		"fLODFadeOutMultActors:LOD", "fLODFadeOutMultItems:LOD", "fLODFadeOutMultObjects:LOD", "fSpecularLODStartFade:LOD",
+		"fLODMultTrees:LOD", "fTreeLODMax:LOD", "fTreeLODDefault:LOD", "bForceFullLOD:SpeedTree",
+		"fLodDistance:LOD", "fFadeInTimet:LOD",
 		"SIntroSequence:General", "SMainMenuMovie:General", "SMainMenuMusic:General", "STitleMusic:Loading",
 	};
 
@@ -95,6 +101,87 @@ bool __fastcall ReadSettingHook(INISettingCollection* This, UInt32 edx, GameSett
 	else if (SameKey(key, "b30GrassVS:Grass") && !Setting->iValue) {
 		Logger::Log("UNOFFICIAL b30GrassVS was 0 in the game's INI (the launcher writes 0 under DXVK): read as 1, so Vegas Shaders' grass shaders are used");
 		Setting->iValue = 1;
+	}
+	else if (SameKey(key, "fLODFadeOutMultObjects:LOD")) {
+		SettingManager::Configuration::ConfigNode node;
+		if (TheSettingManager && TheSettingManager->Config.FillNode(&node, "Main.Main.Performance", "GpuDrivenWorldOuterRing") && node.IntValue >= 7) {
+			if (Setting->fValue < 250.0f) {
+				Logger::Log("UNOFFICIAL OuterRingLod: boosted fLODFadeOutMultObjects %.1f -> 250.0 in memory (INI untouched) so 5x5 objects never distance-fade before outer-ring handoff", Setting->fValue);
+				Setting->fValue = 250.0f;
+			}
+		}
+	}
+	else if (SameKey(key, "fLODFadeOutMultItems:LOD")) {
+		SettingManager::Configuration::ConfigNode node;
+		if (TheSettingManager && TheSettingManager->Config.FillNode(&node, "Main.Main.Performance", "GpuDrivenWorldOuterRing") && node.IntValue >= 7) {
+			if (Setting->fValue < 150.0f) {
+				Setting->fValue = 150.0f;
+			}
+		}
+	}
+	else if (SameKey(key, "fLODFadeOutMultActors:LOD")) {
+		SettingManager::Configuration::ConfigNode node;
+		if (TheSettingManager && TheSettingManager->Config.FillNode(&node, "Main.Main.Performance", "GpuDrivenWorldOuterRing") && node.IntValue >= 7) {
+			if (Setting->fValue < 80.0f) {
+				Setting->fValue = 80.0f;
+			}
+		}
+	}
+	else if (SameKey(key, "fGrassStartFadeDistance:Grass") || SameKey(key, "fGrassFadeRange:Grass")) {
+		GpuDrivenWorld::RegisterGrassIniSetting(Setting);
+	}
+	else if (SameKey(key, "fSpecularLODStartFade:LOD")) {
+		SettingManager::Configuration::ConfigNode node;
+		if (TheSettingManager && TheSettingManager->Config.FillNode(&node, "Main.Main.Performance", "GpuDrivenWorldOuterRing") && node.IntValue >= 7) {
+			if (Setting->fValue < 40000.0f) {
+				Logger::Log("UNOFFICIAL OuterRingLod: boosted fSpecularLODStartFade %.1f -> 40000.0 in memory (INI untouched) for full outer-ring PBR specular", Setting->fValue);
+				Setting->fValue = 40000.0f;
+			}
+		}
+	}
+	else if (SameKey(key, "fSpecularLODRange:LOD")) {
+		SettingManager::Configuration::ConfigNode node;
+		if (TheSettingManager && TheSettingManager->Config.FillNode(&node, "Main.Main.Performance", "GpuDrivenWorldOuterRing") && node.IntValue >= 7) {
+			if (Setting->fValue < 4000.0f) {
+				Setting->fValue = 4000.0f;
+			}
+		}
+	}
+	else if (SameKey(key, "fLODMultTrees:LOD")) {
+		SettingManager::Configuration::ConfigNode node;
+		if (TheSettingManager && TheSettingManager->Config.FillNode(&node, "Main.Main.Performance", "GpuDrivenWorldOuterRing") && node.IntValue >= 7) {
+			if (Setting->fValue < 5.0f) {
+				Logger::Log("UNOFFICIAL OuterRingLod: boosted fLODMultTrees %.2f -> 5.0 in memory (INI untouched) for zero-gap 3D trees & bushes inside 5x5", Setting->fValue);
+				Setting->fValue = 5.0f;
+			}
+		}
+	}
+	else if (SameKey(key, "fTreeLODMax:LOD") || SameKey(key, "fTreeLODDefault:LOD")) {
+		SettingManager::Configuration::ConfigNode node;
+		if (TheSettingManager && TheSettingManager->Config.FillNode(&node, "Main.Main.Performance", "GpuDrivenWorldOuterRing") && node.IntValue >= 7) {
+			if (Setting->fValue < 5.0f) Setting->fValue = 5.0f;
+		}
+	}
+	else if (SameKey(key, "bForceFullLOD:SpeedTree")) {
+		SettingManager::Configuration::ConfigNode node;
+		if (TheSettingManager && TheSettingManager->Config.FillNode(&node, "Main.Main.Performance", "GpuDrivenWorldOuterRing") && node.IntValue >= 7) {
+			if (!Setting->iValue) {
+				Logger::Log("UNOFFICIAL OuterRingLod: set bForceFullLOD 0 -> 1 in memory (INI untouched) so 5x5 SpeedTree bushes never degrade before outer handoff");
+				Setting->iValue = 1;
+			}
+		}
+	}
+	else if (SameKey(key, "fLodDistance:LOD")) {
+		SettingManager::Configuration::ConfigNode node;
+		if (TheSettingManager && TheSettingManager->Config.FillNode(&node, "Main.Main.Performance", "GpuDrivenWorldOuterRing") && node.IntValue >= 7) {
+			if (Setting->fValue < 12288.0f) Setting->fValue = 12288.0f;
+		}
+	}
+	else if (SameKey(key, "fFadeInTimet:LOD")) {
+		SettingManager::Configuration::ConfigNode node;
+		if (TheSettingManager && TheSettingManager->Config.FillNode(&node, "Main.Main.Performance", "GpuDrivenWorldOuterRing") && node.IntValue >= 7) {
+			if (Setting->fValue > 0.01f) Setting->fValue = 0.01f;
+		}
 	}
 	SessionLog::NoteIni(Setting);	// UNOFFICIAL 2026-11-01: a few values for the session header (SessionLog.h)
 	return found;

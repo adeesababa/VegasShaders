@@ -1,4 +1,5 @@
 // Dispatcher for ObjectTemplate.hlsl (split into cohesive Object* includes).
+// outer-lod-clip v2: bump template mtime/hash so cached SLS20xx.pso rebuild with circular IGN horizon dither.
 #include "includes/ObjectCommon.hlsl"
 
 #ifdef VS

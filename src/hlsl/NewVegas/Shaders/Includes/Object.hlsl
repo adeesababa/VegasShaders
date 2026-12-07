@@ -85,6 +85,9 @@ float3 BridgeSpecF0(float3 baseColor, float metal) {
 float4 TESR_PBRData : register(c32);	// x VanillaBridgeAmount (2026-11-05; was the unused Metallicness), y roughness scale, z light scale, w ambient scale
 float4 TESR_PassRedirect : register(c210);	// UNOFFICIAL ExactPassSums (core/PassSums.h): x 1 = this added pass draws into NVR's buffer, linear
 float4 TESR_PBRExtraData : register(c33);	// x saturation, y sky strength, z sky directionality, w metal fade distance
+#if !defined(NVR_SLOT_TIGHT)
+float4 NVR_OuterLodClip : register(c95);	// UNOFFICIAL OuterRingLod: camera-relative XY rect (minX, minY, maxX, maxY) clipping overlapping Object LOD
+#endif
 // UNOFFICIAL 2026-10-17 LinearPreDecode (ObjectTemplate.hlsl LIN_PREDECODED): the strengths LinScale would decode per pixel, decoded
 // once per frame on the CPU (PBR.cpp); otherwise the same LinScale calls as before.
 // UNOFFICIAL 2026-11-23 DecoupleGlowMaps: w carries linear GlowScale + 1e-4 (> 0 when on; 0 = legacy additive glow at 1.0x).

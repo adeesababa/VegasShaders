@@ -155,9 +155,9 @@ void main() {
 
     if (visible) {
         const bool twoSided = (inst.geom.w & GW_FLAG_TWO_SIDED) != 0u;
-        const bool alphaTest = (inst.geom.w & GW_FLAG_ALPHA_TEST) != 0u;
-        const uint region = (alphaTest ? 6u : 2u) + (twoSided ? 1u : 0u);
-        const uint countSlot = (alphaTest ? 10u : 3u) + (twoSided ? 1u : 0u);
+        const bool needsDiscard = ((inst.geom.w & GW_FLAG_ALPHA_TEST) != 0u) || (abs(inst.bmax.w) < 0.999);
+        const uint region = (needsDiscard ? 6u : 2u) + (twoSided ? 1u : 0u);
+        const uint countSlot = (needsDiscard ? 10u : 3u) + (twoSided ? 1u : 0u);
         EmitCmd(idx, region * cap, countSlot, cap);
     }
 #else
@@ -166,6 +166,49 @@ void main() {
 
     vec3 corners[8];
     TransformCorners(inst, corners);
+
+    bool needsDiscard = ((inst.geom.w & GW_FLAG_ALPHA_TEST) != 0u) || (abs(inst.bmax.w) < 0.999);
+    if (f.camWorldPos.w > 0.5) {
+        vec2 wminXY = corners[0].xy, wmaxXY = corners[0].xy;
+        for (int k = 1; k < 8; k++) {
+            wminXY = min(wminXY, corners[k].xy);
+            wmaxXY = max(wmaxXY, corners[k].xy);
+        }
+        const vec2 nearXY = clamp(vec2(0.0), wminXY, wmaxXY);
+        const float minDistXY = length(nearXY);
+        const float maxDistXY = length(max(abs(wminXY), abs(wmaxXY)));
+        const uint matCls = (inst.geom.w >> 8u) & 0xFu;
+        const bool isOuterGrass = ((inst.geom.w & GW_FLAG_SKINNED) == 0u) && ((inst.geom.w & GW_FLAG_OUTER_GRASS) != 0u);
+        const bool isOuterBush  = ((inst.geom.w & GW_FLAG_SKINNED) == 0u) && ((inst.geom.w & GW_FLAG_OUTER_BUSH) != 0u);
+        const bool isOuterWater = ((inst.geom.w & GW_FLAG_SKINNED) == 0u) && ((inst.geom.w & GW_FLAG_OUTER_WATER) != 0u);
+        float clipRad = 0.0;
+        float invFeath = 0.0;
+        if (matCls == 4u || isOuterWater) {
+            clipRad  = f.outerTerClip.x;
+            invFeath = f.outerTerClip.y;
+        } else if (isOuterGrass || isOuterBush) {
+            needsDiscard = true;
+            if (f.outerGrassFade.w <= 0.0) {
+                atomicAdd(counts[5], 1u);
+                return;
+            }
+            clipRad  = f.outerGrassFade.w;
+            invFeath = 1.0 / max(f.outerGrassFade.w - f.outerGrassFade.z, 1.0);
+        } else {
+            clipRad  = f.outerObjClip.x;
+            invFeath = f.outerObjClip.y;
+        }
+        if (clipRad > 0.0) {
+            if (minDistXY > clipRad) {
+                atomicAdd(counts[5], 1u);
+                return;
+            }
+            const float feathWidth = 1.0 / max(invFeath, 1.0e-6);
+            if (maxDistXY > clipRad - feathWidth) {
+                needsDiscard = true;
+            }
+        }
+    }
 
     // 1. Exact world-AABB 6-plane frustum test (conservative: only cull if all 8 corners outside same plane)
     for (int p = 0; p < 6; p++) {
@@ -229,9 +272,8 @@ void main() {
     }
 
     const bool twoSided = (inst.geom.w & GW_FLAG_TWO_SIDED) != 0u;
-    const bool alphaTest = (inst.geom.w & GW_FLAG_ALPHA_TEST) != 0u;
-    const uint region = (alphaTest ? 4u : 0u) + (twoSided ? 1u : 0u);
-    const uint countSlot = (alphaTest ? 8u : 0u) + (twoSided ? 1u : 0u);
+    const uint region = (needsDiscard ? 4u : 0u) + (twoSided ? 1u : 0u);
+    const uint countSlot = (needsDiscard ? 8u : 0u) + (twoSided ? 1u : 0u);
     EmitCmd(gid, region * cap, countSlot, cap);
 #endif
 }

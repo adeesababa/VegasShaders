@@ -30,6 +30,8 @@
 #include "RenderRect.h"
 #include "DxvkCompute.h"
 
+namespace GpuDrivenWorld { bool IsOuterActive(); bool IsOuterRefCovered(UInt32 refFid); void NotifyNearRefDrawn(UInt32 refFid); }
+
 namespace Occlusion {
 
 	inline const char* kSection = "Main.Main.Performance";
@@ -1704,10 +1706,56 @@ namespace Occlusion {
 			FadeDepth = 0;
 			VertexBudget = kVertexBudget;
 		}
+		float savedLodAdj = 0.0f;
+		const bool lockLod0 = (GetCurrentThreadId() == MainThread) && camera && GpuDrivenWorld::IsOuterActive();
+		if (lockLod0) {
+			NiCamera* cam = (NiCamera*)camera;
+			savedLodAdj = cam->LODAdjust;
+			cam->LODAdjust = 0.05f;
+			static bool sLoggedLodLock = false;
+			if (!sLoggedLodLock) {
+				sLoggedLodLock = true;
+				Logger::Log("UNOFFICIAL OuterRingLod: NiLODNode locked to LOD0 inside 5x5 (NiCamera::LODAdjust 0.05) so mid-range canyon rocks match outer-ring geometry without popping");
+			}
+		}
 		OrigAccumulate(camera, scene, culler);
+		if (lockLod0) ((NiCamera*)camera)->LODAdjust = savedLodAdj;
 		InMain = false;
 	}
+	inline UInt32 SafeReadFadeRefFid(void* node) {
+		__try {
+			if (!node) return 0u;
+			const void* r = At<const void*>(node, Game::Fade_LinkedRef);
+			if (r && (uintptr_t)r > 0x10000u) return *(const UInt32*)((const UInt8*)r + Game::Form_ID);
+		} __except (EXCEPTION_EXECUTE_HANDLER) {}
+		return 0u;
+	}
+	inline void SafeSnapFadeAlphaIfOuter(void* node) {
+		__try {
+			if (!node) return;
+			const UInt32 mult = At<UInt32>(node, Game::Fade_MultType);
+			if (mult == Game::kLodActors || mult == Game::kLodBodyPart || mult == Game::kLodMenu || mult == Game::kLodInvisible)
+				return;
+			const void* r = At<const void*>(node, Game::Fade_LinkedRef);
+			if (r && (uintptr_t)r > 0x10000u) {
+				const UInt8 refType = *(const UInt8*)((const UInt8*)r + Game::Form_Type);
+				if (refType == Game::kCharacter || refType == Game::kCreature ||
+					(refType >= Game::kMissile && refType <= Game::kFlame) || refType == Game::kContBeam)
+					return;
+				const void* base = *(const void* const*)((const UInt8*)r + Game::Ref_Base);
+				if (base && (uintptr_t)base > 0x10000u) {
+					const UInt8 baseType = *(const UInt8*)((const UInt8*)base + Game::Form_Type);
+					if (baseType == Game::kLIGH || baseType == Game::kPWAT) return;
+				}
+			}
+			if (At<float>(node, Game::Fade_Alpha) < 1.0f) {
+				At<float>(node, Game::Fade_Alpha) = 1.0f;
+			}
+		} __except (EXCEPTION_EXECUTE_HANDLER) {}
+	}
 	inline void __fastcall FadeOnVisibleHook(void* node, void*, void* culler) {
+		if (FadeDepth == 0 && GpuDrivenWorld::IsOuterActive())
+			SafeSnapFadeAlphaIfOuter(node);
 		if (Active(culler)) {
 			if (FadeDepth == 0 && TimedFade(node, false)) return;
 			++FadeDepth; OrigFade(node, culler); --FadeDepth;
@@ -1716,10 +1764,22 @@ namespace Occlusion {
 		OrigFade(node, culler);
 	}
 	inline void __fastcall TreeOnVisibleHook(void* node, void*, void* culler) {
+		if (FadeDepth == 0 && GpuDrivenWorld::IsOuterActive())
+			SafeSnapFadeAlphaIfOuter(node);
 		if (Active(culler)) {
 			if (FadeDepth == 0 && TimedFade(node, true)) return;
+			if (FadeDepth == 0 && GpuDrivenWorld::IsOuterActive()) {
+				const UInt32 fid = SafeReadFadeRefFid(node);
+				if (fid != 0u && GpuDrivenWorld::IsOuterRefCovered(fid))
+					GpuDrivenWorld::NotifyNearRefDrawn(fid);
+			}
 			++FadeDepth; OrigTree(node, culler); --FadeDepth;
 			return;
+		}
+		if (FadeDepth == 0 && GpuDrivenWorld::IsOuterActive()) {
+			const UInt32 fid = SafeReadFadeRefFid(node);
+			if (fid != 0u && GpuDrivenWorld::IsOuterRefCovered(fid))
+				GpuDrivenWorld::NotifyNearRefDrawn(fid);
 		}
 		OrigTree(node, culler);
 	}

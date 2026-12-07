@@ -44,6 +44,15 @@ public:
 	// RenderEffects, last: the debug view (PersistentDebugView), through the frame chain.
 	void	RenderDebug(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* SourceSurface);
 
+	void	ResetState() {
+		clockSet = false;
+		mapValid = false;
+		wetBound = 0.0f;
+		snowBound = 0.0f;
+		pendWetGain = pendWetDry = pendPuddleGain = pendPuddleDry = pendSnowGain = pendSnowMelt = 0.0f;
+		Constants.Global = D3DXVECTOR4(0.0f, 0.0f, 0.0f, 0.0f);
+	}
+
 	struct SettingsStruct {
 		bool	wet = false, snow = false;
 		float	size = 0.0f;					// game units across

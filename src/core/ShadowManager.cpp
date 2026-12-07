@@ -22,6 +22,7 @@
 #include "ShadowManagerInternal.h"
 #include "LeanHooks.h"	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the lamp shadows' lean caster check and cube draws
 #include "GpuDrivenWorld.h"
+#include "OuterRingLod.h"
 using namespace ShadowManagerInternal;
 
 namespace {
@@ -30,6 +31,8 @@ namespace {
 	bool CubeShadowMinBlend = false;
 	bool SuppressGpuSunShadows = false;
 	D3DVIEWPORT9 SunShadowGpuVp = {};
+	int SunShadowCascadeIdx = -1;
+	float SunShadowMinRadius = 0.0f;
 	D3DXVECTOR3 CubeShadowEyeRel = {};
 	float CubeShadowRange = 0.0f;
 }
@@ -1121,7 +1124,7 @@ void ShadowManager::AccumChildren(NiAVObject* Root, ShadowsExteriorEffect::Forms
 #if NVR_TEST_TOOLS
 			if (OrthoProbe::Recording && isLand && !isLOD && child->IsFadeNode() && static_cast<BSFadeNode*>(child)->FadeAlpha < 0.75f) OP_LAND(10);	// 10 faded
 #endif
-			if (!WalkSunIsTree && child->IsFadeNode() && static_cast<BSFadeNode*>(child)->FadeAlpha < TheShaderManager->Effects.ShadowsExteriors->Settings.ShadowMaps.CasterFadeMin) { FrameJournal::FadeDrops++; continue; } // stop rendering fadenodes below a certain opacity (UNOFFICIAL 2026-10-28: CasterFadeMin)
+			if (!WalkSunIsTree && !GpuDrivenWorld::IsOuterActive() && child->IsFadeNode() && static_cast<BSFadeNode*>(child)->FadeAlpha < TheShaderManager->Effects.ShadowsExteriors->Settings.ShadowMaps.CasterFadeMin) { FrameJournal::FadeDrops++; continue; } // stop rendering fadenodes below a certain opacity (UNOFFICIAL 2026-10-28: CasterFadeMin)
 			if (skipLoadedLod && IsLodInLoadedCells(child)) continue; // object LOD inside the loaded cells
 			sortOrQueue(child, lodOfLand);
 		}
@@ -1146,7 +1149,9 @@ void ShadowManager::RenderAccums() {
 			RenderPass::TwoSided,
 			SkinnedGeoShadowRenderPass::AlphaTest,
 			RenderPass::LandDrop,
-			RenderPass::LandSet);
+			RenderPass::LandSet,
+			SunShadowCascadeIdx,
+			SunShadowMinRadius);
 	}
 	else if (CubeShadowUseGpu && !SuppressGpuSunShadows &&
 		!RenderPass::BindDiffuse && !RenderPass::BindGlow && !RenderPass::FlipCull && RenderPass::LayerMode == 0 &&
@@ -1269,9 +1274,16 @@ void ShadowManager::DrawShadowMap(ShadowsExteriorEffect::ShadowMapSettings* Map,
 	RenderPass::TwoSided = TheSettingManager->GetSettingI("Shaders.ShadowsExteriors.Main", "TwoSidedCasters") != 0;	// UNOFFICIAL
 	ShadowsExteriorEffect* fx = TheShaderManager ? TheShaderManager->Effects.ShadowsExteriors : nullptr;
 	bool isSunCascade = false;
+	SunShadowCascadeIdx = -1;
+	SunShadowMinRadius = 0.0f;
 	if (fx && fx->Constants.Data.z == 0.0f) {
 		for (int c = MapNear; c < MapOrtho; c++) {
-			if (Map == &fx->ShadowMaps[c]) { isSunCascade = true; break; }
+			if (Map == &fx->ShadowMaps[c]) {
+				isSunCascade = true;
+				SunShadowCascadeIdx = c;
+				SunShadowMinRadius = Map->Forms.MinRadius;
+				break;
+			}
 		}
 	}
 	bool useGpu = isSunCascade;
@@ -1283,6 +1295,8 @@ void ShadowManager::DrawShadowMap(ShadowsExteriorEffect::ShadowMapSettings* Map,
 	SunShadowUseGpu = useGpu && !SuppressGpuSunShadows;
 	this->RenderAccums();
 	SunShadowUseGpu = false;
+	SunShadowCascadeIdx = -1;
+	SunShadowMinRadius = 0.0f;
 #if NVR_TEST_TOOLS
 	if (stats) {
 		const unsigned long long t4 = SunShadowStats::Now();
@@ -2898,14 +2912,28 @@ void ShadowManager::RenderShadowMaps() {
 					const D3DXVECTOR3 forward(TheRenderManager->CameraForward.x, TheRenderManager->CameraForward.y, TheRenderManager->CameraForward.z);
 					const D3DXVECTOR4& sphere = sm->ShadowMapCascadeCenterRadius;
 					const D3DXVECTOR3 moved = camera - CascadeRefreshCamera[i], turned = forward - CascadeRefreshForward[i];
-					const float drift = D3DXVec3Length(&moved) + D3DXVec3Length(&turned) * sqrtf(sphere.x * sphere.x + sphere.y * sphere.y + sphere.z * sphere.z);
+					const float moveDist = D3DXVec3Length(&moved);
+					const float drift = moveDist + D3DXVec3Length(&turned) * sqrtf(sphere.x * sphere.x + sphere.y * sphere.y + sphere.z * sphere.z);
 					const float turnDot = D3DXVec3Dot(&forward, &CascadeRefreshForward[i]);
-					if (drift > 0.25f * sphere.w || turnDot < 0.94f) {
+					if (drift > 0.14f * sphere.w || (i >= MapFar && moveDist > 512.0f) || turnDot < 0.96f) {
 						update = true;
-						cascadeWhy[i] = "camera turn";
+						cascadeWhy[i] = "camera move";
 					}
 				}
-				if (update) SunStats.Scheduled[i]++;
+				static uint32_t sOuterShadowGen[4] = {};
+				static UInt32 sOuterShadowFrame[4] = {};
+				if (cachedCascade && !update && i >= MapMiddle && OuterRingLod::IsObjClipActive()) {
+					const uint32_t outerGen = OuterRingLod::GetShadowGeneration();
+					if (outerGen != sOuterShadowGen[i] && (UInt32)(FrameCounter - sOuterShadowFrame[i]) >= 4u) {
+						update = true;
+						cascadeWhy[i] = "outer stream";
+					}
+				}
+				if (update) {
+					sOuterShadowGen[i] = OuterRingLod::GetShadowGeneration();
+					sOuterShadowFrame[i] = FrameCounter;
+					SunStats.Scheduled[i]++;
+				}
 				else if (cachedCascade && (CascadeHadMover[i] || MoversInCascade(i, sm, innerDepth))) {
 					update = true;
 					SunStats.ForCharacters[i]++;

@@ -29,4 +29,14 @@ STDMETHODIMP TESRDirect3DDevice9::GetDirect3D(IDirect3D9** ppD3D9) {
 	return result;
 }
 
+// Suppress 1-sample D3D9 Alpha-to-Coverage (NVIDIA ATOC / AMD A2M1) under deferred rendering (iMultiSample = 0)
+// so DXVK never falls back to 1-sample checkerboard/stippled ATOC.
+STDMETHODIMP TESRDirect3DDevice9::SetRenderState(D3DRENDERSTATETYPE State, DWORD Value) {
+	if (State == D3DRS_ADAPTIVETESS_Y && Value == MAKEFOURCC('A', 'T', 'O', 'C'))
+		return D3D_OK;
+	if (State == D3DRS_POINTSIZE && Value == MAKEFOURCC('A', '2', 'M', '1'))
+		return D3D_OK;
+	return D3DDevice->SetRenderState(State, Value);
+}
+
 TESR_D3D9_FORWARDS(TESR_D3D9_DEFINE, TESR_D3D9_DEFINE_NOTHROW)

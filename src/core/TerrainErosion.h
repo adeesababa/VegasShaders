@@ -6,4 +6,5 @@
 namespace TerrainErosion {
 	void	Initialize();	// ShaderManager::Initialize: the constants, by name, before shaders load
 	void	Update();		// RenderHook, every frame: the settings into them
+	void	SetOuterTerrainClip(const float rect[4]);	// UNOFFICIAL OuterRingLod: c183 camera-relative XY cutout
 }

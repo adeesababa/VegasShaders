@@ -17,6 +17,9 @@ public:
 		float TintGradientHeight = 0.3f, SaturationDay = 1.0f, SaturationNight = 1.0f;
 		bool TintKeepsBrightness = true;
 		bool ColorLook = true;	// UNOFFICIAL 2026-10-28 [Shaders.Sky.Main] ColorLook: false = every sky colour setting above stands aside
+		bool PhysicalSun = true;
+		float PhysicalSunStrength = 1.0f;
+		float PhysicalSunAmbientBalance = 0.60f;
 	};
 	SettingsStruct Settings;
 
@@ -62,6 +65,7 @@ public:
 	PhysSky::Tables physTables;
 	SkyStruct Constants;
 	bool useSunDiskColor;
+	float physicalSunAmbientMul = 1.0f;
 	// UNOFFICIAL: the spherical-harmonic projection in UpdateConstants (512 samples of the sky model, and UpdateConstants
 	// runs twice a frame) is redone only when something it reads has changed: these are the last run's inputs. The sun's
 	// direction counts as changed when it has turned by more than a tenth of a degree (it creeps every frame outdoors).

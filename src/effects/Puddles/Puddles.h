@@ -38,6 +38,7 @@ public:
 	bool	ReflectionsWanted() const;	// the Vulkan reflection passes should mirror standing water
 	void	ReflectionData(D3DXVECTOR4& puddle, D3DXVECTOR4& puddle2) const;	// Reflections.glsl's cb.puddle / puddle2 (zero: off)
 
+	void	ResetState() { Level = 0.0f; Rain = 0.0f; LastHours = -1.0; Constants.Data.x = 0.0f; }
 	void	SetDrawConstants(bool dry);	// per geometry pass (Render.cpp): no standing water on the first-person model or skinned meshes
 	void	UpdateConstants();
 	void	RegisterConstants();

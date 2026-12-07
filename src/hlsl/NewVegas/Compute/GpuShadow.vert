@@ -17,7 +17,7 @@ layout(set = 1, binding = 2, std430) readonly buffer ShadowBonesBuf     { vec4 b
 
 layout(push_constant) uniform ShadowPush {
     vec4  vpRows[4]; // transposed D3DXMATRIX lightVP
-    uvec4 meta;      // x = maxInstances
+    uvec4 meta;      // x = maxInstances, y = maxVertices (0 -> 2097152)
 } pc;
 
 layout(location = 0) out vec2 v_clipZW;
@@ -27,7 +27,8 @@ layout(location = 2) flat out uint v_texSlot;
 void main() {
     const uint instIdx = uint(gl_InstanceIndex);
     const uint vtxIdx  = uint(gl_VertexIndex);
-    if (instIdx >= pc.meta.x || vtxIdx >= 2097152u) {
+    const uint maxVerts = (pc.meta.y != 0u) ? pc.meta.y : 2097152u;
+    if (instIdx >= pc.meta.x || vtxIdx >= maxVerts) {
         gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
         v_clipZW = vec2(0.0, 1.0);
         v_uv = vec2(0.0);

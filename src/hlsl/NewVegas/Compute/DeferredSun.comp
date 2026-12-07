@@ -1260,7 +1260,7 @@ void main() {
     const bool sdSkip = skinPx || foliage || abs(model - 8.0) < 0.5 || abs(model - 5.0) < 0.5 || abs(model - 7.0) < 0.5 || FDFarLand(m.r) > 0.5;
     const float aoScale = max(cb.pbrData.x, 0.0);
     const float cavStrength = cb.dsShadowDetail.w * aoScale;
-    const float cavDistFade = 1.0 - smoothstep(1400.0, 3800.0, normals.b);
+    const float cavDistFade = 1.0 - smoothstep(4000.0, 14000.0, normals.b);
     float cavityMul = 1.0;
     if (!sdSkip && !HasFlag(kFlagViewModel) && cavStrength > 0.001 && bumped > 0.5 && cavDistFade > 0.001) {
         cavityMul = EvalMicroCavity(px, N, Nw, normals.b, cavStrength, cavDistFade);
@@ -1488,7 +1488,7 @@ void main() {
     vec3 indirectAdd = vec3(0.0);
     if (!sdSkip && (pbrV2On || dot(cb.dsShadowDetail, vec4(1.0)) > 0.001)) {
         const bool isExt = HasFlag(kFlagIsExterior);
-        const float sdDistFade = 1.0 - smoothstep(2500.0, 7000.0, viewZ);
+        const float sdDistFade = 1.0 - smoothstep(24000.0, 65000.0, viewZ);
         const vec3 N_eff = normalize(mix(Nw, N, 0.85));
         const vec3 graded = land
             ? (cb.terrainExtraData.x != 0.0 ? mix(vec3(luma(albedo.rgb)), albedo.rgb, cb.terrainExtraData.y) : albedo.rgb)
@@ -1590,7 +1590,10 @@ void main() {
             float reflKeep = 1.0;
             if (cb.pbrReflHandoff.x > 0.001 && !land && hasSpec) {
                 const float maxR = max(cb.pbrReflHandoff.y, 0.05);
-                const float reflCov = cb.pbrReflHandoff.x * (1.0 - smoothstep(0.6 * maxR, maxR, rV2));
+                const float reflDistFade = (cb.pbrReflHandoff.z > 1.0)
+                    ? (1.0 - smoothstep(cb.pbrReflHandoff.z * 0.75, cb.pbrReflHandoff.z, viewZ))
+                    : 1.0;
+                const float reflCov = cb.pbrReflHandoff.x * reflDistFade * (1.0 - smoothstep(0.6 * maxR, maxR, rV2));
                 reflKeep = 1.0 - reflCov * 0.85;
             }
             const float intPolished = smoothstep(0.55, 0.15, rV2) * smoothstep(0.25, 0.70, effMetal);

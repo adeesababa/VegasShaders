@@ -13,6 +13,8 @@
 #include <unordered_set>
 #include "RenderPass.h"
 
+class GameSetting;
+
 namespace GpuDrivenWorld {
 	inline bool Active = false;
 	inline bool TwoPass = true;
@@ -85,6 +87,12 @@ namespace GpuDrivenWorld {
 	void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 last, SInt32 group, bool world);
 	void EndList();
 	bool ShouldSkipPass(const void* pass);
+	bool ShouldRenderWorld();
+	bool IsOuterActive();
+	UInt32 ResolveGeometryRefFid(const NiGeometry* geometry);
+	bool IsOuterRefCovered(UInt32 refFid);
+	void NotifyNearRefDrawn(UInt32 refFid);
+	void RegisterGrassIniSetting(GameSetting* setting);
 	void RenderWorld(IDirect3DDevice9* dev);
 	bool HasGrass();
 	bool AllGrassClaimed();
@@ -103,7 +111,9 @@ namespace GpuDrivenWorld {
 		bool twoSided,
 		bool skinnedAlphaTest,
 		float landDrop,
-		const std::unordered_set<NiGeometry*>& landSet);
+		const std::unordered_set<NiGeometry*>& landSet,
+		int sunCascadeIdx = -1,
+		float sunMinRadius = 0.0f);
 	void RenderCubeShadowPass(
 		IDirect3DDevice9* dev,
 		const D3DXMATRIX& faceVP,
@@ -128,6 +138,8 @@ namespace GpuDrivenWorld {
 		bool skinnedAlphaTest);
 	void OnFrameEnd();
 	void ReleaseResources();
+	void ForgetRawTexture(IDirect3DTexture9* tex);
+	void ForgetSourceTexture(IDirect3DBaseTexture9* dTex);
 	const LiveStats& GetStats();
 
 	struct MaterialInfo {
@@ -144,6 +156,7 @@ namespace GpuDrivenWorld {
 		IDirect3DTexture9* rmaosTex = nullptr;       // _rmaos sidecar texture (when ready & no coat)
 		float              rmaosAoStrength = 0.0f;   // _rmaos AO strength
 		bool               rmaosMetalFromMap = false;// _rmaos MetalFromMap switch
+		bool               replaceAuthored = false;  // MaterialRule authored=replace
 	};
 
 	// Optional callbacks populated by Render.cpp for Render-module helpers (ClothWind/PlantPass/MaterialRules/EnvData/SpecFade/ObjectMotion).

@@ -2508,7 +2508,9 @@ static const char* const kScopeUnderDev = "Main.Main.Quality:GearWeather, Main.M
 	"Shaders.WorldSurface.Rust, Shaders.WorldSurface.Waterline, Shaders.WorldSurface.Moss, "
 	"Main.Main.Quality:MaterialSSS, "
 	"Shaders.ShadowsExteriors.Deferred:RealSunPath, Shaders.ShadowsExteriors.Deferred:SunNoonElevation, "
-	"Shaders.ShadowsExteriors.Deferred:SunAzimuthOffset, Shaders.ShadowsExteriors.Deferred:SunSheen, "
+	"Shaders.ShadowsExteriors.Deferred:SunAzimuthOffset, Shaders.ShadowsExteriors.Deferred:PhysicalSun, "
+	"Shaders.ShadowsExteriors.Deferred:PhysicalSunArc, Shaders.ShadowsExteriors.Deferred:PhysicalSunStrength, "
+	"Shaders.ShadowsExteriors.Deferred:PhysicalSunAmbientBalance, Shaders.ShadowsExteriors.Deferred:SunSheen, "
 	"Shaders.ShadowsExteriors.Deferred:SunSheenRoughness";
 
 static void DrawGearWeatherControls() {
@@ -2580,9 +2582,13 @@ static void RenderUnderDevelopmentPage() {
 		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.35f));
 	}
 
-	const bool sunMarked = ScopeMarked("Shaders.ShadowsExteriors.Deferred:RealSunPath, Shaders.ShadowsExteriors.Deferred:SunNoonElevation, Shaders.ShadowsExteriors.Deferred:SunAzimuthOffset, Shaders.ShadowsExteriors.Deferred:SunSheen, Shaders.ShadowsExteriors.Deferred:SunSheenRoughness");
-	if (MenuWidgets::SubHeader("Natural outdoor sunlight (RealSunPath & SunSheen)###underdev_sun", true, sunMarked)) {
-		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "RealSunPath", false, "Physical sun arc");
+	const bool sunMarked = ScopeMarked("Shaders.ShadowsExteriors.Deferred:RealSunPath, Shaders.ShadowsExteriors.Deferred:SunNoonElevation, Shaders.ShadowsExteriors.Deferred:SunAzimuthOffset, Shaders.ShadowsExteriors.Deferred:PhysicalSun, Shaders.ShadowsExteriors.Deferred:PhysicalSunArc, Shaders.ShadowsExteriors.Deferred:PhysicalSunStrength, Shaders.ShadowsExteriors.Deferred:PhysicalSunAmbientBalance, Shaders.ShadowsExteriors.Deferred:SunSheen, Shaders.ShadowsExteriors.Deferred:SunSheenRoughness");
+	if (MenuWidgets::SubHeader("Natural outdoor sunlight (PhysicalSun, RealSunPath & SunSheen)###underdev_sun", true, sunMarked)) {
+		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalSun", false, "Physical sun lighting");
+		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalSunArc", false, "Physical solar arc");
+		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalSunStrength", false, "Physical sun irradiance");
+		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalSunAmbientBalance", false, "Daytime ambient balance");
+		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "RealSunPath", false, "Physical sun arc override");
 		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunNoonElevation", false, "Solar noon elevation (deg)");
 		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunAzimuthOffset", false, "Compass azimuth offset (deg)");
 		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunSheen", false, "Rough diffuse & sheen (EON + Charlie)");
