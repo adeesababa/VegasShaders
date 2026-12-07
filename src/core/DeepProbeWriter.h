@@ -18,7 +18,7 @@
 
 namespace DeepProbe { namespace Writer {
 
-	struct FrameRec { UInt32 frame; float ms, scriptMs, probeMs; UInt8 flags; };	// flags: 1 spike, 2 loading
+	struct FrameRec { UInt32 frame; float ms, updateMs, renderMs, presentMs, scriptMs, probeMs; UInt32 newPipelines; UInt8 flags; };	// flags: 1 spike, 2 loading
 	static constexpr UInt32 kRing = 1u << 14;	// 16384 frames (~4.5 minutes at 60 fps of slack if the disk stalls)
 
 	namespace Detail {
@@ -47,7 +47,7 @@ namespace DeepProbe { namespace Writer {
 		inline void OpenFramesFile() {
 			Frames = _fsopen(FramesPath.c_str(), "w", _SH_DENYWR);
 			FramesBytes = 0;
-			if (Frames) FramesBytes += fprintf(Frames, "frame,ms,script_ms,probe_ms,flags\n");
+			if (Frames) FramesBytes += fprintf(Frames, "frame,ms,update_ms,render_ms,present_ms,script_ms,probe_ms,new_pipelines,flags\n");
 		}
 
 		inline void DrainFrames() {
@@ -57,7 +57,7 @@ namespace DeepProbe { namespace Writer {
 			while (tail != head) {
 				const FrameRec& r = Ring[(UInt32)tail & (kRing - 1)];
 				if (Frames) {
-					FramesBytes += fprintf(Frames, "%u,%.3f,%.3f,%.3f,%u\n", r.frame, r.ms, r.scriptMs, r.probeMs, (unsigned)r.flags);
+					FramesBytes += fprintf(Frames, "%u,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%u,%u\n", r.frame, r.ms, r.updateMs, r.renderMs, r.presentMs, r.scriptMs, r.probeMs, (unsigned)r.newPipelines, (unsigned)r.flags);
 					if (FramesBytes > FramesCapBytes) {
 						fclose(Frames);
 						const std::string old = FramesPath.substr(0, FramesPath.size() - 4) + ".1.csv";

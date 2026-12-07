@@ -2920,6 +2920,66 @@ namespace BloodFluid {
 		return sgtm;
 	}
 
+	inline bool HideVanillaDecalsActive = false;
+
+	inline void SyncHideVanillaDecals() {
+		HideVanillaDecalsActive = TheSettingManager &&
+			!TheSettingManager->GameLoading &&
+			TheSettingManager->GetSettingI("Shaders.BloodFluid.Status", "Enabled") != 0 &&
+			TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "HideVanillaDecals") != 0;
+	}
+
+	inline const NiSourceTexture* ReadPassDecalTexture(void* pass, bool inDecalGroup) {
+		__try {
+			NiGeometry* geo = *(NiGeometry**)pass;
+			if (!geo) return nullptr;
+			BSShaderProperty* prop = (BSShaderProperty*)geo->GetProperty(NiProperty::PropertyType::kType_Shade);
+			if (!prop) return nullptr;
+			const UInt32 flags = prop->ulFlags[0];
+			if (flags & 0x2u) return nullptr; // preserve skinned character wound decals
+			if (flags & BSShaderProperty::Landscape) return nullptr;
+			if (!inDecalGroup && (flags & ((1u << BSSP_DECAL) | (1u << BSSP_DYNAMIC_DECAL))) == 0) return nullptr;
+			const UInt32 vtable = *(UInt32*)prop;
+			if (vtable != 0x10AE0D0u && vtable != 0x10B9910u) return nullptr;
+			BSShaderPPLightingProperty* lighting = (BSShaderPPLightingProperty*)prop;
+			const NiSourceTexture* diffuse = lighting->ppTextures[0] ? lighting->ppTextures[0][0] : nullptr;
+			if (!diffuse || !diffuse->ddsPath1 || !diffuse->ddsPath1[0]) return nullptr;
+			return diffuse;
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+			return nullptr;
+		}
+	}
+
+	inline bool IsBloodDecalPathSafe(const NiSourceTexture* diffuse) {
+		__try {
+			const char* raw = diffuse->ddsPath1;
+			if (!raw || !raw[0]) return false;
+			char path[260] = {};
+			int i = 0;
+			for (; i < (int)sizeof(path) - 1 && raw[i]; i++) path[i] = (char)tolower((unsigned char)raw[i]);
+			path[i] = 0;
+			const bool isBlood = (strstr(path, "blood") != nullptr || strstr(path, "impactdecalflesh") != nullptr) &&
+				strstr(path, "spark") == nullptr && strstr(path, "oil") == nullptr && strstr(path, "scorch") == nullptr;
+			return isBlood;
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+			return false;
+		}
+	}
+
+	inline bool ShouldHideVanillaDecal(void* pass, bool inDecalGroup) {
+		if (!HideVanillaDecalsActive || !pass) return false;
+		const NiSourceTexture* diffuse = ReadPassDecalTexture(pass, inDecalGroup);
+		if (!diffuse) return false;
+		static std::unordered_map<const NiSourceTexture*, std::pair<UInt32, bool>> cache;
+		const UInt32 frame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0u;
+		auto it = cache.find(diffuse);
+		if (it != cache.end() && it->second.first == frame) return it->second.second;
+		const bool hide = IsBloodDecalPathSafe(diffuse);
+		if (cache.size() >= 2048) cache.clear();
+		cache[diffuse] = { frame, hide };
+		return hide;
+	}
+
 	inline void Apply(IDirect3DDevice9* d) {
 		PendingJets.valid = false;
 		PendingJets.worldDone = false;
@@ -3146,7 +3206,7 @@ namespace BloodFluid {
 			const D3DXVECTOR4& sd = TheShaderManager->ShaderConst.SunDir;
 			PendingJets.sunDir[0] = sd.x; PendingJets.sunDir[1] = sd.y; PendingJets.sunDir[2] = sd.z; PendingJets.sunDir[3] = 1.0f;
 			const D3DXVECTOR4& sc = TheShaderManager->ShaderConst.sunColor;
-			D3DXVECTOR3 sunLin = RtLightUnits::DecodeColor(sc.x, sc.y, sc.z, 1.0f);
+			D3DXVECTOR3 sunLin = RtLightUnits::DecodeColor(sc.x, sc.y, sc.z, RtLightUnits::LightScale());
 			if (pbrData[2] > 0.01f) {
 				const float extScale = (std::max)(pbrSunScale, 0.5f);
 				sunLin.x *= extScale;
@@ -3187,7 +3247,7 @@ namespace BloodFluid {
 				PendingJets.sunDir[2] = 1.0f; PendingJets.sunDir[3] = 0.0f;
 			}
 			const D3DXVECTOR4& sc = TheShaderManager->ShaderConst.sunColor;
-			D3DXVECTOR3 dirLin = RtLightUnits::DecodeColor(sc.x, sc.y, sc.z, 1.0f);
+			D3DXVECTOR3 dirLin = RtLightUnits::DecodeColor(sc.x, sc.y, sc.z, RtLightUnits::LightScale());
 			if (pbrData[2] > 0.01f) {
 				const float intScale = std::clamp(pbrSunScale, 0.25f, 4.0f);
 				dirLin.x *= intScale; dirLin.y *= intScale; dirLin.z *= intScale;

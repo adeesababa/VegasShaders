@@ -16,15 +16,21 @@ layout(set = 0, binding = 2, std430) readonly buffer PrevHizBuf   { vec2 prevHiz
 layout(set = 0, binding = 3, std430) readonly buffer MidHizBuf    { float midHiz[]; };
 
 // Indirect region layout (stride = 20 bytes per DrawIndexedIndirectCmd):
-//   region 0: Pass 1 Back-culled      [0 .. cap-1]
-//   region 1: Pass 1 Two-sided        [cap .. 2*cap-1]
-//   region 2: Pass 2 Back-culled      [2*cap .. 3*cap-1]
-//   region 3: Pass 2 Two-sided        [3*cap .. 4*cap-1]
+//   region 0: Pass 1 Opaque Back-culled      [0 .. cap-1]
+//   region 1: Pass 1 Opaque Two-sided        [cap .. 2*cap-1]
+//   region 2: Pass 2 Opaque Back-culled      [2*cap .. 3*cap-1]
+//   region 3: Pass 2 Opaque Two-sided        [3*cap .. 4*cap-1]
+//   region 4: Pass 1 Alpha Back-culled       [4*cap .. 5*cap-1]
+//   region 5: Pass 1 Alpha Two-sided         [5*cap .. 6*cap-1]
+//   region 6: Pass 2 Alpha Back-culled       [6*cap .. 7*cap-1]
+//   region 7: Pass 2 Alpha Two-sided         [7*cap .. 8*cap-1]
 layout(set = 0, binding = 4, std430) writeonly buffer IndirectBuf { DrawIndexedIndirectCmd cmds[]; };
 
-// counts[0] = p1Back, counts[1] = p1TwoSided, counts[2] = rejectedCount,
-// counts[3] = p2Back, counts[4] = p2TwoSided,
-// counts[5] = frustumCulled, counts[6] = p1HizOccluded, counts[7] = p2Dropped
+// counts[0] = p1OpaqueBack, counts[1] = p1OpaqueTwoSided, counts[2] = rejectedCount,
+// counts[3] = p2OpaqueBack, counts[4] = p2OpaqueTwoSided,
+// counts[5] = frustumCulled, counts[6] = p1HizOccluded, counts[7] = p2Dropped,
+// counts[8] = p1AlphaBack, counts[9] = p1AlphaTwoSided,
+// counts[10] = p2AlphaBack, counts[11] = p2AlphaTwoSided
 layout(set = 0, binding = 5, std430) buffer CountBuf   { uint counts[]; };
 layout(set = 0, binding = 6, std430) buffer RejectBuf  { uint rejected[]; };
 
@@ -149,7 +155,10 @@ void main() {
 
     if (visible) {
         const bool twoSided = (inst.geom.w & GW_FLAG_TWO_SIDED) != 0u;
-        EmitCmd(idx, twoSided ? (3u * cap) : (2u * cap), twoSided ? 4u : 3u, cap);
+        const bool alphaTest = (inst.geom.w & GW_FLAG_ALPHA_TEST) != 0u;
+        const uint region = (alphaTest ? 6u : 2u) + (twoSided ? 1u : 0u);
+        const uint countSlot = (alphaTest ? 10u : 3u) + (twoSided ? 1u : 0u);
+        EmitCmd(idx, region * cap, countSlot, cap);
     }
 #else
     if (gid >= instCount) return;
@@ -220,6 +229,9 @@ void main() {
     }
 
     const bool twoSided = (inst.geom.w & GW_FLAG_TWO_SIDED) != 0u;
-    EmitCmd(gid, twoSided ? cap : 0u, twoSided ? 1u : 0u, cap);
+    const bool alphaTest = (inst.geom.w & GW_FLAG_ALPHA_TEST) != 0u;
+    const uint region = (alphaTest ? 4u : 0u) + (twoSided ? 1u : 0u);
+    const uint countSlot = (alphaTest ? 8u : 0u) + (twoSided ? 1u : 0u);
+    EmitCmd(gid, region * cap, countSlot, cap);
 #endif
 }

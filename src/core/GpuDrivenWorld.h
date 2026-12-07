@@ -116,19 +116,34 @@ namespace GpuDrivenWorld {
 		bool twoSided,
 		bool skinnedAlphaTest,
 		bool minBlend = false);
+	void RenderReflCubePass(
+		IDirect3DDevice9* dev,
+		const D3DXMATRIX& faceVP,
+		const D3DXVECTOR4 psConsts[13],
+		const D3DVIEWPORT9& vp,
+		RenderPass* opaquePass,
+		RenderPass* alphaPass,
+		RenderPass* skinnedPass,
+		bool twoSided,
+		bool skinnedAlphaTest);
 	void OnFrameEnd();
 	void ReleaseResources();
 	const LiveStats& GetStats();
 
 	struct MaterialInfo {
-		bool  skip = false;       // true for vertex-animated materials (ClothWind, PlantPass, TreeFoliagePass) or MaterialRules DebugView
-		UInt8 matClass = 1u;      // 1 = world, 2 = worn gear (Bip01), 11..14 = MaterialSSS model
-		float metal = 0.0f;       // MaterialRules metal strength (0..1)
-		float roughMin = -1.0f;   // MaterialRules roughMin (< 0 = none)
-		float roughMax = -1.0f;   // MaterialRules roughMax
-		bool  envLive = false;    // RmaosDraw::EnvData::Live
-		float envAmount = 0.5f;   // RmaosDraw::EnvData::Amount
-		float envNoMask = 0.0f;   // RmaosDraw::EnvData::NoMask
+		bool               skip = false;             // true for unsupported vertex animation / MaterialRules DebugView
+		UInt8              skipSub = 0u;             // 1=rmaos 2=cloth 3=tree 4=plant 5=pipboy 6=debug
+		UInt8              matClass = 1u;            // 1 = world, 2 = worn gear (Bip01), 11..14 = MaterialSSS model
+		bool               hasRule = false;          // true if a MaterialRules entry applies
+		float              metal = 0.0f;             // MaterialRules metal strength (0..1)
+		float              roughMin = -1.0f;         // MaterialRules roughMin (< 0 = none)
+		float              roughMax = -1.0f;         // MaterialRules roughMax
+		bool               envLive = false;          // RmaosDraw::EnvData::Live
+		float              envAmount = 0.5f;         // RmaosDraw::EnvData::Amount
+		float              envNoMask = 0.0f;         // RmaosDraw::EnvData::NoMask
+		IDirect3DTexture9* rmaosTex = nullptr;       // _rmaos sidecar texture (when ready & no coat)
+		float              rmaosAoStrength = 0.0f;   // _rmaos AO strength
+		bool               rmaosMetalFromMap = false;// _rmaos MetalFromMap switch
 	};
 
 	// Optional callbacks populated by Render.cpp for Render-module helpers (ClothWind/PlantPass/MaterialRules/EnvData/SpecFade/ObjectMotion).

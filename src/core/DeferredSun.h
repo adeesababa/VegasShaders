@@ -196,6 +196,7 @@ namespace DeferredSun {
 	inline unsigned long long SkipLogs = 0, StatSkippedFrames = 0;
 	// UNOFFICIAL 2026-11-21 (Phase 2): Vulkan Compute DeferredSun pass (Compute\DeferredSun.spv)
 	inline ID3D9NvrExtPipeline* ComputePipeline = nullptr;
+	inline ID3D9NvrExtPipeline* ComputeFastPipeline = nullptr;
 	inline ID3D9NvrExtBuffer* ComputeUbo = nullptr;
 	inline IDirect3DTexture9* ComputeRt0DummyTex = nullptr;
 	inline IDirect3DSurface9* ComputeRt0DummySurf = nullptr;
@@ -643,7 +644,15 @@ namespace DeferredSun {
 				Logger::Log("[WARNING] UNOFFICIAL DeferredSun: Compute\\DeferredSun.spv could not be set up; using D3D9 pass");
 				return false;
 			}
+			if (FAILED(DxvkCompute::Extension()->UpdateBuffer(ComputeUbo, (UINT)offsetof(ComputeConstants, pbrDfg), (UINT)sizeof(kPbrDfgLut), kPbrDfgLut))) {
+				DxvkCompute::Drop(ComputePipeline);
+				DxvkCompute::Drop(ComputeUbo);
+				ComputeFailed = true;
+				return false;
+			}
 			Logger::Log("UNOFFICIAL DeferredSun: Vulkan compute path ready (Compute\\DeferredSun.spv)");
+			ComputeFastPipeline = DxvkCompute::CreatePipeline("DeferredSun-fast", kBindings, _countof(kBindings), sizeof(ComputePush), true);
+			if (ComputeFastPipeline) Logger::Log("UNOFFICIAL DeferredSun: lean fast-path compute ready (Compute\\DeferredSun-fast.spv)");
 		}
 		if (!ComputeRt0DummySurf) {
 			if (FAILED(d->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &ComputeRt0DummyTex, NULL)) ||
@@ -897,8 +906,7 @@ namespace DeferredSun {
 				cb.pbrReflHandoff[1] = std::clamp(refl->Settings.MaterialMaxRoughness, 0.05f, 1.0f);
 			}
 		}
-		memcpy(cb.pbrDfg, kPbrDfgLut, sizeof(cb.pbrDfg));	// PBR v2 table (read only when kFlagPbrV2 is set)
-		if (FAILED(ext->UpdateBuffer(ComputeUbo, 0, sizeof(cb), &cb))) return false;
+		if (FAILED(ext->UpdateBuffer(ComputeUbo, 0, (UINT)offsetof(ComputeConstants, pbrDfg), &cb))) return false;
 
 		IDirect3DSurface9* skinSpecTarget = (DeferredLamps::SkinCompiledIn() && DeferredLamps::SkinSpecSurface)
 			? DeferredLamps::SkinSpecSurface : ComputeSpecDummySurf;
@@ -932,8 +940,37 @@ namespace DeferredSun {
 			{ 2, NVR_EXT_BIND_SAMPLER,        mipSampler ? mipSampler : DxvkCompute::LinearClamp(), 0, 0, 0, FALSE },
 		};
 		ComputePush push = { 0, 0, flags, 0 };
+		constexpr UINT kFastMustOn =
+			(1u << 0u) |  // kFlagGBufferV2
+			(1u << 1u) |  // kFlagLinearLighting
+			(1u << 6u) |  // kFlagDepthIsLinear
+			(1u << 9u) |  // kFlagForwardShadows
+			(1u << 21u) | // kFlagIsExterior
+			(1u << 25u);  // kFlagPbrV2
+		constexpr UINT kFastMustOff =
+			(1u << 10u) | // kFlagContactHardening
+			(1u << 12u) | // kFlagRtSunLookup
+			(1u << 13u) | // kFlagRtSunFirst
+			(1u << 24u) | // kFlagViewModel
+			(1u << 27u) | // kFlagWetFilm
+			(1u << 29u);  // kFlagVmCoat
+		const bool useFast = ComputeFastPipeline != nullptr &&
+			DebugView == 0 &&
+			(flags & kFastMustOn) == kFastMustOn &&
+			(flags & kFastMustOff) == 0u;
+		{
+			static bool loggedFast = false, loggedSlow = false;
+			if (useFast && !loggedFast) {
+				loggedFast = true;
+				Logger::Log("UNOFFICIAL DeferredSun: fast compute pipeline ACTIVE (flags=0x%08X)", flags);
+			} else if (!Vm.on && !useFast && ComputeFastPipeline != nullptr && !loggedSlow) {
+				loggedSlow = true;
+				Logger::Log("UNOFFICIAL DeferredSun: fast compute pipeline SKIPPED (dbg=%d flags=0x%08X missingOn=0x%08X badOff=0x%08X)",
+					DebugView, flags, kFastMustOn & ~flags, kFastMustOff & flags);
+			}
+		}
 		NVR_EXT_DISPATCH_DESC dispatch = {};
-		dispatch.pPipeline = ComputePipeline;
+		dispatch.pPipeline = useFast ? ComputeFastPipeline : ComputePipeline;
 		dispatch.BindingCount = _countof(bindings);
 		dispatch.pBindings = bindings;
 		dispatch.pPushData = &push;

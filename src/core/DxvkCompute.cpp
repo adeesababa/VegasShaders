@@ -2,6 +2,9 @@
 #include "DxvkLoader.h"
 #include "ShaderTemplate.h"
 #include <unordered_map>
+#include <deque>
+#include <memory>
+#include "GpuProfiler.h"
 #include "RenderRect.h"	// UNOFFICIAL 2026-10-27 RenderScale v2
 #include "CapturedNormals.h"	// UNOFFICIAL 2026-10-28 (DisplaceObjectsLayout)
 #include "MixCheck.h"	// UNOFFICIAL 2026-10-30 NvrDxvkMixCheck
@@ -15,6 +18,131 @@ ID3D9NvrExtSampler* DxvkCompute::SamplerLinear = nullptr;
 ID3D9NvrExtSampler* DxvkCompute::SamplerPoint = nullptr;
 ID3D9NvrExtSampler* DxvkCompute::SamplerWrap = nullptr;
 ID3D9NvrExtSampler* DxvkCompute::SamplerPointWrap = nullptr;
+
+namespace {
+	bool sF10Profiling = false;
+	bool sProbeProfiling = false;
+	bool sExtProfilingActive = false;
+	bool sSpvTiming = false;
+	IDirect3DDevice9* sSpvDevice = nullptr;
+
+	struct SpvTimerEntry {
+		std::string label;
+		std::unique_ptr<GpuTimer> timer;
+	};
+	std::unordered_map<ID3D9NvrExtPipeline*, std::string> sPipelineNames;
+	std::unordered_map<ID3D9NvrExtPipeline*, SpvTimerEntry> sSpvTimers;
+
+	void RegisterPipelineName(ID3D9NvrExtPipeline* pipeline, const char* name) {
+		if (!pipeline || !name || !name[0]) return;
+		if (sPipelineNames.find(pipeline) == sPipelineNames.end())
+			sPipelineNames[pipeline] = name;
+	}
+
+	GpuTimer* TimerForPipeline(ID3D9NvrExtPipeline* pipeline) {
+		if (!sSpvTiming || !sSpvDevice || !pipeline) return nullptr;
+		auto it = sSpvTimers.find(pipeline);
+		if (it != sSpvTimers.end()) return it->second.timer.get();
+		auto nit = sPipelineNames.find(pipeline);
+		if (nit == sPipelineNames.end()) return nullptr;
+		SpvTimerEntry& e = sSpvTimers[pipeline];
+		e.label = "[SPV] " + nit->second;
+		e.timer.reset(new GpuTimer(e.label.c_str()));
+		return e.timer.get();
+	}
+
+	class TimingNvrExt final : public ID3D9NvrExt {
+	public:
+		ID3D9NvrExt* Inner = nullptr;
+
+		HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
+			return Inner->QueryInterface(riid, ppvObject);
+		}
+		ULONG STDMETHODCALLTYPE AddRef() override { return Inner->AddRef(); }
+		ULONG STDMETHODCALLTYPE Release() override { return Inner->Release(); }
+
+		void STDMETHODCALLTYPE GetInfo(NVR_EXT_INFO* pInfo) override { Inner->GetInfo(pInfo); }
+		HRESULT STDMETHODCALLTYPE CreateComputePipeline(const NVR_EXT_COMPUTE_PIPELINE_DESC* pDesc, ID3D9NvrExtPipeline** ppPipeline) override {
+			HRESULT hr = Inner->CreateComputePipeline(pDesc, ppPipeline);
+			if (SUCCEEDED(hr) && ppPipeline && *ppPipeline && pDesc && pDesc->pDebugName)
+				RegisterPipelineName(*ppPipeline, pDesc->pDebugName);
+			return hr;
+		}
+		HRESULT STDMETHODCALLTYPE CreateGraphicsPipeline(const NVR_EXT_GRAPHICS_PIPELINE_DESC* pDesc, ID3D9NvrExtPipeline** ppPipeline) override {
+			HRESULT hr = Inner->CreateGraphicsPipeline(pDesc, ppPipeline);
+			if (SUCCEEDED(hr) && ppPipeline && *ppPipeline && pDesc && pDesc->pDebugName)
+				RegisterPipelineName(*ppPipeline, pDesc->pDebugName);
+			return hr;
+		}
+		HRESULT STDMETHODCALLTYPE Draw(const NVR_EXT_DRAW_DESC* pDesc) override {
+			GpuTimer* t = (sSpvTiming && pDesc) ? TimerForPipeline(pDesc->pPipeline) : nullptr;
+			if (!t) return Inner->Draw(pDesc);
+			GpuProfileScope scope(*t, sSpvDevice);
+			return Inner->Draw(pDesc);
+		}
+		HRESULT STDMETHODCALLTYPE RegisterShaderReplacement(const NVR_EXT_SHADER_REPLACEMENT_DESC* pDesc) override {
+			return Inner->RegisterShaderReplacement(pDesc);
+		}
+		HRESULT STDMETHODCALLTYPE SetReplacementResources(UINT Count, const NVR_EXT_RESOURCE_BINDING* pBindings) override {
+			return Inner->SetReplacementResources(Count, pBindings);
+		}
+		HRESULT STDMETHODCALLTYPE CreateBuffer(const NVR_EXT_BUFFER_DESC* pDesc, ID3D9NvrExtBuffer** ppBuffer) override {
+			return Inner->CreateBuffer(pDesc, ppBuffer);
+		}
+		HRESULT STDMETHODCALLTYPE CreateSampler(const NVR_EXT_SAMPLER_DESC* pDesc, ID3D9NvrExtSampler** ppSampler) override {
+			return Inner->CreateSampler(pDesc, ppSampler);
+		}
+		HRESULT STDMETHODCALLTYPE Dispatch(const NVR_EXT_DISPATCH_DESC* pDesc) override {
+			GpuTimer* t = (sSpvTiming && pDesc) ? TimerForPipeline(pDesc->pPipeline) : nullptr;
+			if (!t) return Inner->Dispatch(pDesc);
+			GpuProfileScope scope(*t, sSpvDevice);
+			return Inner->Dispatch(pDesc);
+		}
+		HRESULT STDMETHODCALLTYPE UpdateBuffer(ID3D9NvrExtBuffer* pBuffer, UINT Offset, UINT Size, const void* pData) override {
+			return Inner->UpdateBuffer(pBuffer, Offset, Size, pData);
+		}
+		HRESULT STDMETHODCALLTYPE ClearBuffer(ID3D9NvrExtBuffer* pBuffer, UINT Offset, UINT Size, UINT Value) override {
+			return Inner->ClearBuffer(pBuffer, Offset, Size, Value);
+		}
+		HRESULT STDMETHODCALLTYPE CopyBuffer(ID3D9NvrExtBuffer* pDst, UINT DstOffset, ID3D9NvrExtBuffer* pSrc, UINT SrcOffset, UINT Size) override {
+			return Inner->CopyBuffer(pDst, DstOffset, pSrc, SrcOffset, Size);
+		}
+		HRESULT STDMETHODCALLTYPE CopyBufferToTexture(IUnknown* pTexture, UINT MipLevel, UINT Layer, ID3D9NvrExtBuffer* pSrc, UINT SrcOffset) override {
+			return Inner->CopyBufferToTexture(pTexture, MipLevel, Layer, pSrc, SrcOffset);
+		}
+		HRESULT STDMETHODCALLTYPE CopyTextureToBuffer(ID3D9NvrExtBuffer* pDst, UINT DstOffset, IUnknown* pTexture, UINT MipLevel, UINT Layer) override {
+			return Inner->CopyTextureToBuffer(pDst, DstOffset, pTexture, MipLevel, Layer);
+		}
+		HRESULT STDMETHODCALLTYPE ReadBuffer(ID3D9NvrExtBuffer* pBuffer, UINT Offset, UINT Size, void* pData) override {
+			return Inner->ReadBuffer(pBuffer, Offset, Size, pData);
+		}
+		HRESULT STDMETHODCALLTYPE DrawShifted(const NVR_EXT_DRAW_DESC* pDesc, FLOAT ShiftX, FLOAT ShiftY) override {
+			GpuTimer* t = (sSpvTiming && pDesc) ? TimerForPipeline(pDesc->pPipeline) : nullptr;
+			if (!t) return Inner->DrawShifted(pDesc, ShiftX, ShiftY);
+			GpuProfileScope scope(*t, sSpvDevice);
+			return Inner->DrawShifted(pDesc, ShiftX, ShiftY);
+		}
+		HRESULT STDMETHODCALLTYPE SetProfiling(BOOL Enable) override {
+			return Inner->SetProfiling(Enable);
+		}
+		HRESULT STDMETHODCALLTYPE GetProfile(NVR_EXT_PROFILE* pProfile) override {
+			return Inner->GetProfile(pProfile);
+		}
+		HRESULT STDMETHODCALLTYPE DrawDepthStencil(const NVR_EXT_DRAW_DESC* pDesc, const NVR_EXT_DEPTH_STENCIL* pDepthStencil, FLOAT ShiftX, FLOAT ShiftY) override {
+			GpuTimer* t = (sSpvTiming && pDesc) ? TimerForPipeline(pDesc->pPipeline) : nullptr;
+			if (!t) return Inner->DrawDepthStencil(pDesc, pDepthStencil, ShiftX, ShiftY);
+			GpuProfileScope scope(*t, sSpvDevice);
+			return Inner->DrawDepthStencil(pDesc, pDepthStencil, ShiftX, ShiftY);
+		}
+	};
+	TimingNvrExt sTimingProxy;
+}
+
+ID3D9NvrExt* DxvkCompute::Extension() {
+	if (!Ext) return nullptr;
+	sTimingProxy.Inner = Ext;
+	return &sTimingProxy;
+}
 
 void DxvkCompute::Initialize(IDirect3DDevice9* device) {
 	Ext = nullptr;
@@ -140,6 +268,7 @@ ID3D9NvrExtPipeline* DxvkCompute::CreatePipeline(const char* Name, const NVR_EXT
 		return nullptr;
 	}
 	Logger::Log("UNOFFICIAL Vegas Shaders DXVK:compute pipeline %s ready (%u bindings, %u push bytes)", Name, Count, PushSize);
+	RegisterPipelineName(pipeline, Name);
 	return pipeline;
 }
 
@@ -230,6 +359,7 @@ ID3D9NvrExtPipeline* DxvkCompute::CreateGraphicsPipeline(const char* Name, const
 		return nullptr;
 	}
 	Logger::Log("UNOFFICIAL Vegas Shaders DXVK:pass %s ready (%u bindings, %u push bytes, %u target%s)", Name, Count, PushSize, TargetCount, TargetCount == 1 ? "" : "s");
+	RegisterPipelineName(pipeline, Name);
 	return pipeline;
 }
 
@@ -279,14 +409,82 @@ bool DxvkCompute::PassesOnRect() {
 	return TheSettingManager->SettingsMain.Main.NvrDxvkPasses && Available();
 }
 
+bool DxvkCompute::ReadProfileRaw(NVR_EXT_PROFILE& Out) {
+	if (!Ext || ExtInfo.ExtVersionMinor < 5) return false;
+	return SUCCEEDED(Ext->GetProfile(&Out));
+}
+
+DxvkCompute::DxvkProfileDelta DxvkCompute::ComputeProfileDelta(const NVR_EXT_PROFILE& A, const NVR_EXT_PROFILE& B) {
+	DxvkProfileDelta d = {};
+	if (B.Frames <= A.Frames || B.TimeUs <= A.TimeUs) return d;
+	const double f = (double)(B.Frames - A.Frames);
+	const double timed = (double)(B.TimedFrames - A.TimedFrames);
+	const double us = (double)(B.TimeUs - A.TimeUs);
+	const double ticksPerMs = (B.Tsc > A.Tsc) ? (double)(B.Tsc - A.Tsc) / us * 1000.0 : 0.0;
+	const double calls = (double)(B.ApiCalls - A.ApiCalls);
+	const double frameMs = us / 1000.0 / f;
+	const double apiMs = (timed > 0.0 && ticksPerMs > 0.0)
+		? ((double)(B.ApiTicks - A.ApiTicks) - calls * (double)B.OverheadTicks100 / 100.0) / ticksPerMs / timed : 0.0;
+	const double presentWaitMs = (timed > 0.0 && ticksPerMs > 0.0)
+		? (double)(B.TimedWaitTicks - A.TimedWaitTicks) / ticksPerMs / timed : 0.0;
+	const double csSyncMs = (double)(B.CsSyncUs - A.CsSyncUs) / 1000.0 / f;
+	const double gpuSyncMs = (double)(B.GpuSyncUs - A.GpuSyncUs) / 1000.0 / f;
+	d.valid = true;
+	d.frames = f;
+	d.frameMs = frameMs;
+	d.apiMs = apiMs;
+	d.dxvkWorkMs = apiMs - presentWaitMs - csSyncMs - gpuSyncMs;
+	d.presentWaitMs = presentWaitMs;
+	d.csSyncMs = csSyncMs;
+	d.gpuSyncMs = gpuSyncMs;
+	d.csBusyMs = frameMs - (double)(B.CsIdleUs - A.CsIdleUs) / 1000.0 / f;
+	d.gpuBusyMs = frameMs - (double)(B.GpuIdleUs - A.GpuIdleUs) / 1000.0 / f;
+	d.draws = (double)(B.Draws - A.Draws) / f;
+	d.renderPasses = (double)(B.RenderPasses - A.RenderPasses) / f;
+	d.barriers = (double)(B.Barriers - A.Barriers) / f;
+	d.submits = (double)(B.Submits - A.Submits) / f;
+	d.csChunks = (double)(B.CsChunks - A.CsChunks) / f;
+	d.apiCalls = timed > 0.0 ? calls / timed : 0.0;
+	d.newPipelines = B.GraphicsPipelines >= A.GraphicsPipelines ? (B.GraphicsPipelines - A.GraphicsPipelines) : 0;
+	return d;
+}
+
+static void SyncExtProfilingState() {
+	if (!DxvkCompute::HasExtension() || DxvkCompute::Info().ExtVersionMinor < 5) return;
+	const bool want = sF10Profiling || sProbeProfiling;
+	if (want != sExtProfilingActive) {
+		sExtProfilingActive = want;
+		DxvkCompute::Extension()->SetProfiling(want ? TRUE : FALSE);
+	}
+}
+
+void DxvkCompute::SetProbeProfiling(bool On) {
+	sProbeProfiling = On;
+	SyncExtProfilingState();
+}
+
+void DxvkCompute::SetSpvTiming(bool On, IDirect3DDevice9* Device) {
+	sSpvTiming = On;
+	sSpvDevice = Device;
+	if (!On) sSpvTimers.clear();
+}
+
+bool DxvkCompute::SpvTimingActive() {
+	return sSpvTiming && sSpvDevice != nullptr && Ext != nullptr;
+}
+
+const char* DxvkCompute::PipelineName(ID3D9NvrExtPipeline* Pipeline) {
+	auto it = sPipelineNames.find(Pipeline);
+	return it != sPipelineNames.end() ? it->second.c_str() : nullptr;
+}
+
 void DxvkCompute::ProfileTick(bool On) {
-	static bool profiling = false;
 	static unsigned frames = 0;
 	static NVR_EXT_PROFILE last = {};
 	if (!Ext || ExtInfo.ExtVersionMinor < 5) return;
-	if (On != profiling) {
-		profiling = On;
-		Ext->SetProfiling(On ? TRUE : FALSE);
+	if (On != sF10Profiling) {
+		sF10Profiling = On;
+		SyncExtProfilingState();
 		if (On) { Ext->GetProfile(&last); frames = 0; }
 		Logger::Log("DXVK PROFILE %s (every 8th frame's D3D9 calls timed; a line every 120 frames)", On ? "on" : "off");
 		return;
@@ -296,28 +494,14 @@ void DxvkCompute::ProfileTick(bool On) {
 
 	NVR_EXT_PROFILE now = {};
 	if (FAILED(Ext->GetProfile(&now))) return;
-	const double f = (double)(now.Frames - last.Frames), timed = (double)(now.TimedFrames - last.TimedFrames);
-	const double us = (double)(now.TimeUs - last.TimeUs);
-	if (f < 1.0 || us <= 0.0) { last = now; return; }
-	const double ticksPerMs = (double)(now.Tsc - last.Tsc) / us * 1000.0;
-	const double calls = (double)(now.ApiCalls - last.ApiCalls);
-	const double frameMs = us / 1000.0 / f;
-	// The game thread inside D3D9 calls (timed frames, the timer's own cost taken off), and the waits inside that.
-	const double apiMs = timed > 0.0 ? ((double)(now.ApiTicks - last.ApiTicks) - calls * (double)now.OverheadTicks100 / 100.0) / ticksPerMs / timed : 0.0;
-	const double presentWaitMs = timed > 0.0 ? (double)(now.TimedWaitTicks - last.TimedWaitTicks) / ticksPerMs / timed : 0.0;
-	const double csSyncMs = (double)(now.CsSyncUs - last.CsSyncUs) / 1000.0 / f;
-	const double gpuSyncMs = (double)(now.GpuSyncUs - last.GpuSyncUs) / 1000.0 / f;
-	const double dxvkWorkMs = apiMs - presentWaitMs - csSyncMs - gpuSyncMs;
-	const double csBusyMs = frameMs - (double)(now.CsIdleUs - last.CsIdleUs) / 1000.0 / f;
-	const double gpuBusyMs = frameMs - (double)(now.GpuIdleUs - last.GpuIdleUs) / 1000.0 / f;
+	const DxvkProfileDelta d = ComputeProfileDelta(last, now);
+	if (!d.valid) { last = now; return; }
 	const char* passesKind = PassesOn() ? "Vulkan" : (PassesOnRect() && RenderRect::Active()) ? "Vulkan (rect)" : "D3D9";
 	Logger::Log("DXVK PROFILE frame %.2f ms (%.0f frames, passes %s) | game thread: outside D3D9 %.2f, inside D3D9 %.2f = DXVK work %.2f + "
 		"present wait %.2f + wait for DXVK thread %.2f + wait for GPU %.2f (%.0f calls) | DXVK thread busy %.2f | GPU busy %.2f | per frame: "
 		"draws %.0f, render passes %.0f, barriers %.0f, submits %.1f, chunks %.0f | new pipelines %llu",
-		frameMs, f, passesKind, frameMs - apiMs, apiMs, dxvkWorkMs, presentWaitMs, csSyncMs, gpuSyncMs, timed > 0.0 ? calls / timed : 0.0,
-		csBusyMs, gpuBusyMs, (double)(now.Draws - last.Draws) / f, (double)(now.RenderPasses - last.RenderPasses) / f,
-		(double)(now.Barriers - last.Barriers) / f, (double)(now.Submits - last.Submits) / f, (double)(now.CsChunks - last.CsChunks) / f,
-		(unsigned long long)(now.GraphicsPipelines - last.GraphicsPipelines));
+		d.frameMs, d.frames, passesKind, d.frameMs - d.apiMs, d.apiMs, d.dxvkWorkMs, d.presentWaitMs, d.csSyncMs, d.gpuSyncMs, d.apiCalls,
+		d.csBusyMs, d.gpuBusyMs, d.draws, d.renderPasses, d.barriers, d.submits, d.csChunks, d.newPipelines);
 	last = now;
 }
 

@@ -53,16 +53,20 @@ vec3 nvrPositionFromPost(vec2 uv, float post, mat4 invProjection) {
 // (the positions come from the post-projection depths); it is kept for the call's shape.
 vec3 viewNormalFromTaps(vec2 uv, vec2 texel, mat4 invProjection, float farZ,
                         vec2 c, vec2 r1, vec2 r2, vec2 l1, vec2 l2, vec2 u1, vec2 u2, vec2 d1, vec2 d2) {
+    float errL = abs((2.0 * l1.x - l2.x) - c.x);
+    float errR = abs((2.0 * r1.x - r2.x) - c.x);
+    float errU = abs((2.0 * u1.x - u2.x) - c.x);
+    float errD = abs((2.0 * d1.x - d2.x) - c.x);
     vec3 pC = nvrPositionFromPost(uv, c.y, invProjection);
-    vec3 pR1 = nvrPositionFromPost(uv + vec2(1.0, 0.0) * texel, r1.y, invProjection);
-    vec3 pR2 = nvrPositionFromPost(uv + vec2(2.0, 0.0) * texel, r2.y, invProjection);
-    vec3 pL1 = nvrPositionFromPost(uv + vec2(-1.0, 0.0) * texel, l1.y, invProjection);
-    vec3 pL2 = nvrPositionFromPost(uv + vec2(-2.0, 0.0) * texel, l2.y, invProjection);
-    vec3 pU1 = nvrPositionFromPost(uv + vec2(0.0, -1.0) * texel, u1.y, invProjection);
-    vec3 pU2 = nvrPositionFromPost(uv + vec2(0.0, -2.0) * texel, u2.y, invProjection);
-    vec3 pD1 = nvrPositionFromPost(uv + vec2(0.0, 1.0) * texel, d1.y, invProjection);
-    vec3 pD2 = nvrPositionFromPost(uv + vec2(0.0, 2.0) * texel, d2.y, invProjection);
-    return nvrNormal(pC, pL1, pL2, pR1, pR2, pU1, pU2, pD1, pD2);
+    vec3 pX = errL < errR
+        ? pC - nvrPositionFromPost(uv + vec2(-1.0, 0.0) * texel, l1.y, invProjection)
+        : nvrPositionFromPost(uv + vec2(1.0, 0.0) * texel, r1.y, invProjection) - pC;
+    vec3 pY = errD < errU
+        ? pC - nvrPositionFromPost(uv + vec2(0.0, 1.0) * texel, d1.y, invProjection)
+        : nvrPositionFromPost(uv + vec2(0.0, -1.0) * texel, u1.y, invProjection) - pC;
+    vec3 n = cross(pY, pX);
+    float len = length(n);
+    return len > 1.0e-12 ? n / len : vec3(0.0, 0.0, -1.0);
 }
 
 // Inline CapturedNormals merge (mirrors core/CapturedNormals.h MergeIntoNormals):

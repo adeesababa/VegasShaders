@@ -16,6 +16,7 @@ Footprints = true                    # UNOFFICIAL (2026-11-28), live: walking th
 GibBursts = true                     # UNOFFICIAL (2026-11-28), live: 3D explosive gore streaks and crimson mist bursts on kills and dismemberments.
 LensSplats = true                    # UNOFFICIAL (2026-11-28), live: close-range kills and gibs splatter wet crimson droplets onto your camera lens.
 Distance = 1800.0                    # [400.0-4000.0] UNOFFICIAL (2026-11-28), live: world distance (game units) at which blood fluid simulation and rendering fade out.
+HideVanillaDecals = false            # UNOFFICIAL (2026-12-05), live: hides vanilla ground and world blood decals while BloodFluid is enabled (keeps character wound decals and HandBlood intact).
 DebugView = 0                        # [0-1] UNOFFICIAL (2026-11-28), live, test only: 1 overlays captured floor confidence (blue seed, yellow inpainted, green observed) and fluid thickness.
 
 [_Shaders.BloodFluid.Status]

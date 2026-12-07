@@ -1687,8 +1687,11 @@ void EffectChain::Run(ShaderManager* manager, Stage stage, ChainContext& ctx) {
 	TheTextureManager->TargetsFrame();	// UNOFFICIAL 2026-11-12 (memleak) idle targets: an effect switched on since the frame began
 	const Step* steps = stage == PreTonemap ? PreTonemapSteps : PostTonemapSteps;
 	const size_t count = stage == PreTonemap ? _countof(PreTonemapSteps) : _countof(PostTonemapSteps);
+	void (*stepCb)(const char*, double) = OnStepCpu;
 	for (size_t i = 0; i < count && !ctx.stop; i++) {
 		SessionLog::StageScope stage(steps[i].name);	// UNOFFICIAL 2026-11-07 (perf-ptcost): the step's name for the CRASH and STALL lines
+		const double t0 = stepCb ? CpuTimer::NowMs() : 0.0;
 		(manager->*steps[i].function)(ctx);
+		if (stepCb) stepCb(steps[i].name, CpuTimer::NowMs() - t0);
 	}
 }

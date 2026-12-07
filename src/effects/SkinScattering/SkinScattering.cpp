@@ -6,6 +6,7 @@
 #include "../../core/TemporalBackbone.h"	// UNOFFICIAL 2026-11-01 SharedNoise
 #include "../../core/PassSums.h"
 #include "../../core/DxvkCompute.h"	// UNOFFICIAL 2026-10-25 (NVR DXVK)
+#include "../../core/MixCheck.h"
 #include "../../core/RenderRect.h"	// UNOFFICIAL 2026-11-18 next-111: the blur in the rect frame (ShouldRender)
 #include "../../core/CapturedNormals.h"	// UNOFFICIAL 2026-10-31 AlbedoBuffer: the skin's albedo target is its skin source (NoteSkinAlbedo)
 #include "../../core/DeferredSkin.h"	// UNOFFICIAL 2026-11-15 DeferredSkin: its records write the G-buffer, not these targets; DeferredSkinBlur fills them
@@ -179,6 +180,13 @@ void SkinScatteringEffect::ReleaseTarget() {
 	if (AlbedoMSAASurface) { AlbedoMSAASurface->Release(); AlbedoMSAASurface = nullptr; }
 	if (AlbedoTextureSurface) { AlbedoTextureSurface->Release(); AlbedoTextureSurface = nullptr; }
 	if (AlbedoTexture) { AlbedoTexture->Release(); AlbedoTexture = nullptr; }
+	if (extTempSurf) { extTempSurf->Release(); extTempSurf = nullptr; }
+	if (extTempTex) { extTempTex->Release(); extTempTex = nullptr; }
+	if (extOutSurf) { extOutSurf->Release(); extOutSurf = nullptr; }
+	if (extOutTex) { extOutTex->Release(); extOutTex = nullptr; }
+	if (extDummySurf) { extDummySurf->Release(); extDummySurf = nullptr; }
+	if (extDummyTex) { extDummyTex->Release(); extDummyTex = nullptr; }
+	extScratchDesc = {};
 	TargetDesc = {};
 	// Every shader that sampled the old textures holds their raw pointers.
 	ClearSampler("TESR_SkinScatterBuffer", strlen("TESR_SkinScatterBuffer"));
@@ -269,6 +277,93 @@ void SkinScatteringEffect::BeginFrame() {
 	Unbind();
 	ClearedThisFrame = false;
 	SkinDrawn = false;
+	HasSkinBounds = false;
+	SawSkinGeom = false;
+	FullScreenBounds = false;
+	BoundsMinX = BoundsMinY = BoundsMaxX = BoundsMaxY = 0;
+}
+
+void SkinScatteringEffect::NoteSkinGeometry(const NiGeometry* geometry) {
+	if (!InWorldScene || FullScreenBounds) return;
+	SawSkinGeom = true;
+	const UINT rw = RenderRect::Active() ? RenderRect::Width(TheRenderManager->width) : TheRenderManager->width;
+	const UINT rh = RenderRect::Active() ? RenderRect::Height(TheRenderManager->height) : TheRenderManager->height;
+	if (!rw || !rh || !geometry || !geometry->m_kWorldBound || !(geometry->m_kWorldBound->Radius > 0.0f)) {
+		FullScreenBounds = true;
+		return;
+	}
+	const NiBound* b = geometry->m_kWorldBound;
+	const float cx = b->Center.x - TheRenderManager->CameraPosition.x;
+	const float cy = b->Center.y - TheRenderManager->CameraPosition.y;
+	const float cz = b->Center.z - TheRenderManager->CameraPosition.z;
+	const float r = b->Radius * 1.15f;
+	const D3DXMATRIX& view = TheRenderManager->viewMatrix;
+	const D3DXMATRIX& proj = TheRenderManager->projMatrix;
+	const float nearZ = (std::max)(TheRenderManager->CameraData.x, 1.0f);
+
+	D3DXMATRIX vp;
+	D3DXMatrixMultiply(&vp, &view, &proj);
+
+	const D3DXVECTOR4 center4(cx, cy, cz, 1.0f);
+	D3DXVECTOR4 centerV;
+	D3DXVec4Transform(&centerV, &center4, &view);
+	if (centerV.z - r <= nearZ * 1.15f) {
+		if (centerV.z + r > nearZ) FullScreenBounds = true;
+		return;
+	}
+
+	float umin = 1e9f, umax = -1e9f, vmin = 1e9f, vmax = -1e9f;
+	for (int k = 0; k < 8; k++) {
+		const D3DXVECTOR4 pt(
+			cx + ((k & 1) ? r : -r),
+			cy + ((k & 2) ? r : -r),
+			cz + ((k & 4) ? r : -r),
+			1.0f);
+		D3DXVECTOR4 clip;
+		D3DXVec4Transform(&clip, &pt, &vp);
+		if (clip.w <= 1.0e-4f) {
+			FullScreenBounds = true;
+			return;
+		}
+		const float invW = 1.0f / clip.w;
+		const float sx = (clip.x * invW * 0.5f + 0.5f) * (float)rw;
+		const float sy = (-clip.y * invW * 0.5f + 0.5f) * (float)rh;
+		umin = (std::min)(umin, sx); umax = (std::max)(umax, sx);
+		vmin = (std::min)(vmin, sy); vmax = (std::max)(vmax, sy);
+	}
+	constexpr int kPadPx = 64;
+	const int x0 = (std::max)(0, (int)floorf(umin) - kPadPx);
+	const int y0 = (std::max)(0, (int)floorf(vmin) - kPadPx);
+	const int x1 = (std::min)((int)rw, (int)ceilf(umax) + kPadPx);
+	const int y1 = (std::min)((int)rh, (int)ceilf(vmax) + kPadPx);
+	if (x1 <= x0 || y1 <= y0) return;
+
+	if (!HasSkinBounds || BoundsMaxX <= BoundsMinX || BoundsMaxY <= BoundsMinY) {
+		BoundsMinX = x0; BoundsMinY = y0; BoundsMaxX = x1; BoundsMaxY = y1;
+	} else {
+		BoundsMinX = (std::min)(BoundsMinX, x0);
+		BoundsMinY = (std::min)(BoundsMinY, y0);
+		BoundsMaxX = (std::max)(BoundsMaxX, x1);
+		BoundsMaxY = (std::max)(BoundsMaxY, y1);
+	}
+	HasSkinBounds = true;
+}
+
+bool SkinScatteringEffect::ActiveBoundsRect(UINT rw, UINT rh, RECT& out) const {
+	if (!rw || !rh) { out = { 0, 0, 0, 0 }; return false; }
+	if (!SawSkinGeom || FullScreenBounds) {
+		out = { 0, 0, (LONG)rw, (LONG)rh };
+		return true;
+	}
+	if (!HasSkinBounds) {
+		out = { 0, 0, 0, 0 };
+		return false;
+	}
+	out.left   = (std::max)(0L, (LONG)BoundsMinX);
+	out.top    = (std::max)(0L, (LONG)BoundsMinY);
+	out.right  = (std::min)((LONG)rw, (LONG)BoundsMaxX);
+	out.bottom = (std::min)((LONG)rh, (LONG)BoundsMaxY);
+	return out.right > out.left && out.bottom > out.top;
 }
 
 // Called by the SkinShader hook just before a skin geometry is drawn.
@@ -478,7 +573,11 @@ void SkinScatteringEffect::FillFromDeferredSkin() {
 	if (SceneDesc.MultiSampleType != D3DMULTISAMPLE_NONE || !EnsureTarget(SceneDesc)) { Scene->Release(); return; }
 	if (!ClearedThisFrame) { ClearTarget(Scene); ClearedThisFrame = true; }
 	Scene->Release();
-	if (DeferredSkin::FillBlurTargets(Device, MSAASurface ? MSAASurface : TextureSurface, AlbedoMSAASurface ? AlbedoMSAASurface : AlbedoTextureSurface, PassSums::Gamma, LinearScene::Linear))
+	const UINT rw = RenderRect::Active() ? RenderRect::Width(SceneDesc.Width) : SceneDesc.Width;
+	const UINT rh = RenderRect::Active() ? RenderRect::Height(SceneDesc.Height) : SceneDesc.Height;
+	RECT bounds = {};
+	if (!ActiveBoundsRect(rw, rh, bounds)) return;
+	if (DeferredSkin::FillBlurTargets(Device, MSAASurface ? MSAASurface : TextureSurface, AlbedoMSAASurface ? AlbedoMSAASurface : AlbedoTextureSurface, PassSums::Gamma, LinearScene::Linear, &bounds))
 		SkinDrawn = true;
 }
 
@@ -541,6 +640,18 @@ namespace {
 		D3DXMATRIX	View;
 		D3DXVECTOR4	RenderScale;
 	};
+	struct SkinScatterComputeUniforms {
+		D3DXVECTOR4	Data;
+		D3DXVECTOR4	Kernel[SkinScatteringEffect::KernelSamples];
+		D3DXVECTOR4	ReciprocalResolution;
+		D3DXVECTOR4	Debug;
+		D3DXVECTOR4	CameraData;
+		D3DXMATRIX	Projection;
+		D3DXMATRIX	View;
+		D3DXVECTOR4	RenderScale;
+		int			Rect[4];
+		int			Dims[4];
+	};
 	// Bindings as SkinScattering.frag declares them (the sampler heap is set 0, binding 0). The sampler's heap index goes to the
 	// push block at offset 0, which DXVK fills in.
 	const NVR_EXT_BINDING_DESC SkinScatterBindings[] = {
@@ -552,13 +663,136 @@ namespace {
 		{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 },	// Constants
 		{ 0, 0, NVR_EXT_BIND_SAMPLER,        0, NVR_EXT_VIEW_2D, FALSE, 0 },	// point clamp: index at push offset 0
 	};
+	const NVR_EXT_BINDING_DESC SkinScatterComputeBindings[] = {
+		{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE,  0, NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 1, NVR_EXT_BIND_SAMPLED_IMAGE,  1, NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 2, NVR_EXT_BIND_SAMPLED_IMAGE,  2, NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 3, NVR_EXT_BIND_SAMPLED_IMAGE,  3, NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 4, NVR_EXT_BIND_SAMPLED_IMAGE,  4, NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 5, NVR_EXT_BIND_STORAGE_IMAGE,  5, NVR_EXT_VIEW_2D, TRUE,  0 },
+		{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 },
+	};
 	struct SkinScatterPush { UInt32 samplerIndex; UInt32 firstPass; UInt32 pad[2]; };
+	struct SkinScatterComputePush { UInt32 firstPass; UInt32 pad[3]; };
 }
 
 bool SkinScatteringEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* RenderedSurface, UINT techniqueIndex, bool ClearRenderTarget, IDirect3DSurface9* SourceBuffer) {
 	if (techniqueIndex != 0 || ClearRenderTarget) return false;
 	IDirect3DTexture9* depth = TheShaderManager->Effects.CombineDepth ? TheShaderManager->Effects.CombineDepth->Textures.CombinedDepthTexture : nullptr;
 	if (!Texture || !AlbedoTexture || !depth || !TheTextureManager->SourceTexture || !TheTextureManager->RenderedTexture) return false;
+
+	D3DXVECTOR4 renderScaleVec(1.0f, 1.0f, 1.0f, 1.0f);
+	{
+		auto tbl = TheShaderManager->FindConstant("TESR_RenderScale");
+		if (tbl != TheShaderManager->ConstantsTable.end() && tbl->second) memcpy(&renderScaleVec, tbl->second, sizeof(renderScaleVec));
+	}
+
+	// Bounded-AABB Vulkan compute fast path (zero full-screen copy, skips non-skin pixels outside skin bounds)
+	FrameChain& chain = TheShaderManager->Chain;
+	const bool inChain = chain.Owns(RenderTarget, RenderedSurface);
+	IDirect3DSurface9* curSurface = inChain ? TheTextureManager->RenderedSurface : RenderTarget;
+	if (!extComputeFailed && Constants.Debug.x == 0.0f && (!inChain || !chain.IsDirectFinal(this)) && curSurface) {
+		D3DSURFACE_DESC curDesc = {};
+		if (SUCCEEDED(curSurface->GetDesc(&curDesc)) && curDesc.Format == D3DFMT_A16B16G16R16F && curDesc.MultiSampleType == D3DMULTISAMPLE_NONE) {
+			if (!extComputeTried) {
+				extComputeTried = true;
+				extComputePass = DxvkCompute::CreatePipeline("SkinScatteringCompute", SkinScatterComputeBindings, _countof(SkinScatterComputeBindings), sizeof(SkinScatterComputePush), false);
+				if (extComputePass) extComputeUniforms = DxvkCompute::CreateBuffer(sizeof(SkinScatterComputeUniforms), NVR_EXT_BUFFER_UNIFORM | NVR_EXT_BUFFER_TRANSFER_DST, "SkinScattering compute constants");
+				if (!extComputePass || !extComputeUniforms) {
+					DxvkCompute::Drop(extComputePass);
+					DxvkCompute::Drop(extComputeUniforms);
+					extComputeFailed = true;
+				}
+			}
+			if (!extComputeFailed && extComputePass && extComputeUniforms) {
+				const UINT rw = RenderRect::Active() ? RenderRect::Width(curDesc.Width) : curDesc.Width;
+				const UINT rh = RenderRect::Active() ? RenderRect::Height(curDesc.Height) : curDesc.Height;
+				RECT box = {};
+				if (!ActiveBoundsRect(rw, rh, box)) return true; // No visible skin on screen: 0 ms
+
+				if (!extTempTex || extScratchDesc.Width != curDesc.Width || extScratchDesc.Height != curDesc.Height) {
+					if (extTempSurf) { extTempSurf->Release(); extTempSurf = nullptr; }
+					if (extTempTex) { extTempTex->Release(); extTempTex = nullptr; }
+					if (extOutSurf) { extOutSurf->Release(); extOutSurf = nullptr; }
+					if (extOutTex) { extOutTex->Release(); extOutTex = nullptr; }
+					if (SUCCEEDED(Device->CreateTexture(curDesc.Width, curDesc.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &extTempTex, NULL)) &&
+						SUCCEEDED(extTempTex->GetSurfaceLevel(0, &extTempSurf)) &&
+						SUCCEEDED(Device->CreateTexture(curDesc.Width, curDesc.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &extOutTex, NULL)) &&
+						SUCCEEDED(extOutTex->GetSurfaceLevel(0, &extOutSurf))) {
+						extScratchDesc = curDesc;
+					} else {
+						extComputeFailed = true;
+					}
+				}
+				if (!extDummySurf) {
+					if (FAILED(Device->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &extDummyTex, NULL)) ||
+						FAILED(extDummyTex->GetSurfaceLevel(0, &extDummySurf))) {
+						extComputeFailed = true;
+					}
+				}
+				if (!extComputeFailed && extTempTex && extTempSurf && extOutSurf && extDummySurf) {
+					SkinScatterComputeUniforms cu = {};
+					cu.Data = Constants.Data;
+					memcpy(cu.Kernel, Constants.Kernel, sizeof(cu.Kernel));
+					cu.ReciprocalResolution = TheShaderManager->ShaderConst.ReciprocalResolution;
+					cu.Debug = Constants.Debug;
+					cu.CameraData = TheRenderManager->CameraData;
+					cu.Projection = TheRenderManager->projMatrix;
+					cu.View = TheRenderManager->viewMatrix;
+					cu.RenderScale = renderScaleVec;
+					cu.Rect[0] = (int)box.left; cu.Rect[1] = (int)box.top;
+					cu.Rect[2] = (int)(box.right - box.left); cu.Rect[3] = (int)(box.bottom - box.top);
+					cu.Dims[0] = (int)curDesc.Width; cu.Dims[1] = (int)curDesc.Height;
+					cu.Dims[2] = (int)rw; cu.Dims[3] = (int)rh;
+
+					ID3D9NvrExt* ext = DxvkCompute::Extension();
+					if (SUCCEEDED(ext->UpdateBuffer(extComputeUniforms, 0, sizeof(cu), &cu))) {
+						MixCheck::SetPass(Name);
+						NVR_EXT_RESOURCE_BINDING b1[] = {
+							{ 0, NVR_EXT_BIND_SAMPLED_IMAGE,  TheTextureManager->RenderedTexture, 0, 0, 0, FALSE },
+							{ 1, NVR_EXT_BIND_SAMPLED_IMAGE,  depth,                              0, 0, 0, FALSE },
+							{ 2, NVR_EXT_BIND_SAMPLED_IMAGE,  Texture,                            0, 0, 0, FALSE },
+							{ 3, NVR_EXT_BIND_SAMPLED_IMAGE,  AlbedoTexture,                      0, 0, 0, FALSE },
+							{ 4, NVR_EXT_BIND_SAMPLED_IMAGE,  TheTextureManager->RenderedTexture, 0, 0, 0, FALSE },
+							{ 5, NVR_EXT_BIND_STORAGE_IMAGE,  extTempSurf,                        0, 0, 0, FALSE },
+							{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, extComputeUniforms,                 0, 0, sizeof(cu), FALSE },
+						};
+						SkinScatterComputePush p1 = { 1u, 0u, 0u, 0u };
+						NVR_EXT_DISPATCH_DESC d1 = {};
+						d1.pPipeline = extComputePass;
+						d1.BindingCount = _countof(b1);
+						d1.pBindings = b1;
+						d1.pPushData = &p1;
+						d1.PushDataSize = sizeof(p1);
+						d1.GroupsX = (UINT)((cu.Rect[2] + 7) / 8);
+						d1.GroupsY = (UINT)((cu.Rect[3] + 7) / 8);
+						d1.GroupsZ = 1u;
+
+						DxvkCompute::PreLoad(b1, _countof(b1));
+						Device->SetRenderTarget(0, extDummySurf);
+						HRESULT hr = ext->Dispatch(&d1);
+						if (SUCCEEDED(hr)) {
+							b1[0].pResource = extTempTex;
+							b1[5].pResource = extOutSurf;
+							SkinScatterComputePush p2 = { 0u, 0u, 0u, 0u };
+							d1.pPushData = &p2;
+							hr = ext->Dispatch(&d1);
+						}
+						Device->SetRenderTarget(0, RenderTarget);
+						if (SUCCEEDED(hr)) {
+							Device->StretchRect(extOutSurf, &box, curSurface, &box, D3DTEXF_POINT);
+							if (!inChain && RenderedSurface && RenderedSurface != RenderTarget)
+								Device->StretchRect(curSurface, &box, RenderedSurface, &box, D3DTEXF_POINT);
+							MixCheck::NoteWrite(curSurface, MixCheck::kVulkan);
+							if (++ExtFrames == 1) Logger::Log("UNOFFICIAL Vegas Shaders DXVK:%s runs as bounded-AABB Vulkan compute.", Name);
+							return true;
+						}
+					}
+					extComputeFailed = true;
+				}
+			}
+		}
+	}
 
 	if (!extPass.Tried) {
 		extPass.Tried = true;
@@ -580,11 +814,7 @@ bool SkinScatteringEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9
 	uniforms.CameraData = TheRenderManager->CameraData;
 	uniforms.Projection = TheRenderManager->projMatrix;
 	uniforms.View = TheRenderManager->viewMatrix;
-	{
-		auto tbl = TheShaderManager->FindConstant("TESR_RenderScale");
-		if (tbl != TheShaderManager->ConstantsTable.end() && tbl->second) memcpy(&uniforms.RenderScale, tbl->second, sizeof(uniforms.RenderScale));
-		else uniforms.RenderScale = D3DXVECTOR4(1.0f, 1.0f, 1.0f, 1.0f);
-	}
+	uniforms.RenderScale = renderScaleVec;
 	if (FAILED(DxvkCompute::Extension()->UpdateBuffer(extUniforms, 0, sizeof(uniforms), &uniforms))) return false;
 
 	for (UINT pass = 0; pass < 2; pass++) {

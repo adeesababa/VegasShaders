@@ -191,6 +191,7 @@ static const RestartSetting kRestartSettings[] = {
 	{ "Main.Main.Performance",                "SlimDepthBuffer",    RestartRule::Changed },	// depth texture format (CombineDepth)
 	{ "Shaders.ShadowsExteriors.Main",        "ForwardShadows",     RestartRule::TurnOn },
 	{ "Shaders.ShadowsExteriors.SSShadows",   "Enabled",            RestartRule::TurnOn },	// UNOFFICIAL 2026-11-26 Bottled Shaders / Bend SSS texture at start
+	{ "Shaders.ShadowsExteriors.SSShadows",   "Lamps",              RestartRule::TurnOn },	// UNOFFICIAL 2026-11-27 lamp screen-space shadow texture at start
 	{ "Main.Main.Performance",                "NvrDxvkDisplacement", RestartRule::TurnOn },	// land shaders registered as they load ([Shaders.Terrain.Displacement] Enabled is live)
 	{ "Shaders.ShadowsExteriors.SunSmoothing","CrossFade",          RestartRule::Changed },
 	{ "Shaders.ShadowsExteriors.SunSmoothing","DeferredFade",       RestartRule::TurnOn },	// UNOFFICIAL 2026-11-15 fd-smoothsun (compiled into the deferred sun pass at startup)
@@ -1596,6 +1597,9 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.ShadowsExteriors.SSShadows", "SurfaceThickness", "Bend surface thickness", nullptr, "How thick surfaces are assumed to be behind the depth buffer. Lower gives sharper, more precise contact shadows." },
 	{ "Shaders.ShadowsExteriors.SSShadows", "BilinearThreshold", "Bend edge sharpness threshold", nullptr, "Depth steps above this relative threshold read sharp instead of bilinear, preventing foreground edges from bleeding." },
 	{ "Shaders.ShadowsExteriors.SSShadows", "ShadowContrast", "Bend shadow contrast", nullptr, "Contrast of the screen-space sun shadows (1.0 is default; higher is darker/harder)." },
+	{ "Shaders.ShadowsExteriors.SSShadows", "Lamps", "Bend lamp shadows (0-4)", nullptr, "Run Bend screen-space contact shadows toward up to 4 bright lamps (needs a restart to turn on from 0). Skipped while RT lamp ContactShadows is active." },
+	{ "Shaders.ShadowsExteriors.SSShadows", "LampFadeStart", "Bend lamp fade start", nullptr, "Camera distance (game units) where Bend lamp contact shadows start fading out." },
+	{ "Shaders.ShadowsExteriors.SSShadows", "LampFadeLength", "Bend lamp fade length", nullptr, "Distance over which Bend lamp contact shadows fade to 1." },
 	// Sun shadows (Shadow maps)
 	{ "Shaders.ShadowsExteriors.ShadowMaps", nullptr, "Shadow quality",
 		"Low: CascadeResolution=0 Distance=4000 | Medium: CascadeResolution=1 Distance=6000 | High: CascadeResolution=2 Distance=8000 | Very high: CascadeResolution=4 Distance=10000",
@@ -2343,7 +2347,6 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.GunFX.Main", "AfterFireTrail", "After-fire barrel trail", nullptr, "Thin cigarette-like smoke wisp drifting off the barrel after you stop firing." },
 	{ "Shaders.GunFX.Main", "EjectionSmoke", "Ejection port smoke", nullptr, "Smoke puff from the chamber/ejection port, stronger when the weapon is hot." },
 	{ "Shaders.GunFX.Main", "RoomHaze", "Lingering gunsmoke haze", nullptr, "Drifting atmospheric smoke haze that builds up indoors across sustained fire." },
-	{ "Shaders.GunFX.Main", "BulletTunnels", "Bullet tunnels in haze", nullptr, "Fired bullets carve swirling turbulent voids through hanging gunsmoke haze." },
 	{ "Shaders.GunFX.Main", "FlashBounce", "Muzzle flash bounce lighting", nullptr, "Per-shot warm PBR illumination across gun metal, hands, and nearby walls/ground." },
 	{ "Shaders.GunFX.Main", "Sparks", "Powder embers & sparks", nullptr, "Hot burning powder embers launched forward with gravity and drag on gunfire." },
 	{ "Shaders.GunFX.Main", "EnergyWeapons", "Include energy weapons", nullptr, "Also run barrel glow, heat haze, and flash bounce on laser/plasma weapons." },
@@ -2533,6 +2536,8 @@ static const std::unordered_map<std::string, FloatRange> kFloatSliders = {
 	{ "Shaders.ShadowsExteriors.SSShadows.SurfaceThickness", { 0.005f, 0.05f, "%.3f" } },
 	{ "Shaders.ShadowsExteriors.SSShadows.BilinearThreshold", { 0.02f, 1.0f, "%.2f" } },
 	{ "Shaders.ShadowsExteriors.SSShadows.ShadowContrast", { 0.0f, 4.0f, "%.2f" } },
+	{ "Shaders.ShadowsExteriors.SSShadows.LampFadeStart", { 0.0f, 10000.0f, "%.0f" } },
+	{ "Shaders.ShadowsExteriors.SSShadows.LampFadeLength", { 1.0f, 10000.0f, "%.0f" } },
 	// VolumetricFog hard start-distance sliders (game units, 70 = 1 m; -1 = use existing range/weather start)
 	{ "Shaders.VolumetricFog.Main.StartDistance", { 0.0f, 100000.0f, "%.0f" } },
 	{ "Shaders.VolumetricFog.Main.DistantFogStart", { -1.0f, 150000.0f, "%.0f" } },

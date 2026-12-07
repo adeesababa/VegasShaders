@@ -959,19 +959,22 @@ float4 BlurAxis(sampler2D source, float2 vpos, float2 axis) {
 	// Wider on rough ground, narrow on wet ground, so puddles stay sharp.
 	// (2026-11-06) mirrors get no blur: none below roughness 0.03, full from 0.15 (as Compute/ReflectionsBlur.frag)
 	float radius = BlurRadius * saturate(0.5 + roughness * 2.0) * smoothstep(0.03, 0.15, roughness);
+	[branch] if (radius < 1.0) return centre;
 	float sigma = max(radius * 0.5, 0.5);
 	float falloff = -0.5 / (sigma * sigma);
 	float tolerance = depth * 0.03 + 4.0;
 	float4 sum = centre;
 	float weights = 1.0;
 	[unroll] for (int i = 1; i <= 8; i++) {
-		float gauss = i <= radius ? exp(falloff * i * i) : 0.0;
-		float2 ua = clampToRectIfOn(uv + axis * i * LowTexel, LowTexel), ub = clampToRectIfOn(uv - axis * i * LowTexel, LowTexel);	// UNOFFICIAL 2026-10-27 RenderScale v2
-		float da = readDepthLod(ua - 0.5 * (LowTexel - TESR_ReciprocalResolution.xy)), db = readDepthLod(ub - 0.5 * (LowTexel - TESR_ReciprocalResolution.xy));
-		float wa = gauss / (1.0 + abs(da - depth) / tolerance);
-		float wb = gauss / (1.0 + abs(db - depth) / tolerance);
-		sum += tex2Dlod(source, float4(ua, 0, 0)) * wa + tex2Dlod(source, float4(ub, 0, 0)) * wb;
-		weights += wa + wb;
+		[branch] if (i <= radius) {
+			float gauss = exp(falloff * i * i);
+			float2 ua = clampToRectIfOn(uv + axis * i * LowTexel, LowTexel), ub = clampToRectIfOn(uv - axis * i * LowTexel, LowTexel);	// UNOFFICIAL 2026-10-27 RenderScale v2
+			float da = readDepthLod(ua - 0.5 * (LowTexel - TESR_ReciprocalResolution.xy)), db = readDepthLod(ub - 0.5 * (LowTexel - TESR_ReciprocalResolution.xy));
+			float wa = gauss / (1.0 + abs(da - depth) / tolerance);
+			float wb = gauss / (1.0 + abs(db - depth) / tolerance);
+			sum += tex2Dlod(source, float4(ua, 0, 0)) * wa + tex2Dlod(source, float4(ub, 0, 0)) * wb;
+			weights += wa + wb;
+		}
 	}
 	return sum / weights;
 }

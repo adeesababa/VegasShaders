@@ -57,6 +57,7 @@
 #include "../../core/DeferredDepth.h"	// UNOFFICIAL 2026-11-14 DeferredDepth: the world depth for the deferred passes
 #include "../../core/Occlusion.h"	// UNOFFICIAL 2026-11-29 Occlusion: the occluder grid after the depth copy
 #include "../../core/ScreenSpaceShadows.h"	// UNOFFICIAL 2026-11-26 Screen-Space Shadows (Bottled Shaders port): the march at the deferred span's end
+#include "../../core/LampScreenShadows.h"	// UNOFFICIAL 2026-11-27 the lamps' screen-space shadows (their march at the deferred span's end)
 #include "../../core/DeferredSun.h"	// UNOFFICIAL 2026-11-14 DeferredSun: the lighting-free records' sun in one pass
 #include "../../core/DeferredDistant.h"	// UNOFFICIAL 2026-11-14 DeferredDistant: the far world (geometry group 0) drawn in the G-buffer span
 #include "../../core/FlashlightDeferred.h"	// UNOFFICIAL 2026-11-04 the flashlight as a real spot light on the G-buffer
@@ -277,12 +278,18 @@ namespace ShaderSplit {
 	static unsigned WindowFrames = 0;
 	static double WindowMaxHookMs = 0.0;
 	static bool FrameProfiled = false;
+	static bool ExactMode = false;
+	static std::unordered_map<UInt64, unsigned char> ExactKeyMap;
+	static unsigned ExactKeyCount = 0;
+	static char ExactNames[252][40] = {};
+	static unsigned char ExactContexts[252] = {};
+	static bool ExactNvr[252] = {};
 
 	// This frame's first uses and its longest gap between two binds, for FRAME SPIKE lines.
 	struct BindInfo { const char* Shader; unsigned char Context; bool Nvr; bool FirstUse; };
 	static BindInfo FirstUseBinds[4];
 	static BindInfo LastBind = {}, MaxGapBind = {};
-	static double LastBindEnd = 0.0, MaxGapMs = 0.0;
+	static double LastBindEnd = 0.0, MaxGapMs = 0.0, LastBindDurationMs = 0.0;
 
 	static unsigned char KeyOf(unsigned context, unsigned label, bool nvr) { return (unsigned char)((context * MaxLabels + label) * 2 + (nvr ? 1 : 0)); }
 
@@ -535,11 +542,58 @@ namespace ShaderSplit {
 		ReportTerrainLamps();
 	}
 
+	static void OnTimelineFrameComplete(const double* keyMs, unsigned keyCount, unsigned marksUsed, bool dropped) {
+		if (!DeepProbe::Active()) return;
+		DeepProbe::NoteShaderSplitFrame(marksUsed, dropped);
+		if (dropped || !keyMs) return;
+		for (unsigned k = 0; k < keyCount; ++k) {
+			if (keyMs[k] <= 0.0) continue;
+			if (ExactMode) {
+				if (k < ContextCount) {
+					DeepProbe::OnShaderSplitSample(ContextNames[k], "(clear / other)", false, keyMs[k]);
+				} else if (k >= 4 && k < 4 + ExactKeyCount) {
+					DeepProbe::OnShaderSplitSample(ContextNames[ExactContexts[k]], ExactNames[k], ExactNvr[k], keyMs[k]);
+				} else if (k == 250) {
+					DeepProbe::OnShaderSplitSample("all", "(other shaders >246)", false, keyMs[k]);
+				}
+			} else {
+				const unsigned pair = k / 2;
+				const unsigned c = pair / MaxLabels;
+				const unsigned label = pair % MaxLabels;
+				const bool isNvr = (k & 1u) != 0;
+				if (c < ContextCount) {
+					const char* lname = label == 0 ? "(clear / other)" : (label < LabelCount ? LabelNames[label] : "(more)");
+					DeepProbe::OnShaderSplitSample(ContextNames[c], lname, isNvr, keyMs[k]);
+				}
+			}
+		}
+	}
+
+	static unsigned char ExactKeyFor(const NiD3DPixelShader* shader, unsigned char context, bool nvr) {
+		if (!shader) return context < ContextCount ? context : (unsigned char)Outside;
+		const UInt64 mapKey = ((UInt64)(uintptr_t)shader << 3) | ((UInt64)(context & 3u) << 1) | (nvr ? 1ull : 0ull);
+		auto it = ExactKeyMap.find(mapKey);
+		if (it != ExactKeyMap.end()) return it->second;
+		if (ExactKeyCount >= 246) {
+			ExactKeyMap[mapKey] = 250;
+			return 250;
+		}
+		const unsigned char k = (unsigned char)(4 + ExactKeyCount);
+		ExactKeyCount++;
+		strncpy_s(ExactNames[k], shader->Name ? shader->Name : "(unnamed)", _TRUNCATE);
+		ExactContexts[k] = context < ContextCount ? context : (unsigned char)Outside;
+		ExactNvr[k] = nvr;
+		ExactKeyMap[mapKey] = k;
+		return k;
+	}
+
 	static void BeginFrame(IDirect3DDevice9* device) {
 		static bool connected = false;
 		if (!connected) {
 			FrameTimeMonitor::SpikeDetail = &SpikeDetail;
+			DeepProbe::SetSpikeDetailProvider(&SpikeDetail);
 			Timeline.OnReport = &ReportSplit;
+			Timeline.OnFrameComplete = &OnTimelineFrameComplete;
 			connected = true;
 		}
 		Depth = 0;
@@ -552,14 +606,34 @@ namespace ShaderSplit {
 		LastBind = { "(frame start)", Outside, false, false };
 		MaxGapBind = {};
 		MaxGapMs = 0.0;
-		FrameProfiled = GpuTimer::Enabled && !InterfaceManager->IsActive(Menu::kMenuType_Loading);
+		LastBindDurationMs = 0.0;
+		const bool probe = DeepProbe::Active();
+		const bool wantExact = probe && DeepProbe::ExactShaderGpuActive();
+		if (wantExact != ExactMode) {
+			ExactMode = wantExact;
+			ExactKeyMap.clear();
+			ExactKeyCount = 0;
+			Timeline.MaxMarksPerFrame = ExactMode ? 4096u : GpuTimeline::MaxMarks;
+		}
+		FrameProfiled = (GpuTimer::Enabled || probe) && !InterfaceManager->IsActive(Menu::kMenuType_Loading);
 		LastBindEnd = FrameProfiled ? CpuTimer::NowMs() : 0.0;
 		if (FrameProfiled) Timeline.BeginFrame(device);
 	}
 
 	static void EndFrame() {
 		Timeline.EndFrame();
-		if (!FrameProfiled || !GpuTimer::Enabled) return;
+		if (!FrameProfiled) return;
+		if (DeepProbe::Active()) {
+			unsigned totBinds = 0, totPx = 0, totNvr = 0, totFam = 0;
+			for (unsigned c = 0; c <= ContextCount; ++c) {
+				totBinds += Frame.Binds[c];
+				totPx += Frame.PixelChanges[c];
+				totNvr += Frame.NvrUploads[c];
+				totFam += Frame.FamilyChanges[c];
+			}
+			DeepProbe::NoteShaderSplitCounters(totBinds, totPx, totNvr, totFam, Frame.FirstUses, Frame.HookMs);
+		}
+		if (!GpuTimer::Enabled) return;
 		for (unsigned c = 0; c <= ContextCount; ++c) {
 			Window.Binds[c] += Frame.Binds[c];
 			Window.PixelChanges[c] += Frame.PixelChanges[c];
@@ -586,7 +660,7 @@ namespace ShaderSplit {
 		// world pass, from its main list's start: a new world pass starts without it, a pass nested in it never sees it
 		if (context == World) FlashlightDeferred::BeamNewScene(); else FlashlightDeferred::BeamShow(false);
 		// (ExtraCamera has no timeline keys: KeyOf would run past them. Its GPU time is the "Scope scene" timer's.)
-		CurrentKey = Timeline.InFrame() && context < ContextCount ? KeyOf(context, 0, false) : GpuTimeline::NoKey;
+		CurrentKey = Timeline.InFrame() && context < ContextCount ? (ExactMode ? (unsigned char)context : KeyOf(context, 0, false)) : GpuTimeline::NoKey;
 		Timeline.Mark(CurrentKey);
 		RecMark(context < ContextCount ? KeyOf(context, 0, false) : (unsigned char)GpuTimeline::NoKey);
 	}
@@ -628,15 +702,17 @@ namespace ShaderSplit {
 		LastBind = { shader ? shader->Name : "(no pixel shader)", context, nvr, firstUse };
 		if (firstUse && Frame.FirstUses++ < 4) FirstUseBinds[Frame.FirstUses - 1] = LastBind;
 
-		// The previous pass's draw is done: read its lights in use if it was a 4+ light shader, then note this one.
-		SampleLightsInUse(context);
-		const int multiLight = context != Outside ? MultiLightIndex(shader ? shader->Name : nullptr) : -1;
-		if (multiLight >= 0) { PendingMultiLight = multiLight; PendingMultiLightContext = context; }
-		const unsigned terrainSlots = context != Outside && nvr ? TerrainLampSlots(shader ? shader->Name : nullptr) : 0;
-		if (terrainSlots) { PendingTerrainSlots = terrainSlots == 6 ? 0 : terrainSlots == 12 ? 1 : 2; PendingTerrainContext = context; }
+		// The previous pass's draw is done: read its lights in use if it was a 4+ light shader, then note this one (F10 only).
+		if (GpuTimer::Enabled) {
+			SampleLightsInUse(context);
+			const int multiLight = context != Outside ? MultiLightIndex(shader ? shader->Name : nullptr) : -1;
+			if (multiLight >= 0) { PendingMultiLight = multiLight; PendingMultiLightContext = context; }
+			const unsigned terrainSlots = context != Outside && nvr ? TerrainLampSlots(shader ? shader->Name : nullptr) : 0;
+			if (terrainSlots) { PendingTerrainSlots = terrainSlots == 6 ? 0 : terrainSlots == 12 ? 1 : 2; PendingTerrainContext = context; }
+		}
 
 		if (context == Outside || !Timeline.InFrame()) return;
-		const unsigned char key = KeyOf(context, LabelFor(shader), nvr);
+		const unsigned char key = ExactMode ? ExactKeyFor(shader, context, nvr) : KeyOf(context, LabelFor(shader), nvr);
 		if (key != CurrentKey) {
 			Timeline.Mark(key);
 			CurrentKey = key;
@@ -646,12 +722,13 @@ namespace ShaderSplit {
 
 	static void EndBind(double start) {
 		const double now = CpuTimer::NowMs();
-		Frame.HookMs += now - start;
+		LastBindDurationMs = now - start;
+		Frame.HookMs += LastBindDurationMs;
 		LastBindEnd = now;
 	}
 
 	static void MarkStage(const char* name) {
-		if (!FrameProfiled || CurrentContext >= ContextCount || !Timeline.InFrame()) return;
+		if (!FrameProfiled || ExactMode || CurrentContext >= ContextCount || !Timeline.InFrame()) return;
 		const unsigned char label = FindOrAddLabel(name);
 		const unsigned char key = KeyOf(CurrentContext, label, true);
 		if (key != CurrentKey) {
@@ -939,6 +1016,7 @@ void __fastcall RenderHook(Main* This, UInt32 edx, BSRenderedTexture* RenderedTe
 	DeferredRenderer::BeginFrame();	// UNOFFICIAL 2026-11-14 full deferred renderer (before LampsInOnePass: its one-pass wish; before DeferredLamps: its live switch)
 	InteriorRecordCensus::Frame(!TheShaderManager->GameState.isExterior && Player && Player->parentCell, DeferredRenderer::Live);	// UNOFFICIAL 2026-11-16 fast-restart (log only, F10)
 	DeferredTransparents::BeginFrame();	// UNOFFICIAL 2026-11-15 forward+ for the blended list (off: nothing)
+	BloodFluid::SyncHideVanillaDecals();
 	LampsInOnePass::BeginFrame();	// UNOFFICIAL 2026-10-18 LampsInOnePass (before the scene walk builds the objects' passes)
 	ManyLamps::BeginFrame(ConstantFilter::Hooked);	// UNOFFICIAL 2026-10-27 ManyLampsOnePass (F10 statistics)
 	PointShadowForward::UpdateKeepLamps();	// UNOFFICIAL 2026-11-19: keep lamps whose radius reaches the view active indoors and outdoors even when RenderShadowMaps is skipped
@@ -2529,6 +2607,57 @@ namespace RmaosDraw {
 		return !map->Missing || !map->CoatMissing;
 	}
 
+	// Query _rmaos texture for GpuDrivenWorld bindless static batching (returns true only when ready & no coat/fade/overMaps).
+	static bool QueryForGpuWorld(const NiSourceTexture* diffuse, IDirect3DTexture9*& outTex, float& outAoStrength, bool& outMetalFromMap) {
+		outTex = nullptr;
+		outAoStrength = 0.0f;
+		outMetalFromMap = false;
+		EnsureChecked();
+		if (!Compiled || !diffuse || !diffuse->ddsPath1 || !diffuse->ddsPath1[0]) return false;
+		PBRShaders* pbr = TheShaderManager ? TheShaderManager->Shaders.PBR : nullptr;
+		if (!pbr || !pbr->RmaosSettings.On) return false;
+		if (pbr->RmaosSettings.DebugView != 0 || pbr->Constants.Data.x > 1.5f) return false;
+		Map* map = nullptr;
+		auto known = ByTexture.find(diffuse);
+		if (known != ByTexture.end() && (LeanHooks::On ? LeanHooks::TexSame(known->second.Tag, known->second.Path, diffuse->ddsPath1) : known->second.Path == diffuse->ddsPath1)) {
+			map = known->second.Found;
+		} else {
+			Forget();
+			map = Find(MaterialRules::Normalize(diffuse->ddsPath1), pbr->RmaosSettings.LogMatches);
+			ByTexture[diffuse] = { std::string(diffuse->ddsPath1), map };
+		}
+		if (!map) return false;
+		map->LastSeenMs = FrameNowMs;
+		if (!map->CoatMissing) {
+			if (!map->CoatTexture && !map->CoatQueued) {
+				map->CoatQueued = true;
+				std::lock_guard<std::mutex> hold(Lock);
+				if (!WorkerStarted) { WorkerStarted = true; std::thread(Worker).detach(); }
+				ToRead.push_back({ map, map->CoatFile, {}, {}, true });
+				Wake.notify_one();
+			}
+			return false; // Coat textures stay on D3D9 until CoatMissing is confirmed
+		}
+		if (map->Missing) return false;
+		if (!map->Texture) {
+			if (!map->Queued) {
+				map->Queued = true;
+				std::lock_guard<std::mutex> hold(Lock);
+				if (!WorkerStarted) { WorkerStarted = true; std::thread(Worker).detach(); }
+				ToRead.push_back({ map, map->File, {} });
+				Wake.notify_one();
+			}
+			return false; // Streaming in; wait until uploaded
+		}
+		if (FadeSeconds > 0.0f && (FrameNowMs - map->ArrivedMs) < 1000.0 * (double)FadeSeconds) return false;
+		map->LastDrawMs = BudgetClockMs;
+		BudgetDraws++;
+		outTex = map->Texture;
+		outAoStrength = pbr->RmaosSettings.OcclusionNow;
+		outMetalFromMap = pbr->RmaosSettings.MetalFromMap;
+		return true;
+	}
+
 	int LoadedCount() { return Loaded; }
 }
 
@@ -3369,7 +3498,7 @@ namespace GrassFirst {
 				const bool prof = MainListProf::Active;
 				LARGE_INTEGER t0 = prof ? MainListProf::Now() : LARGE_INTEGER{};
 				ShaderSplit::MarkStage("DISTANT LAND"); DistantLandTerrain::Render(dev);
-				ShaderSplit::MarkStage("DFR DEPTH"); DeferredDepth::AtSpanEnd(dev); Occlusion::AtDepth(dev); ShaderSplit::MarkStage("DFR SSS"); ScreenSpaceShadows::Produce(dev); DeferredRenderer::AtSpanEnd(dev);
+				ShaderSplit::MarkStage("DFR DEPTH"); DeferredDepth::AtSpanEnd(dev); Occlusion::AtDepth(dev); ShaderSplit::MarkStage("DFR SSS"); ScreenSpaceShadows::Produce(dev); LampScreenShadows::Produce(dev); DeferredRenderer::AtSpanEnd(dev);
 				LARGE_INTEGER t1 = prof ? MainListProf::Now() : LARGE_INTEGER{};
 				if (prof) MainListProf::DefDepthSum += MainListProf::DiffMs(t0, t1);
 				ShaderSplit::MarkStage("DFR SKIN PRE"); DeferredSkin::BeforePasses(dev);
@@ -3629,6 +3758,7 @@ namespace GrassFirst {
 	// BSBatchRenderer::RenderPassImmediately: while the early grass call runs, each grass pass is recorded, and drawn now (near
 	// tufts) only if its vertex shader is NVR's.
 	static void __cdecl RenderPassImmediatelyHook(void* pass, UInt32 passId, UInt32 a3, UInt32 a4, UInt32 a5) {
+		if (ShaderSplit::CurrentContext == ShaderSplit::World && BloodFluid::ShouldHideVanillaDecal(pass, DeferredDistant::InDecalGroup)) return;
 		if (ShaderSplit::CurrentContext == ShaderSplit::World && GpuDrivenWorld::ShouldSkipPass(pass)) {
 			if (MainListProf::InBatches) MainListProf::SkippedSum++;
 			return;
@@ -4238,12 +4368,12 @@ void __fastcall SetShadersHook(BSShader* This, UInt32 edx, UInt32 PassIndex) {
 		//DWNode::AddNode(Name, Geometry->m_parent, Geometry);
 	}
 	FlashlightLamp::OnBind(PixelShader ? PixelShader->ShaderHandle : nullptr);	// UNOFFICIAL 2026-11-04 its c28-c30 only for a shader that reads them
+	EnvLightFade::OnBind(PixelShader ? PixelShader->Name : nullptr);	// UNOFFICIAL: prevent stale c28 from leaking into SLS2057/SLS2058 when EnvLightFade is inactive
 	// UNOFFICIAL 2026-11-13 [Main.Main.Misc] GameShaderPairCheck / GameShaderPairRepair (core/GameShaderPairs.h): a pair with a half that is
 	// not this mod's, whose pixel shader reads coordinates its vertex shader does not write (loose shader files of two other mods), is named
 	// once in the log; with the repair on it is bound as a pair that fits, for the length of the game's bind.
 	GameShaderPairs::BeforeBind(VertexShader, PixelShader, LeanHooks::On ? (vertexOurs && pixelOurs ? 1 : 0) : -1);	// (2026-11-30 LeanHooks: the answers above)
 	DeferredTransparents::BeforeBind(ShaderSplit::CurrentContext == ShaderSplit::World);	// UNOFFICIAL 2026-11-15 DeferredTransparents: the bind's context, for SetupShader
-	if (DeepProbe::CensusActive()) DeepProbe::NoteShaderBind();
 	SetShaders(This, PassIndex);
 	GameShaderPairs::AfterBind(VertexShader, PixelShader);
 	IDirect3DVertexShader9* const boundVS = GameShaderPairs::BoundVertex ? GameShaderPairs::BoundVertex : (VertexShader ? VertexShader->ShaderHandle : nullptr);
@@ -4286,6 +4416,15 @@ void __fastcall SetShadersHook(BSShader* This, UInt32 edx, UInt32 PassIndex) {
 	SettingShots::Land::OnBind(TheRenderManager->device, PixelShader ? PixelShader->Name : nullptr, ShaderSplit::CurrentContext == ShaderSplit::World);	// UNOFFICIAL 2026-10-30, test only: 'landflicker' mask
 #endif
 	if (profiling) ShaderSplit::EndBind(bindStart);
+	if (DeepProbe::Active()) {
+		DeepProbe::NoteShaderBind(
+			PixelShader ? (const void*)PixelShader : (const void*)boundPS,
+			PixelShader && PixelShader->Name ? PixelShader->Name : "(none)",
+			VertexShader && VertexShader->Name ? VertexShader->Name : "(none)",
+			boundPS && PixelShader && boundPS != (IDirect3DPixelShader9*)PixelShader->ShaderHandleBackup,
+			boundVS && VertexShader && boundVS != (IDirect3DVertexShader9*)VertexShader->ShaderHandleBackup,
+			(int)ShaderSplit::CurrentContext, Geometry, ShaderSplit::LastBindDurationMs);
+	}
 
 }
 
@@ -4952,29 +5091,48 @@ static bool MaterialWFor(const void* Pass, float& w, bool inSpan, int ruleHint) 
 	return MaterialWForToday(Pass, w, inSpan);
 }
 static bool GpuWorldSkipMaterial(NiGeometry* geometry, const NiSourceTexture* diffuse) {
+	const bool plantBlock = PlantWind::StaticsOn || (ForwardCloudShadows::Active && !ForwardCloudShadows::PlantShadows);
 	if (diffuse) {
 		if (RmaosDraw::HasSidecarMap(diffuse)) return true;
-		auto cloth = ClothWind::ByTexture.find(diffuse);
-		if (cloth != ClothWind::ByTexture.end() && cloth->second.second) return true;
-		if (TreeFoliagePass(diffuse)) return true;
+		if (ClothWind::S.On && ClothWind::S.CompiledIn) {
+			auto cloth = ClothWind::ByTexture.find(diffuse);
+			if (cloth != ClothWind::ByTexture.end() && cloth->second.second) return true;
+		}
+		if (plantBlock && TreeFoliagePass(diffuse)) return true;
 	}
-	if (PlantPass(geometry)) return true;
+	if (plantBlock && PlantPass(geometry)) return true;
 	return MaterialRulesDraw::SssModelFor(geometry, -1) > 0;
 }
 static void GpuWorldQueryMaterial(NiGeometry* geometry, const NiSourceTexture* diffuse, bool hangsOnSkeleton, GpuDrivenWorld::MaterialInfo& out) {
 	out = {};
 	out.matClass = (hangsOnSkeleton || (geometry && geometry->skinInstance)) ? 2u : 1u;
+	bool lockedClass = false;
+	const bool plantBlock = PlantWind::StaticsOn || (ForwardCloudShadows::Active && !ForwardCloudShadows::PlantShadows);
 	if (diffuse) {
-		if (RmaosDraw::HasSidecarMap(diffuse)) { out.skip = true; return; }
+		if (RmaosDraw::HasSidecarMap(diffuse)) {
+			if (!RmaosDraw::QueryForGpuWorld(diffuse, out.rmaosTex, out.rmaosAoStrength, out.rmaosMetalFromMap)) {
+				out.skip = true; out.skipSub = 1u; return;
+			}
+		}
 		auto cloth = ClothWind::ByTexture.find(diffuse);
-		if (cloth != ClothWind::ByTexture.end() && cloth->second.second) { out.skip = true; return; }
-		if (TreeFoliagePass(diffuse)) { out.skip = true; return; }
+		if (cloth != ClothWind::ByTexture.end() && cloth->second.second) {
+			if (ClothWind::S.On && ClothWind::S.CompiledIn) { out.skip = true; out.skipSub = 2u; return; }
+			out.matClass = 3u;
+			lockedClass = true;
+		}
+		if (TreeFoliagePass(diffuse)) {
+			if (plantBlock) { out.skip = true; out.skipSub = 3u; return; }
+			if (!lockedClass && (!geometry || !geometry->skinInstance)) { out.matClass = 5u; lockedClass = true; }
+		}
 	}
-	if (PlantPass(geometry)) { out.skip = true; return; }
-	if (geometry && geometry->skinInstance && PipboyFit::S.On && PipboyFit::S.ThirdPerson && !PipboyFit::InPowerArmor && PipboyFit::OnPlayer(geometry)) { out.skip = true; return; }
+	if (PlantPass(geometry)) {
+		if (plantBlock) { out.skip = true; out.skipSub = 4u; return; }
+		if (!lockedClass && (!geometry || !geometry->skinInstance)) { out.matClass = 5u; lockedClass = true; }
+	}
+	if (geometry && geometry->skinInstance && PipboyFit::S.On && PipboyFit::S.ThirdPerson && !PipboyFit::InPowerArmor && PipboyFit::OnPlayer(geometry)) { out.skip = true; out.skipSub = 5u; return; }
 
 	PBRShaders* pbr = TheShaderManager ? TheShaderManager->Shaders.PBR : nullptr;
-	if (pbr && pbr->MaterialRulesSettings.DebugView) { out.skip = true; return; }
+	if (pbr && pbr->MaterialRulesSettings.DebugView) { out.skip = true; out.skipSub = 6u; return; }
 
 	RmaosDraw::EnsureChecked();
 	out.envLive = RmaosDraw::EnvData::Compiled && RmaosDraw::EnvData::Live;
@@ -4984,9 +5142,10 @@ static void GpuWorldQueryMaterial(NiGeometry* geometry, const NiSourceTexture* d
 	if (!MaterialRulesDraw::Loaded) MaterialRulesDraw::Load();
 	const int ruleIdx = MaterialRulesDraw::RuleFor(geometry, false);
 	if (ruleIdx > 0) {
+		out.hasRule = true;
 		const MaterialRules::Rule& rule = MaterialRulesDraw::Table.Get(ruleIdx);
 		const int sssModel = MaterialRules::SssModelId(rule.Sss);
-		if (sssModel > 0 && sssModel <= 15) out.matClass = (UInt8)sssModel;
+		if (!lockedClass && sssModel > 0 && sssModel <= 15) out.matClass = (UInt8)sssModel;
 		if (pbr && pbr->MaterialRulesSettings.Enabled) {
 			if (pbr->MaterialRulesSettings.MetalOn && rule.Metal != MaterialRules::MetalOff)
 				out.metal = rule.Strength;
@@ -5474,6 +5633,20 @@ namespace SandstormGlass {
 			bool hasAlpha = (mat && mat->fAlpha < 0.99f);
 			BSShaderProperty* bss = (BSShaderProperty*)shade;
 			if (bss && bss->fAlpha < 0.99f) hasAlpha = true;
+			const bool meshTranslucent = hasAlpha;
+			if (glassMask && bss && (bss->ulFlags[0] & ((1u << BSSP_DECAL) | (1u << BSSP_DYNAMIC_DECAL)))) return false;
+			if (glassMask && !meshTranslucent) {
+				const bool glassFlag = bss && (bss->ulFlags[0] & ((1u << BSSP_WINDOW_ENVIRONMENT_MAPPING) | (1u << BSSP_REFRACTION))) != 0;
+				if (!glassFlag) {
+					if (!MaterialRulesDraw::Loaded) MaterialRulesDraw::Load();
+					const int ruleIdx = MaterialRulesDraw::RuleFor(geometry, false);
+					if (ruleIdx) {
+						const MaterialRules::Rule& rule = MaterialRulesDraw::Table.Get(ruleIdx);
+						const bool isGlassRule = _stricmp(rule.Name.c_str(), "glass") == 0 || strstr(rule.Name.c_str(), "glass") != nullptr;
+						if (!isGlassRule && rule.RoughMin >= 0.35f) return false;
+					}
+				}
+			}
 			if (!hasAlpha && bss && (bss->ulFlags[1] & BSShaderProperty::Vertex_Colors) &&
 				geometry->geomData && geometry->geomData->m_pkColor && geometry->geomData->m_usVertices > 0) {
 				const UInt16 n = geometry->geomData->m_usVertices;

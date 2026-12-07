@@ -6,6 +6,7 @@ each .esp/.esm (the winning one in the profile's priority order; MO2's overwrite
 Standard library only. See docs/TOOLS.md "Performance probe".
 
     py -3.10 -I tools\\deepprobe_mo2.py [<report folder>] --mo2 <MO2 folder> [--profile <name>] [--logs <folder>] [--top N] [--out file.txt]
+    py -3.10 -I tools\\deepprobe_mo2.py --diff <runA> <runB> [--top N] [--out file.txt]
 
 --mo2 may also come from the environment variable VS_MO2. Without --profile, MO2's selected profile (ModOrganizer.ini) is used.
 Without a report folder, the newest DeepProbe_Live_* folder in --logs (default: <game folder from ModOrganizer.ini>\\VegasShaders-Logs)
@@ -116,15 +117,201 @@ def newest_session(logs):
 ENGINE_ROLES = ("Game", "OS / CRT", "Windows", "Driver / DXVK", "Trampolines / JIT")
 
 
+def parse_report_txt(path):
+    """Parse key metrics and tables from a DeepProbe_<ts>.txt or DeepProbe_Live_<ts>\\report.txt."""
+    data = {
+        "metrics": {},
+        "gpu_passes": {},
+        "spv_passes": {},
+        "shader_gpu": {},
+        "dlls": {},
+        "script_mods": {},
+    }
+    if not os.path.isfile(path):
+        return data
+    with open(path, encoding="utf-8", errors="replace") as fp:
+        lines = [l.rstrip("\r\n") for l in fp]
+    section = ""
+    sub = ""
+    for line in lines:
+        if line.startswith("--- ") and line.endswith("-"):
+            section = line
+            sub = ""
+            continue
+        m = re.search(r"avg ([\d.]+) fps \(([\d.]+) ms\) \| p50 ([\d.]+) ms \| p95 ([\d.]+) ms \| p99 ([\d.]+) ms \| max ([\d.]+) ms", line)
+        if m:
+            data["metrics"].update({
+                "avg_fps": f(m.group(1)), "avg_ms": f(m.group(2)),
+                "p50_ms": f(m.group(3)), "p95_ms": f(m.group(4)), "p99_ms": f(m.group(5)), "max_ms": f(m.group(6)),
+            })
+            continue
+        m = re.search(r"Game Update ([\d.]+) ms \| Game Render CPU ([\d.]+) ms \| Present/Wait ([\d.]+) ms \| Vegas Shaders GPU ~?([\d.]+) ms", line)
+        if m:
+            data["metrics"].update({
+                "update_ms": f(m.group(1)), "render_cpu_ms": f(m.group(2)),
+                "present_ms": f(m.group(3)), "vs_gpu_ms": f(m.group(4)),
+            })
+            continue
+        m = re.search(r"DXVK Profile : GPU busy ([\d.]+) ms .* \| CS busy ([\d.]+) ms \| D3D9 API ([\d.]+) ms", line)
+        if m:
+            data["metrics"].update({"gpu_busy_ms": f(m.group(1)), "cs_busy_ms": f(m.group(2)), "dxvk_api_ms": f(m.group(3))})
+            continue
+        m = re.search(r"DXVK Counts  : draws ([\d.]+)/f \| render passes ([\d.]+)/f \| barriers ([\d.]+)/f", line)
+        if m:
+            data["metrics"].update({"draws": f(m.group(1)), "render_passes": f(m.group(2)), "barriers": f(m.group(3))})
+            continue
+
+        if "5. VEGAS SHADERS GPU" in section:
+            if line.strip().startswith("Top EffectChain Steps"):
+                sub = "vscpu"
+                continue
+            if not sub and not line.startswith("Pass ") and line.strip():
+                # Fixed-width table: Name(34) ms/f AvgRun p50 p90 Max Samples Zero (or older: Name Avg Max Samples)
+                parts = line.rsplit(None, 7)
+                if len(parts) == 8 and parts[1].replace(".", "", 1).isdigit():
+                    data["gpu_passes"][parts[0].strip()] = f(parts[1])
+                else:
+                    parts4 = line.rsplit(None, 3)
+                    if len(parts4) == 4 and parts4[1].replace(".", "", 1).isdigit():
+                        data["gpu_passes"][parts4[0].strip()] = f(parts4[1])
+        elif "5b. SHADERS" in section:
+            s = line.strip()
+            if s.startswith("GPU Time by "):
+                sub = "shgpu"; continue
+            if s.startswith("Vulkan Compute / Pass Shaders"):
+                sub = "spv"; continue
+            if s.startswith("Top Individual Game Shaders"):
+                sub = "game"; continue
+            if sub == "shgpu" and not s.startswith("Context ") and s:
+                parts = s.rsplit(None, 4)
+                if len(parts) == 5 and parts[2].replace(".", "", 1).isdigit():
+                    key = parts[0].strip() + " (" + parts[1].strip() + ")"
+                    data["shader_gpu"][key] = f(parts[2])
+            elif sub == "spv" and not s.startswith(".spv ") and s:
+                parts = s.rsplit(None, 6)
+                if len(parts) == 7 and parts[1].replace(".", "", 1).isdigit():
+                    data["spv_passes"][parts[0].strip()] = f(parts[1])
+        elif "3. LOADED DLLs" in section:
+            if "Driver / DXVK CPU" in line:
+                sub = "drv"; continue
+            if not sub and line.strip() and not line.startswith(" ") and not line.startswith("Module "):
+                cols = re.split(r"\s{2,}", line.strip())
+                # WaitPct / Near ms vary, parse numeric tokens carefully
+                m_own = re.match(r"^(.{1,28}?)\s+(?:Game|Vegas Shaders|NVSE Plugin|DLL / Overlay|Driver / DXVK|Windows|OS / CRT|Trampolines / JIT)\s+([\d.]+)\s+[\d.]+%\s+([\d.]+)", line)
+                if m_own:
+                    data["dlls"][m_own.group(1).strip()] = (f(m_own.group(2)), f(m_own.group(3)))
+        elif "4. SCRIPTS BY ESP/ESM" in section:
+            if line.strip().startswith("Top Individual Scripts"):
+                sub = "indiv"; continue
+            if not sub and line.strip() and not line.startswith("Mod (.esp") and not line.startswith("Total Script"):
+                parts = line.rsplit(None, 4)
+                if len(parts) == 5 and parts[1].replace(".", "", 1).isdigit():
+                    data["script_mods"][parts[0].strip()] = f(parts[1])
+    return data
+
+
+def load_run_data(target):
+    """Load a DeepProbe report file or DeepProbe_Live_* directory into a uniform dict."""
+    if os.path.isdir(target):
+        rep = os.path.join(target, "report.txt")
+        data = parse_report_txt(rep)
+        gp_rows = read_csv(os.path.join(target, "gpu_passes.csv"))
+        if gp_rows:
+            data["gpu_passes"] = {}
+            data["spv_passes"] = {}
+            for r in gp_rows:
+                name = r.get("pass", "")
+                val = f(r.get("ms_per_frame"))
+                if name.startswith("[SPV] "):
+                    data["spv_passes"][name[6:]] = val
+                else:
+                    data["gpu_passes"][name] = val
+        sh_rows = read_csv(os.path.join(target, "shaders.csv"))
+        if sh_rows:
+            data["shader_gpu"] = {}
+            for r in sh_rows:
+                if r.get("kind") == "timeline":
+                    key = f"{r.get('context', '?')}/{r.get('name', '?')} ({r.get('owner', '?')})"
+                    data["shader_gpu"][key] = f(r.get("avg_ms_per_frame"))
+        mod_rows = read_csv(os.path.join(target, "modules.csv"))
+        if mod_rows:
+            data["dlls"] = {r["name"]: (f(r.get("own_ms_per_frame")), f(r.get("near_ms_per_frame"))) for r in mod_rows if "name" in r}
+        sp_rows = read_csv(os.path.join(target, "script_plugins.csv"))
+        if sp_rows:
+            data["script_mods"] = {r["plugin"]: f(r.get("self_ms_per_frame")) for r in sp_rows if "plugin" in r}
+        return data
+    return parse_report_txt(target)
+
+
+def run_diff(path_a, path_b, top_n, out_path):
+    if not os.path.exists(path_a) or not os.path.exists(path_b):
+        sys.exit(f"Missing diff input: {path_a if not os.path.exists(path_a) else path_b}")
+    a = load_run_data(path_a)
+    b = load_run_data(path_b)
+    lines = []
+    p = lines.append
+    p(f"A: {path_a}")
+    p(f"B: {path_b}")
+    p("")
+    p("HEADLINE METRICS (B - A)")
+    metric_order = [
+        ("avg_ms", "Frame avg (ms)"), ("avg_fps", "FPS"), ("p50_ms", "p50 (ms)"),
+        ("p95_ms", "p95 (ms)"), ("p99_ms", "p99 (ms)"),
+        ("update_ms", "Game Update (ms)"), ("render_cpu_ms", "Render CPU (ms)"),
+        ("present_ms", "Present/Wait (ms)"), ("vs_gpu_ms", "VS GPU (ms/f)"),
+        ("gpu_busy_ms", "DXVK GPU busy (ms)"), ("cs_busy_ms", "DXVK CS busy (ms)"),
+        ("draws", "DXVK draws/f"), ("barriers", "DXVK barriers/f"),
+    ]
+    for k, label in metric_order:
+        if k in a["metrics"] or k in b["metrics"]:
+            va, vb = a["metrics"].get(k, 0.0), b["metrics"].get(k, 0.0)
+            p(f"  {label:<22} A={va:8.2f}  B={vb:8.2f}  delta={vb - va:+8.2f}")
+
+    def diff_map(title, ma, mb, unit="ms/f"):
+        keys = sorted(set(ma) | set(mb))
+        rows = []
+        for k in keys:
+            va, vb = ma.get(k, 0.0), mb.get(k, 0.0)
+            if abs(vb - va) >= 0.002 or max(va, vb) >= 0.05:
+                rows.append((k, va, vb, vb - va))
+        rows.sort(key=lambda r: abs(r[3]), reverse=True)
+        if not rows:
+            return
+        p("")
+        p(f"{title} (sorted by |delta|, top {top_n})")
+        p(f"  {'Item':<46} {'A':>8} {'B':>8} {'Delta':>9}  {unit}")
+        for k, va, vb, d in rows[:top_n]:
+            p(f"  {k[:46]:<46} {va:8.3f} {vb:8.3f} {d:+9.3f}")
+
+    diff_map("GPU PASSES", a["gpu_passes"], b["gpu_passes"])
+    diff_map("VULKAN .SPV PASSES", a["spv_passes"], b["spv_passes"])
+    diff_map("SHADER GPU TIMELINE", a["shader_gpu"], b["shader_gpu"])
+    dll_a = {k: v[0] for k, v in a["dlls"].items()}
+    dll_b = {k: v[0] for k, v in b["dlls"].items()}
+    diff_map("DLL OWN CPU TIME", dll_a, dll_b)
+    diff_map("SCRIPT MODS SELF CPU", a["script_mods"], b["script_mods"])
+
+    text = "\n".join(lines)
+    print(text)
+    if out_path:
+        with open(out_path, "w", encoding="utf-8") as fo:
+            fo.write(text + "\n")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("session", nargs="?")
+    ap.add_argument("--diff", nargs=2, metavar=("RUN_A", "RUN_B"), help="Compare two DeepProbe report files or DeepProbe_Live_* folders")
     ap.add_argument("--mo2", default=os.environ.get("VS_MO2"))
     ap.add_argument("--profile")
     ap.add_argument("--logs")
     ap.add_argument("--top", type=int, default=30)
     ap.add_argument("--out")
     a = ap.parse_args()
+
+    if a.diff:
+        run_diff(a.diff[0], a.diff[1], a.top, a.out)
+        return
 
     if not a.mo2 or not os.path.isdir(a.mo2):
         sys.exit("Give the MO2 folder with --mo2 (or the VS_MO2 environment variable).")

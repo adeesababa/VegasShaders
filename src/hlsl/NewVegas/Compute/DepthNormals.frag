@@ -86,6 +86,11 @@ void main() {
         }
     }
 
+    if (centerDepth.x >= 0.999) {
+        o_normal = vec4(0.5, 0.5, 0.0, 1.0);
+        return;
+    }
+
     vec3 viewNormal = viewNormalFromTaps(uv, texel * invScale, pc.invProjection, farZ,
         centerDepth,
         combinedDepthAt(clamp(ruv + vec2(1.0, 0.0) * texel, lo, hi)), combinedDepthAt(clamp(ruv + vec2(2.0, 0.0) * texel, lo, hi)),

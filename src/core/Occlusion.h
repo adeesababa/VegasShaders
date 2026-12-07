@@ -151,6 +151,21 @@ namespace Occlusion {
 		MipLayout lvl[kLevels] = {};
 	} GpuHizSnap[2] = {};
 	inline int GpuHizLatest = -1;
+	inline UInt32 LastFullHizFrame = 0;
+	inline UINT LastHizRectW = 0, LastHizRectH = 0;
+
+	inline bool ViewsMatch(const View& a, const View& b) {
+		if (!a.valid || !b.valid) return false;
+		const float eps = 1.0e-4f;
+		for (int i = 0; i < 3; i++) {
+			if (fabsf(a.pos[i] - b.pos[i]) > 1.0e-3f ||
+				fabsf(a.fwd[i] - b.fwd[i]) > eps ||
+				fabsf(a.up[i]  - b.up[i])  > eps ||
+				fabsf(a.side[i] - b.side[i]) > eps) return false;
+		}
+		return fabsf(a.l - b.l) <= eps && fabsf(a.r - b.r) <= eps &&
+			fabsf(a.t - b.t) <= eps && fabsf(a.b - b.b) <= eps && fabsf(a.n - b.n) <= eps;
+	}
 
 	inline UInt32 GridFrame = 0;
 	inline UINT GridW = 0, GridH = 0;
@@ -217,6 +232,7 @@ namespace Occlusion {
 	}
 
 	inline void WorkerStop();
+	inline bool IsWorkerBusy();
 
 	inline void OnFault(const char* where) {
 		Faulted = true;
@@ -280,6 +296,7 @@ namespace Occlusion {
 				static const NVR_EXT_BINDING_DESC kGridBind[] = {
 					{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE,  0, NVR_EXT_VIEW_2D, FALSE, 0 },
 					{ 1, 1, NVR_EXT_BIND_SAMPLED_IMAGE,  1, NVR_EXT_VIEW_2D, FALSE, 0 },
+					{ 1, 2, NVR_EXT_BIND_SAMPLED_IMAGE,  2, NVR_EXT_VIEW_2D, FALSE, 0 },
 					{ 2, 0, NVR_EXT_BIND_STORAGE_BUFFER, 0, NVR_EXT_VIEW_2D, TRUE,  0 },
 					{ 2, 1, NVR_EXT_BIND_STORAGE_BUFFER, 1, NVR_EXT_VIEW_2D, TRUE,  0 },
 				};
@@ -426,12 +443,25 @@ namespace Occlusion {
 		const UINT w = (std::min)(((UINT)rectW + 7) / 8, GridW), h = (std::min)(((UINT)rectH + 7) / 8, GridH);
 
 		if (UseComputePath()) {
+			void* curPlace = CurrentPlace();
+			// Reuse previous frame's Hi-Z pyramid when camera & viewport are stationary (refresh every 16 frames for moving doors/props)
+			if (!DebugOverlay && !IsWorkerBusy() && GpuHizLatest >= 0 && GpuHizSnap[GpuHizLatest].valid &&
+				GpuHizSnap[GpuHizLatest].place == curPlace &&
+				rectW == LastHizRectW && rectH == LastHizRectH &&
+				(f - LastFullHizFrame) < 16u && ViewsMatch(Now, GpuHizSnap[GpuHizLatest].view) &&
+				SrcValid && SrcPlace == curPlace && ViewsMatch(Now, SrcView)) {
+				GpuHizSnap[GpuHizLatest].frame = f;
+				SrcFrame = f;
+				S.gridFrames += 1;
+				return;
+			}
 			ID3D9NvrExt* ext = DxvkCompute::Extension();
 			const int cur = GpuHizCur;
 			GpuHizCur ^= 1;
 			MipLayout lvl[kLevels] = {};
 			ComputeMipLayout(w, h, lvl);
 			IDirect3DTexture9* normals = CapturedNormals::Texture;
+			IDirect3DTexture9* material = CapturedNormals::MaterialTexture;
 			const bool wantAll = GpuTimer::Enabled != 0;
 
 			bool ok = true;
@@ -440,11 +470,12 @@ namespace Occlusion {
 				GpuProfileScope gpu(timer, d);
 				struct { UInt32 size[4]; UInt32 params[4]; } push0 = {
 					{ rectW, rectH, w, h },
-					{ (normals ? 1u : 0u) | (wantAll ? 2u : 0u), 0, 0, 0 }
+					{ (normals ? 1u : 0u) | (wantAll ? 2u : 0u) | (material ? 4u : 0u), 0, 0, 0 }
 				};
 				const NVR_EXT_RESOURCE_BINDING b0[] = {
 					{ 0, NVR_EXT_BIND_SAMPLED_IMAGE,  DeferredDepth::LinearTexture, 0, 0, 0, FALSE },
 					{ 1, NVR_EXT_BIND_SAMPLED_IMAGE,  normals ? normals : DeferredDepth::LinearTexture, 0, 0, 0, FALSE },
+					{ 2, NVR_EXT_BIND_SAMPLED_IMAGE,  material ? material : DeferredDepth::LinearTexture, 0, 0, 0, FALSE },
 					{ 0, NVR_EXT_BIND_STORAGE_BUFFER, GpuHizBuf[cur], 0, 0, 0, FALSE },
 					{ 1, NVR_EXT_BIND_STORAGE_BUFFER, GpuAllBuf,      0, 0, 0, FALSE },
 				};
@@ -484,6 +515,9 @@ namespace Occlusion {
 			snap.valid = true; snap.bufIdx = cur; snap.frame = f; snap.view = Now; snap.place = CurrentPlace();
 			memcpy(snap.lvl, lvl, sizeof(lvl));
 			GpuHizLatest = cur;
+			LastFullHizFrame = f;
+			LastHizRectW = rectW;
+			LastHizRectH = rectH;
 
 			const int cpuL = (w > kMaxCpuW) ? 1 : 0;
 			const UINT cpuW = lvl[cpuL].w, cpuH = lvl[cpuL].h;
@@ -1222,6 +1256,8 @@ namespace Occlusion {
 			return true;
 		}
 	}
+
+	inline bool IsWorkerBusy() { return Worker::Busy != 0; }
 
 	inline void WorkerStop() {
 		if (!Worker::Thread) return;

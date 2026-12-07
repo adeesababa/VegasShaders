@@ -246,6 +246,13 @@ namespace GameShaderPairs {
 		// Neither half is this mod's. What the game made of each name: the package's own, or another mod's replacement of it
 		IDirect3DVertexShader9* gameVertex = vs->ShaderHandle; IDirect3DPixelShader9* gamePixel = ps->ShaderHandle;
 		const FromPackage pv = Look(vs->Name, false, vcode, vsize), pp = Look(ps->Name, true, pcode, psize);
+		// A replacement shader (e.g. Reversed-Z GRASS23x002.vso) with the same TEXCOORD signature as the game package was already
+		// paired that way in the stock package, not broken by mixing incompatible mods.
+		if (pp.found && pv.found && pp.mask == pmask && pv.mask == vmask) {
+			--Mismatched;
+			verdict.fits = true;
+			return verdict;
+		}
 		{	// the pair to draw with instead, the first that fits: the package's pixel shader, its vertex shader, both
 			IDirect3DVertexShader9* vertex = nullptr; IDirect3DPixelShader9* pixel = nullptr;
 			const char* how = "";

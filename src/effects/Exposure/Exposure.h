@@ -49,4 +49,8 @@ public:
 	UInt32	DrawnFrame = 0xFFFFFFFF;
 private:
 	ExtPass				extPass;
+	ID3D9NvrExtPipeline* compPipe = nullptr;
+	bool				compTried = false, compFailed = false;
+	IDirect3DTexture9*	compDummyTex = nullptr;
+	IDirect3DSurface9*	compDummySurf = nullptr;
 };

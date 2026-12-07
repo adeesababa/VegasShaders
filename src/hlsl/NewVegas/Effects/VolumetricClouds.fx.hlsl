@@ -970,7 +970,7 @@ VSOUT WorldSkyVS(VSIN IN) {
 
 float4 WorldSkyPS(VSOUT IN, float2 vpos : VPOS) : COLOR0 {
 	float2 ruv = (vpos + 0.5) * TESR_ReciprocalResolution.xy;
-	float2 huv = (vpos + 0.5) * TESR_CloudsReflectData.xy + TESR_CloudsHistoryScale.zw;
+	float2 huv = rectToScreen(ruv) + TESR_CloudsHistoryScale.zw;
 	float4 color = tex2Dlod(TESR_RenderedBuffer, float4(ruv, 0, 0));
 	float4 clouds = CloudsHere(huv);
 	float3 bgLin = linearize(max(color.rgb, 0.0));

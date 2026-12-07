@@ -14,6 +14,7 @@
 // alpha x P directly (mode -2), so the game's own fade F (from its light list, in c1.w) is not used. The flashlight's game lamp (left out
 // of the table) keeps slot 0 when the game made it the object's first lamp. Off, first person, reflections, or no table this frame: as before.
 #include <cmath>
+#include <cstring>
 #include <algorithm>
 #include <vector>
 #include <d3dx9.h>
@@ -26,6 +27,18 @@ namespace EnvLightFade {
 	inline unsigned long long StatPasses = 0, StatTablePasses = 0;
 
 	inline float Luminance(const NiColor& c) { return c.g * 0.36f + c.r * 0.31f + c.b * 0.32f; }	// NiColor::Luminance 0xB719E0
+
+	inline void Zero(IDirect3DDevice9* device) {
+		if (!device) return;
+		static const float none[4] = {};
+		device->SetPixelShaderConstantF(28, none, 1);
+	}
+
+	inline void OnBind(const char* psName) {
+		if (Set || !psName) return;
+		if (strcmp(psName, "SLS2057.pso") == 0 || strcmp(psName, "SLS2058.pso") == 0)
+			Zero(TheRenderManager->device);
+	}
 
 	// fd-complete batch 5: the frame's table lamps (the deferred passes' own) in place of the game's light list. false: not this pass.
 	inline bool FromTable(NiGeometry* geometry, BSShaderProperty* property, ShadowSceneLight* gameFirst) {
@@ -50,11 +63,15 @@ namespace EnvLightFade {
 			const bool linear = ManyLamps::LinearCompiled && LinearPreDecode::Gamma > 1.0f;
 			const float inv = linear ? 1.0f / LinearPreDecode::Gamma : 1.0f;
 			for (const ManyLamps::ActiveLamp& l : ManyLamps::ActiveLamps) {
-				if (!(l.reach > 1.0f)) continue;
+				if (!std::isfinite(l.reach) || !(l.reach > 1.0f) || l.reach > 1.0e6f) continue;
+				if (!std::isfinite(l.pos[0]) || !std::isfinite(l.pos[1]) || !std::isfinite(l.pos[2])) continue;
 				const float* c = l.colour;
-				const float lum = linear ? powf((std::max)(c[1], 0.0f), inv) * 0.36f + powf((std::max)(c[0], 0.0f), inv) * 0.31f + powf((std::max)(c[2], 0.0f), inv) * 0.32f
+				if (!std::isfinite(c[0]) || !std::isfinite(c[1]) || !std::isfinite(c[2])) continue;
+				float lum = linear ? powf((std::max)(c[1], 0.0f), inv) * 0.36f + powf((std::max)(c[0], 0.0f), inv) * 0.31f + powf((std::max)(c[2], 0.0f), inv) * 0.32f
 					: c[1] * 0.36f + c[0] * 0.31f + c[2] * 0.32f;
-				if (lum > 0.0f) lamps.push_back({ l.pos[0], l.pos[1], l.pos[2], l.reach, lum });
+				if (!std::isfinite(lum) || lum <= 0.0f) continue;
+				lum = (std::min)(lum, 16.0f);
+				lamps.push_back({ l.pos[0], l.pos[1], l.pos[2], l.reach, lum });
 			}
 		}
 		int best[3] = { -1, -1, -1 };
@@ -76,6 +93,7 @@ namespace EnvLightFade {
 		float sunLum = 0.0f;
 		if (ShadowSceneNode* node = BSShaderManager::GetShadowSceneNode(0))
 			if (node->directionalLight && node->directionalLight->sourceLight) sunLum = Luminance(node->directionalLight->sourceLight->Diff);
+		if (!std::isfinite(sunLum) || sunLum < 0.0f) sunLum = 0.0f; else if (sunLum > 16.0f) sunLum = 16.0f;
 		const bool flash = gameFirst && gameFirst->sourceLight && FlashlightLamp::Is(gameFirst->sourceLight);
 		float c[4][4] = {};
 		float extra[2][4] = {};
@@ -86,7 +104,9 @@ namespace EnvLightFade {
 		int next = 0;	// the next table lamp to place
 		if (flash) {	// slot 0: the flashlight's game lamp, as before
 			const NiPointLight* light = gameFirst->sourceLight;
-			c[0][3] = Luminance(light->Diff) * FlashlightLamp::Dimmer;
+			float flashLum = Luminance(light->Diff) * FlashlightLamp::Dimmer;
+			if (!std::isfinite(flashLum) || flashLum < 0.0f) flashLum = 0.0f; else if (flashLum > 16.0f) flashLum = 16.0f;
+			c[0][3] = flashLum;
 			c[1][0] = light->m_worldTransform.pos.x - cam.x; c[1][1] = light->m_worldTransform.pos.y - cam.y; c[1][2] = light->m_worldTransform.pos.z - cam.z;
 			c[1][3] = (std::max)(light->Spec.r, 1.0f);
 			c[2][0] = FlashlightLamp::Axis.x; c[2][1] = FlashlightLamp::Axis.y; c[2][2] = FlashlightLamp::Axis.z; c[2][3] = FlashlightLamp::CosOuter;
@@ -99,8 +119,9 @@ namespace EnvLightFade {
 			lampAt(best[next], extra[e]);
 			c[3][2 + e] = lum[next];
 		}
+		const float alpha = property->fAlpha * property->fFadeAlpha;
 		c[0][0] = -2.0f;	// replace: the shine = material alpha x P (EnvTemplate.hlsl), the game's fade F not used
-		c[0][1] = (std::max)(property->fAlpha * property->fFadeAlpha, 2.0e-4f);
+		c[0][1] = (std::isfinite(alpha) && alpha > 2.0e-4f) ? alpha : 2.0e-4f;
 		c[0][2] = sunLum;
 		TheRenderManager->device->SetPixelShaderConstantF(28, &c[0][0], 4);
 		TheRenderManager->device->SetPixelShaderConstantF(37, &extra[0][0], 2);
@@ -119,18 +140,18 @@ namespace EnvLightFade {
 		const UInt16 type = *(const UInt16*)(p + 4);
 		if (type < 0x244 || type > 0x24B) return;
 		NiGeometry* geometry = *(NiGeometry* const*)p;
-		if (!geometry) return;
+		if (!geometry) { Zero(TheRenderManager->device); return; }
 		BSShaderProperty* property = (BSShaderProperty*)geometry->GetProperty(NiProperty::PropertyType::kType_Shade);
-		if (!property || !property->IsLightingProperty()) return;
-		if (!(property->ulFlags[1] & 0x8000) || (property->ulFlags[0] & 0x20000)) return;	// BSS2_Envmap_Light_Fade, not BSS1_Eye_Environment_Mapping
+		if (!property || !property->IsLightingProperty()) { Zero(TheRenderManager->device); return; }
+		if (!(property->ulFlags[1] & 0x8000) || (property->ulFlags[0] & 0x20000)) { Zero(TheRenderManager->device); return; }	// BSS2_Envmap_Light_Fade, not BSS1_Eye_Environment_Mapping
 
 		void* iter = nullptr;
 		ShadowSceneLight* lamp = ThisStdCall<ShadowSceneLight*>(0xB70600, property, &iter);	// BSShaderLightingProperty::GetFirstActiveNonShadowLight
 		if (world && !firstPerson && FromTable(geometry, property, lamp)) return;	// (2026-11-25 fd-complete batch 5)
-		if (!lamp || !lamp->sourceLight) return;	// the sun alone: one value is right
+		if (!lamp || !lamp->sourceLight) { Zero(TheRenderManager->device); return; }	// the sun alone: one value is right
 		const NiPointLight* light = lamp->sourceLight;
 		const float radius = light->Spec.r;
-		if (!(radius > 1.0f)) return;
+		if (!std::isfinite(radius) || !(radius > 1.0f) || radius > 1.0e6f) { Zero(TheRenderManager->device); return; }
 
 		float sunLum = 0.0f;
 		NiPoint3 fpOffset = { 0.0f, 0.0f, 0.0f };
@@ -142,23 +163,28 @@ namespace EnvLightFade {
 				if (_finite(o.x) && _finite(o.y) && _finite(o.z)) fpOffset = o;
 			}
 		}
+		if (!std::isfinite(sunLum) || sunLum < 0.0f) sunLum = 0.0f; else if (sunLum > 16.0f) sunLum = 16.0f;
 		// Vanilla SetupGeometryConstants_AmbientEmittance computes F_game from raw light->pos - bound->Center (no kLightingOffset),
 		// so gameF must match that exact distance or dividing by gameF in EnvTemplate.hlsl crushes 1st-person shine on moonlit nights.
 		const NiBound* bound = geometry->GetWorldBound();
+		if (!bound) { Zero(TheRenderManager->device); return; }
 		const float dx = light->m_worldTransform.pos.x - bound->Center.x;
 		const float dy = light->m_worldTransform.pos.y - bound->Center.y;
 		const float dz = light->m_worldTransform.pos.z - bound->Center.z;
-		const float lampLum = Luminance(light->Diff) * light->Dimmer;
+		float lampLum = Luminance(light->Diff) * light->Dimmer;
+		if (!std::isfinite(lampLum) || lampLum < 0.0f) lampLum = 0.0f; else if (lampLum > 16.0f) lampLum = 16.0f;
 		const float gameF = (std::max)(sunLum, lampLum * (1.0f - (std::min)((std::max)(sqrtf(dx * dx + dy * dy + dz * dz) / radius, 0.0f), 1.0f)));
 
 		const bool flash = FlashlightLamp::Is(light);
 		const D3DXVECTOR4& cam = TheRenderManager->CameraPosition;
 		// the flashlight's lamp: its full brightness (its dimmer here is already its cone at the object, FlashlightLamp::ForPass)
-		const float pixelLum = flash ? Luminance(light->Diff) * FlashlightLamp::Dimmer : lampLum;
+		float pixelLum = flash ? Luminance(light->Diff) * FlashlightLamp::Dimmer : lampLum;
+		if (!std::isfinite(pixelLum) || pixelLum < 0.0f) pixelLum = 0.0f; else if (pixelLum > 16.0f) pixelLum = 16.0f;
 		// When F_game is ~0 in 1st person at night, vanilla zeroes c1.w; -2.0f mode supplies material alpha so the shader replaces F_game directly.
 		const bool directReplace = firstPerson && gameF <= 1.0e-4f;
 		const float modeX = directReplace ? -2.0f : -1.0f;
-		const float factorOrAlpha = directReplace ? (property->fAlpha * property->fFadeAlpha) : gameF;
+		const float rawAlpha = property->fAlpha * property->fFadeAlpha;
+		const float factorOrAlpha = directReplace ? ((std::isfinite(rawAlpha) && rawAlpha > 0.0f) ? rawAlpha : 0.0f) : gameF;
 		float c[4][4] = {
 			{ modeX, factorOrAlpha, sunLum, pixelLum },	// (x < -0.5: on; -2: replace zeroed c1.w; FlashlightLamp puts slot+1 > 0 in c28.x)
 			{ light->m_worldTransform.pos.x - cam.x, light->m_worldTransform.pos.y - cam.y, light->m_worldTransform.pos.z - cam.z, radius },
@@ -180,13 +206,15 @@ namespace EnvLightFade {
 			const NiPointLight* l = ssl->sourceLight;
 			if (FlashlightLamp::Is(l)) continue;
 			const float r = l->Spec.r;
-			if (!(r > 1.0f)) continue;
+			if (!std::isfinite(r) || !(r > 1.0f) || r > 1.0e6f) continue;
 			const float ldx = (l->m_worldTransform.pos.x + fpOffset.x) - bound->Center.x;
 			const float ldy = (l->m_worldTransform.pos.y + fpOffset.y) - bound->Center.y;
 			const float ldz = (l->m_worldTransform.pos.z + fpOffset.z) - bound->Center.z;
 			const float dist = sqrtf(ldx * ldx + ldy * ldy + ldz * ldz);
 			if (dist >= r) continue;
-			const float lum = Luminance(l->Diff) * l->Dimmer;
+			float lum = Luminance(l->Diff) * l->Dimmer;
+			if (!std::isfinite(lum) || lum <= 0.0f) continue;
+			if (lum > 16.0f) lum = 16.0f;
 			const float att = 1.0f - (dist / r);
 			const float score = lum * att * att;
 			if (score <= bestScore[1]) continue;
@@ -216,8 +244,7 @@ namespace EnvLightFade {
 	}
 	inline void AfterPass() {
 		if (!Set) return;
-		static const float none[4] = {};
-		TheRenderManager->device->SetPixelShaderConstantF(28, none, 1);
+		Zero(TheRenderManager->device);
 		Set = false;
 	}
 }

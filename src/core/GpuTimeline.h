@@ -33,8 +33,10 @@ public:
 	static constexpr unsigned KeyCount = 252;
 	static constexpr unsigned char NoKey = 255;
 	static constexpr unsigned FramesInFlight = 6;
-	static constexpr unsigned MaxMarks = 1024;	// per frame; a frame with more is dropped (counted)
+	static constexpr unsigned MaxMarks = 1024;	// default per frame; exact-shader mode raises MaxMarksPerFrame
+	unsigned MaxMarksPerFrame = MaxMarks;
 	typedef void (*ReportFn)(const GpuTimeline& timeline);
+	typedef void (*FrameCompleteFn)(const double* keyMs, unsigned keyCount, unsigned marksUsed, bool dropped);
 
 	explicit GpuTimeline(const char* name, unsigned reportFrames = 120)
 		: Name(name), ReportFrames(reportFrames) { ResetWindow(); }
@@ -43,7 +45,7 @@ public:
 	bool BeginFrame(IDirect3DDevice9* device) {
 		if (!device || Current) return false;
 #ifndef NVR_GPU_PROFILER_TEST
-		if (!GpuTimer::Enabled || InterfaceManager->IsActive(Menu::kMenuType_Loading)) return false;
+		if ((!GpuTimer::Enabled && !GpuTimer::ProbeActive) || InterfaceManager->IsActive(Menu::kMenuType_Loading)) return false;
 #endif
 		if (device != Device) {
 			ReleaseQueries();
@@ -77,7 +79,7 @@ public:
 		if (!Current || Current->Overflow) return;
 		Frame& frame = *Current;
 		if (frame.Used == frame.Marks.size()) {
-			if (frame.Used >= MaxMarks) { frame.Overflow = true; return; }
+			if (frame.Used >= MaxMarksPerFrame) { frame.Overflow = true; return; }
 			IDirect3DQuery9* query = nullptr;
 			const HRESULT hr = Device->CreateQuery(D3DQUERYTYPE_TIMESTAMP, &query);
 			if (FAILED(hr)) {
@@ -97,7 +99,11 @@ public:
 		Current = nullptr;
 		if (frame.Frequency && !FrequencyBroken) frame.Frequency->Issue(D3DISSUE_END);
 		if (frame.Disjoint && !DisjointBroken) frame.Disjoint->Issue(D3DISSUE_END);
-		if (frame.Overflow) { Dropped++; return; }
+		if (frame.Overflow) {
+			Dropped++;
+			if (OnFrameComplete) OnFrameComplete(nullptr, 0, frame.Used, true);
+			return;
+		}
 		if (frame.Used >= 2) frame.Pending = true;
 	}
 
@@ -113,6 +119,7 @@ public:
 	unsigned MostMarks() const { return MostUsed; }			// largest number of marks in one frame
 
 	ReportFn OnReport = nullptr;
+	FrameCompleteFn OnFrameComplete = nullptr;
 
 #ifdef NVR_GPU_PROFILER_TEST
 	unsigned PendingFrames() const { unsigned n = 0; for (auto& frame : Frames) n += frame.Pending ? 1 : 0; return n; }
@@ -213,11 +220,18 @@ private:
 				Rejected++;
 				continue;
 			}
+			if (OnFrameComplete) OnFrameComplete(frameMs, KeyCount, frame.Used, false);
+			if (frame.Used > MostUsed) MostUsed = frame.Used;
+#ifndef NVR_GPU_PROFILER_TEST
+			if (!GpuTimer::Enabled) {
+				if (WindowCount >= ReportFrames) ResetWindow();
+				continue;
+			}
+#endif
 			for (unsigned k = 0; k < KeyCount; ++k) {
 				Sum[k] += frameMs[k];
 				if (frameMs[k] > Max[k]) Max[k] = frameMs[k];
 			}
-			if (frame.Used > MostUsed) MostUsed = frame.Used;
 			if (++WindowCount >= ReportFrames) {
 				if (OnReport) OnReport(*this);
 				ResetWindow();

@@ -9,7 +9,7 @@ class ReflectionsEffect : public EffectRecord
 public:
 	// UNOFFICIAL 2026-11-12 (memleak) idle targets (core/TextureManager.h, EffectRecord::TargetParkable): the four screen buffers. The water and env-map game shaders declare TESR_ReflectionsBuffer and read it only behind TESR_RTWaterData.x / TESR_ReflReplace.x (0 while off); their cached pointer is cleared at the swap. Not the cube maps, the RT images or the material buffer (made by hand)
 	bool	TargetParkable(const char* SamplerName) override { return !strcmp(SamplerName, "TESR_ReflectionsTrace") || !strcmp(SamplerName, "TESR_ReflectionsBuffer") ||
-		!strcmp(SamplerName, "TESR_ReflectionsTemp") || !strcmp(SamplerName, "TESR_ReflectionsHistory"); }
+		!strcmp(SamplerName, "TESR_ReflectionsTemp") || !strcmp(SamplerName, "TESR_ReflectionsHistory") || !strcmp(SamplerName, "NVR_ReflectionsMeta"); }
 	ReflectionsEffect() : EffectRecord("Reflections") {};
 
 	struct SettingsStruct {
@@ -153,6 +153,7 @@ public:
 	// and (when CubeMode >= 2) a staggered 3D world-geometry cubemap rendered by ShadowManager.
 	static const UINT MaxCubeLevels = 9;	// up to 256 .. 1
 	UINT cubeSize = 128;
+	UINT worldCubeSize = 64;				// decoupled from cubeSize: out-of-view 3D backdrop at 64/128
 	UINT cubeLevels = 8;					// 7 for 64, 8 for 128, 9 for 256
 	struct CubesStruct {
 		IDirect3DCubeTexture9*	Capture[2] = { nullptr, nullptr };
@@ -177,6 +178,8 @@ public:
 		IDirect3DSurface9* TempSurface = nullptr;
 		IDirect3DTexture9* HistoryTexture = nullptr;
 		IDirect3DSurface9* HistorySurface = nullptr;
+		IDirect3DTexture9* MetaTexture = nullptr;
+		IDirect3DSurface9* MetaSurface = nullptr;
 		IDirect3DTexture9* MaterialTexture = nullptr;	// UNOFFICIAL 2026-10-20 MaterialAware: full resolution, made only when compiled in
 		IDirect3DSurface9* MaterialSurface = nullptr;
 	};
@@ -227,6 +230,14 @@ private:
 	bool				rtTraceFailed = false;	// a pipeline or an image could not be made: the normal trace for the session
 	UINT				rtTraceFrames = 0, rtFallbackFrames = 0;	// for the log: frames traced with RT / RT wanted but the helper had nothing
 	ExtUniformBuffer	extRtUniforms;		// the RtConstants block
+	ID3D9NvrExtPipeline* extBlurXPipe = nullptr;
+	ID3D9NvrExtPipeline* extBlurYPipe = nullptr;
+	bool				extBlurCompTried = false, extBlurCompFailed = false;
+	ID3D9NvrExtPipeline* extCompCompositePipe = nullptr;
+	bool				extCompCompositeTried = false, extCompCompositeFailed = false;
+	IDirect3DTexture9*	extDummyTex = nullptr;
+	IDirect3DSurface9*	extDummySurf = nullptr;
+	bool				metaValidThisFrame = false;
 public:	// (the RT core user in Reflections.cpp reads the images)
 	// UNOFFICIAL 2026-11-02 (the reference path tracer, core/RtPathTrace.cpp): the sky panorama written last (SkyPanorama), null when it
 	// was not written in the last few frames (Reflections off, indoors, SkyPanorama off)
@@ -350,4 +361,5 @@ private:
 	void	CubeStep(IDirect3DDevice9* Device);
 	void	RenderCube(IDirect3DDevice9* Device, bool reset, float movedDecay, bool filterAll = true);
 	void	RenderCubeFilterFace(IDirect3DDevice9* Device, int face);
+	void	RenderCubeCaptureAndFilterFace(IDirect3DDevice9* Device, int face, float movedDecay);
 };

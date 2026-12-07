@@ -20,7 +20,7 @@ struct GpuGrassFrame {
     vec4  brightness;         // TESR_GrassBrightness (x = Brightness, y = NightBrightness, z = 1-shade, w = class)
     vec4  pbrMisc;            // x = linearSceneOut, y = Data.z (LightScale), z = Data.w (AmbientScale), w = LinearScales.z (LinScaleSky)
     vec4  materialParams;     // x = normalStrength, y = specStrength, z = specGloss, w = bendDebug
-    vec4  extraParams;        // x = falloffExp, y = mipBias, z = 0, w = 0
+    vec4  extraParams;        // x = falloffExp, y = mipBias, z = alphaHashLive, w = 0
     vec4  skySH[9];           // TESR_SkyIrradianceObjects[0..8]
     vec4  lightData;          // x = lampCount, y = linScale(Strength), z = deferredGrassLamps, w = debugMode
     vec4  lampPos[8];         // cam-rel LightPosition[0..7]
@@ -32,7 +32,11 @@ struct GpuGrassFrame {
     vec4  hizDim;             // x = prevW0, y = prevH0, z = 0, w = 0
     uvec4 prevHizLvl[6];      // x = off, y = w, z = h, w = 0
     uvec4 limits;             // x = maxVisiblePerBucket, y = batchCount, z = reversedDepth, w = 0
-}; // 64 * 16 = 1024 bytes
+    vec4  alphaHash;          // AlphaHash::Constant (x=mode, y=offset, z=width+16*style, w=farCoverage)
+    vec4  linSunBase;         // xyz = LinColor(sunColor * pbrMisc.y), w = dot(xyz, luma)
+    vec4  fdHue;              // xyz = linSunBase / lum (or 0), w = 1/dot(fdHue, fdHue) (or 0)
+    vec4  linAmbBase;         // xyz = LinColor(ambientColor * pbrMisc.z), w = exp2(mipBias)
+}; // 68 * 16 = 1088 bytes
 
 struct GpuGrassBatch {
     vec4  scaleMask;          // xyz = ScaleMask c2, w = tuftBoundRadius

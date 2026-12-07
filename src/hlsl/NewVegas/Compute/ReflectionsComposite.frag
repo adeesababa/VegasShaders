@@ -255,10 +255,14 @@ void main() {
         o_color = model ? (set ? vec4(1.0, 0.0, 0.0, 1.0) : vec4(0.0, 0.0, 1.0, 1.0)) : (set ? vec4(0.0, 1.0, 0.0, 1.0) : dim);
         return;
     }
+    float dZ = abs(dFdx(depth)) + abs(dFdy(depth));
+    if (depth >= farZ * 0.98 && !ViewModelAt(ruv)) {
+        o_color = DebugView > 0.0 ? vec4(color.rgb * 0.15, color.a) : color;
+        return;
+    }
     vec3 N = ViewNormal(ruv);
     vec3 dNdx = dFdx(N);
     vec3 dNdy = dFdy(N);
-    float dZ = abs(dFdx(depth)) + abs(dFdy(depth));
     float normalVar = min(dot(dNdx, dNdx) + dot(dNdy, dNdy), 0.5) * step(dZ, depth * 0.05 + 2.0);
     float roughness;
     float amount = Reflectivity(ruv, depth, N, roughness);

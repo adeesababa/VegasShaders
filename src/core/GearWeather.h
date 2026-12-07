@@ -417,6 +417,8 @@ namespace GearWeather {
 			StatParts++;
 			StatPixelsBox += (unsigned long long)(r.right - r.left) * (unsigned long long)(r.bottom - r.top);
 		}
+		static const float zero28[4] = {};
+		d->SetPixelShaderConstantF(28, zero28, 1);
 		StatPasses++;
 		return true;
 	}

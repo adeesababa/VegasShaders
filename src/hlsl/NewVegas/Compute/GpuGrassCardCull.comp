@@ -70,49 +70,9 @@ void main() {
             }
         }
 
-        // Conservative previous-frame Hi-Z occlusion cull (skip near tufts < 180 units)
-        if (f.hizOrigin.w > 0.5 && dot(center, center) > 32400.0) {
-            const float hr = r + 16.0;
-            const vec3 b0 = center - vec3(hr);
-            const vec3 b1 = center + vec3(hr);
-            const float zNear = max(f.hizFwd.w, 1.0) + 1.0;
-            float umin = 1e9, umax = -1e9, wmin = 1e9, wmax = -1e9, zmin = 1e30;
-            bool zOk = true;
-            for (int k = 0; k < 8; k++) {
-                const vec3 corner = vec3(
-                    (k & 1) != 0 ? b1.x : b0.x,
-                    (k & 2) != 0 ? b1.y : b0.y,
-                    (k & 4) != 0 ? b1.z : b0.z);
-                const vec3 q = corner + f.hizOrigin.xyz;
-                const float z = dot(q, f.hizFwd.xyz);
-                if (z < zNear) { zOk = false; break; }
-                const float iz = 1.0 / z;
-                const float u = dot(q, f.hizSide.xyz) * iz + f.hizSide.w;
-                const float w = dot(q, f.hizUp.xyz) * iz + f.hizUp.w;
-                umin = min(umin, u); umax = max(umax, u);
-                wmin = min(wmin, w); wmax = max(wmax, w);
-                zmin = min(zmin, z);
-            }
-            if (zOk && umin >= 0.0 && umax <= f.hizDim.x && wmin >= 0.0 && wmax <= f.hizDim.y) {
-                const int w0 = int(f.hizDim.x), h0 = int(f.hizDim.y);
-                const int i0 = max(int(floor(umin - 1.0)), 0), i1 = min(int(floor(umax + 1.0)), w0 - 1);
-                const int j0 = max(int(floor(wmin - 1.0)), 0), j1 = min(int(floor(wmax + 1.0)), h0 - 1);
-                int L = 0;
-                while (L < 5 && ((i1 >> L) - (i0 >> L) > 2 || (j1 >> L) - (j0 >> L) > 2)) L++;
-                const uint base = f.prevHizLvl[L].x, lw = f.prevHizLvl[L].y;
-                const float limit = zmin - (24.0 + zmin * 0.015);
-                bool cov = true;
-                for (int y = j0 >> L; y <= (j1 >> L) && cov; y++) {
-                    for (int x = i0 >> L; x <= (i1 >> L); x++) {
-                        if (!(prevHiz[base + uint(y) * lw + uint(x)].x < limit)) { cov = false; break; }
-                    }
-                }
-                if (cov) {
-                    if (pc.meta.z != 0u) atomicAdd(counts[5], 1u);
-                    return;
-                }
-            }
-        }
+        // Single-pass previous-frame Hi-Z culling is disabled on grass tufts: there is no Pass 2
+        // recovery, and grass is drawn into GBuffer before Occlusion::AtDepth so foreground tufts
+        // falsely occlude mid-range tufts behind them. Frustum + distance + LOD handle culling cleanly.
 
         const uint localSlot = atomicAdd(cmds[batchIdx].instanceCount, 1u);
         const uint outIdx = cmds[batchIdx].firstInstance + localSlot;

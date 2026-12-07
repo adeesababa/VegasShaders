@@ -23,6 +23,7 @@ layout(set = 1, binding = 9) uniform textureCube t_envCube;      // TESR_Reflect
 layout(set = 1, binding = 10) uniform texture2D t_wetFilm;       // DeferredWetness::FilmTexture (stand-in t_depth when inactive)
 layout(set = 1, binding = 11) uniform texture2D t_vmCoat;        // VmCoat::CoatTex (stand-in t_depth when inactive)
 layout(set = 1, binding = 12) uniform texture2D t_vmFlake;       // VmCoat::FlakeTex (stand-in t_depth when inactive)
+layout(set = 1, binding = 13) uniform texture2D t_lampSss;       // TESR_LampScreenShadows (stand-in t_depth when inactive)
 
 layout(push_constant) uniform Push {
     uint linearSampler;   // 0: LINEAR, CLAMP (shadow atlas)
@@ -74,6 +75,8 @@ layout(set = 2, binding = 0, std140) uniform Constants {
     vec4  pbrIbl;             // 52: PBR v2 IBL (cubeWeight, maxMip, metalReflScale, invCubeStrength)
     vec4  pbrAmb;             // 53: PBR v2 linear cell ambient.rgb + dielReflScale
     vec4  pbrReflHandoff;     // 54: (worldReflWeight, maxRough, 0, 0) for Reflections <-> PBR v2 IBL handoff
+    vec4  lampSssSlots;       // 55: TESR_LampScreenShadows lamp table indices (-1 unused)
+    vec4  lampSssFade;        // 56: (fadeStart, 1/fadeLength, 0, 0)
     vec4  pbrDfg[1024];        // PBR v2 table (src/core/PbrDfgLut.h; PbrCore.glsl PBR_DFG)
 } cb;
 
@@ -106,6 +109,7 @@ const uint kFlagPbrV2            = 1u << 24u;   // [Shaders.PBR.Main] PbrV2: the
 const uint kFlagIsInterior       = 1u << 25u;   // !GameState.isExterior: allow indoor IBL & ShadowDetail
 const uint kFlagWetFilm          = 1u << 26u;   // DeferredWetness::FilmTexture active for land lamp streaks
 const uint kFlagVmCoat           = 1u << 27u;   // VmCoat: per-pixel viewmodel clearcoat + micro-flake layer (t_vmCoat / t_vmFlake)
+const uint kFlagLampSSS          = 1u << 28u;   // Bend Studio lamp screen-space contact shadows (t_lampSss)
 
 shared uint s_tileHasLamps;
 
@@ -1420,7 +1424,19 @@ void main() {
 #endif
         }
 
-        const float sh = cb.dlDebug.y > 0.5 ? DLShadow(lampIdx, shadowPos, smoothFacingN, att, k) : 1.0;
+        float sh = cb.dlDebug.y > 0.5 ? DLShadow(lampIdx, shadowPos, smoothFacingN, att, k) : 1.0;
+        if (HasFlag(kFlagLampSSS) && sh > 0.0) {
+            const float lf = float(lampIdx);
+            const vec4 pick = vec4(
+                abs(cb.lampSssSlots.x - lf) < 0.5 ? 1.0 : 0.0,
+                abs(cb.lampSssSlots.y - lf) < 0.5 ? 1.0 : 0.0,
+                abs(cb.lampSssSlots.z - lf) < 0.5 ? 1.0 : 0.0,
+                abs(cb.lampSssSlots.w - lf) < 0.5 ? 1.0 : 0.0);
+            if (dot(pick, vec4(1.0)) > 0.0) {
+                const float contact = dot(texelFetch(t_lampSss, localPx, 0), pick);
+                sh *= mix(contact, 1.0, clamp((norm4.b - cb.lampSssFade.x) * cb.lampSssFade.y, 0.0, 1.0));
+            }
+        }
         if (!(sh > 0.0)) continue;
 
         const float lampMicro = (wantIntSd && !isLand && !isDeferredSkin)

@@ -458,22 +458,19 @@ static bool FillNodeNoThrow(SettingManager::Configuration& config, SettingNode* 
 	}
 
 	float lo = 0.0f, hi = 0.0f;
-	if ((node->Type == NodeType::Float || node->Type == NodeType::Integer) && config.GetSettingRange(section, key, lo, hi)) {
-		if (node->Type == NodeType::Float) {
-			const float cur = std::isfinite(node->FloatValue) ? node->FloatValue : lo;
-			const float clamped = std::clamp(cur, lo, hi);
-			if (!std::isfinite(node->FloatValue) || clamped != node->FloatValue) {
-				StoreFloat(node, clamped);
-				PutNodeText(node->Value, toml::format(toml::value((double)clamped), 0, 5).c_str());
-			}
-		} else {
-			const int low = (int)std::lround(lo);
-			const int high = (int)std::lround(hi);
-			const int clamped = std::clamp(node->IntValue, low, high);
-			if (clamped != node->IntValue) {
-				StoreInt(node, clamped);
-				PutNodeText(node->Value, SettingManager::ToString<int>(clamped).c_str());
-			}
+	if (node->Type == NodeType::Float) {
+		if (!std::isfinite(node->FloatValue)) {
+			const float fallback = config.GetSettingRange(section, key, lo, hi) ? lo : 0.0f;
+			StoreFloat(node, fallback);
+			PutNodeText(node->Value, toml::format(toml::value((double)fallback), 0, 5).c_str());
+		}
+	} else if (node->Type == NodeType::Integer && config.GetSettingRange(section, key, lo, hi)) {
+		const int low = (int)std::lround(lo);
+		const int high = (int)std::lround(hi);
+		const int clamped = std::clamp(node->IntValue, low, high);
+		if (clamped != node->IntValue) {
+			StoreInt(node, clamped);
+			PutNodeText(node->Value, SettingManager::ToString<int>(clamped).c_str());
 		}
 	}
 
@@ -701,24 +698,21 @@ bool SettingManager::Configuration::FillNodeToday(ConfigNode* node, const char* 
 		}
 	}
 
-	// Authoritative internal clamp on read so out-of-range disk/preset/typed values cannot leak into shaders or UI.
+	// Keep integer enum/mode indices in range and guard non-finite floats, without clamping valid preset/disk floats to UI slider bounds.
 	float lo = 0.0f, hi = 0.0f;
-	if ((node->Type == NodeType::Float || node->Type == NodeType::Integer) && GetSettingRange(section, key, lo, hi)) {
-		if (node->Type == NodeType::Float) {
-			const float cur = std::isfinite(node->FloatValue) ? node->FloatValue : lo;
-			const float clamped = std::clamp(cur, lo, hi);
-			if (!std::isfinite(node->FloatValue) || clamped != node->FloatValue) {
-				StoreFloat(node, clamped);
-				PutNodeText(node->Value, toml::format(toml::value((double)clamped), 0, 5).c_str());
-			}
-		} else {
-			const int low = (int)std::lround(lo);
-			const int high = (int)std::lround(hi);
-			const int clamped = std::clamp(node->IntValue, low, high);
-			if (clamped != node->IntValue) {
-				StoreInt(node, clamped);
-				PutNodeText(node->Value, ToString<int>(clamped).c_str());
-			}
+	if (node->Type == NodeType::Float) {
+		if (!std::isfinite(node->FloatValue)) {
+			const float fallback = GetSettingRange(section, key, lo, hi) ? lo : 0.0f;
+			StoreFloat(node, fallback);
+			PutNodeText(node->Value, toml::format(toml::value((double)fallback), 0, 5).c_str());
+		}
+	} else if (node->Type == NodeType::Integer && GetSettingRange(section, key, lo, hi)) {
+		const int low = (int)std::lround(lo);
+		const int high = (int)std::lround(hi);
+		const int clamped = std::clamp(node->IntValue, low, high);
+		if (clamped != node->IntValue) {
+			StoreInt(node, clamped);
+			PutNodeText(node->Value, ToString<int>(clamped).c_str());
 		}
 	}
 
@@ -2012,23 +2006,20 @@ void SettingManager::SetSetting(Configuration::ConfigNode* node) {
 	SettingsRevision++;
 
 	float lo = 0.0f, hi = 0.0f;
-	if ((node->Type == Configuration::NodeType::Float || node->Type == Configuration::NodeType::Integer) &&
+	if (node->Type == Configuration::NodeType::Float) {
+		if (!std::isfinite(node->FloatValue)) {
+			const float fallback = Config.GetSettingRange(node->Section, node->Key, lo, hi) ? lo : 0.0f;
+			StoreFloat(node, fallback);
+			PutNodeText(node->Value, ToString<float>(fallback).c_str());
+		}
+	} else if (node->Type == Configuration::NodeType::Integer &&
 		Config.GetSettingRange(node->Section, node->Key, lo, hi)) {
-		if (node->Type == Configuration::NodeType::Float) {
-			const float cur = std::isfinite(node->FloatValue) ? node->FloatValue : lo;
-			const float clamped = std::clamp(cur, lo, hi);
-			if (!std::isfinite(node->FloatValue) || clamped != node->FloatValue) {
-				StoreFloat(node, clamped);
-				PutNodeText(node->Value, ToString<float>(clamped).c_str());
-			}
-		} else {
-			const int low = (int)std::lround(lo);
-			const int high = (int)std::lround(hi);
-			const int clamped = std::clamp(node->IntValue, low, high);
-			if (clamped != node->IntValue) {
-				StoreInt(node, clamped);
-				PutNodeText(node->Value, ToString<int>(clamped).c_str());
-			}
+		const int low = (int)std::lround(lo);
+		const int high = (int)std::lround(hi);
+		const int clamped = std::clamp(node->IntValue, low, high);
+		if (clamped != node->IntValue) {
+			StoreInt(node, clamped);
+			PutNodeText(node->Value, ToString<int>(clamped).c_str());
 		}
 	}
 

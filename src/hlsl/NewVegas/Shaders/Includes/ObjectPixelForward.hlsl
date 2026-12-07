@@ -231,7 +231,12 @@ PS_OUTPUT main(PS_INPUT IN) {
     // Geometric specular AA -- see the comment on SpecularAA itself. Unconditional: this is a
     // quality fix for high-frequency normal maps (hair chief among them), not a debug toggle,
     // and ddx/ddy have to run here at top level regardless of anything below.
+#ifdef NVR_LIGHT_DEFERRED
+    const float baseAAKernel = SpecularAAKernel(normal.xyz);
+    rough = SpecularAAFromKernel(baseAAKernel, rough);
+#else
     rough = SpecularAA(normal.xyz, rough);
+#endif
     // UNOFFICIAL 2026-10-13: blood on first-person geometry (Includes/HandBlood.hlsl); derivatives, so at top level.
     HandBlood(IN.uv.xy, IN.shadowWorldPos.xyz, SHADOW_VS_PRESENT(IN.shadowWorldPos.w));
     rough = HandBloodRoughness(rough);
@@ -242,7 +247,18 @@ PS_OUTPUT main(PS_INPUT IN) {
     SetDiffuseEnergyKeep(normal.xyz, IN.viewDir.xyz, rough);	// UNOFFICIAL 2026-10-16 EnergySplit (Includes/PBR.hlsl): once per pixel, every lamp reuses it
 #endif
     #if defined(NVR_FOLD) || defined(METAL)
-        const float metalAAKernel = SpecularAAKernel(normal.xyz);
+        #ifdef NVR_LIGHT_DEFERRED
+            float metalAAKernel = baseAAKernel;
+            #if HAND_BLOOD && HUD_RAIN
+                if (HandBloodDraw.x > 0.0f || HudRainDraw.x > 0.0f) metalAAKernel = SpecularAAKernel(normal.xyz);
+            #elif HAND_BLOOD
+                if (HandBloodDraw.x > 0.0f) metalAAKernel = SpecularAAKernel(normal.xyz);
+            #elif HUD_RAIN
+                if (HudRainDraw.x > 0.0f) metalAAKernel = SpecularAAKernel(normal.xyz);
+            #endif
+        #else
+            const float metalAAKernel = SpecularAAKernel(normal.xyz);
+        #endif
     #endif
     #ifdef NVR_FOLD
         // UNOFFICIAL FoldHighlights: at top level (ddx/ddy): the metal finish, and the base texture's gradients for the extra-lamp passes.
@@ -563,6 +579,53 @@ PS_OUTPUT main(PS_INPUT IN) {
             surface.rgb = ObjectWetAlbedo(surface.rgb, wetDryTexture, wet, 1.0f - saturate(sqrt(metallic)));	// metals darken less (CS's porosity)
         #endif
         lighting = getSunLighting(IN.lightDir.xyz, PSLightColor[0].rgb * sunAndProj, IN.viewDir.xyz, normal.xyz, surface.rgb, metalRoughness, metallic);
+#ifdef NVR_LIGHT_DEFERRED
+        float dielKS = 0.0f;
+        float3 metalIbl = 0.0f;
+        [branch] if (TESR_SharpSky.w <= 0.5f)
+        {
+            float3 metalView = normalize(IN.viewDir.xyz);
+            float metalNdotV = saturate(dot(normal.xyz, metalView));
+            float unifiedKeep = 1.0f;
+            #if defined(LAMPS_DEFERRED) && LAMPS_DEFERRED >= 2
+                [branch] if (TESR_PBRMetalLook.w < -1.0f) {
+                    const float uReach = -TESR_PBRMetalLook.w;
+                    unifiedKeep = skyValid > 0.0f ? smoothstep(0.7f * uReach, uReach, length(IN.shadowWorldPos.xyz)) : 0.0f;
+                }
+            #endif
+            #if defined(RMAOS) && !defined(NVR_SLOT_TIGHT)
+                if (RMAOS_ACTIVE) dielKS = getDielectricEnvBRDF(metalRoughness, metalNdotV) * unifiedKeep;
+            #endif
+            #if defined(RMAOS) && !defined(NVR_SLOT_TIGHT)
+            [branch] if (unifiedKeep > 0.001f && (metallic > 0.0f || RMAOS_ACTIVE))
+            #else
+            [branch] if (unifiedKeep > 0.001f && metallic > 0.0f)
+            #endif
+            {
+                #if CAPTURED_NORMALS_ON >= 4 && !defined(ONLY_SPECULAR)
+                    float3 metalWorldNormal = dot(gbShadingNormal, gbShadingNormal) > 1.0e-4f ? normalize(gbShadingNormal) : faceNormal;
+                #else
+                    float3 metalWorldNormal = faceNormal;
+                #endif
+                #ifdef OBJ_SMOOTH_NORMAL_W
+                // UNOFFICIAL 2026-10-24: lightDistSq.w / lightDir.w carry the smooth normal now; the reflection's height in world space from it
+                // (camera-relative position: the eye is at the origin; world up is +z), with the captured shading normal when available.
+                bool upKnown = skyValid > 0.0f;
+                float upReflect = upKnown ? reflect(normalize(IN.shadowWorldPos.xyz), metalWorldNormal).z : 0.0f;
+                #else
+                float3 upTangent = float3(IN.lightDistSq.w, IN.lightDir.w, IN.vertexColor.a * 2.0f - 1.0f);
+                float upLength = length(upTangent);
+                bool upKnown = upLength > 0.5f && skyValid > 0.0f;
+                float upReflect = upKnown ? dot(reflect(-metalView, normal.xyz), upTangent / upLength) : 0.0f;
+                #endif
+                metalIbl = getSurfaceIBL(AmbientColor.rgb, surface.rgb, metalRoughness, metalNdotV,
+                                         upReflect, upKnown ? 1.0f : 0.0f,
+                                         IN.shadowWorldPos.xyz, metalWorldNormal, faceNormal, saturate(metalView.z),
+                                         metallic, dielKS) * unifiedKeep;
+            }
+        }
+        lighting += getAmbientLighting(AmbientColor.rgb, surface.rgb * (1.0f - metallic) * (1.0f - dielKS), faceNormal, skyValid) + metalIbl;
+#else
         float3 metalView = normalize(IN.viewDir.xyz);
         float metalNdotV = saturate(dot(normal.xyz, metalView));
         float unifiedKeep = 1.0f;
@@ -574,16 +637,9 @@ PS_OUTPUT main(PS_INPUT IN) {
         #endif
         float dielKS = 0.0f;
         #if defined(RMAOS) && !defined(NVR_SLOT_TIGHT)
-            [branch] if (RMAOS_ACTIVE
-            #ifdef NVR_LIGHT_DEFERRED
-                && TESR_SharpSky.w <= 0.5f
-            #endif
-            ) dielKS = getDielectricEnvBRDF(metalRoughness, metalNdotV) * unifiedKeep;
+            [branch] if (RMAOS_ACTIVE) dielKS = getDielectricEnvBRDF(metalRoughness, metalNdotV) * unifiedKeep;
         #endif
         lighting += getAmbientLighting(AmbientColor.rgb, surface.rgb * (1.0f - metallic) * (1.0f - dielKS), faceNormal, skyValid);
-        #ifdef NVR_LIGHT_DEFERRED
-        [branch] if (TESR_SharpSky.w <= 0.5f)
-        #endif
         {
         #if defined(RMAOS) && !defined(NVR_SLOT_TIGHT)
         [branch] if (unifiedKeep > 0.001f && (metallic > 0.0f || RMAOS_ACTIVE))
@@ -613,6 +669,7 @@ PS_OUTPUT main(PS_INPUT IN) {
                                       metallic, dielKS) * unifiedKeep;
         }
         }
+#endif
         #ifdef OBJ_LAMP2
             LAMP_IF(att2)   // UNOFFICIAL LampReachSkip
 #if SHADOW_CONTRAST_ON
@@ -784,6 +841,44 @@ PS_OUTPUT main(PS_INPUT IN) {
         // lamps above lit (a light-only pass: the texture pass multiplies its colour in afterwards, as for them)
         lighting += EyeBeam(surface.rgb, faceNormal, IN.shadowWorldPos.xyz, SHADOW_VS_PRESENT(IN.shadowWorldPos.w));
     #endif
+#if defined(NVR_LIGHT_DEFERRED) && defined(LINEAR_LIGHTING) && defined(LINEAR_SCENE_ON) && LINEAR_SCENE_ON && !defined(ONLY_LIGHT) && !defined(ONLY_SPECULAR) && !defined(NVR_LAMP_SUMS) && !defined(SHADOW_FORCE_MARKER) && !defined(NVR_SLOT_TIGHT) && (!defined(INTERIOR_SHADOWS) || defined(NVR_NO_LAMPS))
+    bool nvrDirectLinOut = (TESR_LinearLighting.w > 0.5f) && (BarrelHeatMuzzle.w <= 0.0f);
+    #ifdef MATERIAL_RULES
+        nvrDirectLinOut = nvrDirectLinOut && (TESR_MaterialRough.z <= 0.5f);
+    #endif
+    #ifdef RMAOS
+        nvrDirectLinOut = nvrDirectLinOut && (NVR_Rmaos.z <= 0.5f);
+    #endif
+    #ifdef METAL
+        nvrDirectLinOut = nvrDirectLinOut && (TESR_PBRMetalLook.w <= 0.5f);
+    #endif
+    #ifdef OBJ_FOG
+        #ifdef OBJ_TOGGLES
+            nvrDirectLinOut = nvrDirectLinOut && (useFog <= 0.0f || IN.fogColor.a <= 1.0e-5f);
+        #else
+            nvrDirectLinOut = nvrDirectLinOut && (IN.fogColor.a <= 1.0e-5f);
+        #endif
+    #endif
+    [branch] if (nvrDirectLinOut) {
+        pout.color.rgb = max(lighting.rgb, 0.0f);
+    } else {
+        float3 shaded = LinEncode(lighting.rgb);	// UNOFFICIAL linear lighting: back to the stored (gamma) space
+        shaded = MaterialRulesDebug(shaded, albedoStored);   // UNOFFICIAL [Shaders.PBR.MaterialRules] DebugView
+        shaded = RmaosDebug(shaded, albedoStored);           // UNOFFICIAL [Shaders.PBR.Rmaos] DebugView
+        #ifdef METAL
+            // [Shaders.PBR.Metal] DebugView: metal in orange over a dim grey image.
+            [branch] if (TESR_PBRMetalLook.w > 0.5f) shaded = lerp(luma(albedoStored).xxx * 0.35f, float3(1.0f, 0.45f, 0.05f), metallic);
+        #endif
+        #ifdef OBJ_FOG
+            shaded.rgb = OBJ_WITH_FOG(shaded.rgb, IN.fogColor);
+        #endif
+        #ifdef OBJ_AD_PASS
+            pout.color.rgb = LinearSceneOut(ApplyBarrelHeat(shaded.rgb, BarrelHeatMask(float3(IN.uv.zw, IN.viewDir.w)), heatMaterialFactor));
+        #else
+            pout.color.rgb = LinearSceneOut(ApplyBarrelHeat(shaded.rgb, BarrelHeatMask(float3(IN.uv.zw, IN.viewDir.w))));
+        #endif
+    }
+#else
     float3 shaded = LinEncode(lighting.rgb);	// UNOFFICIAL linear lighting: back to the stored (gamma) space
     #ifdef ONLY_LIGHT
         // UNOFFICIAL 2026-10-16 ExactPassSums (core/PassSums.h): while NVR redirects this run of added passes into its own buffer,
@@ -820,6 +915,7 @@ PS_OUTPUT main(PS_INPUT IN) {
     pout.color.rgb = ApplyBarrelHeat(shaded.rgb, BarrelHeatMask(float3(IN.uv.zw, IN.viewDir.w)), heatMaterialFactor);
 #else
     pout.color.rgb = ApplyBarrelHeat(shaded.rgb, BarrelHeatMask(float3(IN.uv.zw, IN.viewDir.w)));
+#endif
 #endif
 
 #if INTERIOR_SHADOWS && !defined(NVR_NO_LAMPS)	// (the lighting-free / lamps-deferred records: these views trace the lamp shadows they have not got)
@@ -1024,10 +1120,16 @@ PS_OUTPUT main(PS_INPUT IN) {
     }
     #endif
 #endif
+#if defined(NVR_LIGHT_DEFERRED) && defined(LINEAR_LIGHTING) && defined(LINEAR_SCENE_ON) && LINEAR_SCENE_ON && !defined(ONLY_LIGHT) && !defined(ONLY_SPECULAR) && !defined(NVR_LAMP_SUMS) && !defined(SHADOW_FORCE_MARKER) && !defined(NVR_SLOT_TIGHT) && (!defined(INTERIOR_SHADOWS) || defined(NVR_NO_LAMPS))
+    #if defined(OBJECT_WETNESS) && defined(PUDDLES_COMPILED)
+        [branch] if (PuddleDebugColor.x >= 0.0f) pout.color.rgb = LinearSceneOut(PuddleDebugColor);	// 2026-11-08 [Shaders.Puddles.Debug] DebugView
+    #endif
+#else
     #if defined(OBJECT_WETNESS) && defined(PUDDLES_COMPILED)
         [branch] if (PuddleDebugColor.x >= 0.0f) pout.color.rgb = PuddleDebugColor;	// 2026-11-08 [Shaders.Puddles.Debug] DebugView
     #endif
     pout.color.rgb = LinearSceneOut(pout.color.rgb);	// UNOFFICIAL 2026-10-28 LinearScene (includes/LinearLight.hlsl)
+#endif
 
     return pout;
 }

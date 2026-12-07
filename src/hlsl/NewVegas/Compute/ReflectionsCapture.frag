@@ -75,14 +75,14 @@ void main() {
     }
 
     if (onScreen) {
-        // A cube texel covers a patch of many screen pixels: average a 4 x 4 grid of reads across it.
+        // A cube texel covers a patch of many screen pixels: average a 2 x 2 bilinear grid across it.
         vec2 du = ToScreen(WorldToViewDir(FaceDirection(CubeFace, st + vec2(2.0 / CubeSize, 0.0)))) - uv;
         vec2 dv = ToScreen(WorldToViewDir(FaceDirection(CubeFace, st + vec2(0.0, 2.0 / CubeSize)))) - uv;
         vec3 sum = vec3(0.0);
         float found = 0.0;
-        for (int y = 0; y < 4; y++) {
-            for (int x = 0; x < 4; x++) {
-                vec2 at = uv + du * ((float(x) - 1.5) / 4.0) + dv * ((float(y) - 1.5) / 4.0);
+        for (int y = 0; y < 2; y++) {
+            for (int x = 0; x < 2; x++) {
+                vec2 at = uv + du * ((float(x) - 0.5) * 0.5) + dv * ((float(y) - 0.5) * 0.5);
                 float tapZ = readDepthLod(at);
                 bool usable = all(greaterThan(at, vec2(0.0))) && all(lessThan(at, cb.renderScale.xy)) && !IsWeapon(at) && tapZ > 40.0 && (SkyFallback >= -0.5 || tapZ < farZ * 0.98);
                 vec3 c = linearize(textureLod(sampler2D(t_rendered, LINEAR_S), at, 0.0).rgb);
@@ -93,7 +93,7 @@ void main() {
         }
         if (found > 0.0) {
             vec2 edge = min(suv, 1.0 - suv);
-            float blend = CaptureBlend * saturate(min(edge.x, edge.y) * 20.0) * found / 16.0;
+            float blend = CaptureBlend * saturate(min(edge.x, edge.y) * 20.0) * found / 4.0;
             result = mix(result, vec4(sum / found, 1.0), blend);
         }
     }

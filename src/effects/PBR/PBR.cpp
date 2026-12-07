@@ -271,12 +271,8 @@ void PBRShaders::UpdateSettings() {
 void PBRShaders::ApplyLinearGamma() {
 	float gamma = 1.0f;
 	if (LinearSettings.Enabled) {
-		if (TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0) {
-			gamma = 2.2f;	// PBR v2 Phase 1: lock physical linear sRGB decode/encode to 2.2 when PbrV2 is on
-		} else {
-			gamma = LinearSettings.NightGamma > 0.0f ?
-				TheShaderManager->GetTransitionValue(LinearSettings.Gamma, LinearSettings.NightGamma, LinearSettings.Gamma) : LinearSettings.Gamma;
-		}
+		gamma = LinearSettings.NightGamma > 0.0f ?
+			TheShaderManager->GetTransitionValue(LinearSettings.Gamma, LinearSettings.NightGamma, LinearSettings.Gamma) : LinearSettings.Gamma;
 	}
 	Constants.Linear.x = gamma;
 	Constants.Linear.y = 1.0f / gamma;

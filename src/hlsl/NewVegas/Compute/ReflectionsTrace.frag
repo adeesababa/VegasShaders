@@ -3,14 +3,59 @@
 #extension GL_GOOGLE_include_directive : enable
 #include "Reflections.glsl"
 
+layout(location = 1) out vec4 o_meta;
+
 void main() {
     vec2 vpos = floor(gl_FragCoord.xy);
     vec2 uv = (vpos + 0.5) * LowTexel;
     vec2 pixelUV = uv - 0.5 * (LowTexel - cb.reciprocalResolution.xy);   // a pixel centre in the block
     float depth = readDepthLod(pixelUV);
+    if (depth >= farZ * 0.98 && !ViewModelAt(pixelUV)) {
+        o_meta = vec4(depth, DryRoughness, 0.0, 0.0);
+        o_color = vec4(0.0);
+        return;
+    }
+    if (GBufferOn && !FilmOn && cb.wetFx.x < 0.5 && Wetness <= 0.001 && !PuddlesOn &&
+        DryReflect <= 0.001 && cb.material.w <= 0.0 && !IsWeapon(pixelUV)) {
+        const float waterH = abs(cb.cameraPosition.z + toWorld(pixelUV).z * depth - cb.waterSettings.x);
+        if (!WaterRtOn || waterH >= max(2.0, depth * 0.002)) {
+            if (depth >= DrawDistance) {
+                o_meta = vec4(depth, DryRoughness, 0.0, 0.0);
+                o_color = vec4(0.0);
+                return;
+            }
+            const vec4 rawM = textureLod(sampler2D(t_matbuf, POINT_S), pixelUV, 0.0);
+            bool canReflect = false;
+            if (rawM.r > 0.5) {
+                const float c = floor(rawM.r + 0.01);
+                const float spec = c >= 15.5 ? 1.0 : 0.0;
+                const float model = c - 16.0 * spec;
+                if (!(model > 3.5 && model < 10.5)) {
+                    const float b = (rawM.b < -1.99 && rawM.b > -3.01) ? (-2.0 - rawM.b) : rawM.b;
+                    if (b >= 0.0) {
+                        const float metal = saturate((rawM.r - floor(rawM.r)) / 0.49);
+                        if (spec > 0.5 || metal > 0.02) {
+                            const float rEff = clamp(saturate(b) * MaterialRoughnessScale, 0.02, 1.0);
+                            const float maxRough = max(cb.material.y, 0.05);
+                            if (metal > 0.001 || rEff < max(0.85, maxRough)) {
+                                canReflect = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!canReflect) {
+                o_meta = vec4(depth, DryRoughness, 0.0, 0.0);
+                o_color = vec4(0.0);
+                return;
+            }
+        }
+    }
     vec3 N = ViewNormal(pixelUV);
     float roughness;
     float amount = Reflectivity(pixelUV, depth, N, roughness);
+    bool weapon = WeaponAt(pixelUV);
+    o_meta = vec4(depth, roughness, amount, (weapon ? 1.0 : 0.0) + (SurfaceProbeOnly ? 2.0 : 0.0) + (ViewModelAt(pixelUV) ? 4.0 : 0.0));
     if (amount <= 0.0) { o_color = vec4(0.0); return; }
 
     // (2026-11-21, Reflections.glsl FilmWetness) damp ground's share of the reflection: no screen trace and no random spread there, the
@@ -19,7 +64,6 @@ void main() {
     bool dampOnly = damp > 0.999;
     vec3 position = SurfacePosition(pixelUV, depth);   // (2026-11-27 upstream 1.1.5 merge: upstream's SurfacePosition, our damp share above)
     vec3 V = normalize(position);   // eye -> surface
-    bool weapon = WeaponAt(pixelUV);
     const bool mirrorPixel = roughness < 0.03;
     vec3 R;
     if (weapon || SurfaceProbeOnly) {
@@ -51,6 +95,7 @@ void main() {
     // and refinement loops so grazing water rays skim smoothly across the lake plane to hit distant mountains, Hoover Dam, piers and houses.
     float marchLen = SurfaceWater ? max(RayLength, 32000.0) : RayLength;
     float marchSteps = SurfaceWater ? max(Steps, 36.0) : Steps;
+    if (dampOnly) marchSteps = min(marchSteps, 12.0);
     float jitter = mirrorPixel ? 0.5 : GradientNoise(vpos + vec2(11.0, 71.0));
     float lastT = 0.0;
     float lastZ = position.z;

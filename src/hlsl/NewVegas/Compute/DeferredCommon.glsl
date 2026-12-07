@@ -217,19 +217,30 @@ PbrV2Pixel PbrV2Setup(vec3 graded, float metal, float r, float dielF0, vec3 N, v
     p.metalCol = ApplyPearlescence(graded, max(NdotV, 0.00001), pearl, metal);
     p.metal = metal;
     p.clearcoat = (clearcoat > 0.001 && metal > 0.05) ? clearcoat : 0.0;
-    p.s = PbrSetup(graded, ReflectivityF0Rough(mix(vec3(dielF0), p.metalCol, metal), r), metal, r, NdotV);
-    {
-        const float reflScale = clamp(1.0 + cb.pbrMath.y, 0.0, 2.0);
-        const float s1 = 1.0 - clamp(r, 0.0, 1.0);
-        const float f0Max = max(p.s.f0.x, max(p.s.f0.y, p.s.f0.z));
-        const float dielF90 = max(clamp(s1 * s1 * reflScale, 0.0, 1.0), f0Max);
-        const float metalF90 = mix(f0Max, p.s.f90, s1 * s1 * smoothstep(0.03, 0.25, f0Max));
-        p.s.f90 = mix(dielF90, metalF90, metal);
-        const vec3 dfg = PbrDfg(p.s.NdotV, r);
-        p.s.envSpec = (p.s.f0 * dfg.x + vec3(p.s.f90 * dfg.y)) * p.s.specScale;
-        const vec3 kD = max(vec3(1.0) - p.s.envSpec, vec3(0.0)) * (1.0 - metal);
-        p.s.diffuse = graded * kD * dfg.z;
-    }
+    const vec3 f0 = ReflectivityF0Rough(mix(vec3(dielF0), p.metalCol, metal), r);
+    p.s.NdotV = clamp(NdotV, 1.0e-4, 1.0);
+    p.s.alpha = PbrAlpha(r);
+    p.s.a2 = p.s.alpha * p.s.alpha;
+    p.s.f0 = f0;
+    p.s.visVBase = sqrt(p.s.NdotV * p.s.NdotV * (1.0 - p.s.a2) + p.s.a2);
+    const float g = clamp((1.0 / 18.0) * log2(2.0 / p.s.a2 - 1.0), 0.0, 1.0);
+    p.s.chanFdV = 1.0 - 0.75 * PbrPow5(1.0 - p.s.NdotV);
+    p.s.chanFdMix = clamp(2.2 * g - 0.5, 0.0, 1.0);
+    p.s.chanFbScale = (34.5 * g - 59.0) * g + 24.5;
+    p.s.chanFbExp = -max(73.2 * g - 21.2, 8.9);
+    const vec3 dfg = PbrDfg(p.s.NdotV, r);
+    const float ess = max(dfg.x + dfg.y, 1.0e-3);
+    p.s.specScale = vec3(1.0) + f0 * (1.0 / ess - 1.0);
+    const float f0Max = max(f0.x, max(f0.y, f0.z));
+    const float pbrSetupF90 = clamp(50.0 * f0Max, 0.0, 1.0);
+    const float reflScale = clamp(1.0 + cb.pbrMath.y, 0.0, 2.0);
+    const float s1 = 1.0 - clamp(r, 0.0, 1.0);
+    const float dielF90 = max(clamp(s1 * s1 * reflScale, 0.0, 1.0), f0Max);
+    const float metalF90 = mix(f0Max, pbrSetupF90, s1 * s1 * smoothstep(0.03, 0.25, f0Max));
+    p.s.f90 = mix(dielF90, metalF90, metal);
+    p.s.envSpec = (f0 * dfg.x + vec3(p.s.f90 * dfg.y)) * p.s.specScale;
+    const vec3 kD = max(vec3(1.0) - p.s.envSpec, vec3(0.0)) * (1.0 - metal);
+    p.s.diffuse = graded * kD * dfg.z;
     return p;
 }
 
@@ -271,11 +282,10 @@ vec3 PbrV2IblEnvSpec(PbrV2Pixel p, float rough) {
     const float roughDamp = mix(smoothstep(0.95, 0.25, rough), smoothstep(0.95, 0.45, rough), p.metal);
     return (p.s.f0 * dfg.x + F90 * dfg.y) * p.s.specScale * roughDamp;
 }
-vec3 PbrV2EvalIblSpec(PbrV2Pixel p, vec3 N, vec3 Nw, vec3 V, float rough, float metal, float ao, vec3 envRad, float reflScale,
-                      float dielReflScale, vec3 coatEnvRad, float coatHorizon) {
+vec3 PbrV2EvalIblSpecWithEnv(PbrV2Pixel p, vec3 envSpecIbl, vec3 N, vec3 Nw, vec3 V, float rough, float metal, float ao, vec3 envRad, float reflScale,
+                             float dielReflScale, vec3 coatEnvRad, float coatHorizon) {
     const float horizon = PbrHorizonOcc(reflect(-V, N), Nw);
     const float specOcc = PbrSpecularOcc(p.s.NdotV, ao, rough);
-    const vec3 envSpecIbl = PbrV2IblEnvSpec(p, rough);
     vec3 spec = envSpecIbl * envRad * (horizon * specOcc * mix(dielReflScale, reflScale, metal));
     if (p.clearcoat > 0.0) {
         spec *= CandyCoatAbsorption(p.metalCol, p.s.NdotV, p.clearcoat, p.metal);
@@ -285,6 +295,10 @@ vec3 PbrV2EvalIblSpec(PbrV2Pixel p, vec3 N, vec3 Nw, vec3 V, float rough, float 
         spec = spec * (1.0 - coatW * coatFc) + coatEnvRad * (coatFc * coatOcc * coatHorizon * coatW * 1.15);
     }
     return spec;
+}
+vec3 PbrV2EvalIblSpec(PbrV2Pixel p, vec3 N, vec3 Nw, vec3 V, float rough, float metal, float ao, vec3 envRad, float reflScale,
+                      float dielReflScale, vec3 coatEnvRad, float coatHorizon) {
+    return PbrV2EvalIblSpecWithEnv(p, PbrV2IblEnvSpec(p, rough), N, Nw, V, rough, metal, ao, envRad, reflScale, dielReflScale, coatEnvRad, coatHorizon);
 }
 
 // One light, times pi, N.L in. Lspec and areaNorm as PbrDirectLobes takes them (L and 1 for a point light).

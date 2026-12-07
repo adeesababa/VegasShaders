@@ -111,8 +111,13 @@ layout(push_constant) uniform Push {
     uint pass;                  // 28: Blur: 0 X (reads Temp), 1 Y (reads Trace); Composite: 1 = TESR_ReflectionsEnv is bound (DebugView 3)
 } pc;
 
+#ifdef REFL_COMPUTE
+layout(set = 1, binding = 35, rgba16f) uniform image2D i_scene;
+ivec2 g_compPx = ivec2(0);
+#else
 layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 o_color;
+#endif
 
 #define LINEAR_S NVR_SAMPLER(pc.linearIndex)
 #define POINT_S NVR_SAMPLER(pc.pointIndex)
@@ -671,7 +676,11 @@ float ReflectivityOwn(vec2 uv, float depth, vec3 viewNormal, out float roughness
         vec3 weaponLit = vec3(0.0);
         float weaponTop = 0.0;
         float weaponPMax = 0.0;
+#ifdef REFL_COMPUTE
+        weaponLit = linearize(imageLoad(i_scene, g_compPx).rgb);
+#else
         weaponLit = linearize(textureLod(sampler2D(t_rendered, POINT_S), uv, 0.0).rgb);
+#endif
         weaponTop = max(weaponLit.r, max(weaponLit.g, weaponLit.b));
         weaponPMax = sqrt(saturate(weaponTop));
         if (cb.weapon.w > 0.05) {

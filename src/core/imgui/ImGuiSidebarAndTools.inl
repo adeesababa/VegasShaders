@@ -1038,7 +1038,8 @@ static void DrawInstallCheckWindow() {
 static void RenderProfilerIndicator() {
 	const bool prof = GpuTimer::Enabled;
 	const bool probe = DeepProbe::Active();
-	if (!prof && !probe) return;
+	const bool sweep = DeepProbe::SweepActive();
+	if (!prof && !probe && !sweep) return;
 
 	const ImVec2 display = ImGui::GetIO().DisplaySize;
 	const float radius = 3.0f, margin = 8.0f, gap = 5.0f;
@@ -1056,6 +1057,10 @@ static void RenderProfilerIndicator() {
 	};
 
 	if (prof) drawBadge("PROF", IM_COL32(230, 60, 60, 190));
+	if (sweep) {
+		const std::string prog = DeepProbe::SweepProgressText();
+		drawBadge(prog.c_str(), IM_COL32(100, 210, 255, 220));
+	}
 	if (probe && !DeepProbe::LiveActive()) {
 		char buf[32];
 		sprintf_s(buf, "PROBE %.1fs", DeepProbe::RemainingSeconds());
@@ -1080,9 +1085,16 @@ static void RenderProfilerIndicator() {
 				draw->AddText(pos, IM_COL32(225, 225, 225, 200), text);
 				y += size.y + 1.0f;
 			};
-			char text[160];
+			char text[192];
 			sprintf_s(text, "%.1f ms (10 s) | 1 s %.1f | p99 %.1f | worst %.1f", v.avg10Ms, v.avg1Ms, v.p99SessionMs, v.worst10Ms);
 			line(text);
+			if (v.dxvk.valid || v.gpuVegasMs > 0.0) {
+				if (v.dxvk.valid)
+					sprintf_s(text, "GPU busy %.1f ms | VS GPU %.1f ms | CS %.1f ms", v.dxvk.gpuBusyMs, v.gpuVegasMs, v.dxvk.csBusyMs);
+				else
+					sprintf_s(text, "VS GPU %.1f ms", v.gpuVegasMs);
+				line(text);
+			}
 			sprintf_s(text, "spikes %u | probe %.2f ms/f%s", v.spikes, v.probeMs, v.samplerOff ? " | SAMPLER OFF" : "");
 			line(text);
 			for (size_t i = 0, shown = 0; i < v.dlls.size() && shown < 3; i++) {
@@ -1115,7 +1127,13 @@ static void DrawDeepProbeLive() {
 
 	ImGui::Text("Frame: %.2f ms in this window (%.1f fps) | 1 s %.2f | 10 s %.2f | session %.2f, p99 %.1f | worst (10 s) %.1f ms | %u frames, %u spikes",
 		v.windowAvgMs, v.windowAvgMs > 0.0 ? 1000.0 / v.windowAvgMs : 0.0, v.avg1Ms, v.avg10Ms, v.avgSessionMs, v.p99SessionMs, v.worst10Ms, v.frames, v.spikes);
-	ImGui::Text("Split: Game update %.2f ms | Game render CPU %.2f ms | Present / GPU wait %.2f ms", v.updateMs, v.renderMs, v.presentMs);
+	ImGui::Text("Split: Game update %.2f ms | Game render CPU %.2f ms | Present %.2f ms | VS GPU %.2f ms/f | TexMem ~%.0f MB",
+		v.updateMs, v.renderMs, v.presentMs, v.gpuVegasMs, v.texMemFreeMB);
+	if (v.dxvk.valid) {
+		ImGui::Text("DXVK: GPU busy %.2f ms (%.0f%%) | CS busy %.2f ms | draws %.0f | barriers %.0f | submits %.1f | pso+ %llu",
+			v.dxvk.gpuBusyMs, v.dxvk.frameMs > 0.0 ? 100.0 * v.dxvk.gpuBusyMs / v.dxvk.frameMs : 0.0,
+			v.dxvk.csBusyMs, v.dxvk.draws, v.dxvk.barriers, v.dxvk.submits, v.dxvk.newPipelines);
+	}
 	const ImVec4 costColour = v.samplerOff ? ImVec4(1.0f, 0.45f, 0.35f, 1.0f) : ImVec4(0.6f, 0.85f, 1.0f, 1.0f);
 	ImGui::TextColored(costColour, "Probe cost: ~%.3f ms/frame (sampler %.3f: %.1f us x %.0f samples/s; script timing %.3f; bookkeeping + drawing %.3f)%s",
 		v.probeMs, v.probeSamplerMs, v.stallUs, v.samplesPerSec, v.probeScriptMs, v.probeOwnMs,
@@ -1144,6 +1162,17 @@ static void DrawDeepProbeLive() {
 			ImGui::EndTable();
 		}
 		ImGui::TableNextColumn();
+		ImGui::TextColored(MenuSkin::Heading(0.25f), "GPU passes (ms/frame | avg/run)");
+		if (!v.gpuPasses.empty() && ImGui::BeginTable("##live_gpu", 3, flags)) {
+			for (size_t i = 0; i < v.gpuPasses.size() && i < 12; i++) {
+				const auto& gp = v.gpuPasses[i];
+				ImGui::TableNextRow();
+				ImGui::TableNextColumn(); ImGui::TextUnformatted(gp.name.c_str());
+				ImGui::TableNextColumn(); ImGui::Text("%.3f", gp.perFrameMs);
+				ImGui::TableNextColumn(); ImGui::Text("%.3f", gp.avgRunMs);
+			}
+			ImGui::EndTable();
+		}
 		ImGui::TextColored(MenuSkin::Heading(0.25f), "Engine stages (CpuSplit, ms/frame)");
 		if (ImGui::BeginTable("##live_stages", 2, flags)) {
 			for (const auto& st : v.stages) {
@@ -1167,9 +1196,9 @@ static void DrawDeepProbeLive() {
 
 	ImGui::TextColored(MenuSkin::Heading(0.25f), "Latest spikes (newest first)");
 	if (v.spikesList.empty()) ImGui::TextDisabled("None yet.");
-	else if (ImGui::BeginTable("##live_spikes", 5, flags)) {
+	else if (ImGui::BeginTable("##live_spikes", 6, flags)) {
 		ImGui::TableSetupColumn("Ago"); ImGui::TableSetupColumn("ms"); ImGui::TableSetupColumn("Top near DLLs (sampled)");
-		ImGui::TableSetupColumn("Top stage"); ImGui::TableSetupColumn("Top script plugin");
+		ImGui::TableSetupColumn("Top stage"); ImGui::TableSetupColumn("Top script"); ImGui::TableSetupColumn("GPU / PSO");
 		ImGui::TableHeadersRow();
 		for (const auto& sp : v.spikesList) {
 			ImGui::TableNextRow();
@@ -1178,6 +1207,7 @@ static void DrawDeepProbeLive() {
 			ImGui::TableNextColumn(); ImGui::TextUnformatted(sp.dlls.empty() ? "(pending / no sample)" : sp.dlls.c_str());
 			ImGui::TableNextColumn(); ImGui::TextUnformatted(sp.stage.empty() ? "-" : sp.stage.c_str());
 			ImGui::TableNextColumn(); ImGui::TextUnformatted(sp.script.empty() ? "-" : sp.script.c_str());
+			ImGui::TableNextColumn(); ImGui::TextUnformatted(sp.extra.empty() ? "-" : sp.extra.c_str());
 		}
 		ImGui::EndTable();
 	}
@@ -1197,12 +1227,18 @@ static void DrawDeepProbeWindowBody() {
 	if (!ImGui::Begin("Performance probe###DeepProbe", &gMenu.deepProbeOpen)) { ImGui::End(); return; }
 
 	const bool running = DeepProbe::Active();
-	ImGui::TextWrapped("Profiles everything happening in a slow area: engine stages, every loaded DLL / xNVSE plugin, "
-		"every running script and ESP/ESM mod, Vegas Shaders GPU passes, and a 1-frame draw-call / light / actor census.");
+	const bool sweeping = DeepProbe::SweepActive();
+	ImGui::TextWrapped("Profiles everything happening in a slow area: engine stages, loaded DLLs / xNVSE plugins, "
+		"running scripts, DXVK GPU busy, Vegas Shaders GPU/CPU/shader passes, and a 1-frame draw-call / light / actor census.");
 	ImGui::Spacing();
 
 	const bool live = DeepProbe::LiveActive();
-	if (running && live) {
+	if (sweeping) {
+		if (ImGui::Button("Stop Sweep")) DeepProbe::RequestStopSweep();
+		ImGui::SameLine();
+		ImGui::TextColored(ImVec4(0.4f, 0.85f, 1.0f, 1.0f), "%s (keep camera still; restores all effects cleanly)", DeepProbe::SweepProgressText().c_str());
+	}
+	else if (running && live) {
 		if (ImGui::Button("Stop Live")) DeepProbe::RequestStop();
 		ImGui::SameLine();
 		const int secs = (int)DeepProbe::LiveSeconds();
@@ -1215,7 +1251,7 @@ static void DrawDeepProbeWindowBody() {
 	}
 	else {
 		if (ImGui::Button("Start Probe")) {
-			DeepProbe::RequestStart((double)gMenu.deepProbeDuration, gMenu.deepProbeAutoClose);
+			DeepProbe::RequestStart((double)gMenu.deepProbeDuration, gMenu.deepProbeAutoClose, gMenu.deepProbeExactShaders);
 			if (gMenu.deepProbeAutoClose) SetOverlayVisible(false);
 		}
 		ImGui::SameLine();
@@ -1227,17 +1263,28 @@ static void DrawDeepProbeWindowBody() {
 		ImGui::SameLine();
 		ImGui::Checkbox("Auto-close menu", &gMenu.deepProbeAutoClose);
 		// UNOFFICIAL 2026-11-28 (deepprobe-live): live mode runs until stopped
-		if (ImGui::Button("Start Live")) DeepProbe::RequestStartLive();
+		if (ImGui::Button("Start Live")) DeepProbe::RequestStartLive(gMenu.deepProbeExactShaders);
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Records until stopped (this button or the LiveKey, Shift+F12 by default): 1 s / 10 s / session windows here,\n"
-				"spike frames with their top DLLs, a small HUD while the menu is closed, and a report folder\n%s\\DeepProbe_Live_<time>\\ rewritten every minute.",
-				Paths::LogsFolder);
+			ImGui::SetTooltip("Records until stopped (this button or Shift+F12): 1 s / 10 s / session windows, "
+				"GPU passes, DXVK busy, spikes, HUD, and VegasShaders-Logs\\DeepProbe_Live_<time>\\ CSVs.");
+		ImGui::SameLine();
+		if (ImGui::Button("Effect Sweep")) {
+			DeepProbe::RequestStartSweep(gMenu.deepProbeAutoClose);
+			if (gMenu.deepProbeAutoClose) SetOverlayVisible(false);
+		}
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip("Stand still (~15-25 s): toggles each enabled VS effect off in memory for 45 frames to measure true delta frame ms, GPU busy, and Render CPU.");
+		ImGui::SameLine();
+		ImGui::Checkbox("Exact per-shader GPU", &gMenu.deepProbeExactShaders);
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip("Also records per-pixel-shader GpuTimeline (up to 246 shaders, 4096 marks/f) and automatic [SPV] timers for every Vulkan .spv pass.");
 		ImGui::SameLine();
 		ImGui::TextDisabled("%s", DeepProbe::LastStatus().c_str());
 	}
 
 	const DeepProbe::Summary& s = DeepProbe::LastSummary();
-	if (s.valid || live) {
+	const DeepProbe::SweepSummary& sw = DeepProbe::LastSweep();
+	if (s.valid || live || sw.valid) {
 		if (s.valid) {
 			ImGui::SameLine();
 			if (ImGui::Button("Copy Full Report")) {
@@ -1266,11 +1313,23 @@ static void DrawDeepProbeWindowBody() {
 					s.avgFps, s.avgMs, s.p50Ms, s.p95Ms, s.p99Ms, s.low1Fps, s.low01Fps, s.frames, s.durationSec);
 				ImGui::Text("CPU Split: Game Update %.2f ms/f | Game Render CPU %.2f ms/f | Present/Wait %.2f ms/f | AI1 %.2f ms | AI2 %.2f ms",
 					s.updateMs, s.renderCpuMs, s.presentMs, s.ai1BusyMs, s.ai2BusyMs);
-				ImGui::Text("Vegas Shaders GPU ~%.2f ms/f | Scripts: %.2f ms/f (%llu calls) | Draws (1f): %u (%u skinned, %u shader binds)",
-					s.gpuVegasMs, s.totalScriptSelfMs, s.totalScriptCalls, s.censusTotalDraws, s.censusSkinnedDraws, s.censusShaderBinds);
-				ImGui::Text("Scene: %s | Lights: %u active / %u | Actors H/MH/ML/L: %u/%u/%u/%u | VAS: %.0f/%.0f MB | ESPs %u, DLLs %u",
+				if (s.dxvk.valid) {
+					ImGui::Text("DXVK: GPU busy %.2f ms (%.0f%%) | CS busy %.2f ms | API %.2f ms | draws %.0f | passes %.0f | barriers %.0f | submits %.1f | pso+ %llu",
+						s.dxvk.gpuBusyMs, s.dxvk.frameMs > 0.0 ? 100.0 * s.dxvk.gpuBusyMs / s.dxvk.frameMs : 0.0,
+						s.dxvk.csBusyMs, s.dxvk.apiMs, s.dxvk.draws, s.dxvk.renderPasses, s.dxvk.barriers, s.dxvk.submits, s.dxvk.newPipelines);
+				}
+				ImGui::Text("Vegas Shaders GPU %.2f ms/f | Scripts: %.2f ms/f (%llu calls) | Draws (1f): %u (%u skinned, %u binds/f)",
+					s.gpuVegasMs, s.totalScriptSelfMs, s.totalScriptCalls, s.censusTotalDraws, s.censusSkinnedDraws, s.shaderBindsPerFrame);
+				ImGui::Text("Scene: %s | Lights: %u/%u | Actors H/MH/ML/L: %u/%u/%u/%u | VAS: %.0f/%.0f MB | TexMem: ~%.0f MB",
 					s.cellDesc.c_str(), s.activeLights, s.totalLights, s.actorsHigh, s.actorsMidHigh, s.actorsMidLow, s.actorsLow,
-					s.vasUsedMB, s.vasTotalMB, s.loadedPlugins, s.loadedDlls);
+					s.vasUsedMB, s.vasTotalMB, s.texMemFreeMB);
+				if (s.gdw.available) {
+					ImGui::Text("GpuDrivenWorld (%s): claimed %u (skinned %u/%u, p1 %u/%u, p2 %u/%u, frustum %u, hiz %u) | grass %u (%u tufts) | shadow %u | cube %u | fb %u",
+						s.gdw.active ? "active" : "idle", s.gdw.claimed, s.gdw.skinnedClaimed, s.gdw.skinnedParts,
+						s.gdw.pass1Back, s.gdw.pass1TwoSided, s.gdw.pass2Back, s.gdw.pass2TwoSided,
+						s.gdw.frustumCulled, s.gdw.hizOccluded, s.gdw.grassClaimed, s.gdw.grassTufts,
+						s.gdw.shadowClaimed, s.gdw.cubeClaimed, s.gdw.fallbackPasses);
+				}
 				ImGui::Spacing();
 				ImGui::TextColored(MenuSkin::Heading(0.25f), "Top DLLs (Main Thread Exclusive)");
 				if (ImGui::BeginTable("##ov_dlls", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
@@ -1391,7 +1450,7 @@ static void DrawDeepProbeWindowBody() {
 			}
 			if (s.valid && ImGui::BeginTabItem("Stages & GPU")) {
 				ImGui::TextColored(MenuSkin::Heading(0.25f), "Engine CPU Stages (CpuSplit)");
-				if (ImGui::BeginTable("##stages_tbl", 6, tblFlags, ImVec2(0.0f, 200.0f))) {
+				if (ImGui::BeginTable("##stages_tbl", 6, tblFlags, ImVec2(0.0f, 155.0f))) {
 					ImGui::TableSetupColumn("Stage"); ImGui::TableSetupColumn("Avg ms");
 					ImGui::TableSetupColumn("p95 ms"); ImGui::TableSetupColumn("Max ms");
 					ImGui::TableSetupColumn("Frame %"); ImGui::TableSetupColumn("CPU Busy");
@@ -1409,27 +1468,122 @@ static void DrawDeepProbeWindowBody() {
 					ImGui::EndTable();
 				}
 				ImGui::Spacing();
-				ImGui::TextColored(MenuSkin::Heading(0.25f), "GPU Timers (Vegas Shaders & Scene Passes)");
-				if (ImGui::BeginTable("##gpu_tbl", 4, tblFlags, ImVec2(0.0f, 0.0f))) {
-					ImGui::TableSetupColumn("Pass"); ImGui::TableSetupColumn("Avg ms");
-					ImGui::TableSetupColumn("Max ms"); ImGui::TableSetupColumn("Samples");
+				ImGui::TextColored(MenuSkin::Heading(0.25f), "GPU Timers (Vegas Shaders & Scene Passes; total VS ~%.2f ms/f)", s.gpuVegasMs);
+				if (ImGui::BeginTable("##gpu_tbl", 8, tblFlags, ImVec2(0.0f, 200.0f))) {
+					ImGui::TableSetupColumn("Pass"); ImGui::TableSetupColumn("ms/f"); ImGui::TableSetupColumn("AvgRun");
+					ImGui::TableSetupColumn("p50"); ImGui::TableSetupColumn("p90"); ImGui::TableSetupColumn("Max");
+					ImGui::TableSetupColumn("Samples"); ImGui::TableSetupColumn("Zero");
 					ImGui::TableHeadersRow();
 					for (const auto& gp : s.gpuPasses) {
 						ImGui::TableNextRow();
 						ImGui::TableNextColumn(); ImGui::TextUnformatted(gp.name.c_str());
+						ImGui::TableNextColumn(); ImGui::Text("%.3f", gp.perFrameMs);
 						ImGui::TableNextColumn(); ImGui::Text("%.3f", gp.avgMs);
+						ImGui::TableNextColumn(); ImGui::Text("%.3f", gp.p50Ms);
+						ImGui::TableNextColumn(); ImGui::Text("%.3f", gp.p90Ms);
 						ImGui::TableNextColumn(); ImGui::Text("%.3f", gp.maxMs);
 						ImGui::TableNextColumn(); ImGui::Text("%u", gp.samples);
+						ImGui::TableNextColumn(); ImGui::Text("%u", gp.zeroSamples);
 					}
 					ImGui::EndTable();
+				}
+				if (!s.vsCpuSteps.empty()) {
+					ImGui::Spacing();
+					ImGui::TextColored(MenuSkin::Heading(0.25f), "VS EffectChain Steps (Main-Thread CPU)");
+					if (ImGui::BeginTable("##vscpu_tbl", 4, tblFlags, ImVec2(0.0f, 0.0f))) {
+						ImGui::TableSetupColumn("Step"); ImGui::TableSetupColumn("Avg ms/f");
+						ImGui::TableSetupColumn("Max ms"); ImGui::TableSetupColumn("Calls");
+						ImGui::TableHeadersRow();
+						for (const auto& vc : s.vsCpuSteps) {
+							ImGui::TableNextRow();
+							ImGui::TableNextColumn(); ImGui::TextUnformatted(vc.name.c_str());
+							ImGui::TableNextColumn(); ImGui::Text("%.3f", vc.avgMs);
+							ImGui::TableNextColumn(); ImGui::Text("%.3f", vc.maxMs);
+							ImGui::TableNextColumn(); ImGui::Text("%u", vc.calls);
+						}
+						ImGui::EndTable();
+					}
+				}
+				ImGui::EndTabItem();
+			}
+			if (s.valid && ImGui::BeginTabItem("Shaders")) {
+				ImGui::Text("SetShaders: %u binds/f | %u pixel changes/f | %u NVR uploads/f | %u family changes/f | Hook CPU %.3f ms/f | First uses %u",
+					s.shaderBindsPerFrame, s.shaderPixelChangesPerFrame, s.shaderNvrUploadsPerFrame,
+					s.shaderFamilyChangesPerFrame, s.shaderHookMsPerFrame, s.shaderFirstUsesTotal);
+				ImGui::Text("Timeline (%s): %u frames resolved | %u dropped | max marks/f %u",
+					s.exactShaderGpu ? "Exact Per-Shader" : "Shader Families", s.shaderTimelineFrames, s.shaderTimelineDropped, s.shaderTimelineMaxMarks);
+				if (!s.shaderGpu.empty()) {
+					ImGui::TextColored(MenuSkin::Heading(0.25f), "GPU by %s (GpuTimeline)", s.exactShaderGpu ? "Pixel Shader" : "Shader Family");
+					if (ImGui::BeginTable("##shgpu_tbl", 6, tblFlags, ImVec2(0.0f, 165.0f))) {
+						ImGui::TableSetupColumn("Context"); ImGui::TableSetupColumn("Shader"); ImGui::TableSetupColumn("Owner");
+						ImGui::TableSetupColumn("Avg ms/f"); ImGui::TableSetupColumn("Max ms"); ImGui::TableSetupColumn("Frames");
+						ImGui::TableHeadersRow();
+						for (const auto& sg : s.shaderGpu) {
+							ImGui::TableNextRow();
+							ImGui::TableNextColumn(); ImGui::TextUnformatted(sg.context.c_str());
+							ImGui::TableNextColumn(); ImGui::TextUnformatted(sg.name.c_str());
+							ImGui::TableNextColumn(); ImGui::TextUnformatted(sg.isNvr ? "NVR" : "vanilla");
+							ImGui::TableNextColumn(); ImGui::Text("%.4f", sg.avgMs);
+							ImGui::TableNextColumn(); ImGui::Text("%.4f", sg.maxMs);
+							ImGui::TableNextColumn(); ImGui::Text("%u", sg.frames);
+						}
+						ImGui::EndTable();
+					}
+				}
+				if (!s.spvPasses.empty()) {
+					ImGui::Spacing();
+					ImGui::TextColored(MenuSkin::Heading(0.25f), "Vulkan Compute / Pass Shaders (.spv)");
+					if (ImGui::BeginTable("##spv_tbl", 7, tblFlags, ImVec2(0.0f, 150.0f))) {
+						ImGui::TableSetupColumn(".spv"); ImGui::TableSetupColumn("ms/f"); ImGui::TableSetupColumn("AvgRun");
+						ImGui::TableSetupColumn("p50"); ImGui::TableSetupColumn("p90"); ImGui::TableSetupColumn("Max"); ImGui::TableSetupColumn("Samples");
+						ImGui::TableHeadersRow();
+						for (const auto& spv : s.spvPasses) {
+							ImGui::TableNextRow();
+							ImGui::TableNextColumn(); ImGui::TextUnformatted(spv.name.c_str());
+							ImGui::TableNextColumn(); ImGui::Text("%.3f", spv.perFrameMs);
+							ImGui::TableNextColumn(); ImGui::Text("%.3f", spv.avgMs);
+							ImGui::TableNextColumn(); ImGui::Text("%.3f", spv.p50Ms);
+							ImGui::TableNextColumn(); ImGui::Text("%.3f", spv.p90Ms);
+							ImGui::TableNextColumn(); ImGui::Text("%.3f", spv.maxMs);
+							ImGui::TableNextColumn(); ImGui::Text("%u", spv.samples);
+						}
+						ImGui::EndTable();
+					}
+				}
+				if (!s.gameShaders.empty()) {
+					ImGui::Spacing();
+					ImGui::TextColored(MenuSkin::Heading(0.25f), "Individual Game Shaders (by binds)");
+					if (ImGui::BeginTable("##gsh_tbl", 7, tblFlags, ImVec2(0.0f, 0.0f))) {
+						ImGui::TableSetupColumn("Pixel Shader"); ImGui::TableSetupColumn("Vertex Shader"); ImGui::TableSetupColumn("Owner");
+						ImGui::TableSetupColumn("Context"); ImGui::TableSetupColumn("Binds/f"); ImGui::TableSetupColumn("Hook ms/f"); ImGui::TableSetupColumn("Sample Mesh");
+						ImGui::TableHeadersRow();
+						for (const auto& gs : s.gameShaders) {
+							ImGui::TableNextRow();
+							ImGui::TableNextColumn(); ImGui::TextUnformatted(gs.psName.c_str());
+							ImGui::TableNextColumn(); ImGui::TextUnformatted(gs.vsName.c_str());
+							ImGui::TableNextColumn(); ImGui::TextUnformatted(gs.psNvr ? "NVR" : "game");
+							ImGui::TableNextColumn(); ImGui::TextUnformatted(gs.contextDesc.c_str());
+							ImGui::TableNextColumn(); ImGui::Text("%.1f", gs.bindsPerFrame);
+							ImGui::TableNextColumn(); ImGui::Text("%.3f", gs.hookMsPerFrame);
+							ImGui::TableNextColumn(); ImGui::TextUnformatted(gs.sampleMesh.c_str());
+						}
+						ImGui::EndTable();
+					}
 				}
 				ImGui::EndTabItem();
 			}
 			if (s.valid && ImGui::BeginTabItem("Scene Census")) {
 				ImGui::Text("Draws (1 frame): %u total (World %u | 1st-P %u | Refl %u | Other %u) | Skinned: %u | Binds: %u",
 					s.censusTotalDraws, s.censusWorldDraws, s.censusFirstPersonDraws, s.censusReflDraws, s.censusOtherDraws, s.censusSkinnedDraws, s.censusShaderBinds);
-				ImGui::Text("Active Point Lights: %u / %u | Actors (H/MH/ML/L): %u / %u / %u / %u",
-					s.activeLights, s.totalLights, s.actorsHigh, s.actorsMidHigh, s.actorsMidLow, s.actorsLow);
+				ImGui::Text("Active Point Lights: %u / %u | Actors (H/MH/ML/L): %u / %u / %u / %u | TexMem Free: ~%.0f MB",
+					s.activeLights, s.totalLights, s.actorsHigh, s.actorsMidHigh, s.actorsMidLow, s.actorsLow, s.texMemFreeMB);
+				if (s.gdw.available) {
+					ImGui::Text("GpuDrivenWorld (%s): claimed %u (skinned %u/%u, p1 %u/%u, p2 %u/%u, frustum %u, hiz %u) | grass %u (%u tufts, fb %u) | shadow %u (c=%u) | cube %u (f=%u) | fb %u",
+						s.gdw.active ? "active" : "idle", s.gdw.claimed, s.gdw.skinnedClaimed, s.gdw.skinnedParts,
+						s.gdw.pass1Back, s.gdw.pass1TwoSided, s.gdw.pass2Back, s.gdw.pass2TwoSided,
+						s.gdw.frustumCulled, s.gdw.hizOccluded, s.gdw.grassClaimed, s.gdw.grassTufts, s.gdw.grassFallback,
+						s.gdw.shadowClaimed, s.gdw.shadowCascades, s.gdw.cubeClaimed, s.gdw.cubeFaces, s.gdw.fallbackPasses);
+				}
 				if (s.censusTotalDraws == 0 && s.censusShaderBinds > 0)
 					ImGui::TextDisabled("Note: per-draw mesh hook inactive (enable MaterialRules / LampScissor / HiddenObjectCulling to capture per-mesh counts).");
 				if (ImGui::BeginTable("##dmods_tbl", 3, tblFlags, ImVec2(0.0f, 165.0f))) {
@@ -1459,9 +1613,9 @@ static void DrawDeepProbeWindowBody() {
 			}
 			if (s.valid && !s.spikes.empty() && ImGui::BeginTabItem("Spikes")) {
 				ImGui::Text("%u spike frames (over SpikeMs or 2.5x the 10 s mean; loading screens left out); the newest %u:", s.spikesTotal, (unsigned)s.spikes.size());
-				if (ImGui::BeginTable("##spikes_tbl", 5, tblFlags, ImVec2(0.0f, 0.0f))) {
+				if (ImGui::BeginTable("##spikes_tbl", 6, tblFlags, ImVec2(0.0f, 0.0f))) {
 					ImGui::TableSetupColumn("At s"); ImGui::TableSetupColumn("ms"); ImGui::TableSetupColumn("Top near DLLs (sampled)");
-					ImGui::TableSetupColumn("Top stage"); ImGui::TableSetupColumn("Top script plugin");
+					ImGui::TableSetupColumn("Top stage"); ImGui::TableSetupColumn("Top script"); ImGui::TableSetupColumn("GPU / PSO+ / Shader");
 					ImGui::TableHeadersRow();
 					for (const auto& sp : s.spikes) {
 						ImGui::TableNextRow();
@@ -1470,6 +1624,46 @@ static void DrawDeepProbeWindowBody() {
 						ImGui::TableNextColumn(); ImGui::TextUnformatted(sp.dlls.empty() ? "(no sample)" : sp.dlls.c_str());
 						ImGui::TableNextColumn(); if (sp.stage.empty()) ImGui::TextUnformatted("-"); else ImGui::Text("%s %.1f ms", sp.stage.c_str(), sp.stageMs);
 						ImGui::TableNextColumn(); if (sp.script.empty()) ImGui::TextUnformatted("-"); else ImGui::Text("%s %.2f ms", sp.script.c_str(), sp.scriptMs);
+						ImGui::TableNextColumn();
+						std::string extra;
+						if (!sp.gpuPass.empty()) { char gb[96]; sprintf_s(gb, "%s %.1fms", sp.gpuPass.c_str(), sp.gpuPassMs); extra = gb; }
+						if (sp.newPipelines) { if (!extra.empty()) extra += " | "; extra += "pso+" + std::to_string(sp.newPipelines); }
+						if (!sp.shaderDetail.empty()) extra += sp.shaderDetail;
+						ImGui::TextUnformatted(extra.empty() ? "-" : extra.c_str());
+					}
+					ImGui::EndTable();
+				}
+				ImGui::EndTabItem();
+			}
+			if (sw.valid && ImGui::BeginTabItem("Sweep")) {
+				ImGui::Text("Baseline: avg %.2f ms (%.1f fps) | p50 %.2f ms | GPU busy %.2f ms | Render CPU %.2f ms (%u frames)",
+					sw.baseAvgMs, sw.baseAvgMs > 0.0 ? 1000.0 / sw.baseAvgMs : 0.0, sw.baseP50Ms, sw.baseGpuBusyMs, sw.baseRenderCpuMs, sw.baseFrames);
+				if (ImGui::Button("Copy Sweep Report")) {
+					ImGui::SetClipboardText(sw.reportText.c_str());
+					gMenu.sweepCopiedAt = ImGui::GetTime();
+				}
+				if (gMenu.sweepCopiedAt >= 0.0 && ImGui::GetTime() - gMenu.sweepCopiedAt < 4.0) {
+					ImGui::SameLine();
+					ImGui::TextColored(MenuSkin::Heading(0.25f), "Copied!");
+				}
+				if (!sw.reportPath.empty()) {
+					ImGui::SameLine();
+					ImGui::TextDisabled("Saved: %s", sw.reportPath.c_str());
+				}
+				if (ImGui::BeginTable("##sweep_tbl", 7, tblFlags, ImVec2(0.0f, 0.0f))) {
+					ImGui::TableSetupColumn("Effect"); ImGui::TableSetupColumn("dP50 ms"); ImGui::TableSetupColumn("dAvg ms");
+					ImGui::TableSetupColumn("dGPU ms"); ImGui::TableSetupColumn("dCPU ms");
+					ImGui::TableSetupColumn("Off p50"); ImGui::TableSetupColumn("Off GPU");
+					ImGui::TableHeadersRow();
+					for (const auto& row : sw.rows) {
+						ImGui::TableNextRow();
+						ImGui::TableNextColumn(); ImGui::TextUnformatted(row.name.c_str());
+						ImGui::TableNextColumn(); ImGui::Text("%+.3f", row.deltaP50Ms);
+						ImGui::TableNextColumn(); ImGui::Text("%+.3f", row.deltaAvgMs);
+						ImGui::TableNextColumn(); ImGui::Text("%+.3f", row.deltaGpuBusyMs);
+						ImGui::TableNextColumn(); ImGui::Text("%+.3f", row.deltaRenderCpuMs);
+						ImGui::TableNextColumn(); ImGui::Text("%.2f", row.offP50Ms);
+						ImGui::TableNextColumn(); ImGui::Text("%.2f", row.offGpuBusyMs);
 					}
 					ImGui::EndTable();
 				}

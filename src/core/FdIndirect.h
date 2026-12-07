@@ -19,6 +19,8 @@
 #include "CapturedNormals.h"
 #include "FdIndirectShaders.h"
 #include "RtAmbient.h"
+#include "DxvkCompute.h"
+#include "RenderRect.h"
 
 namespace FdIndirect {
 	inline const char* kSection = "Main.Main.Quality";
@@ -79,8 +81,108 @@ namespace FdIndirect {
 	// --- the shading normals (DeferredReflections, DeferredRRGuides, DeferredBumpedNormals) ---------------------------------------------
 	inline Target Normals;
 	inline IDirect3DPixelShader9* NormalsPS = nullptr;  inline bool NormalsPSFailed = false;
+	inline ID3D9NvrExtPipeline* NormalsCompPipe = nullptr;
+	inline ID3D9NvrExtBuffer* NormalsCompUbo = nullptr;
+	inline bool NormalsCompTried = false, NormalsCompFailed = false, NormalsCompLogged = false;
+	inline IDirect3DTexture9* NormalsDummyTex = nullptr;
+	inline IDirect3DSurface9* NormalsDummySurf = nullptr;
 	inline UInt32 NormalsFrame = 0xFFFFFFFFu;  inline IDirect3DBaseTexture9* NormalsFrom = nullptr;  inline bool NormalsMade = false;
 	inline UInt32 NormalsRuns = 0;
+
+	struct ShadingNormalsCompCb {
+		float P[4], R[4], V[4][4], G[4], Q[4];
+		int dims[4];
+	};
+
+	inline bool TryShadingNormalsCompute(IDirect3DDevice9* d, IDirect3DBaseTexture9* normals, IDirect3DBaseTexture9* depth,
+		IDirect3DBaseTexture9* vmDepth, const D3DSURFACE_DESC& desc, const D3DXMATRIX* view, const D3DXMATRIX* proj,
+		const D3DXVECTOR4* camera, const D3DXVECTOR4* scale) {
+		if (NormalsCompFailed || desc.Format != D3DFMT_A16B16G16R16F || desc.MultiSampleType != D3DMULTISAMPLE_NONE ||
+			!DxvkCompute::Available() || !DxvkCompute::PassesOnRect() || DxvkCompute::KeptOnD3D9("FdIndirect")) return false;
+		if (!NormalsCompTried) {
+			NormalsCompTried = true;
+			static const NVR_EXT_BINDING_DESC kBindings[] = {
+				{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE,  0, NVR_EXT_VIEW_2D, FALSE, 0 },
+				{ 1, 1, NVR_EXT_BIND_SAMPLED_IMAGE,  1, NVR_EXT_VIEW_2D, FALSE, 0 },
+				{ 1, 2, NVR_EXT_BIND_SAMPLED_IMAGE,  2, NVR_EXT_VIEW_2D, FALSE, 0 },
+				{ 1, 3, NVR_EXT_BIND_SAMPLED_IMAGE,  3, NVR_EXT_VIEW_2D, FALSE, 0 },
+				{ 1, 4, NVR_EXT_BIND_SAMPLED_IMAGE,  4, NVR_EXT_VIEW_2D, FALSE, 0 },
+				{ 1, 5, NVR_EXT_BIND_STORAGE_IMAGE,  5, NVR_EXT_VIEW_2D, TRUE,  0 },
+				{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 },
+			};
+			NormalsCompPipe = DxvkCompute::CreatePipeline("FdShadingNormals", kBindings, _countof(kBindings), 0, false);
+			if (NormalsCompPipe) NormalsCompUbo = DxvkCompute::CreateBuffer(sizeof(ShadingNormalsCompCb), NVR_EXT_BUFFER_UNIFORM | NVR_EXT_BUFFER_TRANSFER_DST, "FdShadingNormals constants");
+			if (!NormalsCompPipe || !NormalsCompUbo) {
+				DxvkCompute::Drop(NormalsCompPipe);
+				DxvkCompute::Drop(NormalsCompUbo);
+				NormalsCompFailed = true;
+				return false;
+			}
+		}
+		if (!NormalsDummySurf) {
+			if (FAILED(d->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &NormalsDummyTex, NULL)) ||
+				FAILED(NormalsDummyTex->GetSurfaceLevel(0, &NormalsDummySurf))) {
+				NormalsCompFailed = true;
+				return false;
+			}
+		}
+		const UINT aw = RenderRect::Active() ? RenderRect::Width(desc.Width) : desc.Width;
+		const UINT ah = RenderRect::Active() ? RenderRect::Height(desc.Height) : desc.Height;
+		if (!aw || !ah) return false;
+
+		ShadingNormalsCompCb cb = {};
+		cb.P[0] = 1.0f / proj->_11; cb.P[1] = 1.0f / proj->_22; cb.P[2] = CapturedNormals::Data.w; cb.P[3] = camera->y;
+		cb.R[0] = scale ? scale->x : 1.0f; cb.R[1] = scale ? scale->y : 1.0f; cb.R[2] = scale ? scale->z : 1.0f; cb.R[3] = scale ? scale->w : 1.0f;
+		cb.V[0][0] = view->_11; cb.V[0][1] = view->_12; cb.V[0][2] = view->_13; cb.V[0][3] = view->_14;
+		cb.V[1][0] = view->_21; cb.V[1][1] = view->_22; cb.V[1][2] = view->_23; cb.V[1][3] = view->_24;
+		cb.V[2][0] = view->_31; cb.V[2][1] = view->_32; cb.V[2][2] = view->_33; cb.V[2][3] = view->_34;
+		cb.V[3][0] = view->_41; cb.V[3][1] = view->_42; cb.V[3][2] = view->_43; cb.V[3][3] = view->_44;
+		cb.G[0] = CapturedNormals::Data.y; cb.G[1] = CapturedNormals::Data.z; cb.G[2] = kBumpFadeStart; cb.G[3] = kBumpFadeEnd;
+		cb.Q[0] = vmDepth ? (1.0f / CapturedNormals::ViewModelFovScale()) : 0.0f;
+		cb.Q[1] = CapturedNormals::DepthReversed() ? 1.0f : 0.0f;
+		cb.dims[0] = (int)aw; cb.dims[1] = (int)ah; cb.dims[2] = (int)desc.Width; cb.dims[3] = (int)desc.Height;
+
+		ID3D9NvrExt* ext = DxvkCompute::Extension();
+		if (FAILED(ext->UpdateBuffer(NormalsCompUbo, 0, sizeof(cb), &cb))) {
+			NormalsCompFailed = true;
+			return false;
+		}
+		NVR_EXT_RESOURCE_BINDING bindings[] = {
+			{ 0, NVR_EXT_BIND_SAMPLED_IMAGE,  normals,                          0, 0, 0, FALSE },
+			{ 1, NVR_EXT_BIND_SAMPLED_IMAGE,  CapturedNormals::Texture,         0, 0, 0, FALSE },
+			{ 2, NVR_EXT_BIND_SAMPLED_IMAGE,  CapturedNormals::MaterialTexture, 0, 0, 0, FALSE },
+			{ 3, NVR_EXT_BIND_SAMPLED_IMAGE,  depth,                            0, 0, 0, FALSE },
+			{ 4, NVR_EXT_BIND_SAMPLED_IMAGE,  vmDepth ? vmDepth : depth,        0, 0, 0, FALSE },
+			{ 5, NVR_EXT_BIND_STORAGE_IMAGE,  Normals.Surface,                  0, 0, 0, FALSE },
+			{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, NormalsCompUbo,                   0, 0, sizeof(cb), FALSE },
+		};
+		NVR_EXT_DISPATCH_DESC dd = {};
+		dd.pPipeline = NormalsCompPipe;
+		dd.BindingCount = _countof(bindings);
+		dd.pBindings = bindings;
+		dd.GroupsX = (aw + 7u) / 8u;
+		dd.GroupsY = (ah + 7u) / 8u;
+		dd.GroupsZ = 1u;
+
+		ID3D9NvrExt* check = ext; (void)check;
+		IDirect3DSurface9* savedRt = nullptr;
+		d->GetRenderTarget(0, &savedRt);
+		DxvkCompute::PreLoad(bindings, _countof(bindings));
+		d->SetRenderTarget(0, NormalsDummySurf);
+		const HRESULT hr = ext->Dispatch(&dd);
+		d->SetRenderTarget(0, savedRt);
+		if (savedRt) savedRt->Release();
+		if (FAILED(hr)) {
+			NormalsCompFailed = true;
+			return false;
+		}
+		if (!NormalsCompLogged) {
+			NormalsCompLogged = true;
+			Logger::Log("UNOFFICIAL FdIndirect: shading normals runs as Vulkan compute.");
+		}
+		return true;
+	}
+
 	// normals: the effect's TESR_NormalsBuffer (view space); depth: TESR_DepthBuffer (linear 0-1 of far). Returns the texture to read in the
 	// normals' place this frame (made once a frame, shared by Reflections and the RR guides), or normals itself when it cannot be made.
 	inline IDirect3DBaseTexture9* ShadingNormals(IDirect3DDevice9* d, IDirect3DBaseTexture9* normals, IDirect3DBaseTexture9* depth) {
@@ -94,10 +196,19 @@ namespace FdIndirect {
 		const D3DXVECTOR4* camera = Constant("TESR_CameraData");
 		const D3DXVECTOR4* scale = Constant("TESR_RenderScale");
 		if (!view || !proj || !camera || !TextureDesc(normals, desc) || !Normals.Ensure(d, desc.Width, desc.Height, desc.Format, "DeferredReflections / DeferredRRGuides / DeferredBumpedNormals shading normals")) return normals;
-		if (!NormalsPS && !(NormalsPS = CapturedNormals::FullScreenShader(d, FdIndirectShaders::kShadingNormalsPS, "UNOFFICIAL FdIndirect shading normals", NormalsPSFailed))) return normals;
 		static GpuTimer timer("FD shading normals");
-		GpuProfileScope gpu(timer, d);
 		IDirect3DBaseTexture9* vmDepth = CapturedNormals::VmCapturedThisFrame(frame) ? CapturedNormals::ViewModelDepthTexture() : nullptr;
+		if (false) {
+			GpuProfileScope gpu(timer, d);
+			if (TryShadingNormalsCompute(d, normals, depth, vmDepth, desc, view, proj, camera, scale)) {
+				NormalsMade = true;
+				if (!NormalsRuns++) Logger::Log("UNOFFICIAL FdIndirect: the shading normals made (%ux%u): the G-buffer's normal-mapped normal where the normals buffer shows the captured surface (least cosine %.2f, distance fade %.0f-%.0f)",
+					desc.Width, desc.Height, CapturedNormals::Data.w, kBumpFadeStart, kBumpFadeEnd);
+				return Normals.Texture;
+			}
+		}
+		if (!NormalsPS && !(NormalsPS = CapturedNormals::FullScreenShader(d, FdIndirectShaders::kShadingNormalsPS, "UNOFFICIAL FdIndirect shading normals", NormalsPSFailed))) return normals;
+		GpuProfileScope gpu(timer, d);
 		float saved[8][4] = {};
 		d->GetPixelShaderConstantF(0, &saved[0][0], 8);
 		const float c[8][4] = {

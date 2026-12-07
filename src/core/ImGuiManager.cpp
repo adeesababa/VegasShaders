@@ -90,7 +90,9 @@ namespace {
 		bool deepProbeOpen = false;		// UNOFFICIAL 2026-11-21: Help > Performance probe...
 		int deepProbeDuration = 10;
 		bool deepProbeAutoClose = true;
+		bool deepProbeExactShaders = false;
 		double probeCopiedAt = -1.0;
+		double sweepCopiedAt = -1.0;
 		// The value each setting had when it was first drawn since the menu opened: section -> key -> text (the ~ buttons)
 		std::unordered_map<std::string, std::unordered_map<std::string, std::string>> sessionValues;
 	};
@@ -478,8 +480,10 @@ static void PollProbeKey() {
 		if (request != 0) {
 			TheSettingManager->SetSetting("Main.Develop.PerformanceProbe", "LiveRequest", 0);
 			if (request == 1 && !DeepProbe::LiveActive()) DeepProbe::RequestStartLive();
-			else if (request == 2 && DeepProbe::Active()) DeepProbe::RequestStop();
+			else if (request == 2 && (DeepProbe::Active() || DeepProbe::SweepActive())) DeepProbe::RequestStop();
 			else if (request == 3 && !DeepProbe::Active()) DeepProbe::RequestStart(20.0, false);	// a timed 20 s capture (the bench)
+			else if (request == 4 && !DeepProbe::Active()) DeepProbe::RequestStart(10.0, false, true);	// exact per-shader GPU 10 s capture
+			else if (request == 5 && !DeepProbe::Active() && !DeepProbe::SweepActive()) DeepProbe::RequestStartSweep(false);
 		}
 	}
 	HWND front = GetForegroundWindow();

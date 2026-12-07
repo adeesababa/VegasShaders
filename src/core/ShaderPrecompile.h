@@ -273,7 +273,7 @@ namespace ShaderPrecompile {
 		// the default overrides, the indoor one from the Interior record's), [Main.Main.Quality] DeferredTransparents (on by default since migration
 		// 88): 57 records that compiled one after another on the main thread (80 s of a cold start on the bench, 11-16)
 		const bool glass = interiorShadows && DeferredTransparents::WantedAtStartup();
-		static D3DXMACRO glassOut[2] = { { "LAMPS_DEFERRED", "4" }, { NULL, NULL } };
+		static D3DXMACRO glassOut[4] = { { "LAMPS_DEFERRED", "4" }, { "WETNESS_OFF", "1" }, { "CONTACT_HARDENING", "0" }, { NULL, NULL } };
 		static D3DXMACRO glassIn[8] = {};
 		{ int n = 0; for (const D3DXMACRO* o = interior; o->Name && n < 6; o++) glassIn[n++] = *o; glassIn[n++] = { "LAMPS_DEFERRED", "4" }; glassIn[n] = { NULL, NULL }; }
 		auto addLampRecords = [&](const std::string& name, const ShaderTemplate& tmpl) {	// (the order ShaderManager.cpp LoadLampShadowRecords takes them in)

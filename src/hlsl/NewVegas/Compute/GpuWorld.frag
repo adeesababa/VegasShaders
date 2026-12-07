@@ -4,6 +4,9 @@
 #extension GL_GOOGLE_include_directive : enable
 #extension GL_EXT_nonuniform_qualifier : require
 #include "GpuWorldCommon.glsl"
+#ifdef GPU_WORLD_OPAQUE
+layout(early_fragment_tests) in;
+#endif
 
 layout(set = 0, binding = 0) uniform sampler u_samplers[4];
 layout(set = 0, binding = 1) uniform texture2D u_textures[];
@@ -90,6 +93,7 @@ void main() {
     if (inst.tex.x != 0u)
         diffSample = sampleBindless(inst.tex.x, smpIdx, v_uv, mipBias);
 
+#ifndef GPU_WORLD_OPAQUE
     const float alphaFw = fwidth(diffSample.a);
 
     if (alphaTest) {
@@ -123,6 +127,7 @@ void main() {
         if (cutAlpha < inst.bmin.w)
             discard;
     }
+#endif
 
     vec4 normSample = vec4(0.5, 0.5, 1.0, 0.0);
     if (inst.tex.y != 0u)
@@ -143,20 +148,37 @@ void main() {
     }
 
     // Normal-mapped shading normal (CapturedDerivFrame using screen derivatives, matching HLSL Schuler frame)
-    vec3 tsN = normSample.xyz * 2.0 - 1.0;
-    const vec3 dp2perp = cross(dp2, smoothN);
-    const vec3 dp1perp = cross(smoothN, dp1);
-    const vec3 t = dp2perp * duv1.x + dp1perp * duv2.x;
-    const vec3 b = dp2perp * duv1.y + dp1perp * duv2.y;
-    const float invmax = inversesqrt(max(max(dot(t, t), dot(b, b)), 1.0e-30));
-    vec3 shadeN = normalize((t * tsN.x + b * tsN.y) * (-invmax) + smoothN * tsN.z);
+    vec3 shadeN = smoothN;
+    if (inst.tex.y != 0u) {
+        vec3 tsN = normSample.xyz * 2.0 - 1.0;
+        const vec3 dp2perp = cross(dp2, smoothN);
+        const vec3 dp1perp = cross(smoothN, dp1);
+        const vec3 t = dp2perp * duv1.x + dp1perp * duv2.x;
+        const vec3 b = dp2perp * duv1.y + dp1perp * duv2.y;
+        const float invmax = inversesqrt(max(max(dot(t, t), dot(b, b)), 1.0e-30));
+        shadeN = normalize((t * tsN.x + b * tsN.y) * (-invmax) + smoothN * tsN.z);
+    }
 
-    // Ambient lighting (flat ambient + SH skylight in exteriors)
-    vec3 lighting = f.ambientColor.rgb * f.misc2.x * baseColor;
+    // Ambient lighting (flat ambient + SH skylight in exteriors, scaled by _rmaos occlusion when present)
+    const bool hasRmaos = (inst.matParams2.y < -0.5);
+    vec4 rmaos = vec4(1.0, 0.0, 1.0, 1.0);
+    float rmaosAmb = 1.0;
+    if (hasRmaos && inst.tex.w != 0u) {
+        rmaos = sampleBindless(inst.tex.w, smpIdx, v_uv, mipBias);
+        if (inst.matParams.y < -0.5) {
+            if (rmaos.g > 0.10 && rmaos.g < 0.62 && inst.matParams.x > 0.0)
+                rmaos.r = max(rmaos.r, inst.matParams.x * 0.85);
+            rmaos.g *= smoothstep(0.58, 0.75, rmaos.g);
+        }
+        const float aoRaw = -inst.matParams2.y - 1.0;
+        const float aoStr = (aoRaw >= 7.5) ? (aoRaw - 8.0) : aoRaw;
+        rmaosAmb = mix(1.0, rmaos.b, clamp(aoStr, 0.0, 1.0));
+    }
+    vec3 lighting = f.ambientColor.rgb * f.misc2.x * baseColor * rmaosAmb;
     if (isExterior && f.sunDir.w > 0.0) {
         vec3 sky = skyAmbientRadiance(smoothN);
         if (gamma > 1.0) sky = pow(max(sky, vec3(0.0)), vec3(gamma));
-        lighting += sky * f.sunDir.w * baseColor;
+        lighting += sky * f.sunDir.w * baseColor * rmaosAmb;
     }
 
     // Emissive / glow-map contribution
@@ -180,7 +202,7 @@ void main() {
     if (f.fogColor.w > 0.5) {
         const float dist = length(v_worldPos);
         const float rawFog = clamp((dist - f.fogParams.x) * f.fogParams.y, 0.0, 1.0);
-        const float fogAmt = pow(rawFog, max(f.fogParams.z, 1.0e-4));
+        const float fogAmt = (rawFog > 0.0) ? pow(rawFog, max(f.fogParams.z, 1.0e-4)) : 0.0;
         shaded = mix(shaded, f.fogColor.rgb, fogAmt);
         fogKeep = 1.0 - fogAmt;
     }
@@ -194,7 +216,7 @@ void main() {
 
     vec3 outColor = (f.misc.z > 0.5 && gamma > 1.0) ? pow(max(shaded, vec3(0.0)), vec3(gamma)) : shaded;
 
-    // Roughness, env/rule metalness & GBufferV2 packing
+    // Roughness, env/rule/_rmaos metalness & GBufferV2 packing
     const float gloss = normSample.a;
     float rough = clamp(max(0.043, 1.0 - gloss) * f.misc2.y, 0.02, 1.0);
     if (inst.matParams.x >= 0.0) {
@@ -209,7 +231,12 @@ void main() {
     }
 
     float metal = 0.0;
-    if (isEnvMapped) {
+    if (hasRmaos) {
+        rough = max(rmaos.r, 0.02);
+        const bool metalFromMap = (-inst.matParams2.y - 1.0) >= 7.5;
+        if (metalFromMap)
+            metal = clamp(rmaos.g, 0.0, 1.0) * f.pbrEnv.w;
+    } else if (isEnvMapped) {
         const float envMaskVal = (inst.tex.w != 0u)
             ? sampleBindless(inst.tex.w, smpIdx, v_uv, mipBias).g
             : mix(gloss, 1.0, inst.matParams2.y);
@@ -241,8 +268,15 @@ void main() {
     const vec2 shadeOct  = encodeNormal(shadeN);
     const vec2 smoothOct = encodeNormal(smoothN);
 
+    float normAlpha = 1.0;
+    if (hasRmaos) {
+        const float f0 = 0.04 * rmaos.a * (1.0 - glowDecouple);
+        const float s = 1.0 + floor(clamp(f0 * 12.5, 0.0, 1.0) * 8.0 + 0.5);
+        normAlpha = 1.0 + (48.0 * s) / 1024.0;
+    }
+
     o_color    = vec4(outColor, 1.0);
     o_albedo   = vec4(outAlbedo, (hasSun ? 1.0 : 3.0) + fogKeep);
     o_material = vec4(matClass + specBit + 0.49 * metal, shadeOct.x, gbv2Rough, shadeOct.y);
-    o_normal   = vec4(smoothOct.x, smoothOct.y, min(length(v_worldPos), 65000.0), 1.0);
+    o_normal   = vec4(smoothOct.x, smoothOct.y, min(length(v_worldPos), 65000.0), normAlpha);
 }

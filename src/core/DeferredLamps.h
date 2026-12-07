@@ -19,6 +19,7 @@
 #include "DxvkCompute.h"	// UNOFFICIAL 2026-11-19 (Phase 2B): Vulkan Compute DeferredLamps pass
 #include "MaterialSSSProto.h"	// UNOFFICIAL 2026-11-25 MaterialSSS point-lamp & interior-dir SSS
 #include "VmCoat.h"
+#include "ScreenSpaceShadows.h"	// UNOFFICIAL 2026-11-27 the lamps' screen-space shadow mask (core/LampScreenShadows.h)
 
 namespace DeferredLamps {
 	inline const char* kSection = "Shaders.ShadowsInteriors.Deferred";
@@ -505,9 +506,11 @@ namespace DeferredLamps {
 		float pbrIbl[4];           // 52: PBR v2 IBL (cubeWeight, maxMip, metalReflScale, invCubeStrength)
 		float pbrAmb[4];           // 53: PBR v2 linear cell ambient.rgb + dielReflScale
 		float pbrReflHandoff[4];   // 54: (worldReflWeight, maxRough, 0, 0) for Reflections <-> PBR v2 IBL handoff
-		float pbrDfg[1024][4];     // 55..1078: PBR v2 table (PbrDfgLut.h; Compute/PbrCore.glsl)
+		float lampSssSlots[4];     // 55: TESR_LampScreenShadows channel lamp table indices (-1 unused)
+		float lampSssFade[4];      // 56: (fadeStart, 1/fadeLength, 0, 0)
+		float pbrDfg[1024][4];     // 57..1080: PBR v2 table (PbrDfgLut.h; Compute/PbrCore.glsl)
 	};
-	static_assert(sizeof(ComputeConstants) == (55 + 1024) * 16, "DeferredLamps ComputeConstants layout mismatch");
+	static_assert(sizeof(ComputeConstants) == (57 + 1024) * 16, "DeferredLamps ComputeConstants layout mismatch");
 
 	struct KeepDarkConstants {
 		int   viewport[4];         // 0
@@ -574,6 +577,7 @@ namespace DeferredLamps {
 				{ 1, 10, NVR_EXT_BIND_SAMPLED_IMAGE, 10, NVR_EXT_VIEW_2D,  FALSE, 0 }, // t_wetFilm
 				{ 1, 11, NVR_EXT_BIND_SAMPLED_IMAGE, 11, NVR_EXT_VIEW_2D,  FALSE, 0 }, // t_vmCoat
 				{ 1, 12, NVR_EXT_BIND_SAMPLED_IMAGE, 12, NVR_EXT_VIEW_2D,  FALSE, 0 }, // t_vmFlake
+				{ 1, 13, NVR_EXT_BIND_SAMPLED_IMAGE, 13, NVR_EXT_VIEW_2D,  FALSE, 0 }, // t_lampSss
 				{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D,   FALSE, 0 }, // Constants
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        0, NVR_EXT_VIEW_2D,   FALSE, 0 }, // linearSampler
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        1, NVR_EXT_VIEW_2D,   FALSE, 4 }, // pointSampler
@@ -586,6 +590,12 @@ namespace DeferredLamps {
 				DxvkCompute::Drop(ComputeUbo);
 				ComputeFailed = true;
 				Logger::Log("[WARNING] UNOFFICIAL DeferredLamps: Compute\\DeferredLamps.spv could not be set up; using D3D9 passes");
+				return false;
+			}
+			if (FAILED(DxvkCompute::Extension()->UpdateBuffer(ComputeUbo, (UINT)offsetof(ComputeConstants, pbrDfg), (UINT)sizeof(kPbrDfgLut), kPbrDfgLut))) {
+				DxvkCompute::Drop(ComputePipeline);
+				DxvkCompute::Drop(ComputeUbo);
+				ComputeFailed = true;
 				return false;
 			}
 			Logger::Log("UNOFFICIAL DeferredLamps: Vulkan compute path ready (Compute\\DeferredLamps.spv)");
@@ -845,6 +855,15 @@ namespace DeferredLamps {
 		if (wetFilmLive) flags |= 1u << 26u;	// kFlagWetFilm
 		const bool vmCoatLive = Vm.on ? VmCoat::HasVmData(t.Width, t.Height) : VmCoat::HasWorldData(t.Width, t.Height);
 		if (vmCoatLive) flags |= 1u << 27u;	// kFlagVmCoat
+		const bool lampSssLive = !Vm.on && DebugView == 0 && ScreenSpaceShadows::Lamps::MadeThisSpan() && ScreenSpaceShadows::Lamps::Texture != nullptr;
+		if (lampSssLive) {
+			flags |= 1u << 28u;	// kFlagLampSSS
+			memcpy(cb.lampSssSlots, ScreenSpaceShadows::Lamps::TableIndex, sizeof(cb.lampSssSlots));
+			cb.lampSssFade[0] = ScreenSpaceShadows::Lamps::Fade[0];
+			cb.lampSssFade[1] = ScreenSpaceShadows::Lamps::Fade[1];
+		} else {
+			for (int i = 0; i < 4; i++) cb.lampSssSlots[i] = -1.0f;
+		}
 		memcpy(cb.pbrIbl, &PBRShaders::IblParams, sizeof(cb.pbrIbl));
 		memcpy(cb.pbrAmb, &PBRShaders::IblAmbient, sizeof(cb.pbrAmb));
 		memset(cb.pbrReflHandoff, 0, sizeof(cb.pbrReflHandoff));
@@ -875,7 +894,6 @@ namespace DeferredLamps {
 			const float gStr = TheShaderManager->Shaders.Grass->Lights.Strength;
 			cb.pbrReflHandoff[2] = (linear && gamma > 1.0f) ? powf(gStr, gamma) : gStr;
 		}
-		memcpy(cb.pbrDfg, kPbrDfgLut, sizeof(cb.pbrDfg));
 		if (TheShaderManager && TheShaderManager->Shaders.PBR) {
 			cb.spare[0] = TheShaderManager->Shaders.PBR->MetalSettings.Clearcoat;
 			cb.spare[1] = TheShaderManager->Shaders.PBR->MetalSettings.Pearlescence;
@@ -894,7 +912,7 @@ namespace DeferredLamps {
 
 		ID3D9NvrExt* ext = DxvkCompute::Extension();
 		if (!skipComputeDispatch) {
-			if (FAILED(ext->UpdateBuffer(ComputeUbo, 0, sizeof(cb), &cb))) return false;
+			if (FAILED(ext->UpdateBuffer(ComputeUbo, 0, (UINT)offsetof(ComputeConstants, pbrDfg), &cb))) return false;
 		}
 
 		IDirect3DBaseTexture9* atlasTex = PointShadowForward::AtlasTexture ? (IDirect3DBaseTexture9*)PointShadowForward::AtlasTexture : (IDirect3DBaseTexture9*)ManyLamps::Table;
@@ -915,6 +933,7 @@ namespace DeferredLamps {
 			{ 10, NVR_EXT_BIND_SAMPLED_IMAGE, wetFilmLive ? static_cast<IDirect3DBaseTexture9*>(DeferredWetness::FilmTexture) : depthTex, 0, 0, 0, FALSE },
 			{ 11, NVR_EXT_BIND_SAMPLED_IMAGE, vmCoatLive ? static_cast<IDirect3DBaseTexture9*>(VmCoat::CoatTex) : depthTex, 0, 0, 0, FALSE },
 			{ 12, NVR_EXT_BIND_SAMPLED_IMAGE, vmCoatLive ? static_cast<IDirect3DBaseTexture9*>(VmCoat::FlakeTex) : depthTex, 0, 0, 0, FALSE },
+			{ 13, NVR_EXT_BIND_SAMPLED_IMAGE, lampSssLive ? static_cast<IDirect3DBaseTexture9*>(ScreenSpaceShadows::Lamps::Texture) : depthTex, 0, 0, 0, FALSE },
 			{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, ComputeUbo,                       0, 0, sizeof(cb), FALSE },
 			{ 0, NVR_EXT_BIND_SAMPLER,        DxvkCompute::LinearClamp(),       0, 0, 0, FALSE },
 			{ 1, NVR_EXT_BIND_SAMPLER,        DxvkCompute::PointClamp(),        0, 0, 0, FALSE },

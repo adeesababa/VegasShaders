@@ -28,6 +28,14 @@ layout(set = 1, binding = 14) uniform texture2D t_shadingNormals;    // NVR_ALSh
 
 layout(location = 0) out vec4 o_color;
 
+#ifdef AL_FAST_PATH
+#define AL_DEBUG_VIEW (0.0)
+#define AL_INTERIOR_X (0.0)
+#else
+#define AL_DEBUG_VIEW DebugView
+#define AL_INTERIOR_X (cb.alInterior.x)
+#endif
+
 vec4 gridWaveLod(vec2 uv) { return (pc.variant & 2u) != 0u ? pointLod(t_gridWave, uv) : vec4(0.0); }
 
 vec3 SunShadowApply(vec3 color, vec2 ruv, vec2 screenUV) {
@@ -75,6 +83,8 @@ vec2 SkyFactorAt(vec2 ruv, vec2 scale, float depth) {
 float ComputeGiBumpRelief(vec2 uv, vec2 ruv, vec2 px, vec2 minFullUV, vec2 maxFullUV, float depth, out float cavityOnly) {
     cavityOnly = 1.0;
     if (cb.alBump.x <= 0.5) return 1.0;
+    const float distFade = 1.0 - smoothstep(1800.0, 2800.0, depth);
+    if (distFade <= 0.001) return 1.0;
     vec3 rawBumped = GetWorldNormalLod(t_shadingNormals, ruv);
     float bLen2 = dot(rawBumped, rawBumped);
     if (bLen2 <= 0.25) return 1.0;
@@ -82,9 +92,8 @@ float ComputeGiBumpRelief(vec2 uv, vec2 ruv, vec2 px, vec2 minFullUV, vec2 maxFu
     vec3 N = rawBumped * inversesqrt(bLen2);
     vec3 P0 = N - Nw;
     float tol = max(depth * 0.02, 2.0);
-    vec3 originRay = toWorld(uv);
-    vec3 camRight = normalize(toWorld(uv + vec2(px.x, 0.0)) - originRay);
-    vec3 camUp = normalize(toWorld(uv - vec2(0.0, px.y)) - originRay);
+    vec3 camRight = normalize(vec3(cb.viewTransform[0][0], cb.viewTransform[1][0], cb.viewTransform[2][0]));
+    vec3 camUp = normalize(vec3(cb.viewTransform[0][1], cb.viewTransform[1][1], cb.viewTransform[2][1]));
 
     vec3 dNdx = vec3(0.0), dNdy = vec3(0.0);
     float wx = 0.0, wy = 0.0;
@@ -148,9 +157,9 @@ float ComputeGiBumpRelief(vec2 uv, vec2 ruv, vec2 px, vec2 minFullUV, vec2 maxFu
     float nonConvex = 1.0 - smoothstep(0.0, 0.25, div);
     float giCav = (div < 0.0) ? clamp(1.0 + div * 0.85, 0.12, 1.0) : clamp(1.0 + div * 0.32, 1.0, 1.38);
     giCav *= clamp(1.0 - steep * 0.52 * nonConvex, 0.30, 1.0);
-    cavityOnly = giCav;
+    cavityOnly = mix(1.0, giCav, distFade);
     float upDelta = clamp(N.z - Nw.z, -1.0, 1.0);
-    return clamp(giCav * (1.0 + 0.42 * upDelta), 0.14, 1.50);
+    return mix(1.0, clamp(giCav * (1.0 + 0.42 * upDelta), 0.14, 1.50), distFade);
 }
 
 vec4 Apply(vec2 uv, bool sky) {
@@ -164,7 +173,7 @@ vec4 Apply(vec2 uv, bool sky) {
     if (sky && !viewModel) skyFactor = SkyFactorAt(ruv, scale, depth);
     if (!viewModel && (depth < NearFade || depth > DrawDistance)) {
         if (sky) color.rgb = pows(SkyTake(pows(color.rgb, 2.2), max(skyFactor.x, DarkestAO), skyFactor.y, cb.aoSky5.x, cb.aoSky5.w), 1.0 / 2.2);
-        return DebugView > 0.5 ? vec4(0.0, 0.0, 0.0, 1.0) : color;
+        return AL_DEBUG_VIEW > 0.5 ? vec4(0.0, 0.0, 0.0, 1.0) : color;
     }
 
     vec2 position = ruv / cb.alLayout.zw - 0.5;
@@ -226,12 +235,12 @@ vec4 Apply(vec2 uv, bool sky) {
     vec3 lin = linearize(color.rgb);
     float shadedLuma = luma(lin);
     float ao = mix(DarkestAO, 1.0, ambient.a);
-    bool balanced = (cb.alInterior.x > 0.5) || (cb.alInterior.w > 0.0);
+    bool balanced = (AL_INTERIOR_X > 0.5) || (cb.alInterior.w > 0.0);
     if (!balanced) ao = mix(ao, 1.0, smoothstep(BrightFade * 0.5, BrightFade * 1.5 + 0.15, shadedLuma));
     vec2 px = cb.reciprocalResolution.xy;
     vec2 minFullUV = 0.5 * px, maxFullUV = max(scale - 0.5 * px, minFullUV);
     float busy = 0.0;
-    if ((!fastBilinear && ao < 0.99) || DebugView > 10.5) {
+    if ((!fastBilinear && ao < 0.99) || AL_DEBUG_VIEW > 10.5) {
         float left = readDepthLod(t_depth, clamp(ruv - vec2(px.x, 0.0), minFullUV, maxFullUV));
         float right = readDepthLod(t_depth, clamp(ruv + vec2(px.x, 0.0), minFullUV, maxFullUV));
         float up = readDepthLod(t_depth, clamp(ruv - vec2(0.0, px.y), minFullUV, maxFullUV));
@@ -242,16 +251,16 @@ vec4 Apply(vec2 uv, bool sky) {
     }
 #ifdef NVR_GI_APPLY
     vec3 giLight = viewModel ? vec3(0.0) : (ambient.rgb * cb.data.z);
-    if (DebugView > 12.5) return delinearize(vec4(giLight, 1.0));   // the light arriving (before the surface colour)
+    if (AL_DEBUG_VIEW > 12.5) return delinearize(vec4(giLight, 1.0));   // the light arriving (before the surface colour)
 #endif
-    if (DebugView > 11.5) {
+    if (AL_DEBUG_VIEW > 11.5) {
         vec3 c = floor((toWorld(uv) * depth - cb.gridOrigin.xyz) / cb.gridOrigin.w);
         vec4 m = gridWaveLod(CellUV(clamp(c, vec3(0.0), vec3(GridX, GridY, GridZ) - 1.0)));
         return vec4(saturate(m.xyz * cb.gridStep.y), 1.0);
     }
-    if (DebugView > 10.5) return vec4(vec3(busy), 1.0);
+    if (AL_DEBUG_VIEW > 10.5) return vec4(vec3(busy), 1.0);
     ao = viewModel ? 1.0 : mix(ao, mix(1.0, ao, 0.25), busy);
-    const bool needAlbedo = (cb.gridData.x > 0.0) || (cb.alInterior.x > 0.5) || (cb.alInterior.w > 0.0) || (DebugView > 0.5);
+    const bool needAlbedo = (cb.gridData.x > 0.0) || (AL_INTERIOR_X > 0.5) || (cb.alInterior.w > 0.0) || (AL_DEBUG_VIEW > 0.5);
     vec3 albedo = needAlbedo ? SurfaceAlbedo(t_albedo, ruv, lin) : vec3(0.0);
     vec3 gridBounce = vec3(0.0);
     bool giReliefComputed = false;
@@ -276,24 +285,24 @@ vec4 Apply(vec2 uv, bool sky) {
             gridBounce *= giCavCached;
         }
     }
-    if (DebugView > 8.5) return delinearize(vec4(DebugView < 9.5 ? gridBounce : albedo, 1.0));
-    if (cb.alInterior.x > 0.5 && cb.gridData.x > 0.0) gridBounce *= pointLod(t_balance, vec2(0.5, 0.5)).x;
-    if (DebugView > 7.5) {
+    if (AL_DEBUG_VIEW > 8.5) return delinearize(vec4(AL_DEBUG_VIEW < 9.5 ? gridBounce : albedo, 1.0));
+    if (AL_INTERIOR_X > 0.5 && cb.gridData.x > 0.0) gridBounce *= pointLod(t_balance, vec2(0.5, 0.5)).x;
+    if (AL_DEBUG_VIEW > 7.5) {
         vec3 cameraRelative = toWorld(uv) * depth;
         vec3 c = floor((cameraRelative - cb.gridOrigin.xyz) / cb.gridOrigin.w);
         vec4 m = gridWaveLod(CellUV(clamp(c, vec3(0.0), vec3(GridX, GridY, GridZ) - 1.0)));
         return vec4(saturate(m.x * 4.0), m.x != 0.0 ? 0.5 : 0.0, saturate(gridBounce.b * 4.0), 1.0);
     }
-    if (DebugView > 6.5) return delinearize(vec4(gridBounce * albedo, 1.0));
-    if (DebugView > 2.5) return vec4(pointLod(t_buffer, ruv).rgb, 1.0);
-    if (DebugView > 0.5) return delinearize(vec4(DebugView < 1.5 ? vec3(ao) : gridBounce * albedo, 1.0));
+    if (AL_DEBUG_VIEW > 6.5) return delinearize(vec4(gridBounce * albedo, 1.0));
+    if (AL_DEBUG_VIEW > 2.5) return vec4(pointLod(t_buffer, ruv).rgb, 1.0);
+    if (AL_DEBUG_VIEW > 0.5) return delinearize(vec4(AL_DEBUG_VIEW < 1.5 ? vec3(ao) : gridBounce * albedo, 1.0));
     // UNOFFICIAL 2026-11-12 AmbientReplaceInterior (RoomGI; AmbientLight.fx.hlsl Apply, line for line; cb.alBump.y mirrors NVR_ALRoom.x)
     if (viewModel) {
         lin = lin + gridBounce * albedo;
-    } else if (cb.alInterior.x > 0.5) {
+    } else if (AL_INTERIOR_X > 0.5) {
         const float linLum = max(luma(lin), 1.0e-5);
         const float ambFrac = clamp(luma(albedo * cb.alScene.rgb * (1.0 - cb.alBump.y)) / linLum, 0.0, 1.0);
-        const float q = max(cb.alInterior.x - 1.0, 0.0);
+        const float q = max(AL_INTERIOR_X - 1.0, 0.0);
         lin = lin * (1.0 - ((1.0 - ao) + ao * q) * ambFrac) + gridBounce * albedo;
     } else {
         // UNOFFICIAL 2026-11-11 (sungi) ExteriorBalance + AmbientReplace (AmbientLight.fx.hlsl Apply, line for line)
@@ -332,7 +341,7 @@ vec4 Apply(vec2 uv, bool sky) {
             bounceAlbedo = SurfaceColourCap(localLin * shade, FallbackCap()) * detail;
         }
         float giRelief = 1.0;
-        if (cb.alBump.x > 0.5 && dot(giLight, vec3(1.0)) > 1.0e-5) {
+        if (cb.alBump.x > 0.5 && dot(giLight, vec3(1.0)) > 0.002) {
             if (!giReliefComputed) {
                 giReliefCached = ComputeGiBumpRelief(uv, ruv, px, minFullUV, maxFullUV, depth, giCavCached);
                 giReliefComputed = true;

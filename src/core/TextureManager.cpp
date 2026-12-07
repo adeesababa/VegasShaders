@@ -97,6 +97,7 @@ void TextureManager::Initialize() {
 	// UNOFFICIAL 2026-11-29 Occlusion (core/Occlusion.h): the occluder grid, made from the depth copy's view z
 	if (DeferredDepth::Texture && DeferredDepth::LinearSurface) Occlusion::MakeTextures(dev, screenW, screenH);
 	ScreenSpaceShadows::MakeTextures(mgr, screenW, screenH);
+	ScreenSpaceShadows::Lamps::MakeTextures(mgr, screenW, screenH);
 
 	// UNOFFICIAL 2026-11-04 soft particles (Particles.h): with lit particles on at startup, as their vertices carry the size (ParticleSize.h).
 	if (TheSettingManager->GetSettingI("Shaders.Particles.Status", "Enabled")) {

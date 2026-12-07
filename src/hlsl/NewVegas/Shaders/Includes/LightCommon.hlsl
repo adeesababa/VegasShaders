@@ -85,15 +85,18 @@ float TableLampShadow(float i, float3 worldPos, float3 normal, float valid) {
     const float d = length(p) * light.w;
     const float threshold = d - NVR_PointShadowParams.y * d;
     const float s = NVR_PointShadowParams.w * max(abs(p.x), max(abs(p.y), abs(p.z)));
-    // the four taps one at a time (plain compare, NearFade): a float4 of them and SmoothEdges' ramp do not fit the six-lamp records' temps
-    float v = PointShadowAtlasTap(tile, p + s * float3( 1.0f,  1.0f,  1.0f));
-    float blocked = (float)(v <= threshold) * (float)(v > 0.0f) * PointShadowNear(v.xxxx, light.w).x;
-    v = PointShadowAtlasTap(tile, p + s * float3(-1.0f, -1.0f,  1.0f));
-    blocked += (float)(v <= threshold) * (float)(v > 0.0f) * PointShadowNear(v.xxxx, light.w).x;
-    v = PointShadowAtlasTap(tile, p + s * float3( 1.0f, -1.0f, -1.0f));
-    blocked += (float)(v <= threshold) * (float)(v > 0.0f) * PointShadowNear(v.xxxx, light.w).x;
-    v = PointShadowAtlasTap(tile, p + s * float3(-1.0f,  1.0f, -1.0f));
-    blocked += (float)(v <= threshold) * (float)(v > 0.0f) * PointShadowNear(v.xxxx, light.w).x;
+    // the four taps in a loop (plain compare, NearFade): unrolling all four overflows ps_3_0's 32 temps (X4505) in Deferred\Glass\SLS2035.pso
+    static const float3 kTableLampOct4[4] = {
+        float3( 1.0f,  1.0f,  1.0f),
+        float3(-1.0f, -1.0f,  1.0f),
+        float3( 1.0f, -1.0f, -1.0f),
+        float3(-1.0f,  1.0f, -1.0f)
+    };
+    float blocked = 0.0f;
+    [loop] for (int t = 0; t < 4; t++) {
+        const float v = PointShadowAtlasTap(tile, p + s * kTableLampOct4[t]);
+        blocked += (float)(v <= threshold) * (float)(v > 0.0f) * PointShadowNear(v.xxxx, light.w).x;
+    }
     return lerp(1.0f, 1.0f - 0.25f * blocked, NVR_PointShadowParams.x * abs(tile.w));
 }
 #endif

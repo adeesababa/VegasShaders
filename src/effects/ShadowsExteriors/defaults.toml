@@ -125,6 +125,9 @@ SampleCount = 1                      # [1-4] UNOFFICIAL (2026-11-26), live: Bott
 SurfaceThickness = 0.02              # [0.005-0.05] UNOFFICIAL (2026-11-26), live: Bottled Shaders' Surface Thickness: how thick each surface is assumed to be behind what the screen shows. Lower = thinner, more precise shadows.
 BilinearThreshold = 0.02             # [0.02-1.0] UNOFFICIAL (2026-11-26), live: Bottled Shaders' Bilinear Threshold: depth steps bigger than this (relative) are read sharp instead of smoothed, so the edges of objects cast and do not bleed.
 ShadowContrast = 1.0                 # [0.0-4.0] UNOFFICIAL (2026-11-26), live: Bottled Shaders' Shadow Contrast: above 1 the shadows get darker and harder, below 1 lighter.
+Lamps = 2                            # [0-4] UNOFFICIAL (2026-11-27), live (from 0 at start: a restart): the same screen-space shadows for the lamps that matter most on screen (the brightest that cover the most of the view), indoors and out: fine contact shadows of small things on what those lamps light (a pipe or cable on a wall, a cup on a table), multiplied into that lamp's deferred shadow only. Each costs about as much as the sun's over the part of the screen its light reaches. Not while ray-traced lamp shadows run their own contact shadows ([Shaders.ShadowsInteriors.RT] ContactShadows). 0 = none (the sun's stay).
+LampFadeStart = 1400.0               # [0-10000] UNOFFICIAL (2026-11-27), live: the lamps' screen-space shadows fade out from this distance from the camera (game units, 70 = 1 m) ...
+LampFadeLength = 700.0               # [1-10000] UNOFFICIAL (2026-11-27), live: ... over this distance. The march reads the screen, so far away its shadows are too coarse to keep.
 
 [_Shaders.ShadowsExteriors.ShadowMaps]
 CascadeResolution = 1				 # Resolution used for shadow cascades. 0: 1024, 1: 1536, 2: 2048, 3: 2560, 4: 3072, 5: 3584, 6: 4096 (UNOFFICIAL; 6 needs about 256 MB of video memory with PCF shadows, Max Quality uses it).

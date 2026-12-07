@@ -33,7 +33,7 @@ void main() {
     vec3 T = normalize(cross(up, N));
     vec3 B = cross(N, T);
 
-    uint sampleCount = CubeMip < 2.5 ? 16u : (CubeMip < 4.5 ? 24u : 32u);
+    uint sampleCount = CubeMip < 2.5 ? 12u : (CubeMip < 4.5 ? 16u : 20u);
     vec3 sumRgb = vec3(0.0);
     float sumA = 0.0;
     float totalWeight = 0.0;

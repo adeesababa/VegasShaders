@@ -8,7 +8,6 @@ HeatSmoke = true                        # UNOFFICIAL (2026-11-28), live: rising 
 AfterFireTrail = true                   # UNOFFICIAL (2026-11-28), live: thin cigarette-like trail drifting from the barrel after you stop firing.
 EjectionSmoke = true                    # UNOFFICIAL (2026-11-28), live: smoke burst from the shell ejection port, stronger when hot.
 RoomHaze = true                         # UNOFFICIAL (2026-11-28), live: lingering drifting smoke haze that builds up indoors across sustained fire.
-BulletTunnels = true                    # UNOFFICIAL (2026-11-28), live: bullets carve animated turbulent tunnels through hanging gunsmoke haze.
 FlashBounce = true                      # UNOFFICIAL (2026-11-28), live: per-shot warm PBR muzzle-flash illumination across gun metal, hands, and nearby walls/ground.
 Sparks = true                           # UNOFFICIAL (2026-11-28), live: hot ballistic burning powder embers launched from the muzzle on gunfire.
 EnergyWeapons = false                   # UNOFFICIAL (2026-11-28), live: also run GunFX effects on laser, plasma, and energy weapons.

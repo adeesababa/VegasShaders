@@ -70,13 +70,18 @@ namespace DeferredDistant {
 	// own few lamps (and, with [Shaders.Flashlight.Deferred] GameLight, the flashlight's game lamp) while the wall under them is lit by
 	// every lamp and the deferred flashlight. DeferredTransparents sets this to draw those groups inside its forward+ list scope.
 	inline void (*DecalGroupDraw)(void* accumulator, UInt32 group, bool flag) = nullptr;
+	inline bool InDecalGroup = false;
 	inline unsigned long long StatGroupCalls[4] = {};	// calls per group 0-3 (DeferredTransparents' F10 line reports 2 and 3)
 
 	// The detour: the game's group-0 call after an early draw of the same accumulator in this frame is skipped; everything else as the game.
 	inline void __fastcall RenderGeometryGroupHook(void* accumulator, void* edx, UInt32 group, bool flag) {
 		if (group < 4) StatGroupCalls[group]++;
-		if ((group == 2 || group == 3) && DecalGroupDraw) {
-			DecalGroupDraw(accumulator, group, flag);
+		if (group == 2 || group == 3) {
+			const bool prevDecal = InDecalGroup;
+			InDecalGroup = true;
+			if (DecalGroupDraw) DecalGroupDraw(accumulator, group, flag);
+			else RenderGeometryGroup(accumulator, group, flag);
+			InDecalGroup = prevDecal;
 			return;
 		}
 		if (group == 0) {

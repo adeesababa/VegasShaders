@@ -97,8 +97,10 @@ void* __fastcall SkinShader__PrepareGeometryForRendering(void* apThis, void*, vo
     // The scattering targets only for NVR's own skin pixel shaders, not the highlight or fog
     // passes the engine also draws with this shader.
     SkinScatteringEffect* Scattering = TheShaderManager->Effects.SkinScattering;
-    if (Scattering && SkinPixelShader)
+    if (Scattering && SkinPixelShader) {
+        Scattering->NoteSkinGeometry((const NiGeometry*)apGeometry);
         Scattering->BindForSkinDraw(PixelShader);
+    }
 
     // The light-only passes: SKIN2004-SKIN2007.
     bool FaceGenBound = false;
