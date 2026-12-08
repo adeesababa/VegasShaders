@@ -122,7 +122,7 @@ void ShaderProgram::ClearSampler(const char* SamplerName, size_t NameLength) {
 		// GetTextureRecord bails without assigning Texture when the sampler type is
 		// unrecognised, so this can legitimately be null.
 		if (!slot.Texture) continue;
-		if (memcmp(slot.Name, SamplerName, NameLength) == 0 && slot.Texture->Texture) slot.Texture->Texture = nullptr;
+		if (slot.Name.size() >= NameLength && memcmp(slot.Name.data(), SamplerName, NameLength) == 0 && slot.Texture->Texture) slot.Texture->Texture = nullptr;
 	}
 }
 
@@ -998,7 +998,7 @@ ShaderRecord* ShaderRecord::LoadShader(const char* Name, const char* SubPath, Sh
 			const auto compileStart = std::chrono::steady_clock::now();	// UNOFFICIAL 2026-11-11 (ShaderPrecompile::LogCompileTimes)
 			{
 				CompileProgress::CompileGate vaGate(ShaderPrecompile::ThreadCount());
-				D3DXCompileShader((const char*)source->GetBufferPointer(), source->GetBufferSize(), NULL, NULL, "main", profile, NULL, &binary, &messages, &table);
+				D3DXCompileShader((const char*)source->GetBufferPointer(), source->GetBufferSize(), NULL, NULL, "main", profile, NULL, &binary, &messages, NULL);
 				// UNOFFICIAL 2026-10-29: D3DX ran out of ps_3_0 temp registers (X4505). Measured: the 6-layer land shaders SLS2132-2138 with terrain
 				// blending and captured normals both on fail in Includes/Parallax.hlsl at flags 0 while 5 and 7 layers compile -- an allocation
 				// quirk, not a real budget. Compiled again with D3DXSHADER_PREFER_FLOW_CONTROL, which keeps the same branches and fits (all 256
@@ -1011,7 +1011,7 @@ ShaderRecord* ShaderRecord::LoadShader(const char* Name, const char* SubPath, Sh
 					messages->Release(); messages = nullptr;
 					if (table) { table->Release(); table = nullptr; }
 					D3DXCompileShader((const char*)source->GetBufferPointer(), source->GetBufferSize(), NULL, NULL, "main", profile,
-						D3DXSHADER_PREFER_FLOW_CONTROL, &binary, &messages, &table);
+						D3DXSHADER_PREFER_FLOW_CONTROL, &binary, &messages, NULL);
 				}
 			}
 			if (binary) CompileProgress::ShadersCompiled.fetch_add(1);
@@ -1207,6 +1207,7 @@ ShaderRecord* ShaderRecord::LoadShader(const char* Name, const char* SubPath, Sh
 		cloudRetry = cloudCodeIn(source) && !overridesName(Overrides, "FORWARD_CLOUD_SHADOWS");
 		if (cloudRetry && !KnownCloudFailure(preprocessedPath, source)) NoteCloudFailure(preprocessedPath, source);	// (2026-11-17)
 	}
+	if (table) table->Release();
 	for (ID3DXBuffer* buffer : { source, binary, messages })
 		if (buffer) buffer->Release();
 	// UNOFFICIAL 2026-11-16 fast-restart (core/ForwardCloudShadows.h): with the clouds' lookup it did not compile or the device refused it: the
@@ -1363,7 +1364,7 @@ void ShaderTextureValue::GetSamplerStateString(ID3DXBuffer* Source, UINT32 Sampl
 				const bool after = at + 2 == path.size() || path[at + 2] == '\\' || path[at + 2] == '/';
 				if (before && after) inside = false;
 			}
-			if (!inside) { Logger::Log("[ERROR] Sampler %s: ResourceName \"%s\" is not a file under Data\\Textures, not used", Name, path.c_str()); path.clear(); }
+			if (!inside) { Logger::Log("[ERROR] Sampler %s: ResourceName \"%s\" is not a file under Data\\Textures, not used", Name.c_str(), path.c_str()); path.clear(); }
 			else path.insert(0, "Data\\Textures\\");
 			TexturePath = path;
 		}
@@ -1388,7 +1389,7 @@ void ShaderTextureValue::GetSamplerStateString(ID3DXBuffer* Source, UINT32 Sampl
 	}
 	const bool sameLineBlock = stateOpen != std::string::npos && stateClose != std::string::npos;
 	if (sameLineBlock) SamplerString = declLine.substr(stateOpen + 1, stateClose - stateOpen - 1);
-	else Logger::Log("[ERROR] during binding of %s : Samplerstate description not found", Name);
+	else Logger::Log("[ERROR] during binding of %s : Samplerstate description not found", Name.c_str());
 }
 
 
@@ -1397,7 +1398,7 @@ void ShaderTextureValue::GetSamplerStateString(ID3DXBuffer* Source, UINT32 Sampl
 */
 void ShaderTextureValue::GetTextureRecord() {
 	TimeLogger recordClock;
-	if (!Type) return (void)Logger::Log("[ERROR] Sampler %s doesn't have a valid type", Name);	// Texture stays null
+	if (!Type) return (void)Logger::Log("[ERROR] Sampler %s doesn't have a valid type", Name.c_str());	// Texture stays null
 
 	TextureRecord* record = new TextureRecord();
 	Texture = record;
@@ -1415,13 +1416,13 @@ void ShaderTextureValue::GetTextureRecord() {
 */
 void ShaderFloatValue::GetValueFromConstantTable() {
 	auto& constants = TheShaderManager->ConstantsTable;
-	const auto found = constants.find(std::string(Name));
+	const auto found = constants.find(Name);
 
 	if (found != constants.end()) {
 		Value = found->second;
 	}
 	else {
-		Logger::Log("Custom constant found: %s", Name);
+		Logger::Log("Custom constant found: %s", Name.c_str());
 		// Not an NVR constant: a zeroed entry of its own, which SetCustomConstant can fill later.
 		D3DXVECTOR4& custom = TheShaderManager->CustomConst[Name];
 		custom = D3DXVECTOR4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1476,11 +1477,11 @@ void ShaderRecord::SetCT() {
 			// can never leave a dangling raw texture pointer even in standalone records.
 			const bool wasNull = (tex->Texture == nullptr);
 			tex->Texture = *tex->TextureRef;
-			if (wasNull && tex->Texture) Logger::Log("%s : Texture %s Successfully bound", Name, slot.Name);
+			if (wasNull && tex->Texture) Logger::Log("%s : Texture %s Successfully bound", Name, slot.Name.c_str());
 		}
 		else if (tex->Texture == nullptr) {
-			tex->BindTexture(slot.Name);
-			if (tex->Texture) Logger::Log("%s : Texture %s Successfully bound", Name, slot.Name);
+			tex->BindTexture(slot.Name.c_str());
+			if (tex->Texture) Logger::Log("%s : Texture %s Successfully bound", Name, slot.Name.c_str());
 		}
 
 		if (tex->Texture != nullptr) {
@@ -1496,7 +1497,7 @@ void ShaderRecord::SetCT() {
 			// log reached 450 MB, 1.5 million lines of TESR_ReflectionsEnv in 47 minutes; 95% of our own test logs).
 			static std::unordered_set<const void*> warned;
 			if (warned.insert(&slot).second)
-				Logger::Log("%s : Texture %s was not bound (said once; it binds by itself if it appears later)", Name, slot.Name);
+				Logger::Log("%s : Texture %s was not bound (said once; it binds by itself if it appears later)", Name, slot.Name.c_str());
 		}
 	}
 
@@ -1506,7 +1507,7 @@ void ShaderRecord::SetCT() {
 
 		if (constant.Value == nullptr) constant.GetValueFromConstantTable();
 		if (constant.Value == nullptr) {
-			Logger::Log("[Error] %s : Couldn't get value for Constant %s", Name, constant.Name);
+			Logger::Log("[Error] %s : Couldn't get value for Constant %s", Name, constant.Name.c_str());
 			continue;
 		}
 
@@ -1769,7 +1770,7 @@ int ShaderRecordPixel::PuddleDataRegister() {
 	if (PuddleDataReg == -2) {
 		PuddleDataReg = -1;
 		for (UInt32 i = 0; i < FloatShaderValuesCount; i++)
-			if (FloatShaderValues[i].Name && !strcmp(FloatShaderValues[i].Name, "TESR_PuddleData")) { PuddleDataReg = (int)FloatShaderValues[i].RegisterIndex; break; }
+			if (!FloatShaderValues[i].Name.empty() && FloatShaderValues[i].Name == "TESR_PuddleData") { PuddleDataReg = (int)FloatShaderValues[i].RegisterIndex; break; }
 	}
 	return PuddleDataReg;
 }

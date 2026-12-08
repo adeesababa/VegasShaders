@@ -6,12 +6,17 @@
 #include <cstdint>
 
 #define NVR_ASSET_PROTOCOL_MAGIC   0x54534156u   // 'VAST'
-#define NVR_ASSET_PROTOCOL_VERSION 1u
+#define NVR_ASSET_PROTOCOL_VERSION 3u
+#define NVR_ASSET_CLIENT_SLABS     (1u << 0)
+#define NVR_ASSET_SERVER_SLABS     (1u << 0)
 
 #define NVR_ASSET_RING_CAPACITY    1024u
 #define NVR_ASSET_RING_MASK        (NVR_ASSET_RING_CAPACITY - 1u)
 #define NVR_ASSET_MAX_BSAS         128u
-#define NVR_ASSET_BULK_BYTES       (16u * 1024u * 1024u)
+#define NVR_ASSET_BULK_CELL_BYTES  (16u * 1024u * 1024u)
+#define NVR_ASSET_BULK_CTRL_OFFSET NVR_ASSET_BULK_CELL_BYTES
+#define NVR_ASSET_BULK_CTRL_BYTES  (2u * 1024u * 1024u)
+#define NVR_ASSET_BULK_BYTES       (NVR_ASSET_BULK_CELL_BYTES + NVR_ASSET_BULK_CTRL_BYTES)
 #define NVR_OUTER_TERRAIN_SLOTS    1408u
 #define NVR_OUTER_GRASS_SLOTS      480u
 #define NVR_OUTER_SLOT_NONE        0xFFFFFFFFu
@@ -40,6 +45,9 @@ enum NvrAssetOp : uint32_t {
 	NVR_ASSET_OP_LOAD_OUTER_CELL    = 9,
 	NVR_ASSET_OP_LOAD_OUTER_TERRAIN = 10,
 	NVR_ASSET_OP_LOAD_OUTER_GRASS   = 11,
+	NVR_ASSET_OP_EVICT_OUTER_CELL   = 12,
+	NVR_ASSET_OP_SLAB_CREATED       = 13,
+	NVR_ASSET_OP_SLAB_FREED         = 14,
 };
 
 enum NvrAssetTexFlags : uint32_t {
@@ -83,10 +91,11 @@ struct NvrAssetCompletion {
 	uint32_t dedicated;
 	uint32_t allowSrgbView;
 	uint32_t deviceAddress;
-	uint32_t reserved;
+	uint32_t slabId;          // 0 = dedicated memory, >0 = sub-allocated inside slabId
+	uint64_t slabOffset;
 	char     detail[64];
 };
-static_assert(sizeof(NvrAssetCompletion) == 168, "NvrAssetCompletion layout mismatch");
+static_assert(sizeof(NvrAssetCompletion) == 176, "NvrAssetCompletion layout mismatch");
 
 struct NvrAssetShared {
 	uint32_t magic;
@@ -104,6 +113,17 @@ struct NvrAssetShared {
 	volatile uint32_t quit;
 	volatile uint32_t state;  // NvrAssetState
 	volatile uint32_t deviceLocalVramMB;
+	volatile uint32_t clientFlags;
+	volatile uint32_t serverFlags;
+
+	// Helper-side telemetry (updated periodically and on init/release; aligned 8 bytes)
+	volatile uint64_t helperVramBudgetBytes;
+	volatile uint64_t helperVramUsageBytes;
+	volatile uint64_t helperSlabTotalBytes;
+	volatile uint64_t helperSlabUsedBytes;
+	volatile uint64_t helperDedicatedBytes;
+	volatile uint32_t helperSlabCount;
+	volatile uint32_t helperDedicatedCount;
 
 	char     dataDir[260];    // UTF-8 game Data directory path
 	uint32_t bsaCount;
@@ -130,6 +150,17 @@ struct NvrGpuWorldVertex {
 	uint32_t extra[4];
 };
 static_assert(sizeof(NvrGpuWorldVertex) == 64, "NvrGpuWorldVertex layout mismatch");
+
+// Compact 32-byte outer vertex for 64-bit VRAM mega-buffers (matches GLSL GpuOuterVertex)
+struct NvrOuterVertex {
+	float    pos[3];    // exact object-space float3
+	uint32_t uvHalf;    // packHalf2x16(u, v)
+	uint32_t normOct;   // packSnorm2x16(octEncode(normal))
+	uint32_t tanSnorm;  // packSnorm4x8(tan.x, tan.y, tan.z, hasTangent ? 1 : 0)
+	uint32_t color;     // D3DCOLOR (A<<24 | R<<16 | G<<8 | B)
+	uint32_t splat;     // packed 4xuint8 terrain splat weights
+};
+static_assert(sizeof(NvrOuterVertex) == 32, "NvrOuterVertex layout mismatch");
 
 struct NvrOuterSubmeshInst {
 	uint32_t firstIndex;

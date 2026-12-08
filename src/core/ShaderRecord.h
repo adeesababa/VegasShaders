@@ -15,7 +15,7 @@ public:
 	ShaderValue() {}
 	virtual ~ShaderValue() {}
 
-	const char*	Name;
+	std::string	Name;
 	UInt32		RegisterIndex, RegisterCount;
 };
 

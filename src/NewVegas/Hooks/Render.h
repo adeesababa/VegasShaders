@@ -97,6 +97,7 @@ BSRenderedTexture* __cdecl CreateSaveTextureHook(BSString* Name, const UInt32 Wi
 extern CallDetour kRenderInterfaceDetour;
 void __fastcall RenderInterfaceHook(void* Interface, void*, void* Culler, bool PipboyVisible);
 void InstallMenu3DGuardHook();
+void InstallVatsTargetGuardHook();
 void InstallDoFDepthGuardHooks();
 bool IsInVanillaDoFDepthPass();
 

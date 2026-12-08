@@ -16,7 +16,7 @@ struct ShaderConstants {
 
 	D3DXMATRIXA16			ShadowWorld;
 	// Screen, sun and time.
-	D3DXVECTOR4				ReciprocalResolution, SunDir, SunPosition, SunTiming, SunAmount,
+	D3DXVECTOR4				ReciprocalResolution, SunDir, SunPosition, SunTiming, SunAmount, MoonDisc, PhysicalSunTrue,
 							ViewSpaceLightDir, ScreenSpaceLightDir, GameTime, FrameTime;
 	// The current weather and its colours.
 	TESWeather*				pWeather;	// the weather the colours below come from

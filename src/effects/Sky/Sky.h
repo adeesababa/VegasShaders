@@ -20,6 +20,12 @@ public:
 		bool PhysicalSun = true;
 		float PhysicalSunStrength = 1.0f;
 		float PhysicalSunAmbientBalance = 0.60f;
+		bool PhysicalSunWeatherCoupling = true;
+		bool PhysicalTwilight = true;
+		bool PhysicalMoon = true;
+		float PhysicalMoonStrength = 1.0f;
+		float PhysicalMoonAmbientBalance = 0.75f;
+		float PhysicalMoonSkyGlow = 0.65f;
 	};
 	SettingsStruct Settings;
 
@@ -42,8 +48,10 @@ public:
 		D3DXVECTOR4		IrradianceTerrain[9];
 		// UNOFFICIAL 2026-10-25: rgb the sky's tint at this hour (TintDay to TintNight on the day/night curve; white indoors)
 		D3DXVECTOR4		SkyTint = D3DXVECTOR4(1.0f, 1.0f, 1.0f, 1.0f);
-		// UNOFFICIAL 2026-10-25: x the moon disc's brightness (MoonBrightness, SKYTEX.pso.hlsl)
-		D3DXVECTOR4		MoonData = D3DXVECTOR4(1.0f, 0.0f, 0.0f, 0.0f);
+		// UNOFFICIAL 2026-10-25: x the moon disc's brightness (MoonBrightness, SKYTEX.pso.hlsl), yzw atmospheric disc tint (1,1,1 = neutral)
+		D3DXVECTOR4		MoonData = D3DXVECTOR4(1.0f, 1.0f, 1.0f, 1.0f);
+		// UNOFFICIAL 2026-12-08 PhysicalMoon: rgb linear lunar scattering radiance, w effective atmospheric haze
+		D3DXVECTOR4		MoonAtmo = D3DXVECTOR4(0.0f, 0.0f, 0.0f, 1.0f);
 		// UNOFFICIAL 2026-10-26: rgb the sky's horizon tint at this hour (white indoors); SkyLook x the sky's saturation at this hour,
 		// y TintGradientHeight (Shaders/Includes/Sky.hlsl SkyLook)
 		D3DXVECTOR4		SkyTintHorizon = D3DXVECTOR4(1.0f, 1.0f, 1.0f, 1.0f);
@@ -98,5 +106,6 @@ public:
 
 	void	UpdateConstants(), UpdateSettings(), RegisterConstants();
 	void	UpdateFogSky();	// UNOFFICIAL 2026-10-27 the fog's tinted sky colours (ShaderManager::UpdateConstants, after the weather's)
-	void	UpdateMoonlight();	// UNOFFICIAL 2026-10-25 MoonBrightness: the game's night directional light (ShaderManager::UpdateConstants)
+	void	UpdateMoonlight();	// UNOFFICIAL 2026-10-25 MoonBrightness & 2026-12-08 PhysicalSun/PhysicalMoon: directional light & lunar sky glow
+	static float ComputeMoonIllumination();
 };

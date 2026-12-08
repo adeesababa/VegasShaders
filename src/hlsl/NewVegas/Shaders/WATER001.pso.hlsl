@@ -28,6 +28,7 @@ uniform float4 TESR_DebugVar : register(c23);
 uniform float4 TESR_SunAmount : register(c24);
 uniform float4 TESR_RenderScale : register(c25); // UNOFFICIAL 2026-10-27 RenderScale: xy = the internal resolution / the screen's while the world is drawn smaller (the refraction copy is made mid-scene, so its picture fills only that part), else 1
 uniform float4 TESR_ReciprocalResolution : register(c26); // UNOFFICIAL 2026-11-16: one pixel of the screen (= the refraction copy) in uv, for refractionLookup (Includes/Water.hlsl)
+uniform float4 TESR_WaterJitter : register(c27); // UNOFFICIAL waterline fix: jitter offset in UV for unjittered DepthMap sampling
 
 uniform sampler2D ReflectionMap : register(s0);
 uniform sampler2D RefractionMap : register(s1);
@@ -64,7 +65,8 @@ PS_OUTPUT main(PS_INPUT pa, float2 pixel_pos : VPOS) {
 
     // calculate fog coeffs
     float4 screen_pos = getScreenpos(pa);                // point coordinates in screen space for water surface
-    float2 water_depth = tex2Dproj(DepthMap, screen_pos).xy;  // x= shallowfog, y = deepfog?
+    float3 unbent_depth = tex2Dlod(DepthMap, float4(waterDepthUV(screen_pos, TESR_WaterJitter), 0.0f, 0.0f)).rgb;
+    float2 water_depth = unbent_depth.xy;  // x= shallowfog, y = deepfog?
     float depth_fog = saturate(invlerp(DepthFalloff.x, DepthFalloff.y, water_depth.y));
 
     float2 faded_depth = saturate(lerp(water_depth, 1, invlerp(0, 4096, flat_dist)));
@@ -77,7 +79,11 @@ PS_OUTPUT main(PS_INPUT pa, float2 pixel_pos : VPOS) {
     //float4 reflection = linearize(tex2Dproj(ReflectionMap, reflectionPos));
     float4 refraction_pos = reflection_pos;
     refraction_pos.y = refraction_pos.w - reflection_pos.y;
-    float3 refracted_depth = tex2Dproj(DepthMap, refraction_pos).rgb * placed_water_depth_modifier;
+    float3 refracted_depth = tex2Dlod(DepthMap, float4(waterDepthUV(refraction_pos, TESR_WaterJitter), 0.0f, 0.0f)).rgb * placed_water_depth_modifier;
+    if (refracted_depth.x < 0.001f) {
+        refraction_pos = screen_pos;
+        refracted_depth = unbent_depth * placed_water_depth_modifier;
+    }
 
     float4 refr_c = linearize(tex2Dproj(RefractionMap, refractionLookup(refraction_pos, TESR_RenderScale, TESR_ReciprocalResolution)));
     float4 pix = refr_c;

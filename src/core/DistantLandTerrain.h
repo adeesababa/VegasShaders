@@ -948,7 +948,8 @@ namespace DistantLandTerrain {
 			SetVanillaLodHidden(false);
 			return;
 		}
-		if (!HeightTex || !NormalTex || !InitResources(d)) {
+		void* curWorld = (Player && Player->parentCell) ? ResolveLodWorldPtr(Player->parentCell->worldSpace) : nullptr;
+		if (!HeightTex || !NormalTex || !curWorld || UploadedWorld != curWorld || !InitResources(d)) {
 			SetVanillaLodHidden(false);
 			return;
 		}

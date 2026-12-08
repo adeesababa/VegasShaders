@@ -1,8 +1,8 @@
 [_Shaders.ImageAdjust.Main]
-Brightness = 1.0                      # Overall image brightness.
-Saturation = 1.0                      # Overall image saturation.
-Contrast = 1.0                        # Overall image contrast.
-Strength = 1.0                        # Strength of the effect.
+Brightness = 1.0                      # [0.0-3.0] Overall image brightness.
+Saturation = 1.0                      # [0.0-2.0] Overall image saturation.
+Contrast = 1.0                        # [0.0-2.0] Overall image contrast.
+Strength = 1.0                        # [0.0-1.0] Strength of the effect.
 DarkColorR = 1.0                      # Red channel multiplier for darker tones.
 DarkColorG = 1.0                      # Green channel multiplier for darker tones.
 DarkColorB = 1.0                      # Blue channel multiplier for darker tones.

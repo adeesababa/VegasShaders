@@ -12,6 +12,7 @@ layout(set = 1, binding = 0) uniform texture2D t_buffer;            // NVR_ALBuf
 layout(set = 1, binding = 1) uniform texture2D t_prep;              // NVR_ALPrep
 layout(set = 1, binding = 2) uniform texture2D t_occlusionHistory;  // NVR_ALOcclusionHistory (last frame's)
 layout(set = 1, binding = 3) uniform texture2D t_bounceHistory;     // NVR_AmbientLightHistory (last frame's: rgb bounce light, a view depth)
+layout(set = 1, binding = 4) uniform texture2D t_objmotion;         // UNOFFICIAL TESR_ObjectMotionBuffer (read with variant bit 2)
 
 layout(location = 0) out vec4 o_bounce;
 layout(location = 1) out vec4 o_occlusion;
@@ -24,6 +25,7 @@ void main() {
     o_occlusion = vec4(current.a, viewZ, 0.0, 1.0);
     if (!(cb.alTemporal.x > 0.0) || viewZ < NearFade || viewZ >= 9.0e5) return;
     vec3 origin = PositionFromViewZ(uv, viewZ);
+    if ((pc.variant & 4u) != 0u) origin -= (cb.viewTransform * vec4(pointLod(t_objmotion, uv).xyz, 0.0)).xyz;
     vec4 clip = cb.reproject * vec4(origin, 1.0);   // mul(float4(origin, 1), NVR_ALReproject)
     float w = max(clip.w, 0.001);
     vec3 last = vec3(clip.x / w * 0.5 + 0.5, 0.5 - clip.y / w * 0.5, clip.w);
@@ -54,7 +56,7 @@ void main() {
         highC = max(highC, n.rgb);
     }
     float margin = (high - low) * 0.25;
-    occlusionHistory = clamp(occlusionHistory, low - margin, high + margin);
+    occlusionHistory = clamp(occlusionHistory, low, high + margin);
     vec3 marginC = (highC - lowC) * 0.25;
     bounceHistory = clamp(bounceHistory, lowC - marginC, highC + marginC);
     float inside = (all(greaterThan(last.xy, vec2(0.0))) && all(lessThan(last.xy, vec2(1.0))) && last.z > NearFade) ? 1.0 : 0.0;

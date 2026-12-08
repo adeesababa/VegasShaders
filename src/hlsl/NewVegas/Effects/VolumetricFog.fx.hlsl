@@ -204,8 +204,11 @@ float3 PhysicalFogSky(float3 dir, float3 gameSky) {
     float cosBearing = (horizontal > 1e-4f && sunHorizontal > 1e-4f) ? dot(dir.xy, TESR_PhysSkySun.xy) / (horizontal * sunHorizontal) : 1.0f;
     float2 tableUV = float2(acos(clamp(cosBearing, -1.0f, 1.0f)) / 3.14159265f, sqrt(asin(saturate(dir.z)) / 1.57079633f));
     float3 phys = tex2Dlod(NVR_FogSkyView, float4(tableUV, 0.0f, 0.0f)).rgb * (0.001f * TESR_PhysSky.y * TESR_SunsetColor.w);
-    float3 weatherHue = gameSky / max(luma(gameSky), 1e-6f);
-    return lerp(gameSky, lerp(phys, luma(phys) * weatherHue, TESR_PhysSky.z), TESR_PhysSky.x);
+    const float maxSafe = 1.0f / 1e-4f;
+    phys = (phys >= 0.0f) ? min(phys, maxSafe) : 0.0f;
+    float3 weatherHue = min(gameSky / max(luma(gameSky), 1e-4f), 3.14159265f);
+    float3 blended = lerp(gameSky, lerp(phys, luma(phys) * weatherHue, TESR_PhysSky.z), TESR_PhysSky.x);
+    return (blended >= 0.0f) ? min(blended, maxSafe) : 0.0f;
 }
 #endif
 

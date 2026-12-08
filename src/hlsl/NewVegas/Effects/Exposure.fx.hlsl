@@ -8,6 +8,7 @@
 #include "Includes/Helpers.hlsl"
 
 float4 TESR_ExposureData;	// x: MinBrightness (pivot), y: MaxBrightness (strength), z, w: adaptation speeds (AvgLuma)
+float4 TESR_ExposureFloor;	// x: MinMeteredLuma (scotopic floor)
 // UNOFFICIAL GT7 adaptation ([Shaders.Exposure.Main] Mode 1, technique GT7 below): the weather lights for its white balance
 float4 TESR_SunColor;
 float4 TESR_SkyColor;
@@ -48,7 +49,7 @@ VSOUT FrameVS(VSIN IN)
 float4 ExposurePS(VSOUT IN) : COLOR
 {
     const float floorValue = 1.0e-6f;
-    float average = max(tex2Dlod(TESR_AvgLumaBuffer, float4(0.5f, 0.5f, 0.0f, 0.0f)).g, floorValue);
+    float average = max(tex2Dlod(TESR_AvgLumaBuffer, float4(0.5f, 0.5f, 0.0f, 0.0f)).g, max(TESR_ExposureFloor.x, floorValue));
     float pivot = max(TESR_ExposureData.x, floorValue);
     float strength = TESR_ExposureData.y;
 

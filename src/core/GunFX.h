@@ -2006,6 +2006,24 @@ namespace GunFX {
 		if (!IsEnabled() || !d || !fpCamera || !TheRenderManager || IsMenuOpen()) return;
 		if (!Player || !Player->IsDrawnFirstPerson() || !Player->firstPersonNiNode) return;
 
+		auto* sm = TheSettingManager;
+		const double now = SimClock;
+		const int dbg = sm->GetSettingI("Shaders.GunFX.Main", "DebugView");
+		const bool glowOn = sm->GetSettingI("Shaders.GunFX.Main", "BarrelGlow") != 0;
+		const float glowStr = glowOn ? std::clamp(sm->GetSettingF("Shaders.GunFX.Main", "GlowStrength"), 0.0f, 3.0f) : 0.0f;
+		const bool flashOn = sm->GetSettingI("Shaders.GunFX.Main", "FlashBounce") != 0;
+		const float flashStr = flashOn ? std::clamp(sm->GetSettingF("Shaders.GunFX.Main", "FlashStrength"), 0.0f, 3.0f) : 0.0f;
+		const float flashSince = (float)(now - LastFlashSim);
+		const float flashInt = (flashStr > 0.01f && flashSince >= 0.0f && flashSince < 0.16f)
+			? (2.6f * flashStr * expf(-flashSince / 0.032f)) : 0.0f;
+		const bool glowActive = glowOn && glowStr > 0.01f && VisualHeat > 0.005f;
+		const bool flashActive = flashInt > 0.005f;
+		const bool hazeActive = sm->GetSettingI("Shaders.GunFX.Main", "HeatHaze") != 0 && VisualHaze > 0.01f;
+		const float blastSince = (float)(now - LastBlastSim);
+		const float hazeScale = std::clamp(sm->GetSettingF("Shaders.GunFX.Main", "HazeStrength"), 0.0f, 3.0f);
+		const bool blastActive = sm->GetSettingI("Shaders.GunFX.Main", "MuzzleBlast") != 0 && hazeScale > 0.01f && blastSince >= 0.0f && blastSince < 0.22f;
+		if (!glowActive && !flashActive && !hazeActive && !blastActive && dbg != 1) return;
+
 		float fpMuzzleRaw[3] = {}, fpGlowRear[3] = { 0.0f, -1.0f, 0.0f };
 		bool haveFpMuzzle = false;
 		NiAVObject* fpMuz = nullptr;
@@ -2109,6 +2127,9 @@ namespace GunFX {
 				HaveFpHazeLine = true;
 			}
 		}
+
+		const bool needSurface = (glowActive && haveFpMuzzle) || flashActive || (dbg == 1);
+		if (!needSurface) { target->Release(); return; }
 
 		IDirect3DBaseTexture9* depthBind = nullptr;
 		float depthMode = 0.0f;

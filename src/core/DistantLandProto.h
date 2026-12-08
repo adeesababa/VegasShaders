@@ -319,8 +319,11 @@ namespace DistantLandProto {
 			UploadedLightGen = DistantLandLightStore::Generation;
 			if (!DistantLandLightStore::Lights.empty()) {
 				UploadDynamicLights(d, DistantLandLightStore::Lights);
+			} else {
+				InstanceCount = 0u;
 			}
 		}
+		if (InstanceCount == 0u || !InstVB) return;
 
 		IDirect3DSurface9* image = (TheShaderManager->Chain.IsActive() && TheTextureManager->RenderedSurface)
 			? TheTextureManager->RenderedSurface

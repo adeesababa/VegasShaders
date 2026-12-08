@@ -164,6 +164,7 @@
     <ClCompile Include="..\src\core\InstallCheck.cpp" />
     <ClCompile Include="..\src\core\Diagnostics.cpp" />
     <ClCompile Include="..\src\core\PixelInspector.cpp" />
+    <ClCompile Include="..\src\core\MaterialEditor.cpp" />
     <ClCompile Include="..\src\core\MenuSkin.cpp" />
     <ClCompile Include="..\src\core\MenuWidgets.cpp" />
     <ClCompile Include="..\src\core\MenuTools.cpp" />
@@ -321,6 +322,7 @@
     <ClInclude Include="..\src\core\RtLightUnits.h" />
     <ClInclude Include="..\src\core\Upscaler.h" />
     <ClInclude Include="..\src\core\PixelInspector.h" />
+    <ClInclude Include="..\src\core\MaterialEditor.h" />
     <ClInclude Include="..\src\core\MenuSkin.h" />
     <ClInclude Include="..\src\core\MenuWidgets.h" />
     <ClInclude Include="..\src\core\MenuTools.h" />

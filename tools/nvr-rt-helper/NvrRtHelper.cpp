@@ -37,13 +37,18 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstddef>
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <map>
+#include <memory>
 #include <string>
 #include <thread>
+#include <mutex>
+#include <condition_variable>
 #include <chrono>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "NvrRtProtocol.h"
@@ -199,6 +204,7 @@ namespace {
 		bool				partiallyBound = false;
 		bool				hasRt = false;
 		bool				hasBda = false;
+		bool				hasMemoryBudget = false;
 		float				anisotropy = 1.0f;		// samplerAnisotropy: the device's max, 1 = off	// how the game's GPU was found: "adapter LUID" / "device UUID" / "first RT GPU (probe)"
 		PFN_vkImportSemaphoreWin32HandleKHR			importSemaphoreWin32Handle = nullptr;
 		PFN_vkCreateAccelerationStructureKHR		createAs = nullptr;
@@ -424,6 +430,10 @@ namespace {
 				else Log("GPU priority: the driver offers no global queue priority (VK_KHR/EXT_global_priority); the queue stays at the default");
 			}
 			if (g_measure && HasExtension(exts, "VK_EXT_calibrated_timestamps")) { enabled.push_back("VK_EXT_calibrated_timestamps"); g_calibratedExt = true; }
+			if (HasExtension(exts, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
+				enabled.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+				vk.hasMemoryBudget = true;
+			}
 		}
 		VkDeviceCreateInfo deviceInfo = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &features };
 		deviceInfo.queueCreateInfoCount = 1;

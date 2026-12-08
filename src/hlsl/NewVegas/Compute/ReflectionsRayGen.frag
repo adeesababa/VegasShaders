@@ -86,16 +86,15 @@ void main() {
         vec3 Ht = normalize(vec3(a * Nh.x, a * Nh.y, max(0.0, Nh.z)));
         H = normalize(tangent * Ht.x + bitangent * Ht.y + N * Ht.z);
     }
-    // (2026-11-06) a mirror (roughness under 0.03) traces the exact mirror ray, the same every frame (no spread, a fixed march offset
-    // below): no noise to average, so ReflectionsTemporal keeps no history there (the history smeared what mirrors show)
-    const bool mirrorPixel = roughness < 0.03;
-    if (mirrorPixel) H = N;
+    // Smooth ramp from exact mirror ray at <= 0.02 to full GGX half-vector spread by 0.06, eliminating the hard 0.03 cliff.
+    float mirrorBlend = smoothstep(0.02, 0.06, roughness);
+    H = normalize(mix(N, H, mirrorBlend));
     vec3 R = reflect(V, H);
     if (dot(R, N) <= 0.0) R = reflect(V, N);   // spread below the surface: the plain mirror direction
     if (!weapon) R = AboveSurface(pixelUV, position, R);   // (2026-11-05/21) never under world surfaces; skip on weapons (depth finite differences scatter across curved folds)
 
     // March: steps that grow along the ray (fine near the surface, coarse far off), the first one shifted by the noise.
-    float jitter = mirrorPixel ? 0.5 : GradientNoise(vpos + vec2(11.0, 71.0));
+    float jitter = mix(0.5, GradientNoise(vpos + vec2(11.0, 71.0)), mirrorBlend);
     float lastT = 0.0;
     float lastZ = position.z;
     float hitT = -1.0;
@@ -134,7 +133,7 @@ void main() {
         // back-face test on a farther stretch of the same plane (dot < 0.2 at a grazing angle), so the water reflected its own dark colour
         // (a band below the far shore, smears under posts: a tester's shot, og-lake). Such a hit is no hit: the ray goes to the helper.
         float hitDepth = readDepthLod(hit);
-        bool selfWater = SurfaceWater && abs(cb.cameraPosition.z + toWorld(hit).z * hitDepth - cb.waterSettings.x) < max(2.0, hitDepth * 0.002);
+        bool selfWater = SurfaceWater && abs(cb.cameraPosition.z + toWorld(hit).z * hitDepth - cb.waterSettings.x) < max(6.0, hitDepth * 0.004);
         if (!IsWeapon(hit) && dot(hitNormal, R) < 0.2 && !selfWater) {
             o_marchHit = vec4(hi, 0.0, 0.0, 0.0);   // (2026-11-07)
             colour = linearize(textureLod(sampler2D(t_rendered, LINEAR_S), hit, 0.0).rgb);

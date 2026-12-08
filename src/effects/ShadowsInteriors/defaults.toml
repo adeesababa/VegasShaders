@@ -6,10 +6,10 @@ AlphaEnabled = true                  # Wether to take into account alpha of obje
 Apparatus = true                     # Wether to include objects with "Apparatus" flag when rendering shadowmaps.
 Books = true                         # Wether to include objects with "Books" flag when rendering shadowmaps.
 Containers = true                    # Wether to include objects with "Containers" flag when rendering shadowmaps.
-Darkness = 0.65                      # Darkness of shadows.
+Darkness = 0.65                      # [0.0-1.0] Darkness of shadows.
 Doors = true                         # Wether to include objects with "Doors" flag when rendering shadowmaps.
 Furniture = true                     # Wether to include objects with "Furniture" flag when rendering shadowmaps.
-LightPoints = 24                     # How many lamps can cast shadows at once (24 = default). UNOFFICIAL: indoors with forward shadows ([Shaders.ShadowsInteriors.Forward] Enabled) up to 64; each lamp past 12 needs about 6 MB of video memory at ShadowCubeMapSize 512 (12 MB with people near it, RedrawActorsOnly) and about 0.3-0.4 ms whenever its shadow is redrawn whole (lamps with nothing moving near them are drawn once; with RedrawActorsOnly, lamps with people near them redraw only the people). Outdoors, and indoors without forward shadows, at most 12.
+LightPoints = 24                     # [0-64] How many lamps can cast shadows at once (24 = default). UNOFFICIAL: indoors with forward shadows ([Shaders.ShadowsInteriors.Forward] Enabled) up to 64; each lamp past 12 needs about 6 MB of video memory at ShadowCubeMapSize 512 (12 MB with people near it, RedrawActorsOnly) and about 0.3-0.4 ms whenever its shadow is redrawn whole (lamps with nothing moving near them are drawn once; with RedrawActorsOnly, lamps with people near them redraw only the people). Outdoors, and indoors without forward shadows, at most 12.
 ExteriorLightPoints = 12             # UNOFFICIAL (2026-10-13) [0-44]: OUTDOORS, how many lamps cast shadows (needs [Shaders.ShadowsExteriors.Main] UsePointShadowsDay/Night on). 12 = as before. Above 12 the shadow pass is drawn in batches of 11 lamps (about 0.3 ms each at 1440p) and each lamp needs a shadow cube map (about 6 MB at ShadowCubeMapSize 512, plus its drawing whenever things near it move).
 LightRadiusMult = 1.5                # A muliplier for the lights radius to render shadows for.
 MinRadius = 10.0                     # Wether to include objects with a radius of less than x pixels on the screen in the shadowmaps.
@@ -33,7 +33,7 @@ Statics = true                       # Wether to include objects with "Statics" 
 TorchesCastShadows = true            # Used in Oblivion to enable shadows on torches.
 SkinnedAlphaTest = true              # UNOFFICIAL BUG FIX (2026-11-02), live: in lamp shadows, characters' alpha-tested parts (hair cards, fringes, ragged cloth) cast only where their texture is solid. Before, the whole card cast, so hair under a lamp sat in its own shadow and came out near black. false = as before.
 TwoSidedCasters = false              # UNOFFICIAL (2026-10-29), live, TEST: lamp shadows drawn from both sides of every object, as the sun's are. Without it a lamp's shadow map kept the side of each object turned AWAY from the lamp, so open or thin things (cups, glasses, bowls, characters near a lamp) cast rings or shadows that trace the inside of the mesh. false = as before.
-DrawDistance = 4000                  # Max distance for point light shadow rendering.
+DrawDistance = 4000                  # [500-20000] Max distance for point light shadow rendering.
 PlayerShadowThirdPerson = true       # Enable shadows for Player Model in third person in pointlights shadows
 PlayerShadowFirstPerson = false      # Enable shadows for Player Model in first person in pointlights shadows
 
@@ -114,6 +114,12 @@ StableOrder = true                   # UNOFFICIAL BUG FIX (2026-11-01), live: ea
 JitterExact = true                   # UNOFFICIAL (2026-11-16), BUG FIX, live (docs/next/FD-BATCH-A.md item 7): the deferred lamps rebuild each pixel's position through the camera the picture was drawn with, TAA's jitter included (as the deferred sun already does). Before, every position sat up to half a pixel off its surface, a different way each frame: lamp shadows shimmered at grazing angles (PrecisionBias hid most of it). false = as before.
 LandLampModel = true                 # UNOFFICIAL (2026-11-16), BUG FIX, live (docs/next/FD-BATCH-A.md item 3): with the deferred renderer the ground takes its lamps as before the renderer: the ground's own wider, softer falloff and its own light scale and metal (Terrain settings), in a small pass of its own. Before, lamp pools on the ground at night were tighter and dimmer at the edge (the objects' falloff). The ground keeps every lamp and the atlas shadows. false = the objects' model on the ground, as in 1.1.0.
 ReplaceScreenShadows = true          # UNOFFICIAL (2026-11-16), BUG FIX, live (docs/next/FD-BATCH-A.md item 2): indoors with the deferred renderer, the lamp pass's own shadows replace the old blurred screen-space lamp shadows in every frame, as the forward lamp shadows do. Before, in a frame with no NPC, weapon or glass on screen, both were drawn: doubled soft shadows and a darker room that flipped back when an NPC or the weapon appeared. false = as before.
+PhysicalLights = true                # UNOFFICIAL (2026-12-08, live): fixture-aware per-lamp emitting radii (bulbs, tubes, chandeliers, fires), pseudo-IES downward fixture shaping, invisible designer fill-light specular suppression, and warm blackbody flicker on fire/candle lights.
+PhysicalLightsFalloff = true         # UNOFFICIAL (2026-12-08, live): enables physical inverse-square lamp falloff in the deferred lamp renderer without requiring a legacy forward shader restart.
+PhysicalLightsAmbientBalance = 0.72  # [0.25-1.0] UNOFFICIAL (2026-12-08, live): balances flat indoor room ambient down when active lamps are present so light pools and shadows carve contrast cleanly.
+PhysicalLightsConeShaping = 0.75     # [0.0-1.0] UNOFFICIAL (2026-12-08, live): strength of pseudo-IES downward directional beam shaping on hooded fixtures (streetlamps, hanging lamps, ceiling panels).
+PhysicalLightsFillSpecSuppress = 0.85 # [0.0-1.0] UNOFFICIAL (2026-12-08, live): suppresses fake glossy pinpoint highlights from invisible designer fill lights while keeping their room fill intact.
+PhysicalLightsFireBlackbody = 0.65   # [0.0-1.0] UNOFFICIAL (2026-12-08, live): shifts flickering fire, candle, and torch light warmer/amber during flame dips.
 
 
 [_Shaders.ShadowsInteriors.Capsules]

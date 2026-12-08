@@ -82,9 +82,25 @@ namespace GlassMask {
 		if (FAILED(d->GetRenderTarget(0, &rt0)) || !rt0) return false;
 		const bool ok = Ensure(d, rt0);
 		if (ok && !FrameCleared) {
+			D3DVIEWPORT9 vp = {};
+			RECT scissor = {};
+			DWORD scissorOn = FALSE, writeMask = 0xF;
+			IDirect3DSurface9* extra[3] = {};
+			d->GetViewport(&vp);
+			d->GetScissorRect(&scissor);
+			d->GetRenderState(D3DRS_SCISSORTESTENABLE, &scissorOn);
+			d->GetRenderState(D3DRS_COLORWRITEENABLE, &writeMask);
+			for (DWORD i = 1; i < 4; i++) if (SUCCEEDED(d->GetRenderTarget(i, &extra[i - 1])) && extra[i - 1]) d->SetRenderTarget(i, nullptr);
+			d->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+			d->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
 			d->SetRenderTarget(0, DrawSurface());
 			d->Clear(0, NULL, D3DCLEAR_TARGET, D3DCOLOR_ARGB(0, 0, 0, 0), 1.0f, 0);
 			d->SetRenderTarget(0, rt0);
+			for (DWORD i = 1; i < 4; i++) if (extra[i - 1]) { d->SetRenderTarget(i, extra[i - 1]); extra[i - 1]->Release(); }
+			d->SetRenderState(D3DRS_COLORWRITEENABLE, writeMask);
+			d->SetRenderState(D3DRS_SCISSORTESTENABLE, scissorOn);
+			d->SetScissorRect(&scissor);
+			d->SetViewport(&vp);
 			FrameCleared = true;
 		}
 		rt0->Release();
@@ -104,28 +120,45 @@ namespace GlassMask {
 		}
 		IDirect3DPixelShader9* mine = (version & 0xFFFF) >= 0x0300 ? PS3 : PS2;	// vs_3_0 needs ps_3_0; fixed function / vs_2_x take ps_2_0
 		IDirect3DSurface9* rt0 = nullptr;
+		IDirect3DSurface9* extra[3] = {};
 		IDirect3DPixelShader9* ps = nullptr;
+		D3DVIEWPORT9 vp = {};
+		RECT scissor = {};
+		DWORD scissorOn = FALSE;
 		d->GetRenderTarget(0, &rt0);
 		d->GetPixelShader(&ps);
-		DWORD blend = 0, zwrite = 0, atest = 0, mask = 0, srgb = 0;
+		d->GetViewport(&vp);
+		d->GetRenderState(D3DRS_SCISSORTESTENABLE, &scissorOn);
+		if (scissorOn) d->GetScissorRect(&scissor);
+		DWORD blend = 0, zwrite = 0, zfunc = 0, atest = 0, mask = 0, srgb = 0;
 		d->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend);
 		d->GetRenderState(D3DRS_ZWRITEENABLE, &zwrite);
+		d->GetRenderState(D3DRS_ZFUNC, &zfunc);
 		d->GetRenderState(D3DRS_ALPHATESTENABLE, &atest);
 		d->GetRenderState(D3DRS_COLORWRITEENABLE, &mask);
 		d->GetRenderState(D3DRS_SRGBWRITEENABLE, &srgb);
+		for (DWORD i = 1; i < 4; i++) if (SUCCEEDED(d->GetRenderTarget(i, &extra[i - 1])) && extra[i - 1]) d->SetRenderTarget(i, nullptr);
 		d->SetRenderTarget(0, DrawSurface());
+		d->SetViewport(&vp);
+		if (scissorOn) d->SetScissorRect(&scissor);
 		d->SetPixelShader(mine);
 		d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
 		d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+		// Broken/shattered glass uses alpha-test cutouts in the main pass; match only the depth that survived alpha test.
+		if (atest) d->SetRenderState(D3DRS_ZFUNC, D3DCMP_EQUAL);
 		d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
 		d->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
 		d->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
 		if (SUCCEEDED(draw())) { Draws++; Written = true; }
 		// Everything back as the game set it (its state cache never sees these).
 		d->SetRenderTarget(0, rt0);
+		for (DWORD i = 1; i < 4; i++) if (extra[i - 1]) { d->SetRenderTarget(i, extra[i - 1]); extra[i - 1]->Release(); }
+		d->SetViewport(&vp);
+		if (scissorOn) d->SetScissorRect(&scissor);
 		d->SetPixelShader(ps);
 		d->SetRenderState(D3DRS_ALPHABLENDENABLE, blend);
 		d->SetRenderState(D3DRS_ZWRITEENABLE, zwrite);
+		d->SetRenderState(D3DRS_ZFUNC, zfunc);
 		d->SetRenderState(D3DRS_ALPHATESTENABLE, atest);
 		d->SetRenderState(D3DRS_COLORWRITEENABLE, mask);
 		d->SetRenderState(D3DRS_SRGBWRITEENABLE, srgb);

@@ -19,6 +19,7 @@ void TAAEffect::RegisterConstants() {
 	TheShaderManager->RegisterConstant("TESR_TAACameraDelta", &Constants.CameraDelta);
 	TheShaderManager->RegisterConstant("TESR_TAAWeapon", &Constants.Weapon);
 	TheShaderManager->RegisterConstant("TESR_TAASharpen", &Constants.Sharpen);
+	TheShaderManager->RegisterConstant("TESR_WaterJitter", &Constants.WaterJitter);
 	TheShaderManager->RegisterConstant("TESR_TAAPrevViewTransform", (D3DXVECTOR4*)&Constants.PrevViewTransform);
 }
 
@@ -372,6 +373,7 @@ void TAAEffect::BeginJitter(bool firstWorld) {
 	EndJitter(); // never stack two shifts, whatever happened last frame
 	frameJittered = false;
 	postResolveJitter = D3DXVECTOR2(0.0f, 0.0f);	// UNOFFICIAL 2026-11-01
+	Constants.WaterJitter = D3DXVECTOR4(0.0f, 0.0f, 0.0f, 0.0f);
 	if (firstWorld) worldMipBias = 0.0f;	// UNOFFICIAL 2026-10-28 (WorldMipBias): set again below when a bias goes on
 
 	// UNOFFICIAL 2026-10-27 RenderScale (TAAUpscale.cpp): the world scene at the lower internal resolution. The jitter is then FSR
@@ -397,6 +399,7 @@ void TAAEffect::BeginJitter(bool firstWorld) {
 			Up.JitterX = jitterX;
 			Up.JitterY = jitterY;
 			Up.Jittered = true;
+			Constants.WaterJitter = D3DXVECTOR4(jitterX / (float)Up.RenderWidth, -jitterY / (float)Up.RenderHeight, 0.0f, 0.0f);
 			TheRenderManager->SetupSceneCamera();
 		}
 		const float scale = (float)Up.RenderWidth / (float)(std::max)(Up.Width, 1u);
@@ -432,6 +435,7 @@ void TAAEffect::BeginJitter(bool firstWorld) {
 	frameJitterX = jitterX;	// UNOFFICIAL 2026-10-26: FSR 2 needs this frame's offset (TAAFSR.cpp)
 	frameJitterY = jitterY;
 	frameJittered = true;
+	Constants.WaterJitter = D3DXVECTOR4(jitterX / (float)TheRenderManager->width, -jitterY / (float)TheRenderManager->height, 0.0f, 0.0f);
 	TheRenderManager->SetupSceneCamera();
 
 	if (Settings.MipBias < 0.0f) {
@@ -500,6 +504,7 @@ void TAAEffect::EndJitter() {
 	jitterCamera = nullptr;
 	frustumShiftX = 0.0f;
 	frustumShiftY = 0.0f;
+	Constants.WaterJitter = D3DXVECTOR4(0.0f, 0.0f, 0.0f, 0.0f);
 	TheRenderManager->SetupSceneCamera();
 }
 

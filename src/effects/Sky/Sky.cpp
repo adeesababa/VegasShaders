@@ -33,6 +33,7 @@ void SkyShaders::RegisterConstants() {
 		{ "TESR_PhysSkySun", &Constants.PhysSkySun },
 		{ "TESR_SkyTint", &Constants.SkyTint },								// UNOFFICIAL 2026-10-25
 		{ "TESR_MoonData", &Constants.MoonData },
+		{ "TESR_MoonAtmo", &Constants.MoonAtmo },
 		{ "TESR_SkyTintHorizon", &Constants.SkyTintHorizon },				// UNOFFICIAL 2026-10-26
 		{ "TESR_SkyLook", &Constants.SkyLook },
 		{ "TESR_FogSkyLook", &Constants.FogSkyLook },
@@ -113,10 +114,22 @@ namespace PhysAtmosphere {
 
 	static float Luma(const D3DXVECTOR3& c) { return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; }
 
+	static D3DXVECTOR3 SanitizeHdr(const D3DXVECTOR3& c) {
+		auto clampCh = [](float v) -> float {
+			return (v > 0.0f) ? ((v < 65000.0f) ? v : 65000.0f) : 0.0f;
+		};
+		return D3DXVECTOR3(clampCh(c.x), clampCh(c.y), clampCh(c.z));
+	}
+
 	// SKY.pso.hlsl's blend of the game's sky colour with the physical one (phys already scaled to the weather's brightness).
 	static D3DXVECTOR3 Blend(const D3DXVECTOR3& game, const D3DXVECTOR3& phys, const D3DXVECTOR4& physSky) {
-		const D3DXVECTOR3 tinted = phys + (game * (Luma(phys) / (std::max)(Luma(game), 1e-6f)) - phys) * physSky.z;
-		return game + (tinted - game) * physSky.x;
+		const D3DXVECTOR3 cleanGame = SanitizeHdr(game);
+		const D3DXVECTOR3 cleanPhys = SanitizeHdr(phys);
+		const float gameLuma = (std::max)(Luma(cleanGame), 1e-4f);
+		auto clampHue = [](float v) -> float { return v < 4.0f ? v : 4.0f; };
+		const D3DXVECTOR3 weatherHue(clampHue(cleanGame.x / gameLuma), clampHue(cleanGame.y / gameLuma), clampHue(cleanGame.z / gameLuma));
+		const D3DXVECTOR3 tinted = cleanPhys + (weatherHue * Luma(cleanPhys) - cleanPhys) * physSky.z;
+		return SanitizeHdr(cleanGame + (tinted - cleanGame) * physSky.x);
 	}
 }
 
@@ -309,7 +322,10 @@ Constants.SunsetColor.w = TheShaderManager->Shaders.Tonemapping->Enabled
 	const float terrainSat = rawTerrainSat > 0.0f ? rawTerrainSat : 0.0f;
 	{
 		PBRShaders* pbrForKey = TheShaderManager->Shaders.PBR;
-		ProjectionInputs inputs = { TheShaderManager->ShaderConst.SunPosition, TheShaderManager->ShaderConst.skyColor,
+		const D3DXVECTOR4 projSunPos = (Settings.PhysicalTwilight && TheShaderManager->ShaderConst.PhysicalSunTrue.w > 0.5f)
+			? TheShaderManager->ShaderConst.PhysicalSunTrue
+			: TheShaderManager->ShaderConst.SunPosition;
+		ProjectionInputs inputs = { projSunPos, TheShaderManager->ShaderConst.skyColor,
 			TheShaderManager->ShaderConst.skyLowColor, TheShaderManager->ShaderConst.horizonColor, Constants.SkyData,
 			TheShaderManager->ShaderConst.sunDiskColor, Constants.SunsetColor,
 			D3DXVECTOR4(PhysicalSettings.Enabled ? 1.0f : 0.0f, PhysicalSettings.Brightness, PhysicalSettings.WeatherTint, PhysicalSettings.Haze),
@@ -349,8 +365,15 @@ Constants.SunsetColor.w = TheShaderManager->Shaders.Tonemapping->Enabled
 	// the blend that SKY.pso shows, so the sky light on objects comes from the sky on screen.
 	{
 		D3DXVECTOR3 realSun(sunPos.x, sunPos.y, sunPos.z);
-		if (!(TheShaderManager->GameState.isExterior && TheShaderManager->GameState.dayLight > 0.5f)) realSun.z = -realSun.z;	// ShaderManager turns it upward
-		float share = std::clamp((realSun.z + 0.05f) / 0.1f, 0.0f, 1.0f);
+		const D3DXVECTOR4& physTrue = TheShaderManager->ShaderConst.PhysicalSunTrue;
+		if (Settings.PhysicalTwilight && physTrue.w > 0.5f) {
+			realSun = D3DXVECTOR3(physTrue.x, physTrue.y, physTrue.z);
+		} else if (!(TheShaderManager->GameState.isExterior && TheShaderManager->GameState.dayLight > 0.5f)) {
+			realSun.z = -realSun.z;	// ShaderManager turns it upward
+		}
+		float share = Settings.PhysicalTwilight
+			? std::clamp((realSun.z + 0.105f) / 0.145f, 0.0f, 1.0f)
+			: std::clamp((realSun.z + 0.05f) / 0.1f, 0.0f, 1.0f);
 		share = share * share * (3.0f - 2.0f * share);
 		if (!PhysicalSettings.Enabled || !TheShaderManager->GameState.isExterior) share = 0.0f;
 		Constants.PhysSky = D3DXVECTOR4(share, 1.0f, PhysicalSettings.WeatherTint, PhysicalSettings.Haze);
@@ -499,7 +522,7 @@ void SkyShaders::RunProjection(void* arg) {
 				gameSum += PhysAtmosphere::Luma(EvalSky(d, sunPos, Constants.SkyData, skyC, skyLowC, horizonC, sunColor, sunHeight, isDayTime)) * dOmega;
 			}
 		}
-		Constants.PhysSky.y = physSum > 1e-12f ? PhysicalSettings.Brightness * gameSum / physSum : 0.0f;
+		Constants.PhysSky.y = physSum > 1e-4f ? std::clamp(PhysicalSettings.Brightness * gameSum / physSum, 0.0f, 32.0f) : 0.0f;
 	}
 
 	// The projection itself: every cell of the upper hemisphere, weighted by its solid angle.
@@ -588,7 +611,7 @@ void SkyShaders::RunProjectionParallel(void* arg) {
 				gameSum += PhysAtmosphere::Luma(j.cellRadiance[i * STEPS_P + k]) * dOmega;
 			}
 		}
-		Constants.PhysSky.y = physSum > 1e-12f ? PhysicalSettings.Brightness * gameSum / physSum : 0.0f;
+		Constants.PhysSky.y = physSum > 1e-4f ? std::clamp(PhysicalSettings.Brightness * gameSum / physSum, 0.0f, 32.0f) : 0.0f;
 	}
 	for (int row = 0; row < STEPS_T; row++) {	// the projection, in RunProjection's order
 		const float theta = (row + 0.5f) * dTheta;
@@ -678,6 +701,12 @@ void SkyShaders::UpdateSettings() {
 	Settings.PhysicalSun = BoolSettingOr(deferredSunSection, "PhysicalSun", true);
 	Settings.PhysicalSunStrength = std::clamp(SettingOr(deferredSunSection, "PhysicalSunStrength", 1.0f), 0.0f, 2.5f);
 	Settings.PhysicalSunAmbientBalance = std::clamp(SettingOr(deferredSunSection, "PhysicalSunAmbientBalance", 0.60f), 0.25f, 1.0f);
+	Settings.PhysicalSunWeatherCoupling = BoolSettingOr(deferredSunSection, "PhysicalSunWeatherCoupling", true);
+	Settings.PhysicalTwilight = BoolSettingOr(deferredSunSection, "PhysicalTwilight", true);
+	Settings.PhysicalMoon = BoolSettingOr(deferredSunSection, "PhysicalMoon", true);
+	Settings.PhysicalMoonStrength = std::clamp(SettingOr(deferredSunSection, "PhysicalMoonStrength", 1.0f), 0.0f, 2.5f);
+	Settings.PhysicalMoonAmbientBalance = std::clamp(SettingOr(deferredSunSection, "PhysicalMoonAmbientBalance", 0.75f), 0.25f, 1.0f);
+	Settings.PhysicalMoonSkyGlow = std::clamp(SettingOr(deferredSunSection, "PhysicalMoonSkyGlow", 0.65f), 0.0f, 2.0f);
 
 	// UNOFFICIAL physical sky (Effects/Includes/Atmosphere.hlsl). Enabled is read at startup too (ShaderRecord compiles it in).
 	auto& physical = PhysicalSettings;
@@ -704,18 +733,72 @@ void SkyShaders::UpdateSettings() {
 	}
 }
 
-// UNOFFICIAL 2026-10-25 MoonBrightness: the light of the moon. At night the game's directional light (the sun's, dimmed and
-// recoloured by the weather) is the moonlight; its colour is scaled here, before the world is drawn, so the game's own lighting
-// shaders and NVR's effects (TESR_SunColor) light by the same moon. The game sets the light again whenever the weather or hour
-// moves it: a colour that is not the one written last time is the game's new value (this runs twice a frame). Outdoors only, and
-// by the day/night curve, so the sun and interiors are untouched; 1 writes the game's own colour back.
-// UNOFFICIAL 2026-10-25 MoonBrightness & 2026-12-07 PhysicalSun: unified controller over Tes->directionalLight->Diff
-// and TESR_SunColor with a single saved/restored baseline so neither mode clobbers the other and toggling off restores
-// the engine's exact colour immediately.
+// Lunar illumination fraction in [0, 1] matching FNV's shadow cycle:
+// ShadowsExterior defines moonVisibility = cos(angle)*0.5 + 0.5 where 0 = strongest shadows (full moon) and 1 = weakest (new moon),
+// so true illuminated fraction is 0.5 - 0.5 * cos(angle).
+float SkyShaders::ComputeMoonIllumination() {
+	TimeGlobals* clock = TimeGlobals::Get();
+	const float daysPassed = (clock && clock->GameDaysPassed) ? clock->GameDaysPassed->data : 1.0f;
+	const int phaseLen = (Tes && Tes->sky && Tes->sky->firstClimate) ? (int)(Tes->sky->firstClimate->phaseLength & 0x3F) : 0;
+	const float phaseDays = phaseLen > 0 ? (float)phaseLen : 1.0f;
+	const float moonPhase = fmodf(daysPassed, 8.0f * phaseDays) / phaseDays;
+	const float angle = std::lerp(-D3DX_PI, D3DX_PI, moonPhase / 8.0f) - D3DX_PI * 0.25f;
+	return std::clamp(0.5f - 0.5f * cosf(angle), 0.0f, 1.0f);
+}
+
+static void SampleSkyWeatherFactors(const ShaderManager* sm, float& outOvercast, float& outDust) {
+	outOvercast = 0.0f;
+	outDust = 0.0f;
+	if (!sm || !sm->GameState.isExterior) return;
+	auto weatherOvercast = [](TESWeather* w) -> float {
+		if (!w) return 0.0f;
+		const UInt8 t = w->GetWeatherType();
+		if (t == TESWeather::WeatherType::kType_Rainy || t == TESWeather::WeatherType::kType_Snow) return 0.85f;
+		if (t == TESWeather::WeatherType::kType_Cloudy) return 0.48f;
+		return 0.0f;
+	};
+	auto weatherIsDust = [](TESWeather* w) -> bool {
+		if (!w) return false;
+		const char* edid = w->GetEditorName();
+		if (!edid || !*edid) return false;
+		char low[128]; size_t i = 0;
+		for (; edid[i] && i < sizeof(low) - 1; i++) low[i] = (char)tolower((unsigned char)edid[i]);
+		low[i] = 0;
+		return strstr(low, "sandstorm") || strstr(low, "duststorm") || strstr(low, "dust");
+	};
+	const Sky* sky = Tes ? Tes->sky : nullptr;
+	if (sky && sky->firstWeather) {
+		const float wp = sky->secondWeather ? std::clamp(sky->weatherPercent, 0.0f, 1.0f) : 1.0f;
+		const float oc1 = weatherOvercast(sky->firstWeather);
+		const float oc2 = sky->secondWeather ? weatherOvercast(sky->secondWeather) : oc1;
+		outOvercast = oc1 * wp + oc2 * (1.0f - wp);
+		const float d1 = weatherIsDust(sky->firstWeather) ? 1.0f : 0.0f;
+		const float d2 = sky->secondWeather ? (weatherIsDust(sky->secondWeather) ? 1.0f : 0.0f) : d1;
+		outDust = d1 * wp + d2 * (1.0f - wp);
+		if (sky->fogFarPlane > 1.0f && sky->fogFarPlane < 22000.0f) {
+			const float fogHaze = std::clamp((logf(22000.0f) - logf(sky->fogFarPlane)) / (logf(22000.0f) - logf(6000.0f)), 0.0f, 1.0f);
+			outOvercast = (std::max)(outOvercast, fogHaze * 0.65f);
+		}
+	}
+	if (sm->Effects.VolumetricClouds && sm->Effects.VolumetricClouds->Enabled) {
+		const float cov = std::clamp(sm->Effects.VolumetricClouds->Constants.Shape.z, 0.0f, 1.0f);
+		const float cloudOc = std::clamp((cov - 0.55f) / 0.40f, 0.0f, 1.0f);
+		outOvercast = (std::max)(outOvercast, cloudOc * 0.85f);
+	}
+	if (sm->Effects.Sandstorm && sm->Effects.Sandstorm->Enabled) {
+		outDust = (std::max)(outDust, std::clamp(sm->Effects.Sandstorm->Intensity, 0.0f, 1.0f));
+	}
+	outOvercast = (std::max)(outOvercast, RainState::Rain() * 0.90f);
+}
+
+// UNOFFICIAL 2026-10-25 MoonBrightness & 2026-12-07/08 PhysicalSun + PhysicalMoon: unified controller over
+// Tes->directionalLight->Diff and TESR_SunColor with a single saved/restored baseline.
 void SkyShaders::UpdateMoonlight() {
 	static NiColor gameColor = {}, written = {};
 	static bool haveWritten = false;
 	physicalSunAmbientMul = 1.0f;
+	Constants.MoonData.y = 1.0f; Constants.MoonData.z = 1.0f; Constants.MoonData.w = 1.0f;
+	Constants.MoonAtmo = D3DXVECTOR4(0.0f, 0.0f, 0.0f, 1.0f);
 	NiDirectionalLight* light = Tes ? Tes->directionalLight : nullptr;
 	if (!light) return;
 	const float nightScale = TheShaderManager->GetTransitionValue(1.0f, Settings.MoonBrightness, 1.0f);
@@ -723,26 +806,35 @@ void SkyShaders::UpdateMoonlight() {
 		gameColor = light->Diff;
 	}
 
-	float mulR = nightScale, mulG = nightScale, mulB = nightScale;
 	const ShaderManager* const sm = TheShaderManager;
+	float overcastW = 0.0f, dustW = 0.0f;
+	if (Settings.PhysicalSunWeatherCoupling || Settings.PhysicalMoon) {
+		SampleSkyWeatherFactors(sm, overcastW, dustW);
+	}
+	const float baseHaze = PhysicalSettings.Enabled ? PhysicalSettings.Haze : 1.0f;
+	const float effHaze = baseHaze + (Settings.PhysicalSunWeatherCoupling ? (dustW * 3.5f + overcastW * 0.8f) : 0.0f);
+	const float clearW = Settings.PhysicalSunWeatherCoupling
+		? std::clamp(1.0f - (std::max)(RainState::Rain() * 0.85f, overcastW * 0.72f), 0.15f, 1.0f)
+		: std::clamp(1.0f - RainState::Factor() * 0.85f, 0.15f, 1.0f);
+
+	const float gameLuma = PhysAtmosphere::Luma(D3DXVECTOR3(gameColor.r, gameColor.g, gameColor.b));
+	const D3DXVECTOR3 gChrom = (gameLuma > 1.0e-4f)
+		? D3DXVECTOR3(gameColor.r / gameLuma, gameColor.g / gameLuma, gameColor.b / gameLuma)
+		: D3DXVECTOR3(1.0f, 1.0f, 1.0f);
+
+	float mulR = nightScale, mulG = nightScale, mulB = nightScale;
 	if (Settings.PhysicalSun && sm && sm->GameState.isExterior && sm->GameState.dayLight > 0.15f) {
 		const float dayT = std::clamp((sm->GameState.dayLight - 0.15f) / 0.55f, 0.0f, 1.0f);
 		const float dayW = dayT * dayT * (3.0f - 2.0f * dayT);
-		const float clearW = std::clamp(1.0f - RainState::Factor() * 0.85f, 0.15f, 1.0f);
-		const float gameLuma = PhysAtmosphere::Luma(D3DXVECTOR3(gameColor.r, gameColor.g, gameColor.b));
 		const float sunLumW = std::clamp(gameLuma * 1.4f, 0.0f, 1.0f);
 		const float w = dayW * clearW * sunLumW;
 		if (w > 1.0e-5f) {
 			const float sinEl = std::clamp(sm->ShaderConst.SunDir.z, 0.02f, 1.0f);
-			const float haze = PhysicalSettings.Enabled ? PhysicalSettings.Haze : 1.0f;
-			const D3DXVECTOR3 T = PhysAtmosphere::Exp(-PhysAtmosphere::SunDepth(PhysAtmosphere::Ground + 300.0f, sinEl, haze));
-			const D3DXVECTOR3 Tref = PhysAtmosphere::Exp(-PhysAtmosphere::SunDepth(PhysAtmosphere::Ground + 300.0f, 0.866f, haze));
+			const D3DXVECTOR3 T = PhysAtmosphere::Exp(-PhysAtmosphere::SunDepth(PhysAtmosphere::Ground + 300.0f, sinEl, effHaze));
+			const D3DXVECTOR3 Tref = PhysAtmosphere::Exp(-PhysAtmosphere::SunDepth(PhysAtmosphere::Ground + 300.0f, 0.866f, baseHaze));
 			const float tLuma = (std::max)(PhysAtmosphere::Luma(T), 1.0e-4f);
 			const float tRefLuma = (std::max)(PhysAtmosphere::Luma(Tref), 1.0e-4f);
 			const D3DXVECTOR3 tChrom = T * (1.0f / tLuma);
-			const D3DXVECTOR3 gChrom = (gameLuma > 1.0e-4f)
-				? D3DXVECTOR3(gameColor.r / gameLuma, gameColor.g / gameLuma, gameColor.b / gameLuma)
-				: D3DXVECTOR3(1.0f, 1.0f, 1.0f);
 			const D3DXVECTOR3 outChrom = gChrom + (tChrom - gChrom) * (0.55f * w);
 			const float elevAtten = powf(std::clamp(tLuma / tRefLuma, 0.15f, 1.25f), 0.35f);
 			const float boost = 1.0f + (std::clamp((1.0f + 0.55f * Settings.PhysicalSunStrength) * elevAtten, 0.55f, 2.4f) - 1.0f) * w;
@@ -752,8 +844,60 @@ void SkyShaders::UpdateMoonlight() {
 			mulR = nightScale * (gameColor.r > 1.0e-4f ? (targetR / gameColor.r) : boost);
 			mulG = nightScale * (gameColor.g > 1.0e-4f ? (targetG / gameColor.g) : boost);
 			mulB = nightScale * (gameColor.b > 1.0e-4f ? (targetB / gameColor.b) : boost);
-			physicalSunAmbientMul = 1.0f + (std::clamp(Settings.PhysicalSunAmbientBalance, 0.25f, 1.0f) - 1.0f) * w;
+			float ambBal = std::clamp(Settings.PhysicalSunAmbientBalance, 0.25f, 1.0f);
+			if (Settings.PhysicalSunWeatherCoupling) ambBal = ambBal + (1.0f - ambBal) * (overcastW * 0.75f);
+			physicalSunAmbientMul = 1.0f + (ambBal - 1.0f) * w;
 		}
+	}
+
+	if (Settings.PhysicalMoon && sm && sm->GameState.isExterior && sm->GameState.dayLight < 0.48f) {
+		const float nightT = std::clamp((0.48f - sm->GameState.dayLight) / 0.36f, 0.0f, 1.0f);
+		const float nightW = nightT * nightT * (3.0f - 2.0f * nightT);
+		const D3DXVECTOR4& disc = sm->ShaderConst.MoonDisc;
+		const bool haveMoon = disc.w < 1.5f;
+		const float rawSinEl = haveMoon ? disc.z : -1.0f;
+		const float horT = std::clamp((rawSinEl + 0.02f) / 0.16f, 0.0f, 1.0f);
+		const float horizonFade = horT * horT * (3.0f - 2.0f * horT);
+		const float illum = ComputeMoonIllumination();
+		const float phaseIrrad = powf(illum, 1.85f);
+		const float moonSinEl = std::clamp(rawSinEl, 0.02f, 1.0f);
+		const D3DXVECTOR3 Tm = PhysAtmosphere::Exp(-PhysAtmosphere::SunDepth(PhysAtmosphere::Ground + 300.0f, moonSinEl, effHaze));
+		const D3DXVECTOR3 TmRef = PhysAtmosphere::Exp(-PhysAtmosphere::SunDepth(PhysAtmosphere::Ground + 300.0f, 0.866f, baseHaze));
+		const float tmLuma = (std::max)(PhysAtmosphere::Luma(Tm), 1.0e-4f);
+		const float tmRefLuma = (std::max)(PhysAtmosphere::Luma(TmRef), 1.0e-4f);
+		const D3DXVECTOR3 rawChrom = Tm * (1.0f / tmLuma);
+		const float coolT = std::clamp((rawSinEl - 0.12f) / 0.35f, 0.0f, 1.0f);
+		const D3DXVECTOR3 silverTint(1.0f + (0.94f - 1.0f) * coolT, 1.0f + (0.99f - 1.0f) * coolT, 1.0f + (1.08f - 1.0f) * coolT);
+		D3DXVECTOR3 tmChrom(rawChrom.x * silverTint.x, rawChrom.y * silverTint.y, rawChrom.z * silverTint.z);
+		const float cLuma = (std::max)(PhysAtmosphere::Luma(tmChrom), 1.0e-4f);
+		tmChrom *= (1.0f / cLuma);
+
+		const float elevAtten = powf(std::clamp(tmLuma / tmRefLuma, 0.18f, 1.25f), 0.38f);
+		const float moonVis = phaseIrrad * horizonFade * clearW;
+		const float moonScale = 0.08f + (std::clamp((0.85f + 0.55f * Settings.PhysicalMoonStrength) * elevAtten, 0.45f, 2.2f) - 0.08f) * moonVis;
+		const D3DXVECTOR3 outChrom = gChrom + (tmChrom - gChrom) * (0.65f * nightW * horizonFade);
+		const float nightMul = 1.0f + (moonScale - 1.0f) * nightW;
+		const D3DXVECTOR3 finalChrom = D3DXVECTOR3(1.0f, 1.0f, 1.0f) + (D3DXVECTOR3(
+			gChrom.x > 1.0e-4f ? outChrom.x / gChrom.x : 1.0f,
+			gChrom.y > 1.0e-4f ? outChrom.y / gChrom.y : 1.0f,
+			gChrom.z > 1.0e-4f ? outChrom.z / gChrom.z : 1.0f) - D3DXVECTOR3(1.0f, 1.0f, 1.0f)) * nightW;
+		mulR *= nightMul * finalChrom.x;
+		mulG *= nightMul * finalChrom.y;
+		mulB *= nightMul * finalChrom.z;
+
+		float moonAmbBal = std::clamp(Settings.PhysicalMoonAmbientBalance, 0.25f, 1.0f);
+		moonAmbBal = moonAmbBal + (1.0f - moonAmbBal) * (overcastW * 0.65f);
+		physicalSunAmbientMul *= 1.0f + (moonAmbBal - 1.0f) * (nightW * moonVis);
+
+		const float discTintW = 0.75f * horizonFade * nightW;
+		D3DXVECTOR3 discTint(1.0f + (tmChrom.x - 1.0f) * discTintW, 1.0f + (tmChrom.y - 1.0f) * discTintW, 1.0f + (tmChrom.z - 1.0f) * discTintW);
+		const float dLuma = (std::max)(PhysAtmosphere::Luma(discTint), 1.0e-4f);
+		Constants.MoonData.y = discTint.x / dLuma;
+		Constants.MoonData.z = discTint.y / dLuma;
+		Constants.MoonData.w = discTint.z / dLuma;
+
+		const float skyGlow = 0.045f * moonVis * nightW * Settings.PhysicalMoonSkyGlow;
+		Constants.MoonAtmo = D3DXVECTOR4(tmChrom.x * skyGlow, tmChrom.y * skyGlow, tmChrom.z * skyGlow, std::clamp(effHaze, 0.5f, 6.0f));
 	}
 
 	if (fabsf(mulR - 1.0f) < 1.0e-5f && fabsf(mulG - 1.0f) < 1.0e-5f && fabsf(mulB - 1.0f) < 1.0e-5f) {

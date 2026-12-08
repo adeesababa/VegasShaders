@@ -12,7 +12,11 @@ struct GpuShadowInstance {
 }; // 64 bytes
 
 layout(set = 1, binding = 0, std430) readonly buffer ShadowInstancesBuf { GpuShadowInstance instances[]; };
+#ifdef OUTER_COMPACT_VERT
+layout(set = 1, binding = 1, std430) readonly buffer VertexBuf          { GpuOuterVertex vertices[]; };
+#else
 layout(set = 1, binding = 1, std430) readonly buffer VertexBuf          { GpuWorldVertex vertices[]; };
+#endif
 layout(set = 1, binding = 2, std430) readonly buffer ShadowBonesBuf     { vec4 boneRows[]; };
 
 layout(push_constant) uniform ShadowPush {
@@ -37,11 +41,17 @@ void main() {
     }
 
     const GpuShadowInstance inst = instances[instIdx];
-    const GpuWorldVertex vert = vertices[vtxIdx];
 
     vec4 r0 = inst.row0;
     vec4 r1 = inst.row1;
     vec4 r2 = inst.row2;
+
+#ifdef OUTER_COMPACT_VERT
+    const GpuOuterVertex vert = vertices[vtxIdx];
+    const vec3 lp = vec3(vert.px, vert.py, vert.pz);
+    const vec2 uv = unpackHalf2x16(vert.uvHalf);
+#else
+    const GpuWorldVertex vert = vertices[vtxIdx];
     if ((inst.info.x & GW_FLAG_SKINNED) != 0u) {
         const uint boneBase = inst.info.z;
         const uint bIdx = vert.extra.y;
@@ -65,8 +75,10 @@ void main() {
         r1 = boneRows[o0 + 1u] * w.x + boneRows[o1 + 1u] * w.y + boneRows[o2 + 1u] * w.z + boneRows[o3 + 1u] * w.w;
         r2 = boneRows[o0 + 2u] * w.x + boneRows[o1 + 2u] * w.y + boneRows[o2 + 2u] * w.z + boneRows[o3 + 2u] * w.w;
     }
-
     const vec3 lp = vert.pos_u.xyz;
+    const vec2 uv = vec2(vert.pos_u.w, vert.norm_v.w);
+#endif
+
     const vec3 wp = vec3(
         dot(r0.xyz, lp) + r0.w,
         dot(r1.xyz, lp) + r1.w,
@@ -82,6 +94,6 @@ void main() {
     gl_Position = vec4(clip.x, -clip.y, pz, clip.w);
 
     v_clipZW = vec2(pz, clip.w);
-    v_uv = vec2(vert.pos_u.w, vert.norm_v.w);
+    v_uv = uv;
     v_texSlot = inst.info.y;
 }

@@ -140,10 +140,14 @@ float3 GlowEncode(float3 c) {
     float3 s1 = sqrt(c), s2 = sqrt(s1), s3 = sqrt(s2);
     return max(0.662002687f * s1 + 0.684122060f * s2 - 0.323583601f * s3 - 0.0225411470f * c, 0.0f);
 }
+float3 BloomSafeHdr3(float3 c) {
+    return (c >= 0.0f) ? min(c, 65000.0f) : 0.0f;
+}
 float4 GlowTap(float4 c, float threshold)
 {
-    float3 lin = GlowLinear(max(c.rgb, 0.0f));
+    float3 lin = BloomSafeHdr3(GlowLinear(BloomSafeHdr3(c.rgb)));
     lin *= 1.0f + TESR_BloomGlow.z * GlowAmount(lin, threshold);
+    lin = BloomSafeHdr3(lin);
     return float4(TESR_BloomGlowExtra.y > 0.0f ? lin : GlowEncode(lin), c.a);
 }
 
@@ -175,6 +179,10 @@ float4 DownsampleFirst(VSOUT IN, uniform sampler2D buffer) : COLOR0 {
         float t = max(TESR_BloomGlow.w, 0.002f); // GlowBoost's threshold (a floor: a pitch-black cell)
         a = GlowTap(a, t); b = GlowTap(b, t); c = GlowTap(c, t); d = GlowTap(d, t); e = GlowTap(e, t); f = GlowTap(f, t); g = GlowTap(g, t);
         h = GlowTap(h, t); i = GlowTap(i, t); j = GlowTap(j, t); k = GlowTap(k, t); l = GlowTap(l, t); m = GlowTap(m, t);
+    } else {
+        a.rgb = BloomSafeHdr3(a.rgb); b.rgb = BloomSafeHdr3(b.rgb); c.rgb = BloomSafeHdr3(c.rgb); d.rgb = BloomSafeHdr3(d.rgb);
+        e.rgb = BloomSafeHdr3(e.rgb); f.rgb = BloomSafeHdr3(f.rgb); g.rgb = BloomSafeHdr3(g.rgb); h.rgb = BloomSafeHdr3(h.rgb);
+        i.rgb = BloomSafeHdr3(i.rgb); j.rgb = BloomSafeHdr3(j.rgb); k.rgb = BloomSafeHdr3(k.rgb); l.rgb = BloomSafeHdr3(l.rgb); m.rgb = BloomSafeHdr3(m.rgb);
     }
 
     float4 boxes[5];
@@ -194,7 +202,7 @@ float4 DownsampleFirst(VSOUT IN, uniform sampler2D buffer) : COLOR0 {
             sum += boxes[n] * w;
             total += w;
         }
-        return sum / total;
+        return total > 1.0e-6f ? sum / total : 0.0f;
     }
     float2 weights = float2(0.125, 0.5);
     return boxes[0] * weights[0] + boxes[1] * weights[0] + boxes[2] * weights[0] + boxes[3] * weights[0] + boxes[4] * weights[1];
@@ -233,7 +241,7 @@ float4 UpsampleLast(VSOUT IN, uniform sampler2D buffer, uniform sampler2D addBuf
     }
     // UNOFFICIAL LinearLight: the chain held linear light; encoded again for its readers.
     [branch] if (TESR_BloomGlowExtra.y > 0.0f) result = delinearize(max(result, 0.0f));
-    return float4(result, 1);
+    return float4(BloomSafeHdr3(result), 1);
 }
 
 technique // 0

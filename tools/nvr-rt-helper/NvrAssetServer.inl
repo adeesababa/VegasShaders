@@ -15,18 +15,205 @@ struct ServerResource {
 	VkBuffer       buffer = VK_NULL_HANDLE;
 	VkDeviceMemory memory = VK_NULL_HANDLE;
 	uint64_t       timelineVal = 0;
+	uint32_t       slabId = 0;
+	uint64_t       slabOffset = 0;
+	uint64_t       slabSize = 0;
+	uint64_t       allocSize = 0;
+	uint64_t       releaseAfterMs = 0;
+};
+
+struct UploadSlot {
+	VkCommandBuffer cmdBuf = VK_NULL_HANDLE;
+	VkFence         fence = VK_NULL_HANDLE;
+	Buffer          staging = {};
+	bool            inFlight = false;
+};
+
+struct TextureSlab {
+	uint32_t       slabId = 0;
+	uint32_t       memTypeIndex = 0;
+	VkDeviceMemory memory = VK_NULL_HANDLE;
+	VkDeviceSize   size = 0;
+	std::vector<std::pair<uint64_t, uint64_t>> freeSpans;
+	uint32_t       liveAllocs = 0;
+	uint64_t       emptySinceMs = 0;
+};
+
+struct SpanAllocator {
+	struct Span { uint32_t off; uint32_t cnt; };
+	std::vector<Span> freeSpans;
+	uint32_t cap = 0u;
+	uint32_t used = 0u;
+
+	void Reset(uint32_t c) {
+		cap = c;
+		used = 0u;
+		freeSpans.clear();
+		if (c > 0u) freeSpans.push_back({ 0u, c });
+	}
+
+	bool Alloc(uint32_t n, uint32_t& outOff) {
+		if (n == 0u) { outOff = 0u; return true; }
+		for (size_t i = 0; i < freeSpans.size(); i++) {
+			if (freeSpans[i].cnt >= n) {
+				outOff = freeSpans[i].off;
+				if (freeSpans[i].cnt == n) {
+					freeSpans.erase(freeSpans.begin() + i);
+				} else {
+					freeSpans[i].off += n;
+					freeSpans[i].cnt -= n;
+				}
+				used += n;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void Free(uint32_t off, uint32_t n) {
+		if (n == 0u) return;
+		used = (used >= n) ? (used - n) : 0u;
+		size_t pos = 0;
+		while (pos < freeSpans.size() && freeSpans[pos].off < off) pos++;
+		freeSpans.insert(freeSpans.begin() + pos, { off, n });
+		if (pos + 1 < freeSpans.size() && freeSpans[pos].off + freeSpans[pos].cnt == freeSpans[pos + 1].off) {
+			freeSpans[pos].cnt += freeSpans[pos + 1].cnt;
+			freeSpans.erase(freeSpans.begin() + pos + 1);
+		}
+		if (pos > 0 && freeSpans[pos - 1].off + freeSpans[pos - 1].cnt == freeSpans[pos].off) {
+			freeSpans[pos - 1].cnt += freeSpans[pos].cnt;
+			freeSpans.erase(freeSpans.begin() + pos);
+		}
+	}
+};
+
+struct DecodedTexJob {
+	NvrAssetRequest      req = {};
+	const char*          srcTag = nullptr;
+	std::vector<uint8_t> rawFile;
+	NvrDds::ParsedDds    dds = {};
+	int32_t              failStatus = 0;
+	char                 failDetail[64] = {};
+};
+
+struct TexWorkerPool {
+	struct BatchState {
+		DecodedTexJob*                 jobs = nullptr;
+		size_t                         jobCount = 0;
+		const NvrBsa::AssetFilesystem* fs = nullptr;
+		std::atomic<size_t>            nextIdx{ 0 };
+		std::atomic<size_t>            remaining{ 0 };
+	};
+
+	std::vector<std::thread>        threads;
+	std::mutex                      mtx;
+	std::condition_variable         cvWork;
+	std::condition_variable         cvDone;
+	bool                            stopping = false;
+	uint64_t                        epoch = 0;
+	std::shared_ptr<BatchState>     curBatch;
+
+	void Start(size_t numThreads = 3u) {
+		Stop();
+		stopping = false;
+		threads.reserve(numThreads);
+		for (size_t t = 0; t < numThreads; t++) {
+			threads.emplace_back([this]() { WorkerLoop(); });
+		}
+	}
+
+	void Stop() {
+		{
+			std::lock_guard<std::mutex> lk(mtx);
+			stopping = true;
+			epoch++;
+			curBatch.reset();
+			cvWork.notify_all();
+			cvDone.notify_all();
+		}
+		for (auto& th : threads) {
+			if (th.joinable()) th.join();
+		}
+		threads.clear();
+	}
+
+	void Run(DecodedTexJob* j, size_t n, const NvrBsa::AssetFilesystem* assetFs) {
+		if (!n || !j || !assetFs) return;
+		if (threads.empty()) {
+			for (size_t i = 0; i < n; i++) ProcessOne(j[i], *assetFs);
+			return;
+		}
+		auto batch = std::make_shared<BatchState>();
+		batch->jobs = j;
+		batch->jobCount = n;
+		batch->fs = assetFs;
+		batch->nextIdx.store(0u, std::memory_order_relaxed);
+		batch->remaining.store(n, std::memory_order_release);
+		{
+			std::lock_guard<std::mutex> lk(mtx);
+			curBatch = batch;
+			epoch++;
+			cvWork.notify_all();
+		}
+		std::unique_lock<std::mutex> lk(mtx);
+		cvDone.wait(lk, [this, &batch]() { return stopping || batch->remaining.load(std::memory_order_acquire) == 0u; });
+		if (curBatch == batch) curBatch.reset();
+	}
+
+private:
+	static void ProcessOne(DecodedTexJob& job, const NvrBsa::AssetFilesystem& assetFs) {
+		if (!assetFs.ReadAsset(job.req.relPath,
+			(job.req.flags & NVR_ASSET_TEX_PREFER_LOOSE) != 0,
+			(job.req.flags & NVR_ASSET_TEX_ALLOW_BSA) != 0,
+			job.rawFile, &job.srcTag)) {
+			job.failStatus = -2;
+			strncpy_s(job.failDetail, sizeof(job.failDetail), "not found", _TRUNCATE);
+			return;
+		}
+		if (!NvrDds::Parse(job.rawFile, job.req.minMip, job.req.maxDim, job.dds) || !job.dds.dstPayloadBytes) {
+			std::vector<uint8_t>().swap(job.rawFile);
+			job.failStatus = -3;
+			strncpy_s(job.failDetail, sizeof(job.failDetail), "unsupported or bad DDS", _TRUNCATE);
+			return;
+		}
+	}
+
+	void WorkerLoop() {
+		uint64_t myEpoch = 0;
+		for (;;) {
+			std::shared_ptr<BatchState> batch;
+			{
+				std::unique_lock<std::mutex> lk(mtx);
+				cvWork.wait(lk, [this, &myEpoch]() { return stopping || (epoch != myEpoch && curBatch != nullptr); });
+				if (stopping) return;
+				myEpoch = epoch;
+				batch   = curBatch;
+			}
+			if (!batch) continue;
+			for (;;) {
+				const size_t i = batch->nextIdx.fetch_add(1u, std::memory_order_relaxed);
+				if (i >= batch->jobCount) break;
+				ProcessOne(batch->jobs[i], *batch->fs);
+				if (batch->remaining.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+					std::lock_guard<std::mutex> lk(mtx);
+					cvDone.notify_one();
+				}
+			}
+		}
+	}
 };
 
 struct AssetServerCtx {
 	VulkanDevice   vk;
 	VkQueue        queue = VK_NULL_HANDLE;
 	VkCommandPool  cmdPool = VK_NULL_HANDLE;
-	VkCommandBuffer cmdBuf = VK_NULL_HANDLE;
-	VkFence        cmdFence = VK_NULL_HANDLE;
+	static constexpr uint32_t kUploadSlots = 6u;
+	UploadSlot     uploadSlots[kUploadSlots] = {};
+	uint32_t       uploadSlotIdx = 0;
 	VkSemaphore    semDone = VK_NULL_HANDLE;
 	uint64_t       nextTimeline = 0;
 
-	PFN_vkGetMemoryWin32HandleKHR getMemoryWin32Handle = nullptr;
+	PFN_vkGetMemoryWin32HandleKHR  getMemoryWin32Handle = nullptr;
 	PFN_vkGetSemaphoreCounterValue getSemaphoreCounter = nullptr;
 
 	HANDLE         parentProc = nullptr;
@@ -37,7 +224,7 @@ struct AssetServerCtx {
 	HANDLE         reqEvent = nullptr;
 	HANDLE         doneEvent = nullptr;
 
-	Buffer         staging;
+	TexWorkerPool  workerPool;
 	NvrBsa::AssetFilesystem fs;
 	struct CachedSubmesh {
 		uint32_t firstIndex;
@@ -60,7 +247,14 @@ struct AssetServerCtx {
 	};
 
 	struct OuterMeshEntry {
-		bool tried = false;
+		bool     tried = false;
+		float    cachedUnitMaxRad = -1.0f;
+		uint32_t refCount = 0u;
+		uint64_t zeroRefSinceMs = 0ull;
+		uint32_t vertStart = 0u;
+		uint32_t vertCount = 0u;
+		uint32_t idxStart = 0u;
+		uint32_t idxCount = 0u;
 		std::vector<CachedSubmesh> subs;
 	};
 
@@ -78,74 +272,467 @@ struct AssetServerCtx {
 		uint32_t       memTypeIndex = 0;
 	};
 
+	struct RetiredOuterSpan {
+		uint32_t vOff = 0;
+		uint32_t vCnt = 0;
+		uint32_t iOff = 0;
+		uint32_t iCnt = 0;
+		uint64_t readyMs = 0;
+	};
+
 	uint64_t       nextResourceId = 1;
 	std::unordered_map<uint64_t, ServerResource> resources;
 	std::vector<ServerResource> deferredReleases;
 
-	// Outer-ring LOD 64-bit mega-buffers & ESM/NIF state (terrain/grass slots explicitly owned by client)
-	static constexpr uint32_t kMaxAllVerts       = 8388608u;  // 512 MiB * 64B vertices
-	static constexpr uint32_t kMaxAllIndices     = 50331648u; // 192 MiB * 4B indices
+	bool           useTextureSlabs = false;
+	uint32_t       nextSlabId = 1u;
+	std::vector<TextureSlab> slabs;
+
+	// Outer-ring LOD 64-bit compact 32B mega-buffers & ESM/NIF state
 	static constexpr uint32_t kTerrainSlots      = NVR_OUTER_TERRAIN_SLOTS; // covers 37x37 (1369) + headroom
 	static constexpr uint32_t kTerrainSlotVerts  = 1248u;     // 4 * 289 land + 81 water
 	static constexpr uint32_t kTerrainSlotIdx    = 6528u;     // 4 * 1536 land + 384 water
 	static constexpr uint32_t kGrassSlots        = NVR_OUTER_GRASS_SLOTS;   // covers 21x21 (441) + headroom
 	static constexpr uint32_t kGrassSlotVerts    = 5120u;
 	static constexpr uint32_t kGrassSlotIdx      = 8192u;
-	static constexpr uint32_t kStaticMaxVerts    = kMaxAllVerts - kTerrainSlots * kTerrainSlotVerts - kGrassSlots * kGrassSlotVerts;
-	static constexpr uint32_t kStaticMaxIndices  = kMaxAllIndices - kTerrainSlots * kTerrainSlotIdx - kGrassSlots * kGrassSlotIdx;
-	static constexpr uint32_t kTerrainVertBase   = kStaticMaxVerts;
-	static constexpr uint32_t kTerrainIdxBase    = kStaticMaxIndices;
-	static constexpr uint32_t kGrassVertBase     = kTerrainVertBase + kTerrainSlots * kTerrainSlotVerts;
-	static constexpr uint32_t kGrassIdxBase      = kTerrainIdxBase  + kTerrainSlots * kTerrainSlotIdx;
-	static_assert(kStaticMaxVerts >= 4100000u, "OuterVertBuf static pool headroom >= 4.1M verts");
-	static_assert(kGrassVertBase + kGrassSlots * kGrassSlotVerts <= kMaxAllVerts,   "OuterVertBuf partition fits 512 MB");
-	static_assert(kGrassIdxBase  + kGrassSlots * kGrassSlotIdx   <= kMaxAllIndices, "OuterIdxBuf partition fits 192 MB");
+
+	uint32_t       outerMaxAllVerts      = 16777216u;
+	uint32_t       outerMaxAllIndices    = 50331648u;
+	uint32_t       outerStaticMaxVerts   = 0u;
+	uint32_t       outerStaticMaxIndices = 0u;
+	uint32_t       outerTerrainVertBase  = 0u;
+	uint32_t       outerTerrainIdxBase   = 0u;
+	uint32_t       outerGrassVertBase    = 0u;
+	uint32_t       outerGrassIdxBase     = 0u;
 
 	ExportedBuf    outerVertBuf;
 	ExportedBuf    outerIdxBuf;
-	uint32_t       outerVertCursor = 0;
-	uint32_t       outerIdxCursor = 0;
+	SpanAllocator  outerStaticVertAlloc;
+	SpanAllocator  outerStaticIdxAlloc;
+	std::vector<RetiredOuterSpan> outerRetiredSpans;
+	std::unordered_map<int64_t, std::vector<std::string>> outerCellNifs;
+	std::unordered_map<int64_t, uint64_t> outerCellLastReqId;
 	uint32_t       outerStaticCellLoads = 0;
 	uint32_t       outerRmaosHits = 0;
+	uint64_t       lastOuterSweepMs = 0ull;
+	uint64_t       lastTelemetryMs = 0ull;
 	NvrEsm::WorldCatalog outerCatalog;
 	std::unordered_map<std::string, OuterMeshEntry> outerMeshCache;
 	std::unordered_map<std::string, OuterGrassMeshEntry> outerGrassCache;
 };
 
-inline void ResetOuterPartitions(AssetServerCtx& ctx) {
-	ctx.outerVertCursor = 0;
-	ctx.outerIdxCursor  = 0;
-	ctx.outerStaticCellLoads = 0;
-	ctx.outerRmaosHits = 0;
+inline uint16_t FloatToHalf(float f) {
+	if (!std::isfinite(f)) f = 0.0f;
+	f = std::clamp(f, -65000.0f, 65000.0f);
+	uint32_t x = 0;
+	memcpy(&x, &f, 4);
+	const uint32_t sign = (x >> 16) & 0x8000u;
+	const int exp = (int)((x >> 23) & 0xFFu) - 127 + 15;
+	const uint32_t mant = x & 0x007FFFFFu;
+	if (exp <= 0) {
+		if (exp < -10) return (uint16_t)sign;
+		const uint32_t m = mant | 0x00800000u;
+		const int shift = 14 - exp;
+		uint32_t h = m >> shift;
+		if ((m >> (shift - 1)) & 1u) h++;
+		return (uint16_t)(sign | h);
+	} else if (exp >= 31) {
+		return (uint16_t)(sign | 0x7BFFu);
+	}
+	uint32_t h = sign | ((uint32_t)exp << 10) | (mant >> 13);
+	if (mant & 0x00001000u) h++;
+	return (uint16_t)h;
 }
 
-inline bool EnsureStaging(AssetServerCtx& ctx, VkDeviceSize needed) {
-	if (ctx.staging.buffer && ctx.staging.size >= needed) return true;
-	if (ctx.staging.buffer) {
-		DestroyBuffer(ctx.vk, ctx.staging);
-		ctx.staging = {};
+inline uint32_t PackOctSnorm2x16(float nx, float ny, float nz) {
+	const float len = sqrtf(nx * nx + ny * ny + nz * nz);
+	if (!(len > 1.0e-6f)) { nx = 0.0f; ny = 0.0f; nz = 1.0f; }
+	else { nx /= len; ny /= len; nz /= len; }
+	const float l1 = fabsf(nx) + fabsf(ny) + fabsf(nz);
+	float ox = nx / l1;
+	float oy = ny / l1;
+	if (nz < 0.0f) {
+		const float sx = (1.0f - fabsf(oy)) * (ox >= 0.0f ? 1.0f : -1.0f);
+		const float sy = (1.0f - fabsf(ox)) * (oy >= 0.0f ? 1.0f : -1.0f);
+		ox = sx;
+		oy = sy;
 	}
-	VkDeviceSize allocSize = std::max<VkDeviceSize>(needed, 64ull << 20);
-	return CreateBuffer(ctx.vk, allocSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true, ctx.staging, false);
+	const int16_t qx = (int16_t)std::clamp((int)lrintf(std::clamp(ox, -1.0f, 1.0f) * 32767.0f), -32767, 32767);
+	const int16_t qy = (int16_t)std::clamp((int)lrintf(std::clamp(oy, -1.0f, 1.0f) * 32767.0f), -32767, 32767);
+	return (uint32_t)(uint16_t)qx | ((uint32_t)(uint16_t)qy << 16u);
+}
+
+inline uint32_t PackSnorm4x8(float tx, float ty, float tz, float hasTan) {
+	int8_t q[4] = {};
+	if (hasTan > 0.5f) {
+		const float len = sqrtf(tx * tx + ty * ty + tz * tz);
+		if (!(len > 1.0e-6f)) { tx = 1.0f; ty = 0.0f; tz = 0.0f; }
+		else { tx /= len; ty /= len; tz /= len; }
+		q[0] = (int8_t)std::clamp((int)lrintf(std::clamp(tx, -1.0f, 1.0f) * 127.0f), -127, 127);
+		q[1] = (int8_t)std::clamp((int)lrintf(std::clamp(ty, -1.0f, 1.0f) * 127.0f), -127, 127);
+		q[2] = (int8_t)std::clamp((int)lrintf(std::clamp(tz, -1.0f, 1.0f) * 127.0f), -127, 127);
+		q[3] = 127;
+	}
+	return (uint32_t)(uint8_t)q[0]
+	     | ((uint32_t)(uint8_t)q[1] << 8u)
+	     | ((uint32_t)(uint8_t)q[2] << 16u)
+	     | ((uint32_t)(uint8_t)q[3] << 24u);
+}
+
+inline NvrOuterVertex PackOuterVertex(const NvrGpuWorldVertex& v) {
+	NvrOuterVertex o = {};
+	o.pos[0]   = v.posU[0];
+	o.pos[1]   = v.posU[1];
+	o.pos[2]   = v.posU[2];
+	o.uvHalf   = (uint32_t)FloatToHalf(v.posU[3]) | ((uint32_t)FloatToHalf(v.normV[3]) << 16u);
+	o.normOct  = PackOctSnorm2x16(v.normV[0], v.normV[1], v.normV[2]);
+	o.tanSnorm = PackSnorm4x8(v.tanSign[0], v.tanSign[1], v.tanSign[2], v.tanSign[3]);
+	o.color    = v.extra[0];
+	o.splat    = v.extra[1];
+	return o;
+}
+
+inline void ResetOuterPartitions(AssetServerCtx& ctx) {
+	ctx.outerStaticVertAlloc.Reset(ctx.outerStaticMaxVerts);
+	ctx.outerStaticIdxAlloc.Reset(ctx.outerStaticMaxIndices);
+	ctx.outerRetiredSpans.clear();
+	ctx.outerCellNifs.clear();
+	ctx.outerCellLastReqId.clear();
+	ctx.outerStaticCellLoads = 0;
+	ctx.outerRmaosHits = 0;
+	ctx.lastOuterSweepMs = 0ull;
+}
+
+inline UploadSlot* AcquireUploadSlot(AssetServerCtx& ctx, VkDeviceSize needed) {
+	UploadSlot& slot = ctx.uploadSlots[ctx.uploadSlotIdx];
+	ctx.uploadSlotIdx = (ctx.uploadSlotIdx + 1u) % AssetServerCtx::kUploadSlots;
+	if (slot.inFlight) {
+		for (;;) {
+			const VkResult wr = vkWaitForFences(ctx.vk.device, 1, &slot.fence, VK_TRUE, 50000000ull);
+			if (wr == VK_SUCCESS) break;
+			if (wr != VK_TIMEOUT) return nullptr;
+			if ((ctx.shared && ctx.shared->quit) ||
+			    (ctx.parentProc && WaitForSingleObject(ctx.parentProc, 0) == WAIT_OBJECT_0))
+				return nullptr;
+		}
+		slot.inFlight = false;
+	}
+	if (!slot.staging.buffer || slot.staging.size < needed) {
+		if (slot.staging.buffer) {
+			DestroyBuffer(ctx.vk, slot.staging);
+			slot.staging = {};
+		}
+		const VkDeviceSize allocSize = std::max<VkDeviceSize>(needed, 16ull << 20);
+		if (!CreateBuffer(ctx.vk, allocSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true, slot.staging, false))
+			return nullptr;
+	}
+	vkResetFences(ctx.vk.device, 1, &slot.fence);
+	vkResetCommandBuffer(slot.cmdBuf, 0);
+	VkCommandBufferBeginInfo cbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+	cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	if (vkBeginCommandBuffer(slot.cmdBuf, &cbi) != VK_SUCCESS)
+		return nullptr;
+	return &slot;
+}
+
+inline VkResult SubmitUploadSlot(AssetServerCtx& ctx, UploadSlot& slot, uint64_t signalVal) {
+	vkEndCommandBuffer(slot.cmdBuf);
+	VkTimelineSemaphoreSubmitInfo tsInfo = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
+	tsInfo.signalSemaphoreValueCount = 1;
+	tsInfo.pSignalSemaphoreValues    = &signalVal;
+
+	VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, &tsInfo };
+	si.commandBufferCount   = 1;
+	si.pCommandBuffers      = &slot.cmdBuf;
+	si.signalSemaphoreCount = 1;
+	si.pSignalSemaphores    = &ctx.semDone;
+
+	const VkResult vr = vkQueueSubmit(ctx.queue, 1, &si, slot.fence);
+	if (vr == VK_SUCCESS) slot.inFlight = true;
+	return vr;
+}
+
+inline void WaitAllUploadSlots(AssetServerCtx& ctx) {
+	for (uint32_t i = 0; i < AssetServerCtx::kUploadSlots; i++) {
+		if (ctx.uploadSlots[i].inFlight) {
+			vkWaitForFences(ctx.vk.device, 1, &ctx.uploadSlots[i].fence, VK_TRUE, UINT64_MAX);
+			ctx.uploadSlots[i].inFlight = false;
+		}
+	}
+}
+
+inline bool AllocFromSlab(TextureSlab& slab, uint64_t size, uint64_t align, uint64_t& outOff) {
+	align = std::max<uint64_t>(align, 1ull);
+	for (size_t i = 0; i < slab.freeSpans.size(); i++) {
+		const uint64_t sOff = slab.freeSpans[i].first;
+		const uint64_t sLen = slab.freeSpans[i].second;
+		const uint64_t alignedOff = (sOff + align - 1ull) & ~(align - 1ull);
+		const uint64_t pad = alignedOff - sOff;
+		if (pad <= sLen && size <= (sLen - pad)) {
+			outOff = alignedOff;
+			const uint64_t rem = sLen - pad - size;
+			slab.freeSpans.erase(slab.freeSpans.begin() + i);
+			size_t ins = i;
+			if (pad > 0ull) {
+				slab.freeSpans.insert(slab.freeSpans.begin() + ins, { sOff, pad });
+				ins++;
+			}
+			if (rem > 0ull) {
+				slab.freeSpans.insert(slab.freeSpans.begin() + ins, { alignedOff + size, rem });
+			}
+			slab.liveAllocs++;
+			slab.emptySinceMs = 0;
+			return true;
+		}
+	}
+	return false;
+}
+
+inline void FreeToSlab(TextureSlab& slab, uint64_t off, uint64_t size) {
+	if (slab.liveAllocs > 0u) slab.liveAllocs--;
+	if (slab.liveAllocs == 0u) slab.emptySinceMs = GetTickCount64();
+	if (!size) return;
+	size_t pos = 0;
+	while (pos < slab.freeSpans.size() && slab.freeSpans[pos].first < off) pos++;
+	slab.freeSpans.insert(slab.freeSpans.begin() + pos, { off, size });
+	if (pos + 1 < slab.freeSpans.size() && slab.freeSpans[pos].first + slab.freeSpans[pos].second == slab.freeSpans[pos + 1].first) {
+		slab.freeSpans[pos].second += slab.freeSpans[pos + 1].second;
+		slab.freeSpans.erase(slab.freeSpans.begin() + pos + 1);
+	}
+	if (pos > 0 && slab.freeSpans[pos - 1].first + slab.freeSpans[pos - 1].second == slab.freeSpans[pos].first) {
+		slab.freeSpans[pos - 1].second += slab.freeSpans[pos].second;
+		slab.freeSpans.erase(slab.freeSpans.begin() + pos);
+	}
+}
+
+inline void FreeToTextureSlab(AssetServerCtx& ctx, uint32_t slabId, uint64_t off, uint64_t size) {
+	for (TextureSlab& slab : ctx.slabs) {
+		if (slab.slabId == slabId) {
+			FreeToSlab(slab, off, size);
+			return;
+		}
+	}
+}
+
+inline void PushCompletion(AssetServerCtx& ctx, const NvrAssetCompletion& c);
+inline bool DuplicateExportedMemoryHandle(AssetServerCtx& ctx, VkDeviceMemory mem, HANDLE& outParentHandle, char* errBuf, size_t errCap);
+
+inline bool AllocFromTextureSlabs(
+	AssetServerCtx& ctx, uint64_t size, uint64_t align, uint32_t memType,
+	uint32_t& outSlabId, uint64_t& outOff, VkDeviceMemory& outMem)
+{
+	constexpr uint64_t kSlabBytes = 64ull << 20;
+	const size_t maxSlabs = (ctx.shared && ctx.shared->deviceLocalVramMB > 0u)
+		? std::clamp<size_t>((size_t)(ctx.shared->deviceLocalVramMB / 64u) / 3u, 16u, 48u)
+		: 32u;
+	if (!ctx.useTextureSlabs || !size || size > (16ull << 20)) return false;
+
+	for (TextureSlab& slab : ctx.slabs) {
+		if (slab.memTypeIndex != memType) continue;
+		if (AllocFromSlab(slab, size, align, outOff)) {
+			outSlabId = slab.slabId;
+			outMem    = slab.memory;
+			return true;
+		}
+	}
+	if (ctx.slabs.size() >= maxSlabs) return false;
+
+	VkExportMemoryAllocateInfo exportInfo = { VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO };
+	exportInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+	VkMemoryAllocateInfo allocInfo = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &exportInfo };
+	allocInfo.allocationSize  = kSlabBytes;
+	allocInfo.memoryTypeIndex = memType;
+
+	VkDeviceMemory slabMem = VK_NULL_HANDLE;
+	if (vkAllocateMemory(ctx.vk.device, &allocInfo, nullptr, &slabMem) != VK_SUCCESS || !slabMem)
+		return false;
+
+	HANDLE parentHandle = nullptr;
+	char errBuf[64] = {};
+	if (!DuplicateExportedMemoryHandle(ctx, slabMem, parentHandle, errBuf, sizeof(errBuf))) {
+		vkFreeMemory(ctx.vk.device, slabMem, nullptr);
+		return false;
+	}
+
+	TextureSlab slab = {};
+	slab.slabId       = ctx.nextSlabId++;
+	slab.memTypeIndex = memType;
+	slab.memory       = slabMem;
+	slab.size         = kSlabBytes;
+	slab.freeSpans.push_back({ 0ull, kSlabBytes });
+
+	AllocFromSlab(slab, size, align, outOff);
+	outSlabId = slab.slabId;
+	outMem    = slab.memory;
+	ctx.slabs.push_back(std::move(slab));
+
+	// Push SLAB_CREATED completion FIFO ahead of any texture completions referencing this slabId
+	NvrAssetCompletion sc = {};
+	sc.reqId           = 0;
+	sc.op              = NVR_ASSET_OP_SLAB_CREATED;
+	sc.status          = 0;
+	sc.resourceId      = outSlabId;
+	sc.handleToParent  = (uint64_t)(uintptr_t)parentHandle;
+	sc.allocationSize  = kSlabBytes;
+	sc.memoryTypeIndex = memType;
+	snprintf(sc.detail, sizeof(sc.detail), "slab=%u size=64MB memType=%u", outSlabId, memType);
+	PushCompletion(ctx, sc);
+	Log("AssetServer: created 64 MiB shared slab #%u (memType=%u, totalSlabs=%u)",
+		outSlabId, memType, (unsigned)ctx.slabs.size());
+	return true;
+}
+
+inline void DrainRetiredOuterSpans(AssetServerCtx& ctx, uint64_t nowMs, bool forceWait) {
+	if (ctx.outerRetiredSpans.empty()) return;
+	for (size_t i = 0; i < ctx.outerRetiredSpans.size(); ) {
+		const auto& sp = ctx.outerRetiredSpans[i];
+		if (forceWait || nowMs >= sp.readyMs) {
+			ctx.outerStaticVertAlloc.Free(sp.vOff, sp.vCnt);
+			ctx.outerStaticIdxAlloc.Free(sp.iOff, sp.iCnt);
+			ctx.outerRetiredSpans[i] = ctx.outerRetiredSpans.back();
+			ctx.outerRetiredSpans.pop_back();
+		} else {
+			i++;
+		}
+	}
+}
+
+inline void SweepZeroRefOuterMeshes(AssetServerCtx& ctx, uint64_t nowMs, bool forceAll = false, const std::string* skipKey = nullptr, const std::unordered_set<std::string>* skipSet = nullptr) {
+	for (auto it = ctx.outerMeshCache.begin(); it != ctx.outerMeshCache.end(); ) {
+		if ((skipKey && it->first == *skipKey) || (skipSet && skipSet->count(it->first))) { ++it; continue; }
+		const AssetServerCtx::OuterMeshEntry& me = it->second;
+		const bool hasSpan = (me.vertCount > 0u || me.idxCount > 0u);
+		const bool expireSpan = hasSpan && (me.zeroRefSinceMs != 0ull) && (forceAll || nowMs >= me.zeroRefSinceMs + 5000ull);
+		const bool expireEmpty = !hasSpan && me.tried && me.zeroRefSinceMs != 0ull && nowMs >= me.zeroRefSinceMs + 5000ull;
+		if (me.refCount == 0u && (expireSpan || expireEmpty)) {
+			if (hasSpan) {
+				ctx.outerRetiredSpans.push_back({
+					me.vertStart, me.vertCount,
+					me.idxStart, me.idxCount,
+					me.zeroRefSinceMs + 500ull
+				});
+			}
+			it = ctx.outerMeshCache.erase(it);
+		} else {
+			++it;
+		}
+	}
+}
+
+inline void UpdateHelperTelemetry(AssetServerCtx& ctx, bool forceVramQuery) {
+	if (!ctx.shared) return;
+	uint64_t slabTotal = 0ull, slabUsed = 0ull;
+	for (const TextureSlab& slab : ctx.slabs) {
+		uint64_t freeBytes = 0ull;
+		for (const auto& sp : slab.freeSpans) freeBytes += sp.second;
+		slabTotal += (uint64_t)slab.size;
+		slabUsed  += (slab.size > freeBytes) ? ((uint64_t)slab.size - freeBytes) : 0ull;
+	}
+	uint64_t dedBytes = 0ull;
+	uint32_t dedCount = 0u;
+	for (const auto& kv : ctx.resources) {
+		const ServerResource& r = kv.second;
+		if (r.image != VK_NULL_HANDLE && r.slabId == 0u) {
+			dedBytes += r.allocSize;
+			dedCount++;
+		}
+	}
+	for (const ServerResource& r : ctx.deferredReleases) {
+		if (r.image != VK_NULL_HANDLE && r.slabId == 0u) {
+			dedBytes += r.allocSize;
+			dedCount++;
+		}
+	}
+	ctx.shared->helperSlabCount       = (uint32_t)ctx.slabs.size();
+	ctx.shared->helperSlabTotalBytes  = slabTotal;
+	ctx.shared->helperSlabUsedBytes   = slabUsed;
+	ctx.shared->helperDedicatedCount  = dedCount;
+	ctx.shared->helperDedicatedBytes  = dedBytes;
+
+	const uint64_t nowMs = GetTickCount64();
+	if (forceVramQuery || nowMs >= ctx.lastTelemetryMs + 1000ull) {
+		ctx.lastTelemetryMs = nowMs;
+		if (ctx.vk.hasMemoryBudget && ctx.vk.physical) {
+			VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT };
+			VkPhysicalDeviceMemoryProperties2 props2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget };
+			vkGetPhysicalDeviceMemoryProperties2(ctx.vk.physical, &props2);
+			uint64_t totBudget = 0ull, totUsage = 0ull;
+			for (uint32_t h = 0; h < props2.memoryProperties.memoryHeapCount && h < VK_MAX_MEMORY_HEAPS; h++) {
+				if (props2.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+					totBudget += (uint64_t)budget.heapBudget[h];
+					totUsage  += (uint64_t)budget.heapUsage[h];
+				}
+			}
+			ctx.shared->helperVramBudgetBytes = totBudget;
+			ctx.shared->helperVramUsageBytes  = totUsage;
+		}
+	}
 }
 
 inline void DrainReleases(AssetServerCtx& ctx, bool forceWait) {
-	if (ctx.deferredReleases.empty()) return;
-	uint64_t completed = 0;
-	if (!forceWait && ctx.getSemaphoreCounter)
-		ctx.getSemaphoreCounter(ctx.vk.device, ctx.semDone, &completed);
-	if (forceWait)
-		vkDeviceWaitIdle(ctx.vk.device);
+	const uint64_t nowMs = GetTickCount64();
+	if (!forceWait) UpdateHelperTelemetry(ctx, false);
+	if (forceWait || nowMs >= ctx.lastOuterSweepMs + 500ull) {
+		ctx.lastOuterSweepMs = nowMs;
+		SweepZeroRefOuterMeshes(ctx, nowMs, forceWait);
+	}
+	DrainRetiredOuterSpans(ctx, nowMs, forceWait);
 
-	for (size_t i = 0; i < ctx.deferredReleases.size(); ) {
-		const ServerResource& r = ctx.deferredReleases[i];
-		if (forceWait || completed >= r.timelineVal) {
-			if (r.image)  vkDestroyImage(ctx.vk.device, r.image, nullptr);
-			if (r.buffer) vkDestroyBuffer(ctx.vk.device, r.buffer, nullptr);
-			if (r.memory) vkFreeMemory(ctx.vk.device, r.memory, nullptr);
-			ctx.deferredReleases[i] = ctx.deferredReleases.back();
-			ctx.deferredReleases.pop_back();
-		} else {
+	if (!ctx.deferredReleases.empty()) {
+		uint64_t completed = 0;
+		if (!forceWait && ctx.getSemaphoreCounter)
+			ctx.getSemaphoreCounter(ctx.vk.device, ctx.semDone, &completed);
+		if (forceWait)
+			vkDeviceWaitIdle(ctx.vk.device);
+
+		for (size_t i = 0; i < ctx.deferredReleases.size(); ) {
+			const ServerResource& r = ctx.deferredReleases[i];
+			if (forceWait || (completed >= r.timelineVal && nowMs >= r.releaseAfterMs)) {
+				if (r.image)  vkDestroyImage(ctx.vk.device, r.image, nullptr);
+				if (r.buffer) vkDestroyBuffer(ctx.vk.device, r.buffer, nullptr);
+				if (r.slabId != 0u) {
+					FreeToTextureSlab(ctx, r.slabId, r.slabOffset, r.slabSize);
+				} else if (r.memory) {
+					vkFreeMemory(ctx.vk.device, r.memory, nullptr);
+				}
+				ctx.deferredReleases[i] = ctx.deferredReleases.back();
+				ctx.deferredReleases.pop_back();
+			} else {
+				i++;
+			}
+		}
+	}
+
+	// Reclaim empty 64 MiB slabs beyond 2 warm slabs per memory type (after 5s grace period)
+	if (!ctx.slabs.empty()) {
+		std::unordered_map<uint32_t, uint32_t> emptyCountByType;
+		for (size_t i = 0; i < ctx.slabs.size(); ) {
+			TextureSlab& slab = ctx.slabs[i];
+			if (slab.liveAllocs == 0u) {
+				bool hasPendingRel = false;
+				for (const ServerResource& dr : ctx.deferredReleases) {
+					if (dr.slabId == slab.slabId) { hasPendingRel = true; break; }
+				}
+				if (hasPendingRel) { i++; continue; }
+				uint32_t& cnt = emptyCountByType[slab.memTypeIndex];
+				cnt++;
+				if (forceWait || (cnt > 2u && slab.emptySinceMs != 0ull && nowMs >= slab.emptySinceMs + 5000ull)) {
+					const uint32_t freedId = slab.slabId;
+					if (slab.memory) vkFreeMemory(ctx.vk.device, slab.memory, nullptr);
+					if (!forceWait) {
+						NvrAssetCompletion sc = {};
+						sc.op         = NVR_ASSET_OP_SLAB_FREED;
+						sc.status     = 0;
+						sc.resourceId = freedId;
+						snprintf(sc.detail, sizeof(sc.detail), "slab=%u freed", freedId);
+						PushCompletion(ctx, sc);
+					}
+					ctx.slabs.erase(ctx.slabs.begin() + i);
+					Log("AssetServer: freed empty 64 MiB shared slab #%u (remainingSlabs=%u)",
+						freedId, (unsigned)ctx.slabs.size());
+					continue;
+				}
+			}
 			i++;
 		}
 	}
@@ -192,9 +779,14 @@ inline void HandleListSuffixes(AssetServerCtx& ctx, const NvrAssetRequest& req) 
 
 	std::unordered_map<std::string, uint8_t> seen;
 	size_t writePos = 0;
-	const size_t cap = (ctx.bulkPtr && ctx.shared->bulkBytes > 1u) ? (size_t)ctx.shared->bulkBytes - 1u : 0u;
+	const size_t totalCap = (ctx.bulkPtr && ctx.shared) ? (size_t)ctx.shared->bulkBytes : 0u;
+	const size_t bulkOff  = (req.resourceId < totalCap) ? (size_t)req.resourceId : 0u;
+	const size_t avail    = totalCap - bulkOff;
+	const size_t reqCap   = (req.size > 0 && req.size <= avail) ? (size_t)req.size : avail;
+	const size_t cap      = (reqCap > 1u) ? (reqCap - 1u) : 0u;
+	uint8_t* dstPtr       = ctx.bulkPtr ? (ctx.bulkPtr + bulkOff) : nullptr;
 	uint32_t matchCount = 0;
-	if (!suffixes.empty() && cap > 0u) {
+	if (!suffixes.empty() && cap > 0u && dstPtr) {
 		for (const auto& arc : ctx.fs.archives) {
 			for (const auto& kv : arc->entries) {
 				const std::string& path = kv.first;
@@ -208,13 +800,13 @@ inline void HandleListSuffixes(AssetServerCtx& ctx, const NvrAssetRequest& req) 
 				if (!matched || !seen.emplace(path, 1).second) continue;
 				const size_t needed = path.size() + 1u;
 				if (writePos + needed > cap) break;
-				memcpy(ctx.bulkPtr + writePos, path.data(), path.size());
+				memcpy(dstPtr + writePos, path.data(), path.size());
 				writePos += path.size();
-				ctx.bulkPtr[writePos++] = '\n';
+				dstPtr[writePos++] = '\n';
 				matchCount++;
 			}
 		}
-		ctx.bulkPtr[writePos] = '\0';
+		dstPtr[writePos] = '\0';
 	}
 	c.bufferSize = writePos;
 	snprintf(c.detail, sizeof(c.detail), "%u matches", matchCount);
@@ -226,7 +818,7 @@ inline void CloseParentHandle(AssetServerCtx& ctx, HANDLE parentHandle) {
 		DuplicateHandle(ctx.parentProc, parentHandle, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
 }
 
-inline void HandleLoadTextureBatch(AssetServerCtx& ctx, std::deque<NvrAssetRequest>& q) {
+inline void HandleLoadTextureBatch(AssetServerCtx& ctx, std::deque<NvrAssetRequest>& q, std::deque<DecodedTexJob>& preDecoded) {
 	struct BatchItem {
 		NvrAssetRequest req = {};
 		const char* srcTag = nullptr;
@@ -235,69 +827,75 @@ inline void HandleLoadTextureBatch(AssetServerCtx& ctx, std::deque<NvrAssetReque
 		VkDeviceSize stagedOff = 0;
 		VkImage image = VK_NULL_HANDLE;
 		VkDeviceMemory memory = VK_NULL_HANDLE;
+		uint32_t slabId = 0;
+		uint64_t slabOffset = 0;
 		uint32_t memType = 0;
 		VkDeviceSize allocSize = 0;
 		HANDLE parentHandle = nullptr;
-		VkBufferImageCopy copiesBase = {};
 		uint32_t imgFlags = 0;
 		bool valid = false;
 	};
 
-	constexpr size_t kMaxBatchCount = 64u;
-	constexpr VkDeviceSize kMaxBatchStaging = 64ull * 1024ull * 1024ull;
+	constexpr size_t kMaxBatchCount = 32u;
+	constexpr VkDeviceSize kMaxBatchStaging = 32ull * 1024ull * 1024ull;
+
+	if (preDecoded.empty() && !q.empty()) {
+		const size_t n = (std::min)(q.size(), kMaxBatchCount);
+		std::vector<DecodedTexJob> jobs(n);
+		for (size_t i = 0; i < n; i++) {
+			jobs[i].req = q.front();
+			q.pop_front();
+		}
+		ctx.workerPool.Run(jobs.data(), jobs.size(), &ctx.fs);
+		for (size_t i = 0; i < jobs.size(); i++)
+			preDecoded.push_back(std::move(jobs[i]));
+	}
 
 	std::vector<BatchItem> items;
 	items.reserve(kMaxBatchCount);
 	VkDeviceSize totalStaging = 0;
 
-	while (!q.empty() && items.size() < kMaxBatchCount) {
-		const NvrAssetRequest req = q.front();
-		std::vector<uint8_t> rawFile;
-		const char* srcTag = nullptr;
-		if (!ctx.fs.ReadAsset(req.relPath, (req.flags & NVR_ASSET_TEX_PREFER_LOOSE) != 0,
-		                      (req.flags & NVR_ASSET_TEX_ALLOW_BSA) != 0, rawFile, &srcTag)) {
-			q.pop_front();
+	while (!preDecoded.empty() && items.size() < kMaxBatchCount) {
+		DecodedTexJob& job = preDecoded.front();
+		if (job.failStatus != 0) {
 			NvrAssetCompletion c = {};
-			c.reqId = req.reqId; c.op = req.op; c.status = -2;
-			strncpy_s(c.detail, sizeof(c.detail), "not found", _TRUNCATE);
-			PushCompletion(ctx, c);
-			continue;
-		}
-		NvrDds::ParsedDds dds;
-		if (!NvrDds::Parse(rawFile, req.minMip, req.maxDim, dds) || !dds.dstPayloadBytes) {
-			static uint32_t sBadDdsLogs = 0;
-			if (sBadDdsLogs < 16u) {
-				sBadDdsLogs++;
-				Log("OuterRing/Texture unsupported or bad DDS: '%s'", req.relPath);
+			c.reqId = job.req.reqId; c.op = job.req.op; c.status = job.failStatus;
+			if (job.failStatus == -3) {
+				static uint32_t sBadDdsLogs = 0;
+				if (sBadDdsLogs < 16u) {
+					sBadDdsLogs++;
+					Log("OuterRing/Texture unsupported or bad DDS: '%s'", job.req.relPath);
+				}
 			}
-			q.pop_front();
-			NvrAssetCompletion c = {};
-			c.reqId = req.reqId; c.op = req.op; c.status = -3;
-			strncpy_s(c.detail, sizeof(c.detail), "unsupported or bad DDS", _TRUNCATE);
+			strncpy_s(c.detail, sizeof(c.detail), job.failDetail, _TRUNCATE);
 			PushCompletion(ctx, c);
+			preDecoded.pop_front();
 			continue;
 		}
 
-		const VkDeviceSize alignedBytes = (dds.dstPayloadBytes + 255ull) & ~255ull;
+		const VkDeviceSize alignedBytes = (job.dds.dstPayloadBytes + 255ull) & ~255ull;
 		if (!items.empty() && totalStaging + alignedBytes > kMaxBatchStaging)
-			break; // leave in q for next batch
+			break; // leave remaining pre-decoded jobs for next batch
 
-		q.pop_front();
 		BatchItem bi = {};
-		bi.req       = req;
-		bi.srcTag    = srcTag;
-		bi.rawFile   = std::move(rawFile);
-		// Re-anchor dds payload pointer after move (std::vector buffer is unchanged on move, but parse/pointer check is trivial)
-		NvrDds::Parse(bi.rawFile, req.minMip, req.maxDim, bi.dds);
+		bi.req       = job.req;
+		bi.srcTag    = job.srcTag;
+		const uint8_t* oldBase = job.rawFile.data();
+		const ptrdiff_t payloadOff = (job.dds.payload && oldBase) ? (job.dds.payload - oldBase) : -1;
+		bi.rawFile   = std::move(job.rawFile);
+		bi.dds       = job.dds;
+		if (payloadOff >= 0) bi.dds.payload = bi.rawFile.data() + payloadOff;
 		bi.stagedOff = totalStaging;
 		bi.valid     = true;
 		totalStaging += alignedBytes;
 		items.push_back(std::move(bi));
+		preDecoded.pop_front();
 	}
 
 	if (items.empty()) return;
 
-	if (!EnsureStaging(ctx, totalStaging)) {
+	UploadSlot* slot = AcquireUploadSlot(ctx, totalStaging);
+	if (!slot) {
 		for (const BatchItem& bi : items) {
 			NvrAssetCompletion c = {};
 			c.reqId = bi.req.reqId; c.op = bi.req.op; c.status = -4;
@@ -316,8 +914,7 @@ inline void HandleLoadTextureBatch(AssetServerCtx& ctx, std::deque<NvrAssetReque
 
 	for (size_t idx = 0; idx < items.size(); idx++) {
 		BatchItem& bi = items[idx];
-		NvrDds::CopyExpandedToStaging(bi.dds, (uint8_t*)ctx.staging.mapped + bi.stagedOff);
-		// Re-parse isn't needed anymore; free source RAM early
+		NvrDds::CopyExpandedToStaging(bi.dds, (uint8_t*)slot->staging.mapped + bi.stagedOff);
 		std::vector<uint8_t>().swap(bi.rawFile);
 		bi.dds.payload = nullptr;
 
@@ -369,48 +966,60 @@ inline void HandleLoadTextureBatch(AssetServerCtx& ctx, std::deque<NvrAssetReque
 		bi.memType   = (uint32_t)memType;
 		bi.allocSize = memReq.size;
 
-		VkExportMemoryAllocateInfo exportInfo = { VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO };
-		exportInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-		VkMemoryDedicatedAllocateInfo dedicatedInfo = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, &exportInfo };
-		dedicatedInfo.image = bi.image;
-		VkMemoryAllocateInfo allocInfo = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &dedicatedInfo };
-		allocInfo.allocationSize  = memReq.size;
-		allocInfo.memoryTypeIndex = bi.memType;
+		VkDeviceMemory slabMem = VK_NULL_HANDLE;
+		if (AllocFromTextureSlabs(ctx, memReq.size, memReq.alignment, bi.memType, bi.slabId, bi.slabOffset, slabMem)) {
+			vr = vkBindImageMemory(ctx.vk.device, bi.image, slabMem, bi.slabOffset);
+			if (vr != VK_SUCCESS) {
+				FreeToTextureSlab(ctx, bi.slabId, bi.slabOffset, bi.allocSize);
+				bi.slabId = 0; bi.slabOffset = 0;
+				vkDestroyImage(ctx.vk.device, bi.image, nullptr); bi.image = VK_NULL_HANDLE;
+				failC.status = -8; snprintf(failC.detail, sizeof(failC.detail), "vkBindImageMemory(slab) %d", (int)vr);
+				PushCompletion(ctx, failC); bi.valid = false; continue;
+			}
+		} else {
+			VkExportMemoryAllocateInfo exportInfo = { VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO };
+			exportInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+			VkMemoryDedicatedAllocateInfo dedicatedInfo = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, &exportInfo };
+			dedicatedInfo.image = bi.image;
+			VkMemoryAllocateInfo allocInfo = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &dedicatedInfo };
+			allocInfo.allocationSize  = memReq.size;
+			allocInfo.memoryTypeIndex = bi.memType;
 
-		vr = vkAllocateMemory(ctx.vk.device, &allocInfo, nullptr, &bi.memory);
-		if (vr != VK_SUCCESS) {
-			vkDestroyImage(ctx.vk.device, bi.image, nullptr); bi.image = VK_NULL_HANDLE;
-			failC.status = -7; snprintf(failC.detail, sizeof(failC.detail), "vkAllocateMemory %d", (int)vr);
-			PushCompletion(ctx, failC); bi.valid = false; continue;
-		}
-		vr = vkBindImageMemory(ctx.vk.device, bi.image, bi.memory, 0);
-		if (vr != VK_SUCCESS) {
-			vkFreeMemory(ctx.vk.device, bi.memory, nullptr);
-			vkDestroyImage(ctx.vk.device, bi.image, nullptr);
-			bi.memory = VK_NULL_HANDLE; bi.image = VK_NULL_HANDLE;
-			failC.status = -8; snprintf(failC.detail, sizeof(failC.detail), "vkBindImageMemory %d", (int)vr);
-			PushCompletion(ctx, failC); bi.valid = false; continue;
-		}
+			vr = vkAllocateMemory(ctx.vk.device, &allocInfo, nullptr, &bi.memory);
+			if (vr != VK_SUCCESS) {
+				vkDestroyImage(ctx.vk.device, bi.image, nullptr); bi.image = VK_NULL_HANDLE;
+				failC.status = -7; snprintf(failC.detail, sizeof(failC.detail), "vkAllocateMemory %d", (int)vr);
+				PushCompletion(ctx, failC); bi.valid = false; continue;
+			}
+			vr = vkBindImageMemory(ctx.vk.device, bi.image, bi.memory, 0);
+			if (vr != VK_SUCCESS) {
+				vkFreeMemory(ctx.vk.device, bi.memory, nullptr);
+				vkDestroyImage(ctx.vk.device, bi.image, nullptr);
+				bi.memory = VK_NULL_HANDLE; bi.image = VK_NULL_HANDLE;
+				failC.status = -8; snprintf(failC.detail, sizeof(failC.detail), "vkBindImageMemory %d", (int)vr);
+				PushCompletion(ctx, failC); bi.valid = false; continue;
+			}
 
-		HANDLE localHandle = nullptr;
-		VkMemoryGetWin32HandleInfoKHR getHandle = { VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR };
-		getHandle.memory     = bi.memory;
-		getHandle.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-		vr = ctx.getMemoryWin32Handle(ctx.vk.device, &getHandle, &localHandle);
-		if (vr != VK_SUCCESS || !localHandle) {
-			vkFreeMemory(ctx.vk.device, bi.memory, nullptr);
-			vkDestroyImage(ctx.vk.device, bi.image, nullptr);
-			bi.memory = VK_NULL_HANDLE; bi.image = VK_NULL_HANDLE;
-			failC.status = -9; snprintf(failC.detail, sizeof(failC.detail), "GetWin32Handle %d", (int)vr);
-			PushCompletion(ctx, failC); bi.valid = false; continue;
-		}
-		if (!DuplicateHandle(GetCurrentProcess(), localHandle, ctx.parentProc, &bi.parentHandle, 0, FALSE,
-		                     DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE)) {
-			vkFreeMemory(ctx.vk.device, bi.memory, nullptr);
-			vkDestroyImage(ctx.vk.device, bi.image, nullptr);
-			bi.memory = VK_NULL_HANDLE; bi.image = VK_NULL_HANDLE;
-			failC.status = -10; snprintf(failC.detail, sizeof(failC.detail), "DuplicateHandle err %lu", GetLastError());
-			PushCompletion(ctx, failC); bi.valid = false; continue;
+			HANDLE localHandle = nullptr;
+			VkMemoryGetWin32HandleInfoKHR getHandle = { VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR };
+			getHandle.memory     = bi.memory;
+			getHandle.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+			vr = ctx.getMemoryWin32Handle(ctx.vk.device, &getHandle, &localHandle);
+			if (vr != VK_SUCCESS || !localHandle) {
+				vkFreeMemory(ctx.vk.device, bi.memory, nullptr);
+				vkDestroyImage(ctx.vk.device, bi.image, nullptr);
+				bi.memory = VK_NULL_HANDLE; bi.image = VK_NULL_HANDLE;
+				failC.status = -9; snprintf(failC.detail, sizeof(failC.detail), "GetWin32Handle %d", (int)vr);
+				PushCompletion(ctx, failC); bi.valid = false; continue;
+			}
+			if (!DuplicateHandle(GetCurrentProcess(), localHandle, ctx.parentProc, &bi.parentHandle, 0, FALSE,
+			                     DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE)) {
+				vkFreeMemory(ctx.vk.device, bi.memory, nullptr);
+				vkDestroyImage(ctx.vk.device, bi.image, nullptr);
+				bi.memory = VK_NULL_HANDLE; bi.image = VK_NULL_HANDLE;
+				failC.status = -10; snprintf(failC.detail, sizeof(failC.detail), "DuplicateHandle err %lu", GetLastError());
+				PushCompletion(ctx, failC); bi.valid = false; continue;
+			}
 		}
 
 		VkImageMemoryBarrier toDst = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
@@ -434,15 +1043,12 @@ inline void HandleLoadTextureBatch(AssetServerCtx& ctx, std::deque<NvrAssetReque
 		readyIndices.push_back(idx);
 	}
 
-	if (readyIndices.empty()) return;
+	if (readyIndices.empty()) {
+		vkEndCommandBuffer(slot->cmdBuf);
+		return;
+	}
 
-	vkResetFences(ctx.vk.device, 1, &ctx.cmdFence);
-	vkResetCommandBuffer(ctx.cmdBuf, 0);
-	VkCommandBufferBeginInfo cbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-	cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	vkBeginCommandBuffer(ctx.cmdBuf, &cbi);
-
-	vkCmdPipelineBarrier(ctx.cmdBuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+	vkCmdPipelineBarrier(slot->cmdBuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
 		0, 0, nullptr, 0, nullptr, (uint32_t)toDstBars.size(), toDstBars.data());
 
 	std::vector<VkBufferImageCopy> copies;
@@ -455,32 +1061,21 @@ inline void HandleLoadTextureBatch(AssetServerCtx& ctx, std::deque<NvrAssetReque
 			copies[m].imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, m, 0, 1 };
 			copies[m].imageExtent      = { bi.dds.mips[m].width, bi.dds.mips[m].height, 1 };
 		}
-		vkCmdCopyBufferToImage(ctx.cmdBuf, ctx.staging.buffer, bi.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		vkCmdCopyBufferToImage(slot->cmdBuf, slot->staging.buffer, bi.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 			(uint32_t)copies.size(), copies.data());
 	}
 
-	vkCmdPipelineBarrier(ctx.cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+	vkCmdPipelineBarrier(slot->cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
 		0, 0, nullptr, 0, nullptr, (uint32_t)toReadBars.size(), toReadBars.data());
 
-	vkEndCommandBuffer(ctx.cmdBuf);
-
 	const uint64_t signalVal = ++ctx.nextTimeline;
-	VkTimelineSemaphoreSubmitInfo tsInfo = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
-	tsInfo.signalSemaphoreValueCount = 1;
-	tsInfo.pSignalSemaphoreValues    = &signalVal;
-
-	VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, &tsInfo };
-	si.commandBufferCount   = 1;
-	si.pCommandBuffers      = &ctx.cmdBuf;
-	si.signalSemaphoreCount = 1;
-	si.pSignalSemaphores    = &ctx.semDone;
-
-	VkResult vr = vkQueueSubmit(ctx.queue, 1, &si, ctx.cmdFence);
+	const VkResult vr = SubmitUploadSlot(ctx, *slot, signalVal);
 	if (vr != VK_SUCCESS) {
 		for (size_t idx : readyIndices) {
 			BatchItem& bi = items[idx];
 			CloseParentHandle(ctx, bi.parentHandle);
-			vkFreeMemory(ctx.vk.device, bi.memory, nullptr);
+			if (bi.slabId != 0u) FreeToTextureSlab(ctx, bi.slabId, bi.slabOffset, bi.allocSize);
+			else if (bi.memory)  vkFreeMemory(ctx.vk.device, bi.memory, nullptr);
 			vkDestroyImage(ctx.vk.device, bi.image, nullptr);
 			NvrAssetCompletion c = {};
 			c.reqId = bi.req.reqId; c.op = bi.req.op; c.status = -11;
@@ -489,12 +1084,19 @@ inline void HandleLoadTextureBatch(AssetServerCtx& ctx, std::deque<NvrAssetReque
 		}
 		return;
 	}
-	vkWaitForFences(ctx.vk.device, 1, &ctx.cmdFence, VK_TRUE, UINT64_MAX);
 
 	for (size_t idx : readyIndices) {
 		const BatchItem& bi = items[idx];
 		const uint64_t resId = ctx.nextResourceId++;
-		ctx.resources.emplace(resId, ServerResource { bi.image, VK_NULL_HANDLE, bi.memory, signalVal });
+		ServerResource res = {};
+		res.image       = bi.image;
+		res.memory      = bi.slabId ? VK_NULL_HANDLE : bi.memory;
+		res.timelineVal = signalVal;
+		res.slabId      = bi.slabId;
+		res.slabOffset  = bi.slabOffset;
+		res.slabSize    = bi.allocSize;
+		res.allocSize   = bi.allocSize;
+		ctx.resources.emplace(resId, res);
 
 		NvrAssetCompletion c = {};
 		c.reqId           = bi.req.reqId;
@@ -512,8 +1114,10 @@ inline void HandleLoadTextureBatch(AssetServerCtx& ctx, std::deque<NvrAssetReque
 		c.layout          = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 		c.memoryTypeIndex = bi.memType;
 		c.allocationSize  = bi.allocSize;
-		c.dedicated       = 1u;
+		c.dedicated       = bi.slabId ? 0u : 1u;
 		c.allowSrgbView   = bi.dds.allowSrgbView ? 1u : 0u;
+		c.slabId          = bi.slabId;
+		c.slabOffset      = bi.slabOffset;
 		strncpy_s(c.detail, sizeof(c.detail), bi.srcTag ? bi.srcTag : "", _TRUNCATE);
 		PushCompletion(ctx, c);
 	}
@@ -617,6 +1221,7 @@ inline bool DuplicateExportedMemoryHandle(AssetServerCtx& ctx, VkDeviceMemory me
 }
 
 inline void DestroyOuterBuffers(AssetServerCtx& ctx) {
+	WaitAllUploadSlots(ctx);
 	if (ctx.outerVertBuf.buffer) vkDestroyBuffer(ctx.vk.device, ctx.outerVertBuf.buffer, nullptr);
 	if (ctx.outerVertBuf.memory) vkFreeMemory(ctx.vk.device, ctx.outerVertBuf.memory, nullptr);
 	if (ctx.outerIdxBuf.buffer)  vkDestroyBuffer(ctx.vk.device, ctx.outerIdxBuf.buffer, nullptr);
@@ -635,13 +1240,20 @@ inline void HandleUploadBuffer(AssetServerCtx& ctx, const NvrAssetRequest& req) 
 
 	const uint64_t bulkOffset = req.resourceId;
 	const uint64_t bytes = req.size;
-	if (!bytes || !ctx.bulkPtr || bulkOffset + bytes > ctx.shared->bulkBytes || !EnsureStaging(ctx, bytes)) {
+	if (!bytes || !ctx.bulkPtr || bulkOffset > ctx.shared->bulkBytes || bytes > ctx.shared->bulkBytes - bulkOffset) {
 		c.status = -2;
 		strncpy_s(c.detail, sizeof(c.detail), "bad bulk buffer range", _TRUNCATE);
 		PushCompletion(ctx, c);
 		return;
 	}
-	memcpy(ctx.staging.mapped, ctx.bulkPtr + bulkOffset, (size_t)bytes);
+	UploadSlot* slot = AcquireUploadSlot(ctx, bytes);
+	if (!slot) {
+		c.status = -2;
+		strncpy_s(c.detail, sizeof(c.detail), "staging alloc failed", _TRUNCATE);
+		PushCompletion(ctx, c);
+		return;
+	}
+	memcpy(slot->staging.mapped, ctx.bulkPtr + bulkOffset, (size_t)bytes);
 
 	const bool useBda = (req.extra & 1u) != 0;
 	VkBufferUsageFlags usage = (VkBufferUsageFlags)req.flags | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -651,19 +1263,14 @@ inline void HandleUploadBuffer(AssetServerCtx& ctx, const NvrAssetRequest& req) 
 	VkDeviceSize allocSize = 0;
 	HANDLE parentHandle = nullptr;
 	if (!CreateExportableBuffer(ctx, bytes, usage, useBda, buffer, memory, memType, allocSize, parentHandle, c.detail, sizeof(c.detail))) {
+		vkEndCommandBuffer(slot->cmdBuf);
 		c.status = -3;
 		PushCompletion(ctx, c);
 		return;
 	}
 
-	vkResetFences(ctx.vk.device, 1, &ctx.cmdFence);
-	vkResetCommandBuffer(ctx.cmdBuf, 0);
-	VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	vkBeginCommandBuffer(ctx.cmdBuf, &bi);
-
 	VkBufferCopy region = { 0, 0, bytes };
-	vkCmdCopyBuffer(ctx.cmdBuf, ctx.staging.buffer, buffer, 1, &region);
+	vkCmdCopyBuffer(slot->cmdBuf, slot->staging.buffer, buffer, 1, &region);
 
 	VkBufferMemoryBarrier bar = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
 	bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -671,23 +1278,11 @@ inline void HandleUploadBuffer(AssetServerCtx& ctx, const NvrAssetRequest& req) 
 	bar.buffer        = buffer;
 	bar.offset        = 0;
 	bar.size          = VK_WHOLE_SIZE;
-	vkCmdPipelineBarrier(ctx.cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+	vkCmdPipelineBarrier(slot->cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
 		0, 0, nullptr, 1, &bar, 0, nullptr);
 
-	vkEndCommandBuffer(ctx.cmdBuf);
-
 	const uint64_t signalVal = ++ctx.nextTimeline;
-	VkTimelineSemaphoreSubmitInfo tsInfo = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
-	tsInfo.signalSemaphoreValueCount = 1;
-	tsInfo.pSignalSemaphoreValues    = &signalVal;
-
-	VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, &tsInfo };
-	si.commandBufferCount   = 1;
-	si.pCommandBuffers      = &ctx.cmdBuf;
-	si.signalSemaphoreCount = 1;
-	si.pSignalSemaphores    = &ctx.semDone;
-
-	VkResult vr = vkQueueSubmit(ctx.queue, 1, &si, ctx.cmdFence);
+	const VkResult vr = SubmitUploadSlot(ctx, *slot, signalVal);
 	if (vr != VK_SUCCESS) {
 		CloseParentHandle(ctx, parentHandle);
 		vkFreeMemory(ctx.vk.device, memory, nullptr);
@@ -697,10 +1292,13 @@ inline void HandleUploadBuffer(AssetServerCtx& ctx, const NvrAssetRequest& req) 
 		PushCompletion(ctx, c);
 		return;
 	}
-	vkWaitForFences(ctx.vk.device, 1, &ctx.cmdFence, VK_TRUE, UINT64_MAX);
 
 	const uint64_t resId = ctx.nextResourceId++;
-	ctx.resources.emplace(resId, ServerResource { VK_NULL_HANDLE, buffer, memory, signalVal });
+	ServerResource res = {};
+	res.buffer      = buffer;
+	res.memory      = memory;
+	res.timelineVal = signalVal;
+	ctx.resources.emplace(resId, res);
 
 	c.status          = 0;
 	c.resourceId      = resId;
@@ -720,8 +1318,18 @@ inline void HandleInitOuterBuffers(AssetServerCtx& ctx, const NvrAssetRequest& r
 	c.reqId = req.reqId;
 	c.op    = req.op;
 
-	const uint64_t kVertBytes = 512ull * 1024ull * 1024ull; // 8,388,608 * 64B GpuWorldVertex (64-bit VRAM)
-	const uint64_t kIdxBytes  = 192ull * 1024ull * 1024ull; // 50,331,648 * 4B uint32 indices (64-bit VRAM)
+	const bool is8GbGpu = (ctx.shared->deviceLocalVramMB > 0u && ctx.shared->deviceLocalVramMB <= 8704u);
+	ctx.outerMaxAllVerts   = is8GbGpu ? 8388608u  : 16777216u; // 256 MiB or 512 MiB @ 32B NvrOuterVertex
+	ctx.outerMaxAllIndices = is8GbGpu ? 33554432u : 50331648u; // 128 MiB or 192 MiB @ 4B uint32 index
+	ctx.outerStaticMaxVerts   = ctx.outerMaxAllVerts   - AssetServerCtx::kTerrainSlots * AssetServerCtx::kTerrainSlotVerts - AssetServerCtx::kGrassSlots * AssetServerCtx::kGrassSlotVerts;
+	ctx.outerStaticMaxIndices = ctx.outerMaxAllIndices - AssetServerCtx::kTerrainSlots * AssetServerCtx::kTerrainSlotIdx   - AssetServerCtx::kGrassSlots * AssetServerCtx::kGrassSlotIdx;
+	ctx.outerTerrainVertBase  = ctx.outerStaticMaxVerts;
+	ctx.outerTerrainIdxBase   = ctx.outerStaticMaxIndices;
+	ctx.outerGrassVertBase    = ctx.outerTerrainVertBase + AssetServerCtx::kTerrainSlots * AssetServerCtx::kTerrainSlotVerts;
+	ctx.outerGrassIdxBase     = ctx.outerTerrainIdxBase  + AssetServerCtx::kTerrainSlots * AssetServerCtx::kTerrainSlotIdx;
+
+	const uint64_t kVertBytes = (uint64_t)ctx.outerMaxAllVerts * sizeof(NvrOuterVertex);
+	const uint64_t kIdxBytes  = (uint64_t)ctx.outerMaxAllIndices * sizeof(uint32_t);
 
 	if (req.extra == 0u) {
 		vkDeviceWaitIdle(ctx.vk.device);
@@ -750,6 +1358,7 @@ inline void HandleInitOuterBuffers(AssetServerCtx& ctx, const NvrAssetRequest& r
 	}
 
 	if (ctx.outerIdxBuf.buffer || ctx.outerIdxBuf.memory) {
+		WaitAllUploadSlots(ctx);
 		vkDeviceWaitIdle(ctx.vk.device);
 		if (ctx.outerIdxBuf.buffer) vkDestroyBuffer(ctx.vk.device, ctx.outerIdxBuf.buffer, nullptr);
 		if (ctx.outerIdxBuf.memory) vkFreeMemory(ctx.vk.device, ctx.outerIdxBuf.memory, nullptr);
@@ -783,8 +1392,10 @@ inline void HandleScanWorld(AssetServerCtx& ctx, const NvrAssetRequest& req) {
 	c.op    = req.op;
 
 	std::vector<std::string> plugins;
-	if (ctx.bulkPtr && req.size > 0 && req.size <= ctx.shared->bulkBytes) {
-		const char* p = reinterpret_cast<const char*>(ctx.bulkPtr);
+	const size_t totalCap = (ctx.bulkPtr && ctx.shared) ? (size_t)ctx.shared->bulkBytes : 0u;
+	const size_t bulkOff  = (req.resourceId < totalCap) ? (size_t)req.resourceId : 0u;
+	if (ctx.bulkPtr && req.size > 0 && bulkOff + (size_t)req.size <= totalCap) {
+		const char* p = reinterpret_cast<const char*>(ctx.bulkPtr + bulkOff);
 		const size_t n = (size_t)req.size;
 		size_t start = 0;
 		for (size_t i = 0; i <= n; i++) {
@@ -801,6 +1412,7 @@ inline void HandleScanWorld(AssetServerCtx& ctx, const NvrAssetRequest& req) {
 		return;
 	}
 
+	WaitAllUploadSlots(ctx);
 	ctx.outerMeshCache.clear();
 	ctx.outerGrassCache.clear();
 	ResetOuterPartitions(ctx);
@@ -840,6 +1452,55 @@ inline std::string FindRmaosTex(const NvrBsa::AssetFilesystem& fs, const std::st
 	return {};
 }
 
+inline void ReleaseCellNifs(AssetServerCtx& ctx, const std::vector<std::string>& oldPaths, const std::unordered_set<std::string>* keepSet, uint64_t readyMs) {
+	(void)readyMs;
+	const uint64_t nowMs = GetTickCount64();
+	for (const std::string& p : oldPaths) {
+		if (keepSet && keepSet->count(p)) continue;
+		auto mit = ctx.outerMeshCache.find(p);
+		if (mit == ctx.outerMeshCache.end()) continue;
+		if (mit->second.refCount > 0u) mit->second.refCount--;
+		if (mit->second.refCount == 0u) {
+			mit->second.zeroRefSinceMs = nowMs;
+		}
+	}
+}
+
+inline void HandleEvictOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req, std::deque<NvrAssetRequest>& qCell) {
+	if (req.flags == 1u) {
+		WaitAllUploadSlots(ctx);
+		ctx.outerMeshCache.clear();
+		ResetOuterPartitions(ctx);
+		return;
+	}
+	const int32_t cx = (int32_t)req.minMip;
+	const int32_t cy = (int32_t)req.maxDim;
+	const int64_t key = NvrEsm::WorldCatalog::CellKey(cx, cy);
+	if (req.resourceId != 0ull) {
+		for (auto it = qCell.begin(); it != qCell.end(); ) {
+			if (it->reqId == req.resourceId) {
+				NvrAssetCompletion staleC = {};
+				staleC.reqId = it->reqId;
+				staleC.op = it->op;
+				staleC.status = -1;
+				strncpy_s(staleC.detail, sizeof(staleC.detail), "cancelled by client evict", _TRUNCATE);
+				PushCompletion(ctx, staleC);
+				it = qCell.erase(it);
+			} else {
+				++it;
+			}
+		}
+		auto ridIt = ctx.outerCellLastReqId.find(key);
+		if (ridIt == ctx.outerCellLastReqId.end() || ridIt->second != req.resourceId) return;
+	}
+	auto cit = ctx.outerCellNifs.find(key);
+	if (cit == ctx.outerCellNifs.end()) return;
+	const uint64_t readyMs = GetTickCount64() + 500ull;
+	ReleaseCellNifs(ctx, cit->second, nullptr, readyMs);
+	ctx.outerCellNifs.erase(cit);
+	ctx.outerCellLastReqId.erase(key);
+}
+
 inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req, int mode) {
 	// mode: 0 = static/tree objects, 1 = splat terrain quads, 2 = batched distant grass chunks
 	NvrAssetCompletion c = {};
@@ -867,10 +1528,18 @@ inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req,
 		return;
 	}
 
+	struct PendingSpanUpload {
+		uint64_t                    vertDstOff = 0; // element index
+		uint64_t                    idxDstOff = 0;  // element index
+		std::vector<NvrOuterVertex> verts;
+		std::vector<uint32_t>       indices;
+	};
+	std::vector<PendingSpanUpload> spanUploads;
+
 	uint32_t batchVertStart = 0;
 	uint32_t batchIdxStart  = 0;
-	std::vector<NvrGpuWorldVertex> newVerts;
-	std::vector<uint32_t>          newIndices;
+	std::vector<NvrOuterVertex> newVerts;
+	std::vector<uint32_t>       newIndices;
 
 	std::vector<NvrOuterSubmeshInst> insts;
 	std::vector<std::string> texPaths;
@@ -885,16 +1554,61 @@ inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req,
 		return idx;
 	};
 
+	bool anySpanSkipped = false;
+	const int64_t cellKey = NvrEsm::WorldCatalog::CellKey(cx, cy);
+	std::unordered_set<std::string> usedNifs;
+	std::vector<std::string> newlyUploadedNifs;
+	auto rollbackNewNifs = [&]() {
+		for (const std::string& np : newlyUploadedNifs) {
+			auto mit = ctx.outerMeshCache.find(np);
+			if (mit == ctx.outerMeshCache.end()) continue;
+			AssetServerCtx::OuterMeshEntry& me = mit->second;
+			if (me.vertCount > 0u) ctx.outerStaticVertAlloc.Free(me.vertStart, me.vertCount);
+			if (me.idxCount > 0u) ctx.outerStaticIdxAlloc.Free(me.idxStart, me.idxCount);
+			me.tried = false;
+			me.vertStart = me.vertCount = me.idxStart = me.idxCount = 0u;
+			me.subs.clear();
+		}
+		newlyUploadedNifs.clear();
+	};
 	if (mode == 0) {
 	const float minBoundRad = (float)req.extra;
-	batchVertStart = ctx.outerVertCursor;
-	batchIdxStart  = ctx.outerIdxCursor;
-	auto cit = ctx.outerCatalog.cells.find(NvrEsm::WorldCatalog::CellKey(cx, cy));
+	auto allocOuterSpan = [&](uint32_t needV, uint32_t needI, uint32_t& outV, uint32_t& outI, const char* nifPath) -> bool {
+		auto tryAlloc = [&]() -> bool {
+			if (!ctx.outerStaticVertAlloc.Alloc(needV, outV)) return false;
+			if (!ctx.outerStaticIdxAlloc.Alloc(needI, outI)) {
+				ctx.outerStaticVertAlloc.Free(outV, needV);
+				outV = 0u;
+				return false;
+			}
+			return true;
+		};
+		if (tryAlloc()) return true;
+		const uint64_t sweepNow = GetTickCount64();
+		const std::string protectedPath(nifPath);
+		SweepZeroRefOuterMeshes(ctx, sweepNow, true, &protectedPath, &usedNifs);
+		DrainRetiredOuterSpans(ctx, sweepNow, false);
+		if (tryAlloc()) return true;
+		static uint32_t sWarnCount = 0u;
+		if (sWarnCount < 16u) {
+			sWarnCount++;
+			Log("OuterRing static pool full (v=%u/%u i=%u/%u), skipping %s (need +%uv +%ui)",
+				ctx.outerStaticVertAlloc.used, ctx.outerStaticMaxVerts,
+				ctx.outerStaticIdxAlloc.used, ctx.outerStaticMaxIndices,
+				nifPath, needV, needI);
+		}
+		return false;
+	};
+	auto cit = ctx.outerCatalog.cells.find(cellKey);
 	if (cit != ctx.outerCatalog.cells.end()) {
 		std::vector<uint8_t> nifBytes;
 		std::vector<NvrNif::ParsedSubmesh> parsed;
 		for (const NvrEsm::OuterPlacement& pl : cit->second) {
 			AssetServerCtx::OuterMeshEntry& entry = ctx.outerMeshCache[pl.nifPath];
+			if (!entry.tried && minBoundRad > 0.0f && !pl.isWater && entry.cachedUnitMaxRad >= 0.0f &&
+				entry.cachedUnitMaxRad * pl.scale < minBoundRad) {
+				continue;
+			}
 			if (!entry.tried) {
 				if (pl.nifPath.compare(0, 4, "spt:") == 0) {
 					auto sit = ctx.outerCatalog.sptDefs.find(pl.nifPath);
@@ -902,6 +1616,13 @@ inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req,
 						entry.tried = true;
 					} else {
 						const NvrEsm::SptDef& sd = sit->second;
+						if (minBoundRad > 0.0f && !pl.isWater) {
+							const float dx = sd.width * 1.15f;
+							const float dy = sd.width * 1.15f;
+							const float dz = sd.height + 4.0f;
+							const float rad = 0.5f * pl.scale * sqrtf(dx * dx + dy * dy + dz * dz);
+							if (rad < minBoundRad) continue;
+						}
 						std::string texPath;
 						if (!sd.billboardTex.empty() && ctx.fs.AssetExists(sd.billboardTex))
 							texPath = sd.billboardTex;
@@ -914,19 +1635,16 @@ inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req,
 							const float H = sd.height;
 							const uint32_t needV = sd.isBush ? 16u : 12u;
 							const uint32_t needI = sd.isBush ? 24u : 18u;
-							if (ctx.outerVertCursor + needV > AssetServerCtx::kStaticMaxVerts ||
-							    ctx.outerIdxCursor + needI > AssetServerCtx::kStaticMaxIndices) {
-								static uint32_t sSptWarn = 0;
-								if (sSptWarn < 8u) {
-									sSptWarn++;
-									Log("OuterRing static pool full (%u/%u v, %u/%u i), skipping %s",
-										ctx.outerVertCursor, AssetServerCtx::kStaticMaxVerts,
-										ctx.outerIdxCursor, AssetServerCtx::kStaticMaxIndices,
-										pl.nifPath.c_str());
-								}
+							uint32_t vStart = 0, iStart = 0;
+							if (!allocOuterSpan(needV, needI, vStart, iStart, pl.nifPath.c_str())) {
+								anySpanSkipped = true;
 								continue;
 							}
-							entry.tried = true;
+							entry.tried     = true;
+							entry.vertStart = vStart;
+							entry.vertCount = needV;
+							entry.idxStart  = iStart;
+							entry.idxCount  = needI;
 							static uint32_t sSptLogs = 0;
 							if (sSptLogs < 8u) {
 								sSptLogs++;
@@ -935,8 +1653,8 @@ inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req,
 							}
 
 							AssetServerCtx::CachedSubmesh cs = {};
-							cs.vertexOffset = (int32_t)ctx.outerVertCursor;
-							cs.firstIndex   = ctx.outerIdxCursor;
+							cs.vertexOffset = (int32_t)vStart;
+							cs.firstIndex   = iStart;
 							cs.indexCount   = needI;
 							cs.nifShapeIdx  = -1;
 							// matClass=2 | TWO_SIDED | ALPHA_TEST | HAS_SUN | NO_HIGHLIGHT | IS_EXTERIOR
@@ -957,8 +1675,14 @@ inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req,
 								v.normV[0] = nx; v.normV[1] = ny; v.normV[2] = nz; v.normV[3] = vCoord;
 								v.tanSign[0] = 1.0f; v.tanSign[1] = 0.0f; v.tanSign[2] = 0.0f; v.tanSign[3] = 0.0f;
 								v.extra[0] = 0xFFFFFFFFu;
-								return v;
+								return PackOuterVertex(v);
 							};
+
+							PendingSpanUpload spU = {};
+							spU.vertDstOff = vStart;
+							spU.idxDstOff  = iStart;
+							spU.verts.reserve(needV);
+							spU.indices.reserve(needI);
 
 							static const float kAngs[3] = { 0.0f, 1.04719755f, 2.09439510f }; // 0, 60, 120 deg
 							uint32_t vBase = 0;
@@ -968,58 +1692,74 @@ inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req,
 								const float x1 =  ca * halfW, y1 =  sa * halfW;
 								const float tx0 = x0 * 1.14f, ty0 = y0 * 1.14f;
 								const float tx1 = x1 * 1.14f, ty1 = y1 * 1.14f;
-								newVerts.push_back(makeVert(x0,  y0,  0.0f, 0.0f, 1.0f));
-								newVerts.push_back(makeVert(x1,  y1,  0.0f, 1.0f, 1.0f));
-								newVerts.push_back(makeVert(tx1, ty1, H,    1.0f, 0.0f));
-								newVerts.push_back(makeVert(tx0, ty0, H,    0.0f, 0.0f));
-								newIndices.push_back(vBase + 0u); newIndices.push_back(vBase + 1u); newIndices.push_back(vBase + 2u);
-								newIndices.push_back(vBase + 0u); newIndices.push_back(vBase + 2u); newIndices.push_back(vBase + 3u);
+								spU.verts.push_back(makeVert(x0,  y0,  0.0f, 0.0f, 1.0f));
+								spU.verts.push_back(makeVert(x1,  y1,  0.0f, 1.0f, 1.0f));
+								spU.verts.push_back(makeVert(tx1, ty1, H,    1.0f, 0.0f));
+								spU.verts.push_back(makeVert(tx0, ty0, H,    0.0f, 0.0f));
+								spU.indices.push_back(vBase + 0u); spU.indices.push_back(vBase + 1u); spU.indices.push_back(vBase + 2u);
+								spU.indices.push_back(vBase + 0u); spU.indices.push_back(vBase + 2u); spU.indices.push_back(vBase + 3u);
 								vBase += 4u;
 							}
 							if (sd.isBush) {
-								// 32-deg angled crown quad fills aerial silhouette when flying above bushes
 								const float zc = H * 0.35f;
 								const float dz = H * 0.28f;
 								const float cw = halfW * 0.85f;
-								newVerts.push_back(makeVert(-cw, -cw, zc - dz, 0.0f, 1.0f));
-								newVerts.push_back(makeVert( cw, -cw, zc - dz, 1.0f, 1.0f));
-								newVerts.push_back(makeVert( cw,  cw, zc + dz, 1.0f, 0.0f));
-								newVerts.push_back(makeVert(-cw,  cw, zc + dz, 0.0f, 0.0f));
-								newIndices.push_back(vBase + 0u); newIndices.push_back(vBase + 1u); newIndices.push_back(vBase + 2u);
-								newIndices.push_back(vBase + 0u); newIndices.push_back(vBase + 2u); newIndices.push_back(vBase + 3u);
+								spU.verts.push_back(makeVert(-cw, -cw, zc - dz, 0.0f, 1.0f));
+								spU.verts.push_back(makeVert( cw, -cw, zc - dz, 1.0f, 1.0f));
+								spU.verts.push_back(makeVert( cw,  cw, zc + dz, 1.0f, 0.0f));
+								spU.verts.push_back(makeVert(-cw,  cw, zc + dz, 0.0f, 0.0f));
+								spU.indices.push_back(vBase + 0u); spU.indices.push_back(vBase + 1u); spU.indices.push_back(vBase + 2u);
+								spU.indices.push_back(vBase + 0u); spU.indices.push_back(vBase + 2u); spU.indices.push_back(vBase + 3u);
 							}
-							ctx.outerVertCursor += needV;
-							ctx.outerIdxCursor  += needI;
+							spanUploads.push_back(std::move(spU));
 							entry.subs.push_back(std::move(cs));
+							newlyUploadedNifs.push_back(pl.nifPath);
 						}
 					}
 				} else if (ctx.fs.ReadAsset(pl.nifPath.c_str(), true, true, nifBytes) && NvrNif::ExtractStatic(nifBytes, parsed)) {
+					float unitMaxRad = 0.0f;
+					for (const NvrNif::ParsedSubmesh& ps : parsed) {
+						const float dx = ps.bmax[0] - ps.bmin[0];
+						const float dy = ps.bmax[1] - ps.bmin[1];
+						const float dz = ps.bmax[2] - ps.bmin[2];
+						const float urad = 0.5f * sqrtf(dx * dx + dy * dy + dz * dz);
+						if (urad > unitMaxRad) unitMaxRad = urad;
+					}
+					entry.cachedUnitMaxRad = unitMaxRad;
+					if (minBoundRad > 0.0f && !pl.isWater && unitMaxRad * pl.scale < minBoundRad) {
+						continue; // skip clutter before allocating pool space; keep cachedUnitMaxRad for fast reject next time
+					}
 					uint32_t needV = 0, needI = 0;
 					for (const NvrNif::ParsedSubmesh& ps : parsed) {
+						if (ps.vertices.empty() || ps.indices.empty()) continue;
 						needV += (uint32_t)ps.vertices.size();
 						needI += (uint32_t)ps.indices.size();
 					}
-					if (ctx.outerVertCursor + needV > AssetServerCtx::kStaticMaxVerts ||
-					    ctx.outerIdxCursor + needI > AssetServerCtx::kStaticMaxIndices) {
-						static uint32_t sWarnCount = 0;
-						if (sWarnCount < 16u) {
-							sWarnCount++;
-							Log("OuterRing static pool full (%u/%u v, %u/%u i), skipping %s (need +%uv +%ui)",
-								ctx.outerVertCursor, AssetServerCtx::kStaticMaxVerts,
-								ctx.outerIdxCursor, AssetServerCtx::kStaticMaxIndices,
-								pl.nifPath.c_str(), needV, needI);
-						}
-						continue; // Do NOT mark entry.tried = true on allocation failure
+					uint32_t vStart = 0, iStart = 0;
+					if (!allocOuterSpan(needV, needI, vStart, iStart, pl.nifPath.c_str())) {
+						anySpanSkipped = true;
+						continue;
 					}
-					entry.tried = true;
+					entry.tried     = true;
+					entry.vertStart = vStart;
+					entry.vertCount = needV;
+					entry.idxStart  = iStart;
+					entry.idxCount  = needI;
+
+					PendingSpanUpload spU = {};
+					spU.vertDstOff = vStart;
+					spU.idxDstOff  = iStart;
+					spU.verts.reserve(needV);
+					spU.indices.reserve(needI);
+					uint32_t subVOff = 0u, subIOff = 0u;
 					for (const NvrNif::ParsedSubmesh& ps : parsed) {
 						const uint32_t nv = (uint32_t)ps.vertices.size();
 						const uint32_t ni = (uint32_t)ps.indices.size();
 						if (!nv || !ni) continue;
 
 						AssetServerCtx::CachedSubmesh cs = {};
-						cs.vertexOffset = (int32_t)ctx.outerVertCursor;
-						cs.firstIndex   = ctx.outerIdxCursor;
+						cs.vertexOffset = (int32_t)(vStart + subVOff);
+						cs.firstIndex   = iStart + subIOff;
 						cs.indexCount   = ni;
 						cs.flags        = ps.flags;
 						memcpy(cs.bmin, ps.bmin, 12);
@@ -1037,16 +1777,23 @@ inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req,
 						cs.rmaosTex     = FindRmaosTex(ctx.fs, cs.diffuseTex);
 						if (!cs.rmaosTex.empty()) ctx.outerRmaosHits++;
 
-						newVerts.insert(newVerts.end(), ps.vertices.begin(), ps.vertices.end());
-						newIndices.insert(newIndices.end(), ps.indices.begin(), ps.indices.end());
-						ctx.outerVertCursor += nv;
-						ctx.outerIdxCursor  += ni;
+						for (const NvrGpuWorldVertex& gv : ps.vertices)
+							spU.verts.push_back(PackOuterVertex(gv));
+						spU.indices.insert(spU.indices.end(), ps.indices.begin(), ps.indices.end());
+						subVOff += nv;
+						subIOff += ni;
 						entry.subs.push_back(std::move(cs));
 					}
+					if (!spU.verts.empty() || !spU.indices.empty())
+						spanUploads.push_back(std::move(spU));
+					newlyUploadedNifs.push_back(pl.nifPath);
 				} else {
 					entry.tried = true; // missing/unparseable NIF
 				}
 			}
+
+			if (entry.tried && !entry.subs.empty())
+				usedNifs.insert(pl.nifPath);
 
 			const std::vector<NvrEsm::AltTex>* altList = nullptr;
 			if (pl.baseFid) {
@@ -1162,24 +1909,13 @@ inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req,
 	}
 	}
 
-	if (mode == 0) {
-		++ctx.outerStaticCellLoads;
-		if (ctx.outerStaticCellLoads == 24u || (ctx.outerStaticCellLoads % 64u) == 0u) {
-			Log("outerStaticPool loads=%u verts=%u/%u idx=%u/%u rmaos=%u",
-				ctx.outerStaticCellLoads,
-				ctx.outerVertCursor, AssetServerCtx::kStaticMaxVerts,
-				ctx.outerIdxCursor, AssetServerCtx::kStaticMaxIndices,
-				ctx.outerRmaosHits);
-		}
-	}
-
 	// Emit real ESM splat-textured outer-ring terrain quadrants (4 x 17x17 quads = 33x33 cell grid)
 	if (mode == 1) {
 		NvrEsm::CellLandData land = {};
 		if (ctx.outerCatalog.ReadCellLand(cx, cy, land)) {
 			const uint32_t slot = req.flags;
-			batchVertStart = AssetServerCtx::kTerrainVertBase + slot * AssetServerCtx::kTerrainSlotVerts;
-			batchIdxStart  = AssetServerCtx::kTerrainIdxBase  + slot * AssetServerCtx::kTerrainSlotIdx;
+			batchVertStart = ctx.outerTerrainVertBase + slot * AssetServerCtx::kTerrainSlotVerts;
+			batchIdxStart  = ctx.outerTerrainIdxBase  + slot * AssetServerCtx::kTerrainSlotIdx;
 			uint32_t localVertCursor = batchVertStart;
 			uint32_t localIdxCursor  = batchIdxStart;
 
@@ -1238,7 +1974,7 @@ inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req,
 						             | ((uint32_t)qd.weights[pIdx][1] << 8)
 						             | ((uint32_t)qd.weights[pIdx][2] << 16)
 						             | ((uint32_t)qd.weights[pIdx][3] << 24);
-						newVerts.push_back(v);
+						newVerts.push_back(PackOuterVertex(v));
 					}
 				}
 
@@ -1319,7 +2055,7 @@ inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req,
 							v.tanSign[2] = 0.0f;
 							v.tanSign[3] = 1.0f;
 							v.extra[0]   = (da << 24) | (sr << 16) | (sg << 8) | sb;
-							newVerts.push_back(v);
+							newVerts.push_back(PackOuterVertex(v));
 						}
 					}
 
@@ -1598,8 +2334,8 @@ inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req,
 			}
 
 			const uint32_t slot = req.flags;
-			batchVertStart = AssetServerCtx::kGrassVertBase + slot * AssetServerCtx::kGrassSlotVerts;
-			batchIdxStart  = AssetServerCtx::kGrassIdxBase  + slot * AssetServerCtx::kGrassSlotIdx;
+			batchVertStart = ctx.outerGrassVertBase + slot * AssetServerCtx::kGrassSlotVerts;
+			batchIdxStart  = ctx.outerGrassIdxBase  + slot * AssetServerCtx::kGrassSlotIdx;
 			uint32_t localVertCursor = batchVertStart;
 			uint32_t localIdxCursor  = batchIdxStart;
 
@@ -1629,7 +2365,8 @@ inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req,
 				gi.glowTexIdx   = 0xFFFFFFFFu;
 				for (int e = 0; e < 5; e++) gi.extraTexIdx[e] = 0xFFFFFFFFu;
 
-				newVerts.insert(newVerts.end(), b.verts.begin(), b.verts.end());
+				for (const NvrGpuWorldVertex& gv : b.verts)
+					newVerts.push_back(PackOuterVertex(gv));
 				newIndices.insert(newIndices.end(), b.indices.begin(), b.indices.end());
 				localVertCursor += nv;
 				localIdxCursor  += ni;
@@ -1639,69 +2376,71 @@ inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req,
 	}
 
 	uint64_t signalVal = 0;
-	if (!newVerts.empty() || !newIndices.empty()) {
-		const size_t vBytes = newVerts.size() * sizeof(NvrGpuWorldVertex);
-		const size_t iBytes = newIndices.size() * sizeof(uint32_t);
-		if (!EnsureStaging(ctx, vBytes + iBytes)) {
+	if (!spanUploads.empty() || !newVerts.empty() || !newIndices.empty()) {
+		VkDeviceSize totalVBytes = (VkDeviceSize)newVerts.size() * sizeof(NvrOuterVertex);
+		VkDeviceSize totalIBytes = (VkDeviceSize)newIndices.size() * sizeof(uint32_t);
+		for (const auto& spU : spanUploads) {
+			totalVBytes += (VkDeviceSize)spU.verts.size() * sizeof(NvrOuterVertex);
+			totalIBytes += (VkDeviceSize)spU.indices.size() * sizeof(uint32_t);
+		}
+		UploadSlot* upSlot = AcquireUploadSlot(ctx, totalVBytes + totalIBytes);
+		if (!upSlot) {
+			rollbackNewNifs();
 			c.status = -3;
 			strncpy_s(c.detail, sizeof(c.detail), "outer staging alloc failed", _TRUNCATE);
 			PushCompletion(ctx, c);
 			return;
 		}
-		if (vBytes) memcpy(ctx.staging.mapped, newVerts.data(), vBytes);
-		if (iBytes) memcpy((uint8_t*)ctx.staging.mapped + vBytes, newIndices.data(), iBytes);
 
-		vkResetFences(ctx.vk.device, 1, &ctx.cmdFence);
-		vkResetCommandBuffer(ctx.cmdBuf, 0);
-		VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-		bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-		vkBeginCommandBuffer(ctx.cmdBuf, &bi);
+		std::vector<VkBufferCopy> vertCopies;
+		std::vector<VkBufferCopy> idxCopies;
+		std::vector<VkBufferMemoryBarrier> bars;
+		VkDeviceSize stagOff = 0;
+		auto appendCopy = [&](std::vector<VkBufferCopy>& list, VkBuffer dstBuf, uint64_t dstByteOff, const void* src, VkDeviceSize bytes) {
+			if (!bytes || !src) return;
+			memcpy((uint8_t*)upSlot->staging.mapped + stagOff, src, (size_t)bytes);
+			list.push_back({ stagOff, dstByteOff, bytes });
+			VkBufferMemoryBarrier b = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
+			b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			b.dstAccessMask = 0;
+			b.buffer        = dstBuf;
+			b.offset        = dstByteOff;
+			b.size          = bytes;
+			bars.push_back(b);
+			stagOff += bytes;
+		};
 
-		VkBufferMemoryBarrier bars[2] = {};
-		uint32_t barCount = 0;
-		if (vBytes) {
-			VkBufferCopy vc = { 0, (VkDeviceSize)batchVertStart * sizeof(NvrGpuWorldVertex), vBytes };
-			vkCmdCopyBuffer(ctx.cmdBuf, ctx.staging.buffer, ctx.outerVertBuf.buffer, 1, &vc);
-			bars[barCount].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-			bars[barCount].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-			bars[barCount].buffer = ctx.outerVertBuf.buffer;
-			bars[barCount].offset = vc.dstOffset;
-			bars[barCount].size   = vBytes;
-			barCount++;
+		for (const auto& spU : spanUploads) {
+			appendCopy(vertCopies, ctx.outerVertBuf.buffer, spU.vertDstOff * sizeof(NvrOuterVertex),
+				spU.verts.data(), (VkDeviceSize)spU.verts.size() * sizeof(NvrOuterVertex));
+			appendCopy(idxCopies, ctx.outerIdxBuf.buffer, spU.idxDstOff * sizeof(uint32_t),
+				spU.indices.data(), (VkDeviceSize)spU.indices.size() * sizeof(uint32_t));
 		}
-		if (iBytes) {
-			VkBufferCopy ic = { vBytes, (VkDeviceSize)batchIdxStart * sizeof(uint32_t), iBytes };
-			vkCmdCopyBuffer(ctx.cmdBuf, ctx.staging.buffer, ctx.outerIdxBuf.buffer, 1, &ic);
-			bars[barCount].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-			bars[barCount].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-			bars[barCount].buffer = ctx.outerIdxBuf.buffer;
-			bars[barCount].offset = ic.dstOffset;
-			bars[barCount].size   = iBytes;
-			barCount++;
+		if (!newVerts.empty()) {
+			appendCopy(vertCopies, ctx.outerVertBuf.buffer, (VkDeviceSize)batchVertStart * sizeof(NvrOuterVertex),
+				newVerts.data(), (VkDeviceSize)newVerts.size() * sizeof(NvrOuterVertex));
 		}
-		vkCmdPipelineBarrier(ctx.cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-			0, 0, nullptr, barCount, bars, 0, nullptr);
-		vkEndCommandBuffer(ctx.cmdBuf);
+		if (!newIndices.empty()) {
+			appendCopy(idxCopies, ctx.outerIdxBuf.buffer, (VkDeviceSize)batchIdxStart * sizeof(uint32_t),
+				newIndices.data(), (VkDeviceSize)newIndices.size() * sizeof(uint32_t));
+		}
+
+		if (!vertCopies.empty())
+			vkCmdCopyBuffer(upSlot->cmdBuf, upSlot->staging.buffer, ctx.outerVertBuf.buffer, (uint32_t)vertCopies.size(), vertCopies.data());
+		if (!idxCopies.empty())
+			vkCmdCopyBuffer(upSlot->cmdBuf, upSlot->staging.buffer, ctx.outerIdxBuf.buffer, (uint32_t)idxCopies.size(), idxCopies.data());
+		vkCmdPipelineBarrier(upSlot->cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+			0, 0, nullptr, (uint32_t)bars.size(), bars.data(), 0, nullptr);
 
 		signalVal = ++ctx.nextTimeline;
-		VkTimelineSemaphoreSubmitInfo tsInfo = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
-		tsInfo.signalSemaphoreValueCount = 1;
-		tsInfo.pSignalSemaphoreValues    = &signalVal;
-
-		VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, &tsInfo };
-		si.commandBufferCount   = 1;
-		si.pCommandBuffers      = &ctx.cmdBuf;
-		si.signalSemaphoreCount = 1;
-		si.pSignalSemaphores    = &ctx.semDone;
-
-		VkResult vr = vkQueueSubmit(ctx.queue, 1, &si, ctx.cmdFence);
+		const VkResult vr = SubmitUploadSlot(ctx, *upSlot, signalVal);
 		if (vr != VK_SUCCESS) {
+			rollbackNewNifs();
 			c.status = -4;
 			snprintf(c.detail, sizeof(c.detail), "vkQueueSubmit %d", (int)vr);
 			PushCompletion(ctx, c);
 			return;
 		}
-		vkWaitForFences(ctx.vk.device, 1, &ctx.cmdFence, VK_TRUE, UINT64_MAX);
 	}
 
 	const size_t totalCap = ctx.bulkPtr ? (size_t)ctx.shared->bulkBytes : 0u;
@@ -1734,17 +2473,58 @@ inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req,
 			wp += tp.size() + 1u;
 		}
 	} else {
+		rollbackNewNifs();
 		c.status = -5;
 		strncpy_s(c.detail, sizeof(c.detail), "cell bulk overflow", _TRUNCATE);
 		PushCompletion(ctx, c);
 		return;
 	}
 
+	if (mode == 0) {
+		auto oldIt = ctx.outerCellNifs.find(cellKey);
+		if (anySpanSkipped && oldIt != ctx.outerCellNifs.end()) {
+			// Client discards partial reloads if it already holds an existing cell; keep old NIFs pinned until a full replacement succeeds.
+			std::unordered_set<std::string> existing(oldIt->second.begin(), oldIt->second.end());
+			for (const std::string& np : usedNifs) {
+				if (existing.insert(np).second) {
+					AssetServerCtx::OuterMeshEntry& me = ctx.outerMeshCache[np];
+					me.refCount++;
+					me.zeroRefSinceMs = 0ull;
+					oldIt->second.push_back(np);
+				}
+			}
+		} else {
+			for (const std::string& np : usedNifs) {
+				AssetServerCtx::OuterMeshEntry& me = ctx.outerMeshCache[np];
+				me.refCount++;
+				me.zeroRefSinceMs = 0ull;
+			}
+			if (oldIt != ctx.outerCellNifs.end()) {
+				ReleaseCellNifs(ctx, oldIt->second, nullptr, GetTickCount64() + 500ull);
+				oldIt->second.assign(usedNifs.begin(), usedNifs.end());
+			} else if (!usedNifs.empty()) {
+				std::vector<std::string> list(usedNifs.begin(), usedNifs.end());
+				ctx.outerCellNifs.emplace(cellKey, std::move(list));
+			}
+		}
+		ctx.outerCellLastReqId[cellKey] = req.reqId;
+
+		++ctx.outerStaticCellLoads;
+		if (ctx.outerStaticCellLoads == 24u || (ctx.outerStaticCellLoads % 64u) == 0u) {
+			Log("outerStaticPool loads=%u verts=%u/%u idx=%u/%u rmaos=%u cachedNifs=%u",
+				ctx.outerStaticCellLoads,
+				ctx.outerStaticVertAlloc.used, ctx.outerStaticMaxVerts,
+				ctx.outerStaticIdxAlloc.used, ctx.outerStaticMaxIndices,
+				ctx.outerRmaosHits, (unsigned)ctx.outerMeshCache.size());
+		}
+	}
+
 	c.status      = 0;
+	if (mode == 0 && anySpanSkipped) c.flags |= 1u;
 	c.timelineVal = signalVal;
 	c.bufferSize  = totalBytes;
 	snprintf(c.detail, sizeof(c.detail), "cell=(%d,%d) inst=%u tex=%u v=%u i=%u",
-		cx, cy, instCount, (unsigned)texPaths.size(), ctx.outerVertCursor, ctx.outerIdxCursor);
+		cx, cy, instCount, (unsigned)texPaths.size(), ctx.outerStaticVertAlloc.used, ctx.outerStaticIdxAlloc.used);
 	PushCompletion(ctx, c);
 }
 
@@ -1838,13 +2618,17 @@ inline int RunAssetServer(int argc, wchar_t** argv, const wchar_t* logName) {
 	VkCommandBufferAllocateInfo cbInfo = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
 	cbInfo.commandPool        = ctx.cmdPool;
 	cbInfo.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	cbInfo.commandBufferCount = 1;
-	if (vkAllocateCommandBuffers(ctx.vk.device, &cbInfo, &ctx.cmdBuf) != VK_SUCCESS)
+	cbInfo.commandBufferCount = AssetServerCtx::kUploadSlots;
+	VkCommandBuffer cbs[AssetServerCtx::kUploadSlots] = {};
+	if (vkAllocateCommandBuffers(ctx.vk.device, &cbInfo, cbs) != VK_SUCCESS)
 		return failAsset("vkAllocateCommandBuffers failed");
 
 	VkFenceCreateInfo fenceInfo = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-	if (vkCreateFence(ctx.vk.device, &fenceInfo, nullptr, &ctx.cmdFence) != VK_SUCCESS)
-		return failAsset("vkCreateFence failed");
+	for (uint32_t i = 0; i < AssetServerCtx::kUploadSlots; i++) {
+		ctx.uploadSlots[i].cmdBuf = cbs[i];
+		if (vkCreateFence(ctx.vk.device, &fenceInfo, nullptr, &ctx.uploadSlots[i].fence) != VK_SUCCESS)
+			return failAsset("vkCreateFence failed");
+	}
 
 	ctx.fs.dataDir = ctx.shared->dataDir;
 	uint32_t loadedBsas = 0;
@@ -1860,9 +2644,47 @@ inline int RunAssetServer(int argc, wchar_t** argv, const wchar_t* logName) {
 	}
 	ctx.shared->deviceLocalVramMB = (uint32_t)(devLocalBytes >> 20);
 
+	// Probe shared non-dedicated Win32 external memory slab compatibility
+	if ((ctx.shared->clientFlags & NVR_ASSET_CLIENT_SLABS) != 0u) {
+		auto getImgFmtProps2 = (PFN_vkGetPhysicalDeviceImageFormatProperties2)vkGetInstanceProcAddr(
+			ctx.vk.instance, "vkGetPhysicalDeviceImageFormatProperties2");
+		if (getImgFmtProps2) {
+			const VkFormat kProbeFmts[4] = {
+				VK_FORMAT_BC1_RGBA_UNORM_BLOCK,
+				VK_FORMAT_BC3_UNORM_BLOCK,
+				VK_FORMAT_BC7_UNORM_BLOCK,
+				VK_FORMAT_R8G8B8A8_UNORM,
+			};
+			bool allOk = true;
+			for (VkFormat fmt : kProbeFmts) {
+				VkPhysicalDeviceExternalImageFormatInfo extFmtInfo = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO };
+				extFmtInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+				VkPhysicalDeviceImageFormatInfo2 fmtInfo2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, &extFmtInfo };
+				fmtInfo2.format = fmt;
+				fmtInfo2.type   = VK_IMAGE_TYPE_2D;
+				fmtInfo2.tiling = VK_IMAGE_TILING_OPTIMAL;
+				fmtInfo2.usage  = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+				fmtInfo2.flags  = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+				VkExternalImageFormatProperties extProps = { VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES };
+				VkImageFormatProperties2 props2 = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, &extProps };
+				if (getImgFmtProps2(ctx.vk.physical, &fmtInfo2, &props2) != VK_SUCCESS ||
+					(extProps.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) == 0 ||
+					(extProps.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) != 0) {
+					allOk = false;
+					break;
+				}
+			}
+			ctx.useTextureSlabs = allOk;
+		}
+	}
+	ctx.workerPool.Start(3u);
+
 	snprintf(ctx.shared->statusMsg, sizeof(ctx.shared->statusMsg),
-		"AssetServer ready on %s (VRAM=%u MB, %u/%u BSAs indexed)",
-		ctx.vk.properties.deviceName, ctx.shared->deviceLocalVramMB, loadedBsas, bsaN);
+		"AssetServer ready on %s (VRAM=%u MB, %u/%u BSAs indexed, slabs=%s)",
+		ctx.vk.properties.deviceName, ctx.shared->deviceLocalVramMB, loadedBsas, bsaN,
+		ctx.useTextureSlabs ? "yes" : "dedicated-only");
+	ctx.shared->serverFlags = ctx.useTextureSlabs ? NVR_ASSET_SERVER_SLABS : 0u;
+	UpdateHelperTelemetry(ctx, true);
 	Log("%s", ctx.shared->statusMsg);
 	MemoryBarrier();
 	ctx.shared->state = NVR_ASSET_STATE_READY;
@@ -1870,6 +2692,7 @@ inline int RunAssetServer(int argc, wchar_t** argv, const wchar_t* logName) {
 
 	const HANDLE waitHandles[2] = { ctx.reqEvent, ctx.parentProc };
 	std::deque<NvrAssetRequest> qCtrl, qCell, qHighTex, qLowTex;
+	std::deque<DecodedTexJob> preDecodedHigh, preDecodedLow;
 	auto drainRing = [&]() {
 		while (ctx.shared->reqTail != ctx.shared->reqHead && !ctx.shared->quit) {
 			const uint32_t idx = ctx.shared->reqTail;
@@ -1882,6 +2705,7 @@ inline int RunAssetServer(int argc, wchar_t** argv, const wchar_t* logName) {
 				case NVR_ASSET_OP_LIST_SUFFIXES:
 				case NVR_ASSET_OP_INIT_OUTER_BUFFERS:
 				case NVR_ASSET_OP_SCAN_WORLD:
+				case NVR_ASSET_OP_EVICT_OUTER_CELL:
 				case NVR_ASSET_OP_RELEASE:
 				case NVR_ASSET_OP_SHUTDOWN:
 					qCtrl.push_back(req);
@@ -1903,14 +2727,16 @@ inline int RunAssetServer(int argc, wchar_t** argv, const wchar_t* logName) {
 
 	while (!ctx.shared->quit) {
 		drainRing();
-		if (qCtrl.empty() && qCell.empty() && qHighTex.empty() && qLowTex.empty()) {
+		if (qCtrl.empty() && qCell.empty() && qHighTex.empty() && qLowTex.empty() &&
+		    preDecodedHigh.empty() && preDecodedLow.empty()) {
 			DWORD w = WaitForMultipleObjects(2, waitHandles, FALSE, 100);
 			if (w == WAIT_OBJECT_0 + 1) break; // parent exited
 			DrainReleases(ctx, false);
 			continue;
 		}
 
-		while ((!qCtrl.empty() || !qCell.empty() || !qHighTex.empty() || !qLowTex.empty()) && !ctx.shared->quit) {
+		while ((!qCtrl.empty() || !qCell.empty() || !qHighTex.empty() || !qLowTex.empty() ||
+		        !preDecodedHigh.empty() || !preDecodedLow.empty()) && !ctx.shared->quit) {
 			drainRing();
 			if (!qCtrl.empty()) {
 				const NvrAssetRequest req = qCtrl.front();
@@ -1921,6 +2747,7 @@ inline int RunAssetServer(int argc, wchar_t** argv, const wchar_t* logName) {
 					case NVR_ASSET_OP_UPLOAD_BUFFER:      HandleUploadBuffer(ctx, req); pushed = true; break;
 					case NVR_ASSET_OP_LIST_SUFFIXES:      HandleListSuffixes(ctx, req); pushed = true; break;
 					case NVR_ASSET_OP_INIT_OUTER_BUFFERS: HandleInitOuterBuffers(ctx, req); pushed = true; break;
+					case NVR_ASSET_OP_EVICT_OUTER_CELL:   HandleEvictOuterCell(ctx, req, qCell); break;
 					case NVR_ASSET_OP_SCAN_WORLD:
 						while (!qCell.empty()) {
 							const NvrAssetRequest oldReq = qCell.front();
@@ -1938,6 +2765,7 @@ inline int RunAssetServer(int argc, wchar_t** argv, const wchar_t* logName) {
 					case NVR_ASSET_OP_RELEASE: {
 						auto it = ctx.resources.find(req.resourceId);
 						if (it != ctx.resources.end()) {
+							it->second.releaseAfterMs = GetTickCount64() + 250ull;
 							ctx.deferredReleases.push_back(it->second);
 							ctx.resources.erase(it);
 						}
@@ -1963,14 +2791,14 @@ inline int RunAssetServer(int argc, wchar_t** argv, const wchar_t* logName) {
 				DrainReleases(ctx, false);
 				continue;
 			}
-			if (!qHighTex.empty()) {
-				HandleLoadTextureBatch(ctx, qHighTex);
+			if (!preDecodedHigh.empty() || !qHighTex.empty()) {
+				HandleLoadTextureBatch(ctx, qHighTex, preDecodedHigh);
 				SetEvent(ctx.doneEvent);
 				DrainReleases(ctx, false);
 				continue;
 			}
-			if (!qLowTex.empty()) {
-				HandleLoadTextureBatch(ctx, qLowTex);
+			if (!preDecodedLow.empty() || !qLowTex.empty()) {
+				HandleLoadTextureBatch(ctx, qLowTex, preDecodedLow);
 				SetEvent(ctx.doneEvent);
 				DrainReleases(ctx, false);
 				continue;
@@ -1978,6 +2806,8 @@ inline int RunAssetServer(int argc, wchar_t** argv, const wchar_t* logName) {
 		}
 	}
 
+	ctx.workerPool.Stop();
+	WaitAllUploadSlots(ctx);
 	DrainReleases(ctx, true);
 	for (auto& kv : ctx.resources) {
 		if (kv.second.image)  vkDestroyImage(ctx.vk.device, kv.second.image, nullptr);
@@ -1985,9 +2815,15 @@ inline int RunAssetServer(int argc, wchar_t** argv, const wchar_t* logName) {
 		if (kv.second.memory) vkFreeMemory(ctx.vk.device, kv.second.memory, nullptr);
 	}
 	ctx.resources.clear();
+	for (TextureSlab& slab : ctx.slabs) {
+		if (slab.memory) vkFreeMemory(ctx.vk.device, slab.memory, nullptr);
+	}
+	ctx.slabs.clear();
 	DestroyOuterBuffers(ctx);
-	DestroyBuffer(ctx.vk, ctx.staging);
-	if (ctx.cmdFence) vkDestroyFence(ctx.vk.device, ctx.cmdFence, nullptr);
+	for (uint32_t i = 0; i < AssetServerCtx::kUploadSlots; i++) {
+		DestroyBuffer(ctx.vk, ctx.uploadSlots[i].staging);
+		if (ctx.uploadSlots[i].fence) vkDestroyFence(ctx.vk.device, ctx.uploadSlots[i].fence, nullptr);
+	}
 	if (ctx.cmdPool)  vkDestroyCommandPool(ctx.vk.device, ctx.cmdPool, nullptr);
 	if (ctx.semDone)  vkDestroySemaphore(ctx.vk.device, ctx.semDone, nullptr);
 	vkDestroyDevice(ctx.vk.device, nullptr);

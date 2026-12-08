@@ -31,12 +31,13 @@ public:
 		D3DXVECTOR4		Look;       // TESR_SkinLook (c193): x SkyReflection (0 indoors), y wetness (rain x RainWetness), z ShadowScatter, w VanillaMatchedHighlights
 		D3DXVECTOR4		Debug;      // TESR_SkinDebug (c195): x [Shaders.Skin.Debug] DebugView 1-7, y 1 while the Interiors settings are in use, z LegacyFaceShadows
 		D3DXVECTOR4		SSS;        // UNOFFICIAL 2026-11-15 TESR_SkinSSS (c196, the deferred skin's passes only): xyz the Burley scatter distances (world units), w Transmission
+		D3DXVECTOR4		Color;      // TESR_SkinColor (c196): x Saturation (1 = unchanged, 0 = greyscale, 2 = vivid), y interior ambient chroma power (0.56 under PBR v2 linear interiors, 0 otherwise)
 	};
 	SkinStruct Constants = {};
 
 	// The skin material outdoors ([Shaders.Skin.Main]) and indoors ([Shaders.Skin.Interiors]); UpdateConstants picks one each frame.
 	struct MaterialStruct {
-		float SpecularStrength, Roughness, Scattering, Translucency, ShadowScatter;
+		float SpecularStrength, Roughness, Scattering, Translucency, ShadowScatter, Saturation;
 	};
 	MaterialStruct Exterior = {};
 	MaterialStruct Interior = {};

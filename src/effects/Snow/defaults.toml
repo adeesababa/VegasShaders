@@ -1,6 +1,6 @@
 [_Shaders.Snow.Main]
 Flakes = 0.5
-Speed = 1.4                         # Speed multiplier for snow falling
+Speed = 1.4                         # [0.0-5.0] Speed multiplier for snow falling
 ForceSnow = false                   # UNOFFICIAL (2026-10-19): the mod's snow acts as if it is snowing outdoors in any weather (falling snow, snow cover building up), to try the snow effects without a snow weather mod. Snow and Snow accumulation must be on
 WorldSpace = false                  # UNOFFICIAL (2026-11-09, macintroll's world-space snow) false = the snow as before (flake layers that follow the camera). true = his new snow: each flake has a place in the world, so the snow stays put when you turn and you walk through it; flakes are small pictures from a flake sheet, drift with the cloud wind, stop under roofs, and are lit by the sun and sky colour. Needs Textures\Precipitations\fx_weather_snow01.dds (without it no flakes show). Costs more than the old snow (see docs/next/SNOW-WORLDSPACE-2026-11-09.md). With the DXVK fork it runs as a D3D9 pass (no Vulkan version yet). Live.
 WorldFlakeSize = 1.8                # [0.5-3] (WorldSpace) Half the width of a flake in game units (70 = 1 m); each flake varies from 0.65 to 1.35 times this, and 2.9 is the largest a flake is drawn. Live.

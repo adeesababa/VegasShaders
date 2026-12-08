@@ -1396,3 +1396,61 @@ ID3D9NvrExtAsset : public IUnknown {
 #ifndef _MSC_VER
 __CRT_UUID_DECL(ID3D9NvrExtAsset, 0x6e2b0f3a,0x9c14,0x4d57,0x8a,0x41,0xb2,0xf0,0xc7,0xa9,0xd3,0x3a);
 #endif
+
+/**
+ * UNOFFICIAL 2026-12-07 (1.10-assetbank2): shared memory slabs for zero-handle-per-texture
+ * image sub-allocation, bulk buffer staging upload, and live VRAM budget reporting.
+ * Query ID3D9NvrExtAsset2 from ID3D9NvrExt or IDirect3DDevice9 with QueryInterface.
+ */
+struct NVR_EXT_IMPORT_MEMORY_DESC {
+  UINT64      AllocationSize;
+  UINT        MemoryTypeIndex;
+  HANDLE      Handle;          // OPAQUE_WIN32 NT handle; caller retains ownership and must CloseHandle after return
+  const char* pDebugName;
+};
+
+struct NVR_EXT_SLAB_IMAGE_DESC {
+  UINT        VkFormat;
+  UINT        Width;
+  UINT        Height;
+  UINT        MipLevels;
+  UINT        Usage;
+  UINT        Flags;
+  UINT        Layout;          // initial/expected VkImageLayout (e.g. VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+  BOOL        AllowSrgbView;
+  UINT64      MemoryOffset;
+  UINT64      AllocationSize;
+  const char* pDebugName;
+};
+
+MIDL_INTERFACE("6e2b0f3a-9c14-4d57-8a41-b2f0c7a9d33c")
+ID3D9NvrExtSharedMemory : public IUnknown {
+  virtual UINT64 STDMETHODCALLTYPE GetSize() = 0;
+};
+
+MIDL_INTERFACE("6e2b0f3a-9c14-4d57-8a41-b2f0c7a9d33b")
+ID3D9NvrExtAsset2 : public IUnknown {
+  virtual HRESULT STDMETHODCALLTYPE ImportSharedMemory(
+    const NVR_EXT_IMPORT_MEMORY_DESC* pDesc,
+          ID3D9NvrExtSharedMemory**   ppMemory) = 0;
+
+  virtual HRESULT STDMETHODCALLTYPE CreateImageOnSharedMemory(
+    const NVR_EXT_SLAB_IMAGE_DESC*    pDesc,
+          ID3D9NvrExtSharedMemory*    pMemory,
+          ID3D9NvrExtSharedImage**    ppImage) = 0;
+
+  virtual HRESULT STDMETHODCALLTYPE UploadBufferBulk(
+          ID3D9NvrExtBuffer*          pBuffer,
+          UINT                        Offset,
+          UINT                        Size,
+    const void*                       pData) = 0;
+
+  virtual HRESULT STDMETHODCALLTYPE GetVramBudget(
+          UINT64*                     pBudgetBytes,
+          UINT64*                     pUsageBytes) = 0;
+};
+
+#ifndef _MSC_VER
+__CRT_UUID_DECL(ID3D9NvrExtSharedMemory, 0x6e2b0f3a,0x9c14,0x4d57,0x8a,0x41,0xb2,0xf0,0xc7,0xa9,0xd3,0x3c);
+__CRT_UUID_DECL(ID3D9NvrExtAsset2,       0x6e2b0f3a,0x9c14,0x4d57,0x8a,0x41,0xb2,0xf0,0xc7,0xa9,0xd3,0x3b);
+#endif

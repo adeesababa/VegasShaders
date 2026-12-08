@@ -1,7 +1,7 @@
 [_Shaders.Lens.Main]
-Strength = 0.4                  # Global effect strength multiplier.
+Strength = 0.4                  # [0.0-3.0] Global effect strength multiplier.
 BloomExponent = 0.7             # Determins how far from the light source the dirt particles are lit 
-Smudginess = 0.0                # Scales the texture so that more of the screen is affected 
+Smudginess = 0.0                # [0.0-3.0] Scales the texture so that more of the screen is affected 
 
 [_Shaders.Lens.Night]
 Strength = 0.4                  # Global effect strength multiplier.

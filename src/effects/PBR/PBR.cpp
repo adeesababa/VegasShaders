@@ -1,5 +1,6 @@
 #include "PBR.h"
 #include "../Sky/Sky.h"
+#include "../../core/ManyLamps.h"
 #include "../../core/PassSums.h"
 #include "../../core/CapturedNormals.h"	// UNOFFICIAL 2026-10-29 ShadowContrast (the game's lamp passes)
 #include "../../core/LinearPreDecode.h"
@@ -259,8 +260,8 @@ void PBRShaders::UpdateSettings() {
 		out.SkylightingScale = cfg->GetSettingF(g.section, "SkylightingScale");
 		out.SkylightingDirectionality = cfg->GetSettingF(g.section, "SkylightingDirectionality");
 		out.SkylightingSaturation = cfg->GetSettingF(g.section, "SkylightingSaturation");
-		out.RmaosMetalnessScale = std::clamp(RmaosScaleOr1(g.section, "MetalnessScale"), 0.0f, 1.0f);	// UNOFFICIAL 2026-10-18 (_rmaos maps)
-		out.RmaosAOScale = std::clamp(RmaosScaleOr1(g.section, "AOScale"), 0.0f, 1.0f);
+		out.RmaosMetalnessScale = std::clamp(RmaosScaleOr1(g.section, "MetalnessScale"), 0.0f, 2.0f);	// UNOFFICIAL 2026-10-18 (_rmaos maps)
+		out.RmaosAOScale = std::clamp(RmaosScaleOr1(g.section, "AOScale"), 0.0f, 2.0f);
 		out.RmaosRoughnessScale = std::clamp(RmaosScaleOr1(g.section, "RoughnessScale"), 0.25f, 2.0f);
 	}
 }
@@ -410,8 +411,15 @@ void PBRShaders::UpdateConstants() {
 	Constants.Data.w = std::lerp(
 		TheShaderManager->GetTransitionValue(Settings.Default.AmbientScale, Settings.Night.AmbientScale, Settings.Interiors.AmbientScale),
 		TheShaderManager->GetTransitionValue(Settings.Rain.AmbientScale, Settings.NightRain.AmbientScale, Settings.Default.AmbientScale), rainFactor);
-	if (TheShaderManager->GameState.isExterior && TheShaderManager->Shaders.Sky)
+	if (TheShaderManager->GameState.isExterior && TheShaderManager->Shaders.Sky) {
 		Constants.Data.w *= TheShaderManager->Shaders.Sky->physicalSunAmbientMul;
+	} else if (!TheShaderManager->GameState.isExterior && TheSettingManager &&
+		TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Deferred", "PhysicalLights") != 0) {
+		const float bal = std::clamp(TheSettingManager->GetSettingF("Shaders.ShadowsInteriors.Deferred", "PhysicalLightsAmbientBalance"), 0.25f, 1.0f);
+		float lampT = std::clamp((float)ManyLamps::LastActiveInteriorLamps / 3.0f, 0.0f, 1.0f);
+		lampT = lampT * lampT * (3.0f - 2.0f * lampT);
+		Constants.Data.w *= 1.0f + (bal - 1.0f) * lampT;
+	}
 
 	// UNOFFICIAL 2026-10-17 LinearPreDecode (Object.hlsl TESR_LinearScales): the strengths LinScale decoded per pixel, decoded here once
 	// (LinScale: pow(max(s, 0), gamma) when gamma > 1).

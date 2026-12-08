@@ -285,7 +285,8 @@ float4 GBufferMaterial(float2 uv) {
 	[branch] if (model > 4.5 && model < 9.5) return float4(1.0, 0.0, 0.5, 0.0);
 	float b = m.b < -1.99 && m.b > -3.01 ? -2.0 - m.b : m.b;   // (the path tracer's matte code back to the roughness)
 	[branch] if (b < 0.0) return 0.0;                         // no roughness recorded
-	return float4(saturate(b), saturate(frac(m.r) / 0.49), spec > 0.5 && model < 3.5 ? 1.0 : 0.5, 0.0);
+	float metal = saturate(frac(m.r) / 0.49);
+	return float4(saturate(b), metal, (spec > 0.5 || metal > 0.02) && (model < 3.5 || model > 10.5) ? 1.0 : 0.5, 0.0);
 }
 // The surface's material: the G-buffer's while TESR_ReflectionsGBuffer.x is 1, else MaterialAware's copy (or none).
 float4 SurfaceMaterialAt(float2 uv) {
@@ -753,7 +754,7 @@ float4 CapturePS(VSOUT IN, float2 vpos : VPOS) : COLOR0 {
 					bool usable = all(at > 0.0) && all(at < TESR_RenderScale.xy) && !IsWeapon(at) && readDepthLod(at) > 40.0;
 					float3 c = linearize(tex2Dlod(TESR_RenderedBuffer, float4(at, 0, 0)).rgb);
 					float brightest = max(c.r, max(c.g, c.b));
-					sum += usable ? c * min(1.0, 32.0 / max(brightest, 1.0e-4)) : 0.0;	// (upstream 1.1.6: 8; our 32 kept until the owner picks)
+					sum += usable ? c * min(1.0, 8.0 / max(brightest, 1.0e-4)) : 0.0;	// (matches ReflectionsCapture.frag: 8.0)
 					found += usable ? 1.0 : 0.0;
 				}
 			}

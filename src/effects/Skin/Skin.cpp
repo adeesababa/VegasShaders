@@ -1,6 +1,7 @@
 #include <algorithm>
 
 #include "Skin.h"
+#include "../../core/LinearPreDecode.h"
 #include "../../core/RainState.h"	// UNOFFICIAL 2026-11-12 RainStateGuard
 #include "../../core/DeferredSkin.h"	// UNOFFICIAL 2026-11-15 DeferredSkinBlur (TESR_SkinDebug.w)
 #include "../../core/RenderRect.h"
@@ -12,6 +13,7 @@ void SkinShaders::RegisterConstants() {
 	TheShaderManager->RegisterConstant("TESR_SkinLook", &Constants.Look);
 	TheShaderManager->RegisterConstant("TESR_SkinDebug", &Constants.Debug);
 	TheShaderManager->RegisterConstant("TESR_SkinSSS", &Constants.SSS);	// UNOFFICIAL 2026-11-15 SSS v2 (the deferred skin's passes)
+	TheShaderManager->RegisterConstant("TESR_SkinColor", &Constants.Color);
 }
 
 // The material in use (outdoors or in), each frame.
@@ -27,6 +29,9 @@ void SkinShaders::UpdateConstants() {
 	}
 	// Nothing occludes the sky the reflection samples, so indoors it would light skin from a sky it cannot see.
 	Constants.Look = D3DXVECTOR4(isExterior ? SkyReflection : 0.0f, wetness, Material.ShadowScatter, VanillaMatchedHighlights);
+	const bool softenIntAmb = !isExterior && LinearPreDecode::Gamma > 1.0f &&
+		TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0;
+	Constants.Color = D3DXVECTOR4(Material.Saturation, softenIntAmb ? 0.56f : 0.0f, 0.0f, 0.0f);
 
 	// The shader's own views only; the blur's views leave the skin drawn normally.
 	// z: [Shaders.Skin.Debug] LegacyFaceShadows (the shadow reach along the ray off, live, for an A/B: SkinTemplate.hlsl SHADOW_REACH_ALONG_RAY).
@@ -54,6 +59,11 @@ static void ReadSkinMaterial(SkinShaders::MaterialStruct* Material, const char* 
 	Material->Scattering = std::clamp(TheSettingManager->GetSettingF(Section, "Scattering"), 0.0f, 4.0f);
 	Material->Translucency = std::clamp(TheSettingManager->GetSettingF(Section, "Translucency"), 0.0f, 2.0f);
 	Material->ShadowScatter = std::clamp(TheSettingManager->GetSettingF(Section, "ShadowScatter"), 0.0f, 2.0f);
+	{
+		SettingManager::Configuration::ConfigNode satNode;
+		Material->Saturation = TheSettingManager->Config.FillNode(&satNode, Section, "Saturation")
+			? std::clamp(satNode.FloatValue, 0.0f, 2.0f) : 1.0f;
+	}
 }
 
 void SkinShaders::UpdateSettings() {

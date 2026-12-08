@@ -21,6 +21,7 @@ void ExposureEffect::UpdateConstants() {
 	Constants.GT7.y = sm->GetTransitionValue(s.Main.GT7WhiteBalance, s.Night.GT7WhiteBalance, s.Interiors.GT7WhiteBalance);
 	Constants.GT7.z = sm->GetTransitionValue(s.Main.GT7WeatherLight, s.Night.GT7WeatherLight, s.Interiors.GT7WeatherLight);
 	Constants.GT7.w = (float)s.Mode;
+	Constants.Floor = D3DXVECTOR4(sm->GetTransitionValue(s.Main.MinMeteredLuma, s.Night.MinMeteredLuma, s.Interiors.MinMeteredLuma), 0.0f, 0.0f, 0.0f);
 }
 
 // Fills one brightness group from its settings section.
@@ -30,6 +31,10 @@ static void ReadExposureGroup(const char* section, ExposureEffect::ValuesStruct&
 	out.MaxBrightness = cfg->GetSettingF(section, "MaxBrightness");
 	out.DarkAdaptSpeed = cfg->GetSettingF(section, "DarkAdaptSpeed");
 	out.LightAdaptSpeed = cfg->GetSettingF(section, "LightAdaptSpeed");
+	{
+		SettingManager::Configuration::ConfigNode node;
+		out.MinMeteredLuma = cfg->Config.FillNode(&node, section, "MinMeteredLuma") ? std::clamp(node.FloatValue, 0.0f, 0.5f) : 0.0f;
+	}
 	out.GT7AutoExposure = std::clamp(cfg->GetSettingF(section, "AdaptExposure"), 0.0f, 1.0f);	// UNOFFICIAL GT7 adaptation (Mode 1)
 	out.GT7WhiteBalance = std::clamp(cfg->GetSettingF(section, "AdaptWhiteBalance"), 0.0f, 1.0f);
 	out.GT7WeatherLight = std::clamp(cfg->GetSettingF(section, "AdaptWeatherLight"), 0.0f, 1.0f);
@@ -51,6 +56,7 @@ void ExposureEffect::UpdateSettings(){
 void ExposureEffect::RegisterConstants() {
 	TheShaderManager->RegisterConstant("TESR_ExposureData", &Constants.Data);
 	TheShaderManager->RegisterConstant("TESR_GT7AdaptData", &Constants.GT7);	// UNOFFICIAL GT7 adaptation (Effects/Includes/GT7Adaptation.hlsl)
+	TheShaderManager->RegisterConstant("TESR_ExposureFloor", &Constants.Floor);
 }
 
 // UNOFFICIAL 2026-11-15 fpnative-fix (Exposure.h): the same tests EffectRecord::Render makes before it draws.
@@ -94,8 +100,9 @@ bool ExposureEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* Rend
 					struct CompPush {
 						D3DXVECTOR4 exposureData;
 						INT32 activeW, activeH;
-						UINT32 inPlace, pad;
-					} push = { Constants.Data, (INT32)aw, (INT32)ah, inPlace ? 1u : 0u, 0u };
+						UINT32 inPlace;
+						float minMeteredLuma;
+					} push = { Constants.Data, (INT32)aw, (INT32)ah, inPlace ? 1u : 0u, Constants.Floor.x };
 					static_assert(sizeof(CompPush) == 32, "ExposureCompute push mismatch");
 					NVR_EXT_RESOURCE_BINDING bindings[] = {
 						{ 0, NVR_EXT_BIND_SAMPLED_IMAGE, inPlace ? avgLuma : TheTextureManager->RenderedTexture, 0, 0, 0, FALSE },
@@ -132,8 +139,9 @@ bool ExposureEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* Rend
 			}
 		}
 	}
-	struct Push { D3DXVECTOR4 exposureData; UInt32 samplerIndex; UInt32 pad[3]; } push = {};
+	struct Push { D3DXVECTOR4 exposureData; UInt32 samplerIndex; float minMeteredLuma; UInt32 pad[2]; } push = {};
 	push.exposureData = Constants.Data;
+	push.minMeteredLuma = Constants.Floor.x;
 	IDirect3DBaseTexture9* textures[] = { TheTextureManager->RenderedTexture, TheShaderManager->Effects.AvgLuma ? TheShaderManager->Effects.AvgLuma->Textures.AvgLumaTexture : nullptr };
 	return ExtTexturePass(Device, RenderTarget, RenderedSurface, SourceBuffer, extPass, "Exposure", textures, _countof(textures), &push, sizeof(push), 16);
 }

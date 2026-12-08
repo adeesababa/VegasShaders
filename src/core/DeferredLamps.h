@@ -812,11 +812,23 @@ namespace DeferredLamps {
 		if (RtLampShadows::CompiledIn) flags |= 1u << 5u;
 		if (depthIsLinear) flags |= 1u << 6u;
 		if ((1.0 - NiDX9Renderer::GetSingleton()->m_fZClear) != 0.0) flags |= 1u << 7u;
-		const bool lampShaped = LampFalloffOverride ? (LampFalloffOverride[0] == '2') :
+		const bool physLights = TheSettingManager->GetSettingI(kSection, "PhysicalLights") != 0;
+		const bool physFalloff = physLights && TheSettingManager->GetSettingI(kSection, "PhysicalLightsFalloff") != 0;
+		const bool legacyShaped = LampFalloffOverride ? (LampFalloffOverride[0] == '2') :
 			(TheSettingManager->GetSettingI("Shaders.PBR.LampFalloff", "Exterior") != 0 || TheSettingManager->GetSettingI("Shaders.PBR.LampFalloff", "Interior") != 0);
-		const bool lampMatch = LampFalloffOverride != nullptr || TheSettingManager->GetSettingI("Shaders.PBR.LampFalloff", "MatchEverywhere") != 0;
+		const bool lampShaped = legacyShaped || physFalloff;
+		if (physFalloff && !legacyShaped) {
+			const float fVal = std::clamp(TheSettingManager->GetSettingF("Shaders.PBR.LampFalloff", "Falloff"), 0.05f, 1.0f);
+			const float bright = std::clamp(TheSettingManager->GetSettingF("Shaders.PBR.LampFalloff", "Brightness"), 0.1f, 4.0f);
+			cb.lampFalloff[0] = 1.0f;
+			cb.lampFalloff[1] = 1.0f / (fVal * fVal);
+			cb.lampFalloff[2] = PBRShaders::LampFalloffNorm(fVal) * bright;
+			cb.lampFalloff[3] = cb.lampFalloff[3] > 0.5f ? cb.lampFalloff[3] : 1.0f;
+		}
+		const bool lampMatch = physFalloff || LampFalloffOverride != nullptr || TheSettingManager->GetSettingI("Shaders.PBR.LampFalloff", "MatchEverywhere") != 0;
 		if (lampShaped) flags |= 1u << 8u;
 		if (lampMatch) flags |= 1u << 9u;
+		if (physLights) flags |= 1u << 29u;
 		if (TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "SmoothEdges") != 0) flags |= 1u << 10u;
 		if (TheSettingManager->GetSettingF("Shaders.ShadowsInteriors.Forward", "MagnifiedSoftness") > 0.0f) flags |= 1u << 11u;
 		if (TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "EvenTaps") != 0) flags |= 1u << 12u;
@@ -941,6 +953,7 @@ namespace DeferredLamps {
 		};
 		const bool useFast = ComputeFastPipeline != nullptr &&
 			!RtLampShadows::CompiledIn && DebugView == 0 && !Vm.on && !vmCoatLive &&
+			(flags & (1u << 21u)) == 0u &&
 			CapturedNormals::V2CompiledIn() &&
 			PointShadowForward::Quality <= 1.5f &&
 			PointShadowForward::Soft[0] <= 0.0f && PointShadowForward::Soft[3] <= 0.0f &&
@@ -953,8 +966,8 @@ namespace DeferredLamps {
 					(int)intDir.active, SkinSpecSurface ? 1 : 0, (int)tileAligned, (int)vmCoatLive, (int)linear, (int)fogExact, tileMaxX - tileMinX, tileMaxY - tileMinY);
 			} else if (!useFast && ComputeFastPipeline != nullptr && !loggedSlow) {
 				loggedSlow = true;
-				Logger::Log("UNOFFICIAL DeferredLamps: fast compute pipeline SKIPPED (rt=%d dbg=%d vm=%d v2=%d vmCoat=%d lin=%d fog=%d q=%.1f soft=%.2f/%.2f cc=%.2f/%.2f)",
-					(int)RtLampShadows::CompiledIn, DebugView, (int)Vm.on, (int)CapturedNormals::V2CompiledIn(), (int)vmCoatLive, (int)linear, (int)fogExact,
+				Logger::Log("UNOFFICIAL DeferredLamps: fast compute pipeline SKIPPED (rt=%d dbg=%d vm=%d sss=%d v2=%d vmCoat=%d lin=%d fog=%d q=%.1f soft=%.2f/%.2f cc=%.2f/%.2f)",
+					(int)RtLampShadows::CompiledIn, DebugView, (int)Vm.on, (flags & (1u << 21u)) != 0u ? 1 : 0, (int)CapturedNormals::V2CompiledIn(), (int)vmCoatLive, (int)linear, (int)fogExact,
 					PointShadowForward::Quality, PointShadowForward::Soft[0], PointShadowForward::Soft[3], cb.spare[0], cb.spare[1]);
 			}
 		}

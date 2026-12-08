@@ -7,6 +7,11 @@ void SkyViewEffect::RegisterTextures() {
 	// TESR_SkyTransLUT then TESR_SkyMSLUT: samplers bind by declaration order.
 	TheTextureManager->InitTexture("TESR_SkyTransLUT", &Textures.TransTexture, &Textures.TransSurface, 256, 64, D3DFMT_A16B16G16R16F);
 	TheTextureManager->InitTexture("TESR_SkyMSLUT", &Textures.MSTexture, &Textures.MSSurface, 32, 32, D3DFMT_A16B16G16R16F);
+	if (TheRenderManager && TheRenderManager->device) {
+		if (Textures.TableSurface) TheRenderManager->device->ColorFill(Textures.TableSurface, NULL, 0);
+		if (Textures.TransSurface) TheRenderManager->device->ColorFill(Textures.TransSurface, NULL, 0);
+		if (Textures.MSSurface) TheRenderManager->device->ColorFill(Textures.MSSurface, NULL, 0);
+	}
 }
 
 bool SkyViewEffect::ShouldRender() {

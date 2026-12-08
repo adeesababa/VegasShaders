@@ -42,17 +42,32 @@ namespace AssetBank {
 		inline uint8_t*                  BulkPtr = nullptr;
 		inline IDirect3DDevice9*         Device = nullptr;
 		inline ID3D9NvrExt*              Ext = nullptr;
+		struct DeferredRelease {
+			uint64_t resourceId = 0;
+			uint32_t readyTick = 0;
+		};
+
 		inline ID3D9NvrExtShare*         Share = nullptr;
 		inline ID3D9NvrExtAsset*         Asset = nullptr;
+		inline ID3D9NvrExtAsset2*        Asset2 = nullptr;
 		inline ID3D9NvrExtSharedFence*   SemDone = nullptr;
 		inline uint64_t                  NextReqId = 1;
 		inline uint64_t                  LastWaitedTimeline = 0;
+		inline std::unordered_map<uint32_t, ID3D9NvrExtSharedMemory*> ImportedSlabs;
 		inline std::unordered_map<uint64_t, CompletionItem> Completed;
 		inline std::unordered_set<uint64_t> CancelledReqIds;
 		inline std::vector<void(*)()>    ShutdownCallbacks;
 		inline std::unordered_set<std::string> BsaSidecars;
 		inline std::mutex                ReqMutex;
 		inline std::vector<uint64_t>     PendingReleases;
+		inline std::vector<DeferredRelease> DelayedReleases;
+		inline uint32_t                  PollTick = 0u;
+		inline uint64_t                  CachedBudgetBytes = 0ull;
+		inline uint64_t                  CachedUsageBytes = 0ull;
+		inline uint64_t                  CachedBudgetMs = 0ull;
+		inline uint64_t                  LastTelemetryLogMs = 0ull;
+		inline uint32_t                  InitFailCount = 0u;
+		inline uint64_t                  NextInitRetryMs = 0ull;
 
 		inline uint32_t FreeRingSlotsLocked() {
 			if (!Shared) return 0u;
@@ -191,9 +206,51 @@ namespace AssetBank {
 	}
 
 	inline ID3D9NvrExtAsset* GetExtAsset() { return detail::Asset; }
+	inline ID3D9NvrExtAsset2* GetExtAsset2() { return detail::Asset2; }
+	inline bool SupportsSlabs() {
+		return detail::Asset2 != nullptr && detail::Shared != nullptr && (detail::Shared->serverFlags & NVR_ASSET_SERVER_SLABS) != 0u;
+	}
+	struct HelperTelemetry {
+		uint64_t vramBudgetBytes = 0;
+		uint64_t vramUsageBytes  = 0;
+		uint64_t slabTotalBytes  = 0;
+		uint64_t slabUsedBytes   = 0;
+		uint64_t dedicatedBytes  = 0;
+		uint32_t slabCount       = 0;
+		uint32_t dedicatedCount  = 0;
+	};
+	inline bool GetHelperTelemetry(HelperTelemetry& out) {
+		out = {};
+		if (!detail::Shared) return false;
+		out.vramBudgetBytes = detail::Shared->helperVramBudgetBytes;
+		out.vramUsageBytes  = detail::Shared->helperVramUsageBytes;
+		out.slabTotalBytes  = detail::Shared->helperSlabTotalBytes;
+		out.slabUsedBytes   = detail::Shared->helperSlabUsedBytes;
+		out.dedicatedBytes  = detail::Shared->helperDedicatedBytes;
+		out.slabCount       = detail::Shared->helperSlabCount;
+		out.dedicatedCount  = detail::Shared->helperDedicatedCount;
+		return true;
+	}
 	inline ID3D9NvrExtShare* GetExtShare() { return detail::Share; }
 	inline uint8_t* GetBulkPtr() { return detail::BulkPtr; }
 	inline size_t GetBulkBytes() { return detail::Shared ? (size_t)detail::Shared->bulkBytes : 0u; }
+
+	inline bool GetVramBudget(uint64_t& outBudgetBytes, uint64_t& outUsageBytes) {
+		outBudgetBytes = 0ull;
+		outUsageBytes  = 0ull;
+		if (!detail::Asset2) return false;
+		const uint64_t nowMs = GetTickCount64();
+		if (!detail::CachedBudgetMs || (nowMs - detail::CachedBudgetMs) >= 100ull) {
+			UINT64 b = 0, u = 0;
+			if (FAILED(detail::Asset2->GetVramBudget(&b, &u))) return false;
+			detail::CachedBudgetBytes = b;
+			detail::CachedUsageBytes  = u;
+			detail::CachedBudgetMs    = nowMs;
+		}
+		outBudgetBytes = detail::CachedBudgetBytes;
+		outUsageBytes  = detail::CachedUsageBytes;
+		return outBudgetBytes > 0ull;
+	}
 
 	inline void RegisterShutdownCallback(void (*fn)()) {
 		if (!fn) return;
@@ -238,25 +295,22 @@ namespace AssetBank {
 		if (!resourceId) return;
 		std::lock_guard<std::mutex> lk(detail::ReqMutex);
 		if (!IsReady()) return;
-		if (detail::PendingReleases.empty() && detail::FreeRingSlotsLocked() > 384u) {
-			uint64_t id = detail::NextReqId++;
-			NvrAssetRequest req = {};
-			req.reqId      = id;
-			req.op         = NVR_ASSET_OP_RELEASE;
-			req.resourceId = resourceId;
-			uint32_t h = detail::Shared->reqHead;
-			detail::Shared->reqRing[h] = req;
-			MemoryBarrier();
-			detail::Shared->reqHead = (h + 1u) & NVR_ASSET_RING_MASK;
-			SetEvent(detail::ReqEvent);
-			return;
-		}
-		detail::PendingReleases.push_back(resourceId);
+		detail::DelayedReleases.push_back({ resourceId, detail::PollTick + 8u });
 	}
 
 	inline void FlushPendingReleases(size_t maxBatch = 256u) {
 		std::lock_guard<std::mutex> lk(detail::ReqMutex);
-		if (!IsReady() || detail::PendingReleases.empty()) return;
+		if (!IsReady()) return;
+		for (size_t i = 0; i < detail::DelayedReleases.size(); ) {
+			if ((int32_t)(detail::PollTick - detail::DelayedReleases[i].readyTick) >= 0) {
+				detail::PendingReleases.push_back(detail::DelayedReleases[i].resourceId);
+				detail::DelayedReleases[i] = detail::DelayedReleases.back();
+				detail::DelayedReleases.pop_back();
+			} else {
+				i++;
+			}
+		}
+		if (detail::PendingReleases.empty()) return;
 		size_t sent = 0;
 		while (sent < maxBatch && !detail::PendingReleases.empty() && detail::FreeRingSlotsLocked() > 256u) {
 			const uint64_t rid = detail::PendingReleases.back();
@@ -299,8 +353,19 @@ namespace AssetBank {
 			detail::CancelledReqIds.insert(reqId);
 	}
 
+	inline void SignalSemDoneOnHelperExit() {
+		if (!detail::SemDone || detail::LastWaitedTimeline == 0ull) return;
+		const uint64_t want = detail::LastWaitedTimeline + 64ull;
+		detail::LastWaitedTimeline = 0ull;
+		uint64_t completed = 0ull;
+		if (SUCCEEDED(detail::SemDone->GetCompletedValue(&completed)) && completed >= want)
+			return;
+		detail::SemDone->SignalFromHost(want);
+	}
+
 	inline void PollCompletions() {
 		if (!detail::Available || !detail::Shared) return;
+		detail::PollTick++;
 		FlushPendingReleases();
 		uint64_t maxTimelineToWait = detail::LastWaitedTimeline;
 
@@ -309,6 +374,41 @@ namespace AssetBank {
 			const NvrAssetCompletion c = detail::Shared->cmpRing[t];
 			MemoryBarrier();
 			detail::Shared->cmpTail = (t + 1u) & NVR_ASSET_RING_MASK;
+
+			if (c.op == NVR_ASSET_OP_SLAB_CREATED) {
+				HANDLE h = (HANDLE)(uintptr_t)c.handleToParent;
+				if (c.status == 0 && h && detail::Asset2) {
+					NVR_EXT_IMPORT_MEMORY_DESC mdesc = {};
+					mdesc.AllocationSize  = c.allocationSize;
+					mdesc.MemoryTypeIndex = c.memoryTypeIndex;
+					mdesc.Handle          = h;
+					mdesc.pDebugName      = "AssetBank Texture Slab";
+					ID3D9NvrExtSharedMemory* mem = nullptr;
+					const HRESULT hr = detail::Asset2->ImportSharedMemory(&mdesc, &mem);
+					CloseHandle(h);
+					if (SUCCEEDED(hr) && mem) {
+						detail::ImportedSlabs[(uint32_t)c.resourceId] = mem;
+						Logger::Log("UNOFFICIAL AssetBank: imported 64 MiB shared slab #%llu (memType=%u, totalSlabs=%u)",
+							(unsigned long long)c.resourceId, c.memoryTypeIndex, (unsigned)detail::ImportedSlabs.size());
+					} else {
+						Logger::Log("[WARNING] AssetBank: ImportSharedMemory slab #%llu failed (hr=0x%08lX)",
+							(unsigned long long)c.resourceId, hr);
+					}
+				} else if (h) {
+					CloseHandle(h);
+				}
+				continue;
+			}
+			if (c.op == NVR_ASSET_OP_SLAB_FREED) {
+				auto sit = detail::ImportedSlabs.find((uint32_t)c.resourceId);
+				if (sit != detail::ImportedSlabs.end()) {
+					if (sit->second) sit->second->Release();
+					detail::ImportedSlabs.erase(sit);
+					Logger::Log("UNOFFICIAL AssetBank: released empty 64 MiB shared slab #%llu (remainingSlabs=%u)",
+						(unsigned long long)c.resourceId, (unsigned)detail::ImportedSlabs.size());
+				}
+				continue;
+			}
 
 			if (detail::CancelledReqIds.erase(c.reqId) > 0u) {
 				if (c.handleToParent) CloseHandle((HANDLE)(uintptr_t)c.handleToParent);
@@ -319,7 +419,36 @@ namespace AssetBank {
 			CompletionItem item = {};
 			item.comp = c;
 			item.arrivalMs = GetTickCount64();
-			if (c.status == 0 && c.handleToParent) {
+			if (c.status == 0 && c.op == NVR_ASSET_OP_LOAD_TEXTURE && c.slabId != 0u && c.handleToParent == 0u) {
+				auto sit = detail::ImportedSlabs.find(c.slabId);
+				if (sit != detail::ImportedSlabs.end() && detail::Asset2) {
+					NVR_EXT_SLAB_IMAGE_DESC sdesc = {};
+					sdesc.VkFormat       = c.vkFormat;
+					sdesc.Width          = c.width;
+					sdesc.Height         = c.height;
+					sdesc.MipLevels      = c.mipLevels;
+					sdesc.Usage          = c.usage;
+					sdesc.Flags          = c.flags;
+					sdesc.Layout         = c.layout;
+					sdesc.AllowSrgbView  = c.allowSrgbView != 0;
+					sdesc.MemoryOffset   = c.slabOffset;
+					sdesc.AllocationSize = c.allocationSize;
+					sdesc.pDebugName     = "AssetBank Slab Texture";
+					const HRESULT hr = detail::Asset2->CreateImageOnSharedMemory(&sdesc, sit->second, &item.image);
+					if (FAILED(hr)) {
+						item.comp.status = (int32_t)hr;
+						Logger::Log("[WARNING] AssetBank: CreateImageOnSharedMemory failed (hr=0x%08lX, slab=%u off=%llu size=%llu)",
+							hr, c.slabId, (unsigned long long)c.slabOffset, (unsigned long long)c.allocationSize);
+						if (c.resourceId) ReleaseRemoteResource(c.resourceId);
+					} else if (c.timelineVal > maxTimelineToWait) {
+						maxTimelineToWait = c.timelineVal;
+					}
+				} else {
+					item.comp.status = -12;
+					Logger::Log("[WARNING] AssetBank: missing slab #%u for texture completion", c.slabId);
+					if (c.resourceId) ReleaseRemoteResource(c.resourceId);
+				}
+			} else if (c.status == 0 && c.handleToParent) {
 				HANDLE h = (HANDLE)(uintptr_t)c.handleToParent;
 				if (c.op == NVR_ASSET_OP_LOAD_TEXTURE) {
 					NVR_EXT_IMPORT_IMAGE_DESC desc = {};
@@ -378,6 +507,12 @@ namespace AssetBank {
 		if (maxTimelineToWait > detail::LastWaitedTimeline && detail::Share && detail::SemDone) {
 			detail::Share->WaitShared(detail::SemDone, maxTimelineToWait);
 			detail::LastWaitedTimeline = maxTimelineToWait;
+		}
+
+		if (detail::Process && WaitForSingleObject(detail::Process, 0) == WAIT_OBJECT_0) {
+			SignalSemDoneOnHelperExit();
+			detail::Available = false;
+			return;
 		}
 
 		static uint64_t sLastReapMs = 0;
@@ -491,13 +626,13 @@ namespace AssetBank {
 		}
 
 		// Test 3: upload 4 KiB buffer via bulk SHM + import
-		if (detail::BulkPtr && GetBulkBytes() >= 4096) {
-			memset(detail::BulkPtr, 0x5Au, 4096);
+		if (detail::BulkPtr && GetBulkBytes() >= NVR_ASSET_BULK_CTRL_OFFSET + 4096) {
+			memset(detail::BulkPtr + NVR_ASSET_BULK_CTRL_OFFSET, 0x5Au, 4096);
 		}
 		NvrAssetRequest breq = {};
 		breq.op         = NVR_ASSET_OP_UPLOAD_BUFFER;
 		breq.flags      = 0x80u | 0x40u; // VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | INDEX_BUFFER_BIT
-		breq.resourceId = 0;
+		breq.resourceId = NVR_ASSET_BULK_CTRL_OFFSET;
 		breq.size       = 4096;
 		CompletionItem bufCmp = {};
 		const bool bufOk = WaitForRequest(SubmitRequest(breq), bufCmp, 2000)
@@ -521,6 +656,7 @@ namespace AssetBank {
 			std::lock_guard<std::mutex> lk(detail::ReqMutex);
 			detail::Available = false;
 			detail::PendingReleases.clear();
+			detail::DelayedReleases.clear();
 		}
 		auto callbacks = detail::ShutdownCallbacks;
 		for (auto fn : callbacks) if (fn) fn();
@@ -538,14 +674,29 @@ namespace AssetBank {
 			if (detail::ReqEvent) SetEvent(detail::ReqEvent);
 		}
 		if (detail::Process) {
-			WaitForSingleObject(detail::Process, 1500);
+			if (WaitForSingleObject(detail::Process, 1500) != WAIT_OBJECT_0) {
+				Logger::Log("[WARNING] UNOFFICIAL AssetBank: helper did not exit within 1.5s; terminating");
+				TerminateProcess(detail::Process, 1);
+				WaitForSingleObject(detail::Process, 500);
+			}
 			CloseHandle(detail::Process);
 			detail::Process = nullptr;
 		}
+		SignalSemDoneOnHelperExit();
+		for (auto& kv : detail::ImportedSlabs) {
+			if (kv.second) kv.second->Release();
+		}
+		detail::ImportedSlabs.clear();
 		if (detail::SemDone) { detail::SemDone->Release(); detail::SemDone = nullptr; }
+		if (detail::Asset2)  { detail::Asset2->Release();  detail::Asset2  = nullptr; }
 		if (detail::Asset)   { detail::Asset->Release();   detail::Asset = nullptr; }
 		if (detail::Share)   { detail::Share->Release();   detail::Share = nullptr; }
 		if (detail::Ext)     { detail::Ext->Release();     detail::Ext = nullptr; }
+		detail::CachedBudgetBytes = 0ull;
+		detail::CachedUsageBytes  = 0ull;
+		detail::CachedBudgetMs    = 0ull;
+		detail::LastTelemetryLogMs = 0ull;
+		detail::PollTick          = 0u;
 		if (detail::BulkPtr) { UnmapViewOfFile(detail::BulkPtr); detail::BulkPtr = nullptr; }
 		if (detail::BulkMapping) { CloseHandle(detail::BulkMapping); detail::BulkMapping = nullptr; }
 		if (detail::Shared)  { UnmapViewOfFile(detail::Shared); detail::Shared = nullptr; }
@@ -576,6 +727,7 @@ namespace AssetBank {
 			Logger::Log("UNOFFICIAL AssetBank: ID3D9NvrExtAsset unavailable in d3d9.dll (needs 1.10-assetbank); staying off");
 			return false;
 		}
+		detail::Ext->QueryInterface(__uuidof(ID3D9NvrExtAsset2), (void**)&detail::Asset2);
 
 		NVR_EXT_SHARE_INFO sinfo = {};
 		detail::Share->GetShareInfo(&sinfo);
@@ -662,6 +814,7 @@ namespace AssetBank {
 			return false;
 		}
 		detail::Shared->semDoneHandle = (uint64_t)(uintptr_t)remoteSem;
+		detail::Shared->clientFlags   = detail::Asset2 ? NVR_ASSET_CLIENT_SLABS : 0u;
 		MemoryBarrier();
 		detail::Shared->setupDone = 1;
 		SetEvent(detail::ReqEvent);
@@ -683,22 +836,28 @@ namespace AssetBank {
 
 		detail::Device = dev;
 		detail::Available = true;
+		detail::InitFailCount = 0u;
+		detail::NextInitRetryMs = 0ull;
 		Logger::Log("UNOFFICIAL AssetBank: %s", detail::Shared->statusMsg);
 
 		// Index BSA _rmaos.dds / _coat.dds sidecars once at startup so RmaosDraw::Find can resolve them without touching 32-bit I/O.
 		{
 			detail::BsaSidecars.clear();
 			NvrAssetRequest lreq = {};
-			lreq.op = NVR_ASSET_OP_LIST_SUFFIXES;
+			lreq.op         = NVR_ASSET_OP_LIST_SUFFIXES;
+			lreq.resourceId = NVR_ASSET_BULK_CTRL_OFFSET;
+			lreq.size       = NVR_ASSET_BULK_CTRL_BYTES;
 			strncpy_s(lreq.relPath, sizeof(lreq.relPath), "_rmaos.dds|_coat.dds", _TRUNCATE);
 			CompletionItem lcmp = {};
-			if (WaitForRequest(SubmitRequest(lreq), lcmp, 1500) && lcmp.comp.status == 0 && lcmp.comp.bufferSize > 0 && detail::BulkPtr) {
-				const size_t n = (std::min<size_t>)((size_t)lcmp.comp.bufferSize, GetBulkBytes());
+			if (WaitForRequest(SubmitRequest(lreq), lcmp, 1500) && lcmp.comp.status == 0 && lcmp.comp.bufferSize > 0 &&
+			    detail::BulkPtr && GetBulkBytes() >= NVR_ASSET_BULK_CTRL_OFFSET + NVR_ASSET_BULK_CTRL_BYTES) {
+				const size_t n = (std::min<size_t>)((size_t)lcmp.comp.bufferSize, NVR_ASSET_BULK_CTRL_BYTES);
+				const char* ctrlBase = (const char*)(detail::BulkPtr + NVR_ASSET_BULK_CTRL_OFFSET);
 				size_t start = 0;
 				for (size_t i = 0; i < n; i++) {
-					if (detail::BulkPtr[i] == '\n' || detail::BulkPtr[i] == '\0') {
+					if (ctrlBase[i] == '\n' || ctrlBase[i] == '\0') {
 						if (i > start) {
-							std::string key((const char*)detail::BulkPtr + start, i - start);
+							std::string key(ctrlBase + start, i - start);
 							key = detail::NormalizeSidecarKey(key);
 							if (!key.empty()) detail::BsaSidecars.insert(std::move(key));
 						}
@@ -706,7 +865,7 @@ namespace AssetBank {
 					}
 				}
 				if (n > start) {
-					std::string key((const char*)detail::BulkPtr + start, n - start);
+					std::string key(ctrlBase + start, n - start);
 					key = detail::NormalizeSidecarKey(key);
 					if (!key.empty()) detail::BsaSidecars.insert(std::move(key));
 				}
@@ -720,11 +879,49 @@ namespace AssetBank {
 	}
 
 	inline void Tick(IDirect3DDevice9* dev) {
+		if (detail::Initialized && detail::Device && dev && dev != detail::Device) {
+			detail::InitFailCount = 0u;
+			detail::NextInitRetryMs = 0ull;
+			Shutdown();
+		}
 		if (!detail::Initialized) {
-			Init(dev);
+			const uint64_t nowMs = GetTickCount64();
+			if (detail::InitFailCount >= 4u) return;
+			if (detail::NextInitRetryMs != 0ull && nowMs < detail::NextInitRetryMs) return;
+			if (!Init(dev) && !detail::Initialized) {
+				detail::InitFailCount++;
+				const uint64_t backoffMs = 5000ull << (std::min)(detail::InitFailCount - 1u, 3u);
+				detail::NextInitRetryMs = GetTickCount64() + backoffMs;
+				if (detail::InitFailCount >= 4u)
+					Logger::Log("[WARNING] UNOFFICIAL AssetBank: helper init failed %u times; stopping retries for this session", detail::InitFailCount);
+				else
+					Logger::Log("[WARNING] UNOFFICIAL AssetBank: helper init failed (attempt %u/4); retrying in %llu ms", detail::InitFailCount, (unsigned long long)backoffMs);
+			}
 			return;
 		}
-		if (detail::Available) PollCompletions();
+		if (detail::Available) {
+			PollCompletions();
+			const uint64_t nowMs = GetTickCount64();
+			if (detail::LastTelemetryLogMs == 0ull) {
+				detail::LastTelemetryLogMs = nowMs;
+			} else if (nowMs - detail::LastTelemetryLogMs >= 10000ull) {
+				detail::LastTelemetryLogMs = nowMs;
+				uint64_t gameBudget = 0ull, gameUsage = 0ull;
+				GetVramBudget(gameBudget, gameUsage);
+				HelperTelemetry ht = {};
+				GetHelperTelemetry(ht);
+				const double mb = 1.0 / (1024.0 * 1024.0);
+				const double gamePct = gameBudget > 0ull ? (100.0 * (double)gameUsage / (double)gameBudget) : 0.0;
+				const double helpPct = ht.vramBudgetBytes > 0ull ? (100.0 * (double)ht.vramUsageBytes / (double)ht.vramBudgetBytes) : 0.0;
+				const double slackMB = ht.slabTotalBytes > ht.slabUsedBytes ? (double)(ht.slabTotalBytes - ht.slabUsedBytes) * mb : 0.0;
+				Logger::Log(
+					"UNOFFICIAL AssetBank VRAM [10s]: game=%.1f/%.1f MB (%.1f%%) | helper=%.1f/%.1f MB (%.1f%%) | slabs=%u (used=%.1f/%.1f MB, slack=%.1f MB) | dedicated=%u (%.1f MB)",
+					(double)gameUsage * mb, (double)gameBudget * mb, gamePct,
+					(double)ht.vramUsageBytes * mb, (double)ht.vramBudgetBytes * mb, helpPct,
+					ht.slabCount, (double)ht.slabUsedBytes * mb, (double)ht.slabTotalBytes * mb, slackMB,
+					ht.dedicatedCount, (double)ht.dedicatedBytes * mb);
+			}
+		}
 	}
 
 	inline ID3D9NvrExtAsset* GetAssetExt() {

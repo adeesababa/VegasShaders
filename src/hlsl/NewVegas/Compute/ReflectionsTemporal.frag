@@ -36,7 +36,8 @@ void main() {
         probeOnly = SurfaceProbeOnly;
         isVm = ViewModelAt(pixelUV);
     }
-    if (amount <= 0.0 || probeOnly || roughness < 0.06 || (centerWeapon && (pc.pass & 4u) != 0u)) {
+    const bool scaledWater = (roughness < 0.021) && (cb.renderScale.x < 0.99);
+    if (amount <= 0.0 || probeOnly || (roughness < 0.021 && !scaledWater) || (centerWeapon && (pc.pass & 4u) != 0u)) {
         o_color = current;
         return;
     }
@@ -88,6 +89,7 @@ void main() {
     } else {
         history = vec4(0.0);
     }
-    float roughHist = smoothstep(0.06, 0.16, roughness);
-    o_color = mix(current, history, HistoryWeight * inside * roughHist);
+    float roughHist = smoothstep(0.02, 0.12, roughness);
+    float blendWeight = scaledWater ? min(HistoryWeight, 0.35) * inside : HistoryWeight * inside * roughHist;
+    o_color = mix(current, history, blendWeight);
 }

@@ -991,9 +991,13 @@ PS_OUTPUT main(PS_INPUT IN) {
             pout.color.a = weight(shaded.rgb);
         #endif
     #elif defined(ONLY_LIGHT)
-        pout.color.a = ReflMaterialAlpha(OBJ_CUT_ALPHA);	// UNOFFICIAL MaterialAware reflections (Object.hlsl)
+        pout.color.a = ReflMaterialAlpha(OBJ_CUT_ALPHA, rough, 0.0f);	// UNOFFICIAL MaterialAware reflections (Object.hlsl)
     #else
-        pout.color.a = ReflMaterialAlpha(OBJ_CUT_ALPHA * AmbientColor.a);
+        #ifdef METAL
+            pout.color.a = ReflMaterialAlpha(OBJ_CUT_ALPHA * AmbientColor.a, metallic > 0.0f ? metalRoughness : rough, metallic);
+        #else
+            pout.color.a = ReflMaterialAlpha(OBJ_CUT_ALPHA * AmbientColor.a, rough, 0.0f);
+        #endif
         #define CAP_COVERAGE (OBJ_CUT_ALPHA * AmbientColor.a)	// UNOFFICIAL 2026-11-12 CapturedCoverage: the draw's own alpha, before the material code (the one-pass records only: a light-only pass's alpha is the texture's alone)
     #endif
     #ifdef ONLY_SPECULAR
@@ -1071,6 +1075,10 @@ PS_OUTPUT main(PS_INPUT IN) {
     #if CAPTURED_NORMALS_ON >= 4 && !defined(OBJ_LAMP_FIRST) && !defined(ONLY_SPECULAR)
         pout.capturedPad2 = CapturedShadingNormal(pout.capturedPad2, gbShadingNormal);	// UNOFFICIAL 2026-11-14 GBufferV2: g / a
     #endif
+    #if !defined(SPECULAR) && !defined(HAIR) && !defined(NVR_EYE) && !defined(DIFFUSE) && !defined(ONLY_SPECULAR) && CAPTURED_NORMALS_ON >= 4
+        const float objSpecBit = ObjectRuleSpecBit();
+        [flatten] if (objSpecBit > 0.5f && pout.capturedPad2.r > 0.5f && pout.capturedPad2.r < 15.5f) pout.capturedPad2.r += objSpecBit;
+    #endif
     #if defined(NVR_FOLD) && defined(NVR_GBUFFER_LIT) && CAPTURED_NORMALS_ON >= 4
         // UNOFFICIAL 2026-11-15 (bench batch 6, Vault 21 darker deferred): the light-only pass of a shiny object that FoldHighlights folded
         // (NVR_SpecFade.y, per draw) is not a SPECULAR record, so it wrote "no highlight"; but its highlight passes are skipped (FoldHighlights:
@@ -1127,9 +1135,9 @@ PS_OUTPUT main(PS_INPUT IN) {
         #elif defined(SPECULAR)
             pout.capturedPad1.a = FD_LF_CODE(FD_LF_SPEC, FD_LF_KEEP);
         #elif defined(NVR_FOLD)
-            pout.capturedPad1.a = FD_LF_CODE(NVR_SpecFade.y > 0.5f ? FD_LF_SPEC : FD_LF_MATTE, FD_LF_KEEP);
+            pout.capturedPad1.a = FD_LF_CODE((NVR_SpecFade.y > 0.5f || ObjectRuleSpecBit() > 0.5f) ? FD_LF_SPEC : FD_LF_MATTE, FD_LF_KEEP);
         #else
-            pout.capturedPad1.a = FD_LF_CODE(FD_LF_MATTE, FD_LF_KEEP);
+            pout.capturedPad1.a = FD_LF_CODE(ObjectRuleSpecBit() > 0.5f ? FD_LF_SPEC : FD_LF_MATTE, FD_LF_KEEP);
         #endif
         #undef FD_LF_KEEP
     #endif

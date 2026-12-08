@@ -20,6 +20,7 @@ public:
 		float		Dimmer;			// how bright the beam is at its centre, in the lamps' units (linear light)
 		float		Distance;		// its reach
 		bool		attachToWeapon;	// on the weapon instead of the camera (it rides the weapon while aiming either way)
+		bool		attachToMuzzle;	// attach to equipped firearm's front muzzle node (ProjectileNode) when available
 		NiColor		Color;			// the Pip-Boy's HUD colour this frame (SystemColorManager "Pipboy"), or ColorR/G/B with UseOwnColour
 		float		ConeAngle;		// the cone's outer half-angle, degrees (Angle; 30 = the fixed value of 2026-11-04)
 		NiPoint3	Offset;			// from the weapon or camera, in its frame (OffsetX = along the beam, Y / Z the node's other two axes)
@@ -48,6 +49,8 @@ public:
 		bool	TestForceOn;	// test only: on as if the Pip-Boy light were (and the game's Pip-Boy light switched on)
 		bool	HairAndEyes;	// UNOFFICIAL 2026-11-12: hair and eyes take the beam in their own shaders and the light pass skips them (core/FlashlightDeferred.h BeamBegin)
 		bool	HairUnderPT;	// UNOFFICIAL 2026-11-13: with HairAndEyes, the game's blended hair (drawn after the main list) takes the beam under path tracing too (BeamBegin)
+		float	BeamStrength;	// UNOFFICIAL 2026-12-08: volumetric shadowed beam shaft in air (0 = off)
+		float	BeamAnisotropy;	// UNOFFICIAL 2026-12-08: Henyey-Greenstein g for volumetric beam shaft
 	};
 	DeferredSettingsStruct	Deferred = {};
 	bool	WantsShadowMap() const { return Deferred.Shadows; }

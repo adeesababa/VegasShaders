@@ -388,10 +388,11 @@ float2 getParallaxCoords(float viewDist, float2 uv0, float2 gx, float2 gy, float
 
 #ifdef TERRAIN
 float getParallaxShadowMultipler(float viewDist, float2 uv0, float2 gx, float2 gy, float3 lightTS, int layerN, float blendIn[7], float hasH[7], sampler2D maps[7]) {
-    if (!TESR_TerrainParallaxData.y || lightTS.z <= 0.0f)
+    const float pomDepth = TESR_TerrainParallaxExtraData.y;
+    const float fadeEnd = TESR_TerrainParallaxIso.w;
+    if (!TESR_TerrainParallaxData.y || lightTS.z <= 0.0f || pomDepth <= 0.0f || fadeEnd <= 0.0f)
         return 1.0;
 
-    float fadeEnd = TESR_TerrainParallaxExtraData.x;
     float shadowGain = TESR_TerrainParallaxExtraData.z;
 
     float nearness = 1.0 - viewDist / fadeEnd;
@@ -409,7 +410,7 @@ float getParallaxShadowMultipler(float viewDist, float2 uv0, float2 gx, float2 g
             if (baseW[ih] > 0.0f && hasH[ih] > 0.0f) anyHeight = true;
         }
         if (!anyHeight) return 1.0f;
-        const float2 rayUV = lightTS.xy * 0.1;
+        const float2 rayUV = lightTS.xy * pomDepth;
         // When the full self-shadow ray is shorter than 1.5 screen pixels, taps fall inside h0's mip footprint.
         [branch] if (dot(rayUV, rayUV) < 2.25f * L * L) return 1.0f;
         const float lhbExpo = nearness * 4.0f;
@@ -451,14 +452,16 @@ float getParallaxShadowMultipler(float viewDist, float2 uv0, float2 gx, float2 g
 }
 #else
 float getParallaxShadowMultipler(float viewDist, float2 uv0, float2 gx, float2 gy, float3 lightTS, sampler2D hmap) {
-    float fadeEnd = 2048;
+    const float pomDepth = 0.1f * TESR_ParallaxData.x;
+    const float fadeEnd = TESR_ParallaxData.z;
+    if (pomDepth <= 0.0f || fadeEnd <= 0.0f || lightTS.z <= 0.0f) return 1.0f;
     float shadowGain = 2;
 
     float nearness = 1.0 - viewDist / fadeEnd;
 
     [branch] if (nearness > 0.0)
     {
-        const float2 rayUV = lightTS.xy * 0.04;
+        const float2 rayUV = lightTS.xy * pomDepth;
         const float L2 = min(dot(gx, gx), dot(gy, gy));
         // When the full self-shadow ray is shorter than 1.5 screen pixels, taps fall inside h0's mip footprint.
         [branch] if (dot(rayUV, rayUV) < 2.25f * L2) return 1.0f;

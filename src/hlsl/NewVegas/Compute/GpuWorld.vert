@@ -6,7 +6,11 @@
 
 layout(set = 1, binding = 0, std430) readonly buffer FrameBuf     { GpuWorldFrame f; };
 layout(set = 1, binding = 1, std430) readonly buffer InstancesBuf { GpuWorldInstance instances[]; };
+#ifdef OUTER_COMPACT_VERT
+layout(set = 1, binding = 2, std430) readonly buffer VertexBuf    { GpuOuterVertex vertices[]; };
+#else
 layout(set = 1, binding = 2, std430) readonly buffer VertexBuf    { GpuWorldVertex vertices[]; };
+#endif
 layout(set = 1, binding = 3, std430) readonly buffer BonesBuf     { vec4 boneRows[]; };
 
 layout(location = 0) out vec3 v_worldPos;
@@ -31,11 +35,21 @@ void main() {
         return;
     }
     const GpuWorldInstance inst = instances[instIdx];
-    const GpuWorldVertex vert = vertices[vtxIdx];
 
     vec4 r0 = inst.row0;
     vec4 r1 = inst.row1;
     vec4 r2 = inst.row2;
+
+#ifdef OUTER_COMPACT_VERT
+    const GpuOuterVertex vert = vertices[vtxIdx];
+    const vec3 lp   = vec3(vert.px, vert.py, vert.pz);
+    const vec3 ln   = UnpackOctSnorm2x16(vert.normOct);
+    const vec4 tan4 = unpackSnorm4x8(vert.tanSnorm);
+    const vec2 uv   = unpackHalf2x16(vert.uvHalf);
+    const uint c    = vert.color;
+    const uint sw   = vert.splat;
+#else
+    const GpuWorldVertex vert = vertices[vtxIdx];
     if ((inst.geom.w & GW_FLAG_SKINNED) != 0u) {
         const uint boneBase = (inst.geom.w >> 17u) & 0x7FFFu;
         const uint bIdx = vert.extra.y;
@@ -59,12 +73,19 @@ void main() {
         r1 = boneRows[o0 + 1u] * w.x + boneRows[o1 + 1u] * w.y + boneRows[o2 + 1u] * w.z + boneRows[o3 + 1u] * w.w;
         r2 = boneRows[o0 + 2u] * w.x + boneRows[o1 + 2u] * w.y + boneRows[o2 + 2u] * w.z + boneRows[o3 + 2u] * w.w;
     }
+    const vec3 lp   = vert.pos_u.xyz;
+    const vec3 ln   = vert.norm_v.xyz;
+    const vec4 tan4 = vert.tan_sign;
+    const vec2 uv   = vec2(vert.pos_u.w, vert.norm_v.w);
+    const uint c    = vert.extra.x;
+    const uint sw   = vert.extra.y;
+#endif
 
-    const vec3 lp = vert.pos_u.xyz;
+    const vec3 delta = (f.camWorldPos.w > 0.5) ? f.outerDelta.xyz : vec3(0.0);
     const vec3 wp = vec3(
         dot(r0.xyz, lp) + r0.w,
         dot(r1.xyz, lp) + r1.w,
-        dot(r2.xyz, lp) + r2.w);
+        dot(r2.xyz, lp) + r2.w) - delta;
 
     const vec4 clip = vec4(
         dot(f.vpRows[0].xyz, wp) + f.vpRows[0].w,
@@ -83,19 +104,17 @@ void main() {
     gl_Position = vec4(clip.x + halfPxClip.x, -clip.y + halfPxClip.y, finalZ, clip.w);
 
     v_worldPos     = wp;
-    v_smoothNormal = TransformVec(vert.norm_v.xyz, r0, r1, r2);
-    v_tangent      = vec4(TransformVec(vert.tan_sign.xyz, r0, r1, r2), vert.tan_sign.w);
-    v_uv           = vec2(vert.pos_u.w, vert.norm_v.w);
+    v_smoothNormal = TransformVec(ln, r0, r1, r2);
+    v_tangent      = vec4(TransformVec(tan4.xyz, r0, r1, r2), tan4.w);
+    v_uv           = uv;
 
     // Unpack D3DCOLOR (A<<24 | R<<16 | G<<8 | B)
-    const uint c = vert.extra.x;
     v_color = vec4(
         float((c >> 16u) & 0xFFu) / 255.0,
         float((c >> 8u)  & 0xFFu) / 255.0,
         float(c          & 0xFFu) / 255.0,
         float((c >> 24u) & 0xFFu) / 255.0);
     v_instIdx = instIdx;
-    const uint sw = vert.extra.y;
     v_splat = vec4(
         float(sw          & 0xFFu),
         float((sw >> 8u)  & 0xFFu),

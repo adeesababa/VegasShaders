@@ -361,8 +361,10 @@ vec3 PhysicalFogSky(vec3 dir, vec3 gameSky) {
     float cosBearing = (horizontal > 1e-4 && sunHorizontal > 1e-4) ? dot(dir.xy, cb.physSkySun.xy) / (horizontal * sunHorizontal) : 1.0;
     vec2 tableUV = vec2(hlslAcos(clamp(cosBearing, -1.0, 1.0)) / 3.14159265, sqrt(hlslAsin(saturate(dir.z)) / 1.57079633));
     vec3 phys = LINEAR_LOD(t_skyView, tableUV).rgb * (0.001 * cb.physSky.y * cb.sunsetColor.w);
-    vec3 weatherHue = gameSky / max(luma(gameSky), 1e-6);
-    return mix(gameSky, mix(phys, luma(phys) * weatherHue, cb.physSky.z), cb.physSky.x);
+    if (any(isnan(phys)) || any(isinf(phys))) phys = vec3(0.0);
+    phys = clamp(phys, vec3(0.0), vec3(65000.0));
+    vec3 weatherHue = min(gameSky / max(luma(gameSky), 1e-4), vec3(4.0));
+    return clamp(mix(gameSky, mix(phys, luma(phys) * weatherHue, cb.physSky.z), cb.physSky.x), vec3(0.0), vec3(65000.0));
 }
 
 // FogGridSum, FogGridAir, FogGridLight (the volumetric light's froxel grid)
@@ -520,7 +522,7 @@ vec4 ApplyInteriorShadowDepth(vec2 coord, vec4 color, float shadowSample, float 
     Shadow = saturate(mix(darkness, 1.0, Shadow));
     float shadowPower = 1.0 - Shadow;
 
-    vec4 finalColor = clamp(Shadow * (pow(clamp(color, 0.0, 1.0), vec4(1.0 - shadowPower * 0.2))), 0.0, 1.0);
+    vec4 finalColor = clamp(Shadow * clamp(color, 0.0, 1.0), 0.0, 1.0);
     finalColor = mix(vec4(luma(finalColor)), finalColor, 1.0 + shadowPower * 0.3);
 
     finalColor += max(color - 1.0, vec4(0.0));

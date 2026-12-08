@@ -1,10 +1,10 @@
 [_Shaders.VolumetricFog.Main]
 ClassicLook = 0                     # [0-2] UNOFFICIAL (2026-10-18), outdoors and indoors, applies immediately: 1 = the fog looks as in the original this build grew from (upstream master, September 2026): its drifting patches painted on the surfaces at their own spot (not averaged through the air along the view), its sunlight shaded by the sun's shadow at that spot, its sky colour and sky light from the game's own sky (not the physical sky), and the full glow round a low sun (SunGlow is ignored). Keeps this build's speed-ups. FogVolume does nothing while it is on. 2 = the same, every pixel worked out at full resolution in one pass, as the original drew it (exact, slower). 0 = the fog as it is now. LegacyFog wins over it.
 FogVolume = true                    # Outdoors, with the volumetric light's Froxels on: the fog's patches and its sunlight are worked out through the air along each view (its density, drifting noise and the sun's shadow on a 3D grid), instead of from four noise points and the shadow at the far end. Fog in shade stays dark, patches sit in the air. The fog's amount and colours are unchanged.
-Amount = 0.4                        # Global multiplier for the final fog strength in exteriors.
+Amount = 0.4                        # [0.0-4.0] Global multiplier for the final fog strength in exteriors.
 StartDistance = 0.0                 # [0-100000] UNOFFICIAL, outdoors, applies immediately: distance from you (game units, 70 = 1 m) where volumetric fog begins. Nothing nearer gets volumetric fog. 0 = starts right at the camera. Works with Current, Classic, and Legacy fog.
-FogSaturation = 1.7                 # Tune the saturation of the fog color.
-BaseDensity = 0.2                   # mod-authored fog density baseline, independent of vanilla weather fog.
+FogSaturation = 1.7                 # [0.0-3.0] Tune the saturation of the fog color.
+BaseDensity = 0.2                   # [0.0-2.0] mod-authored fog density baseline, independent of vanilla weather fog.
 WeatherImpact = 0.5                 # How much the vanilla weather's own fog near/far/power/color feeds into density and color, on top of BaseDensity. 0 = ignore vanilla weather fog, 1 = fully vanilla-driven.
 FoggyWeatherImpact = -1.0           # UNOFFICIAL (2026-11-13), outdoors, applies immediately, -1 = off (WeatherImpact for every weather, as before). 0-2: WeatherImpact for FOGGY weather. One WeatherImpact either greys clear days from 50 m or strips the fog from foggy ones; with this set, WeatherImpact counts in clear weather and this in fog, by the weather's own fog distance (the two keys below).
 FoggyWeatherFar = 12000.0           # UNOFFICIAL (2026-11-13), with FoggyWeatherImpact: a weather whose fog far distance is this or nearer (game units) counts as fully foggy.
@@ -24,9 +24,9 @@ HeightInfluence = 1.0               # 1 = normal height-based falloff. 0 = unifo
 Extinction = 3.0                    # Light lost to absorption when seen through the fog.
 Inscattering = 1.6                  # Light gained from scattering when seen through the fog.
 WindAngle = 45.0                    # Compass direction (degrees) the fog's density noise drifts toward.
-WindSpeed = 0.3                     # Speed of the fog's density noise animation.
+WindSpeed = 0.3                     # [0.0-5.0] Speed of the fog's density noise animation.
 NoiseScale = 1.0                    # World-space frequency of the procedural 3D density noise.
-NoiseStrength = 0.7                 # How much the procedural noise modulates density (0 = flat, 1 = fully noise-driven).
+NoiseStrength = 0.7                 # [0.0-2.0] How much the procedural noise modulates density (0 = flat, 1 = fully noise-driven).
 PhaseAsymmetry = 0.6                # Henyey-Greenstein scattering asymmetry toward the sun (higher = stronger "silver lining" look facing the sun).
 SunGlow = 0.25                         # UNOFFICIAL (2026-10-15) [0-2]: the fog's bright glow round the sun (strongest with a low sun and distant fog toward it). 0.25 keeps a soft glow about as bright as the sun without fog; 1 = as in the mod before (the sun looked blown out with the fog on). 0: no glow.
 ShadowStrength = 1.0                # Blend of the shadow-cascade visibility term on the sun's in-scattered light (0 = skip shadow sampling entirely, cheaper).
@@ -42,7 +42,7 @@ AerialTintG = 0.7                   # Manual aerial-perspective tint color (gree
 AerialTintB = 1.0                   # Manual aerial-perspective tint color (blue), used when AerialTintBlend > 0.
 DistantFogStart = -1.0              # [-1-150000] UNOFFICIAL, outdoors, applies immediately: hard start distance (game units, 70 = 1 m) overriding DistantFogRange for distant horizon fog. -1 = use DistantFogRange.
 DistantFogRange = 0.9               # Range of the distance fog that blends mountains/terrain into the sky near the horizon.
-DistantFogBlend = 0.3               # Blending power of the distant fog.
+DistantFogBlend = 0.3               # [0.0-2.0] Blending power of the distant fog.
 DistantFogHeight = 0.3              # Height limit for the distant fog. If set to 0, uses the sky as a mask instead.
 EdgeAA = 0.4                        # Strength of the inverted distant-fog term that specifically feathers the terrain/sky silhouette edge, to hide aliasing there.
 MinDensityFloor = 0.0               # Guarantees at least this fraction of the flat/distance-only density everywhere, regardless of height -- a single height falloff tuned to look right in low-lying terrain (river valleys, lowlands) can crush to unnaturally clear air on terrain well above that reference (hills, mountains, plateaus elsewhere on the map). Raising this adds a height-agnostic baseline haze there without diluting the height-based falloff's own shape near the ground, where it's already denser than the floor. 0 = disabled, matches prior behavior exactly.
@@ -66,15 +66,15 @@ SimpleFogBlend = 0.5                # LEGACY FOG: overall strength of the simple
 
 [_Shaders.VolumetricFog.Night]
 GameFogFloorScale = 1.0             # UNOFFICIAL (2026-10-30), [0-2], with [Shaders.VolumetricFog.Main] GameFogFloor: its share by night, fading in through dusk as the other Night settings do. 1 = the game's fog by night too (the game's night fog is heavy: about 32 % at 20000 units in clear weather); 0 = the mod's own night fog only.
-DensityScale = 1.0                  # Multiplier on the mod-authored density (BaseDensity and its noise/wind animation) specifically at night, fading in smoothly through dusk the same way NightAmbientStrength does. 1.0 = no change from daytime. Raise for moodier, thicker night fog; lower for clearer nights. Has no effect on the vanilla-weather-anchored portion of density (WeatherImpact) or in interiors.
-AmountScale = 1.0                   # Multiplier on the final fog Amount (Main's) specifically at night, fading in the same way as DensityScale. 1.0 = no change. Use this for an overall night fog opacity push/pull independent of density shape.
+DensityScale = 1.0                  # [0.0-4.0] Multiplier on the mod-authored density (BaseDensity and its noise/wind animation) specifically at night, fading in smoothly through dusk the same way NightAmbientStrength does. 1.0 = no change from daytime. Raise for moodier, thicker night fog; lower for clearer nights. Has no effect on the vanilla-weather-anchored portion of density (WeatherImpact) or in interiors.
+AmountScale = 1.0                   # [0.0-3.0] Multiplier on the final fog Amount (Main's) specifically at night, fading in the same way as DensityScale. 1.0 = no change. Use this for an overall night fog opacity push/pull independent of density shape.
 StartDistance = -1.0                # [-1-100000] UNOFFICIAL, outdoors, applies immediately: distance from you (game units, 70 = 1 m) where volumetric fog begins at night, fading through dusk. -1 = use daytime StartDistance.
-HeightFalloffScale = 1.0            # Multiplier on HeightFalloff specifically at night, fading in the same way as DensityScale. 1.0 = no change. Raise for fog that hugs the ground tighter at night; lower to let it spread higher.
+HeightFalloffScale = 1.0            # [0.0-3.0] Multiplier on HeightFalloff specifically at night (the shader divides height by this value), fading in the same way as DensityScale. 1.0 = no change. Lower for fog that hugs the ground tighter at night; raise to let it spread higher.
 MaxHeightOffset = 0.0                # Additive offset (same thousands-of-units convenience scale as Main's MaxHeight) applied to the height-fog reference specifically at night, fading in the same way as DensityScale. 0.0 = no change. Raise to have fog appear to pool higher at night ("sea level" rising after dark); lower to sink it.
 NoiseStrengthScale = 1.0            # Multiplier on NoiseStrength specifically at night, fading in the same way as DensityScale. 1.0 = no change. Raise for patchier, more uneven night fog; lower for a flatter, more uniform night layer.
 WindSpeedScale = 1.0                # Multiplier on WindSpeed specifically at night, fading in the same way as DensityScale. 1.0 = no change. Lower for stiller, more settled-looking night fog; raise for faster night drift.
 ExtinctionScale = 1.0               # Multiplier on Extinction specifically at night, fading in the same way as DensityScale. 1.0 = no change. Raise to make night fog obscure more of what's behind it; lower to keep it thinner/more see-through.
-InscatteringScale = 1.0             # Multiplier on Inscattering specifically at night, fading in the same way as DensityScale. 1.0 = no change. Raise for brighter, more self-luminous-looking night fog; lower for darker, more light-absorbing fog.
+InscatteringScale = 1.0             # [0.0-3.0] Multiplier on Inscattering specifically at night, fading in the same way as DensityScale. 1.0 = no change. Raise for brighter, more self-luminous-looking night fog; lower for darker, more light-absorbing fog.
 TintR = 1.0                         # Red channel of a multiplicative color tint applied to the fog color specifically at night, fading in the same way as DensityScale. 1.0/1.0/1.0 (with TintG/TintB) = no change. Lower to push night fog color away from white, e.g. toward blue/grey.
 TintG = 1.0                         # Green channel of the night fog color tint. See TintR.
 TintB = 1.0                         # Blue channel of the night fog color tint. See TintR.

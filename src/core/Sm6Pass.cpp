@@ -314,7 +314,7 @@ IDirect3DBaseTexture9* Sm6Pass::TextureFor(IDirect3DDevice9* Device, const Textu
 	if (T.Stage >= 0 && SUCCEEDED(Device->GetTexture(T.Stage, &Held)) && Held) return Held;
 	for (UInt32 c = 0; c < Owner->TextureShaderValuesCount; c++) {
 		ShaderTextureValue* sampler = &Owner->TextureShaderValues[c];
-		if (!sampler->Name || T.Name != sampler->Name || !sampler->Texture) continue;
+		if (sampler->Name.empty() || T.Name != sampler->Name || !sampler->Texture) continue;
 		if (sampler->Texture->TextureRef) sampler->Texture->Texture = *sampler->Texture->TextureRef;
 		return sampler->Texture->Texture;
 	}

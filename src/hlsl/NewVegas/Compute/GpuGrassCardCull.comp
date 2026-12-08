@@ -39,7 +39,7 @@ void main() {
         dot(f.vpRows[2].xyz, relPos) + f.vpRows[2].w,
         dot(f.vpRows[3].xyz, relPos) + f.vpRows[3].w);
 
-    const float instDist = length(vec3(instClip.xy, instClip.w));
+    const float instDist = length(relPos);
     const float distFade = 1.0 - clamp((instDist - f.alphaParam.z) / f.alphaParam.w, 0.0, 1.0);
     const float sclZ = (0.01 * inst.w) * batch.scaleMask.z + 1.0;
     const float lodFade = GrassLODFade(instClip, sclZ, batch.lodBatch);
@@ -104,7 +104,6 @@ void main() {
             dot(pc.shadowVpRows[2].xyz, relPos) + pc.shadowVpRows[2].w,
             dot(pc.shadowVpRows[3].xyz, relPos) + pc.shadowVpRows[3].w);
         const float sw = max(abs(sclip.w), 1.0e-4);
-        const float margin = 1.25 * sw + 96.0 * (abs(pc.shadowVpRows[0].x) + abs(pc.shadowVpRows[0].y));
         if (abs(sclip.x) > sw + 0.35 || abs(sclip.y) > sw + 0.35) return;
 
         const uint localSlot = atomicAdd(cmds[batchIdx].instanceCount, 1u);

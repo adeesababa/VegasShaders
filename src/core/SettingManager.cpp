@@ -723,9 +723,6 @@ bool SettingManager::Configuration::ParseDocumentedRange(const std::string& desc
 	const std::string trimmed = TrimLeadingSpaces(description);
 	if (trimmed.size() < 3) return false;
 
-	const size_t colon = trimmed.find(':');
-	const size_t headerEnd = (std::min)(trimmed.size(), colon != std::string::npos ? colon : (size_t)160);
-
 	// Leading "lo-hi:" / "lo-hi," form (e.g. "0-4: ...", "0-32: ...", "0-16, ...")
 	{
 		const char* start = trimmed.c_str();
@@ -749,8 +746,9 @@ bool SettingManager::Configuration::ParseDocumentedRange(const std::string& desc
 		}
 	}
 
-	// Bracketed "[lo-hi]" within the description header (either leading or after "UNOFFICIAL (date)")
-	for (size_t pos = 0; pos < headerEnd; pos++) {
+	// Bracketed "[lo-hi]" / "[lo..hi]" / "[lo to hi]" (including trailing ", note" or " units")
+	const size_t scanEnd = (std::min)(trimmed.size(), (size_t)320);
+	for (size_t pos = 0; pos < scanEnd; pos++) {
 		if (trimmed[pos] != '[') continue;
 		const char* p = trimmed.c_str() + pos + 1;
 		while (*p == ' ') p++;
@@ -758,12 +756,27 @@ bool SettingManager::Configuration::ParseDocumentedRange(const std::string& desc
 		const float a = strtof(p, &end);
 		if (end == p) continue;
 		while (*end == ' ') end++;
-		if (*end != '-') continue;
-		p = end + 1;
+		if (*end == '-') {
+			p = end + 1;
+		} else if (end[0] == '.' && end[1] == '.') {
+			p = end + 2;
+		} else if (end > p && end[-1] == '.' && *end == '.') {
+			p = end + 1;
+		} else if ((end[0] == 't' || end[0] == 'T') && (end[1] == 'o' || end[1] == 'O') && (end[2] == ' ' || end[2] == '-' || isdigit((unsigned char)end[2]))) {
+			p = end + 2;
+		} else if ((unsigned char)end[0] == 0xE2 && (unsigned char)end[1] == 0x80 && (unsigned char)end[2] == 0x93) {
+			p = end + 3;
+		} else {
+			continue;
+		}
 		while (*p == ' ') p++;
 		const float b = strtof(p, &end);
 		if (end == p) continue;
 		while (*end == ' ') end++;
+		if (*end == ',' || isalpha((unsigned char)*end)) {
+			const char* close = strchr(end, ']');
+			if (close && (size_t)(close - trimmed.c_str()) < scanEnd + 64) end = const_cast<char*>(close);
+		}
 		if (*end == ']' && std::isfinite(a) && std::isfinite(b) && b > a) {
 			outMin = a;
 			outMax = b;
@@ -807,6 +820,7 @@ bool SettingManager::Configuration::GetSettingRange(const char* section, const c
 		{ "Shaders.VolumetricFog.Interiors.GameFogStart", { -1.0f, 15000.0f } },
 		{ "Shaders.Skin.Main.SpecularStrength", { 0.0f, 2.0f } },
 		{ "Shaders.Skin.Main.Roughness", { 0.1f, 1.0f } },
+		{ "Shaders.Skin.Main.Saturation", { 0.0f, 2.0f } },
 		{ "Shaders.Skin.Main.Scattering", { 0.0f, 4.0f } },
 		{ "Shaders.Skin.Main.Translucency", { 0.0f, 2.0f } },
 		{ "Shaders.Skin.Main.SkyReflection", { 0.0f, 2.0f } },
@@ -814,6 +828,7 @@ bool SettingManager::Configuration::GetSettingRange(const char* section, const c
 		{ "Shaders.Skin.Main.VanillaMatchedHighlights", { 0.0f, 1.0f } },
 		{ "Shaders.Skin.Interiors.SpecularStrength", { 0.0f, 2.0f } },
 		{ "Shaders.Skin.Interiors.Roughness", { 0.1f, 1.0f } },
+		{ "Shaders.Skin.Interiors.Saturation", { 0.0f, 2.0f } },
 		{ "Shaders.Skin.Interiors.Scattering", { 0.0f, 4.0f } },
 		{ "Shaders.Skin.Interiors.Translucency", { 0.0f, 2.0f } },
 		{ "Shaders.Skin.Interiors.Width", { 0.0f, 80.0f } },
@@ -824,6 +839,18 @@ bool SettingManager::Configuration::GetSettingRange(const char* section, const c
 		{ "Shaders.ShadowsExteriors.Deferred.SunAzimuthOffset", { -180.0f, 180.0f } },
 		{ "Shaders.ShadowsExteriors.Deferred.PhysicalSunStrength", { 0.0f, 2.5f } },
 		{ "Shaders.ShadowsExteriors.Deferred.PhysicalSunAmbientBalance", { 0.25f, 1.0f } },
+		{ "Shaders.ShadowsExteriors.Deferred.PhysicalMoonStrength", { 0.0f, 2.5f } },
+		{ "Shaders.ShadowsExteriors.Deferred.PhysicalMoonAmbientBalance", { 0.25f, 1.0f } },
+		{ "Shaders.ShadowsExteriors.Deferred.PhysicalMoonSkyGlow", { 0.0f, 2.0f } },
+		{ "Shaders.ShadowsInteriors.Deferred.PhysicalLightsAmbientBalance", { 0.25f, 1.0f } },
+		{ "Shaders.ShadowsInteriors.Deferred.PhysicalLightsConeShaping", { 0.0f, 1.0f } },
+		{ "Shaders.ShadowsInteriors.Deferred.PhysicalLightsFillSpecSuppress", { 0.0f, 1.0f } },
+		{ "Shaders.ShadowsInteriors.Deferred.PhysicalLightsFireBlackbody", { 0.0f, 1.0f } },
+		{ "Shaders.Exposure.Main.MinMeteredLuma", { 0.0f, 0.5f } },
+		{ "Shaders.Exposure.Interiors.MinMeteredLuma", { 0.0f, 0.5f } },
+		{ "Shaders.Exposure.Night.MinMeteredLuma", { 0.0f, 0.5f } },
+		{ "Shaders.Flashlight.Deferred.BeamStrength", { 0.0f, 3.0f } },
+		{ "Shaders.Flashlight.Deferred.BeamAnisotropy", { 0.0f, 0.92f } },
 		{ "Shaders.ShadowsExteriors.Deferred.SunSheen", { 0.0f, 2.0f } },
 		{ "Shaders.ShadowsExteriors.Deferred.SunSheenRoughness", { 0.45f, 0.95f } },
 	};
@@ -852,45 +879,74 @@ bool SettingManager::Configuration::GetSettingRange(const char* section, const c
 		return true;
 	}
 
-	CachedRange entry{ false, 0.0f, 0.0f };
-	StringList steps;
-	StorageKeys(section, &steps);
-	if (LeanHooks::On && LeanHooks::OnFrameThread()) {
-		// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the lookup below without exceptions (FindSectionNoThrow, find for at()); the
-		// same default value, or none where today's caught a throw, so the same entry.
-		if (tomlValue* defaultTable = FindSectionNoThrow(&DefaultConfig, steps); defaultTable && defaultTable->is_table()) {
+	auto lookupDefaultNode = [&](const char* sec, const char* k, const tomlValue*& outVal) -> bool {
+		StringList steps;
+		StorageKeys(sec, &steps);
+		if (LeanHooks::On && LeanHooks::OnFrameThread()) {
+			if (tomlValue* defaultTable = FindSectionNoThrow(&DefaultConfig, steps); defaultTable && defaultTable->is_table()) {
+				auto& defaults = defaultTable->as_table();
+				if (const auto found = defaults.find(k); found != defaults.end()) {
+					outVal = &found->second;
+					return true;
+				}
+			}
+			return false;
+		}
+		if (tomlValue* defaultTable = FindSection(&DefaultConfig, &steps); defaultTable && defaultTable->is_table()) {
 			auto& defaults = defaultTable->as_table();
-			if (const auto found = defaults.find(key); found != defaults.end()) {
-				try {
-					const tomlValue& fallback = found->second;
-					if (fallback.is_integer() || fallback.is_floating()) {
-						const float defVal = fallback.is_integer() ? (float)fallback.as_integer() : (float)fallback.as_floating();
-						for (const std::string& note : fallback.comments()) {
-							float lo = 0.0f, hi = 0.0f;
-							if (ParseDocumentedRange(note, lo, hi) && defVal >= lo - 1e-4f && defVal <= hi + 1e-4f) {
-								entry = { true, lo, hi };
-								break;
-							}
-						}
-					}
-				} catch (const std::out_of_range&) {}
+			if (const auto found = defaults.find(k); found != defaults.end()) {
+				outVal = &found->second;
+				return true;
 			}
 		}
-	}
-	else if (tomlValue* defaultTable = FindSection(&DefaultConfig, &steps); defaultTable && defaultTable->is_table()) {
-		try {
-			const tomlValue& fallback = defaultTable->at(key);
-			if (fallback.is_integer() || fallback.is_floating()) {
-				const float defVal = fallback.is_integer() ? (float)fallback.as_integer() : (float)fallback.as_floating();
-				for (const std::string& note : fallback.comments()) {
-					float lo = 0.0f, hi = 0.0f;
-					if (ParseDocumentedRange(note, lo, hi) && defVal >= lo - 1e-4f && defVal <= hi + 1e-4f) {
-						entry = { true, lo, hi };
-						break;
+		return false;
+	};
+
+	auto tryRangeForSection = [&](const char* sec, float defVal, float& lo, float& hi) -> bool {
+		if (const auto explicitIt = kExplicitRanges.find(std::string(sec) + "." + key); explicitIt != kExplicitRanges.end()) {
+			if (defVal >= explicitIt->second.minVal - 1e-4f && defVal <= explicitIt->second.maxVal + 1e-4f) {
+				lo = explicitIt->second.minVal;
+				hi = explicitIt->second.maxVal;
+				return true;
+			}
+		}
+		const tomlValue* src = nullptr;
+		if (!lookupDefaultNode(sec, key, src)) return false;
+		for (const std::string& note : src->comments()) {
+			float candLo = 0.0f, candHi = 0.0f;
+			if (ParseDocumentedRange(note, candLo, candHi) && defVal >= candLo - 1e-4f && defVal <= candHi + 1e-4f) {
+				lo = candLo;
+				hi = candHi;
+				return true;
+			}
+		}
+		return false;
+	};
+
+	CachedRange entry{ false, 0.0f, 0.0f };
+	const tomlValue* fallbackPtr = nullptr;
+	if (lookupDefaultNode(section, key, fallbackPtr) && (fallbackPtr->is_integer() || fallbackPtr->is_floating())) {
+		const float defVal = fallbackPtr->is_integer() ? (float)fallbackPtr->as_integer() : (float)fallbackPtr->as_floating();
+		float lo = 0.0f, hi = 0.0f;
+		if (tryRangeForSection(section, defVal, lo, hi)) {
+			entry = { true, lo, hi };
+		} else if (!strncmp(section, "Shaders.", 8)) {
+			// Sibling fallback: Shaders.<Effect>.<Sub> inherits range from Main/Default/Exteriors when defVal fits.
+			const char* afterEffect = strchr(section + 8, '.');
+			if (afterEffect && afterEffect[1] != '\0') {
+				const std::string sub = afterEffect + 1;
+				if (sub != "Main" && sub != "Default" && sub != "Exteriors" && sub.find('.') == std::string::npos) {
+					const std::string prefix(section, (size_t)(afterEffect + 1 - section));
+					for (const char* candSub : { "Main", "Default", "Exteriors" }) {
+						const std::string candSec = prefix + candSub;
+						if (tryRangeForSection(candSec.c_str(), defVal, lo, hi)) {
+							entry = { true, lo, hi };
+							break;
+						}
 					}
 				}
 			}
-		} catch (const std::out_of_range&) {}
+		}
 	}
 
 	s_rangeCache.emplace(fullKey, entry);

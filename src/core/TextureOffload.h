@@ -147,15 +147,16 @@ namespace detail {
 
 	inline void GetBudgetCaps(uint64_t& maxBytes, uint32_t& maxLiveCount) {
 		const uint32_t vramMB = AssetBank::GetDeviceLocalVramMB();
+		const bool hasSlabs = AssetBank::SupportsSlabs();
 		if (vramMB > 0u && vramMB <= 8704u) {
-			maxBytes = 512ull << 20;
-			maxLiveCount = 320u;
+			maxBytes = hasSlabs ? (1024ull << 20) : (512ull << 20);
+			maxLiveCount = hasSlabs ? 1024u : 320u;
 		} else if (vramMB <= 12800u) {
 			maxBytes = 2048ull << 20;
-			maxLiveCount = 1024u;
+			maxLiveCount = hasSlabs ? 1536u : 1024u;
 		} else {
 			maxBytes = 4096ull << 20;
-			maxLiveCount = 2048u;
+			maxLiveCount = hasSlabs ? 3072u : 2048u;
 		}
 	}
 
@@ -169,6 +170,19 @@ namespace detail {
 			Enabled = node.BoolValue;
 		if (TheSettingManager->Config.FillNode(&node, "Main.Main.Performance", "TextureOffloadMinDim"))
 			MinDim = (uint32_t)std::clamp(node.IntValue, 512, 4096);
+		if (Enabled) {
+			const bool rtExt = TheSettingManager->Config.FillNode(&node, "Main.Main.RayTracing", "RTExteriors") && node.BoolValue;
+			const bool rtInt = TheSettingManager->Config.FillNode(&node, "Main.Main.RayTracing", "RTInteriors") && node.BoolValue;
+			const bool hitTex = !TheSettingManager->Config.FillNode(&node, "Main.Main.RayTracing", "HitTextures") || node.BoolValue;
+			if ((rtExt || rtInt) && hitTex) {
+				Enabled = false;
+				static bool sLoggedRtGuard = false;
+				if (!sLoggedRtGuard) {
+					sLoggedRtGuard = true;
+					Logger::Log("UNOFFICIAL TextureOffload: paused while RayTracing HitTextures is active (1x1 stubs break RT HitTextures sampling)");
+				}
+			}
+		}
 	}
 
 	inline std::string NormalizeTexPath(const char* raw) {
@@ -441,12 +455,27 @@ namespace detail {
 			return;
 		}
 
+		uint64_t vramBudget = 0ull, vramUsage = 0ull;
+		double vramFrac = 0.0;
+		if (AssetBank::GetVramBudget(vramBudget, vramUsage) && vramBudget > 0ull)
+			vramFrac = (double)vramUsage / (double)vramBudget;
+		if (vramFrac >= 1.00) {
+			if (!detail::LoggedBudgetCap) {
+				detail::LoggedBudgetCap = true;
+				Logger::Log("UNOFFICIAL TextureOffload: VRAM usage %.1f%% >= 100%% (%.0f/%.0f MB) - pausing new offloads",
+					vramFrac * 100.0, (double)vramUsage / (1024.0 * 1024.0), (double)vramBudget / (1024.0 * 1024.0));
+			}
+			return;
+		}
+
 		uint64_t maxBytes = 0;
 		uint32_t maxLiveCount = 0;
 		detail::GetBudgetCaps(maxBytes, maxLiveCount);
 		const uint64_t liveBytes = detail::LiveOffloadedBytes.load(std::memory_order_relaxed);
 		const uint32_t liveCount = detail::LiveOffloadedCount.load(std::memory_order_relaxed)
 			+ (uint32_t)detail::ReadyByPath.size() + (uint32_t)detail::InFlight.size();
+		if (liveBytes < (maxBytes * 85ull) / 100ull && liveCount < (maxLiveCount * 85u) / 100u && vramFrac < 0.94)
+			detail::LoggedBudgetCap = false;
 		if (liveBytes >= maxBytes || liveCount >= maxLiveCount) {
 			if (!detail::LoggedBudgetCap) {
 				detail::LoggedBudgetCap = true;

@@ -164,9 +164,9 @@ bool IsDebugView() { return cb.dsCtrl.x > 0.5; }
 #include "DeferredCommon.glsl"
 
 const float kSkinF0 = 0.028;
-const float kSkinLobe0 = 0.55;
+const float kSkinLobe0 = 0.72;
 const float kSkinLobe1 = 1.35;
-const float kSkinLobeMix = 0.22;
+const float kSkinLobeMix = 0.32;
 const float kSkinSheenAlpha = 0.1225;
 const float kSkinSheenF0 = 0.045;
 const vec3  kSkinTransmitTint = vec3(1.0, 0.16, 0.14);
@@ -462,7 +462,7 @@ vec3 SkinSunLight(vec3 albedo, vec3 N, vec3 Ngeo, vec3 Nsoft, vec3 V, vec3 L, ve
     const float back = pow(clamp(dot(V, -transmitDir), 0.0, 1.0), kSkinTransmitPower);
     const vec3 specTint = SkinLinearColor(SkinTransmittance(0.28 / max(skinThinness, 0.25)) * vec3(1.15, 0.65, 0.60));
     const vec3 transmitted = albedo * specTint * (back * thin * farSide * cb.skinMaterial.w * mix(0.35, 1.0, shadow));
-    specular = SkinSpecularSun(N, V, L, light, skinRough, skinSpecScale) * shadow + SkinSheen(N, V, L, light) * (0.30 * shadow);
+    specular = SkinSpecularSun(N, V, L, light, skinRough, skinSpecScale) * shadow + SkinSheen(N, V, L, light) * (0.11 * min(skinSpecScale, 1.5) * shadow);
     return (diffuse + transmitted) * light;
 }
 vec3 FDSkinThroughTap(float lsZ, float occluder, float worldPerDepth, float tBias, vec3 d) {
@@ -1668,5 +1668,5 @@ void main() {
         const vec3 linFinal = max(linA * kMul + indirectAdd * keep, linA * kFloor) + max(light, vec3(0.0)) * keep;
         outRgb = pow(max(linFinal, vec3(0.0)), vec3(1.0 / gamma));
     }
-    imageStore(i_scene, px, vec4(outRgb, dst.a));
+    imageStore(i_scene, px, vec4(safeHdr3(outRgb), dst.a));
 }

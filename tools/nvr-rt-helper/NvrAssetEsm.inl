@@ -135,6 +135,7 @@ inline bool IsFilteredVisualModel(const std::string& edidLow, const std::string&
 	// "plane" (matches "airplane"/hangars), "water" (matches "watertower"), or "beam" (matches "steelbeam").
 	static const char* const kSkipPath[] = {
 		"\\effects\\", "\\fx\\", "\\markers\\", "\\water\\", "\\mps\\",
+		"\\imposter\\", "_imposter", "imposter.nif", "lightpollution", "fxglow",
 		"editormarker", "xmarker", "triggerbox", "portalbox", "collision",
 		"occluder", "occlusion", "navmesh", "roombound", "multibound",
 		"lightcone", "godray", "_lod.nif", "lod.nif", "invisible", "tripwire"
@@ -144,7 +145,8 @@ inline bool IsFilteredVisualModel(const std::string& edidLow, const std::string&
 	}
 	static const char* const kSkipEdid[] = {
 		"editormarker", "xmarker", "trigger", "occluder", "occlusion",
-		"roombound", "multibound", "portalbox", "soundmarker", "radiationmarker"
+		"roombound", "multibound", "portalbox", "soundmarker", "radiationmarker",
+		"imposter", "lightpoll", "fxglow"
 	};
 	for (const char* s : kSkipEdid) {
 		if (edidLow.find(s) != std::string::npos) return true;
@@ -793,7 +795,7 @@ struct WorldCatalog {
 							rawRefsById.erase(refFid);
 						} else if (RecordData(file, pos, h, raw, data)) {
 							uint32_t nsz = 0, dsz = 0, ssz = 0, xsz = 0, xpsz = 0;
-							if (FindSub(data, Tag("XPRM"), xpsz)) {
+							if (FindSub(data, Tag("XPRM"), xpsz) || ((h.label & 0x00000400u) != 0u && FindSub(data, Tag("XSRF"), xpsz))) {
 								rawRefsById.erase(refFid);
 								pos += 24 + (uint64_t)h.size;
 								continue;

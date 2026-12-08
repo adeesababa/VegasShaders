@@ -92,12 +92,11 @@ float4 getReflectionSamplePosition(PS_INPUT v, float3 waveN, float bend) {
     return mul(toClip, pushed);
 }
 
-// UNOFFICIAL 2026-11-16 RenderScale (docs/next/INTERIOR-WATER.md): the projective lookup of the game's refraction copy. While the world is
-// drawn smaller (renderScale.xy < 1) the copy holds its picture in its top-left renderScale.xy part, the world target's own layout, so the
-// projected position is scaled by it; a lookup the waves bend past that part's right or bottom edge is held at its last texel, as the
-// sampler's clamp holds one bent past the copy's own edge at full size (unheld, it read the target's stale area outside the picture: a dark
-// band where the water meets the frame's right or bottom edge). min() hands back one of its operands, so with RenderScale off (1) the
-// lookup is exactly the plain projected position, as before.
+// Unjitter projective UV when sampling the game's unjittered water DepthMap during a TAA/FSR/DLSS jittered world scene.
+float2 waterDepthUV(float4 projPos, float4 jitterUV) {
+    return saturate(projPos.xy / max(projPos.w, 1.0e-5) + jitterUV.xy);
+}
+
 float4 refractionLookup(float4 pos, float4 renderScale, float4 reciprocalResolution) {
     float2 last = (renderScale.x < 0.999 || renderScale.y < 0.999) ? renderScale.xy - 0.5 * reciprocalResolution.xy : 1e6;
     return float4(min(pos.xy * renderScale.xy, last * pos.w), pos.zw);
@@ -140,7 +139,7 @@ float4 getRTWaterReflection(PS_INPUT IN, float3 surfaceNormal, float3 eyeDir, fl
     // When planar water is skipped (TESR_RTWaterData.y > 0.5), traced water texels carry full confidence (~1.0); partial s.a
     // along half-res shorelines / pier pilings is bilinear bleed against dry (0) texels, and s.rgb / s.a already recovers the
     // clean reflection color — lifting share via smoothstep eliminates the 1px bright horizon fringe at shorelines.
-    float effAlpha = TESR_RTWaterData.y > 0.5 ? smoothstep(0.02, 0.15, s.a) : saturate(s.a);
+    float effAlpha = smoothstep(0.05, 0.35, s.a);
     float2 borderDist = min(uvUsed, edge - uvUsed);
     float edgeFade = TESR_RTWaterData.y > 1.5 ? smoothstep(0.0, 0.05 * edge, min(borderDist.x, borderDist.y)) : 1.0;
     float share = effAlpha * inside * edgeFade * TESR_RTWaterData.z;
@@ -180,7 +179,8 @@ float3 getDisplacement(PS_INPUT v, float radius, float3 waveN){
 float4 getLightTravel(float3 depths, float4 shallowTint, float4 deepTint, float sunY, float4 settings, float4 under){
     float4 tint = lerp(shallowTint, deepTint, depths.y);
     float clarity = saturate(pows((1 - settings.y), 3));	// depth darkness: high setting, low clarity
-    float3 passed = under.rgb * lerp(0.7, lerp(tint.rgb * clarity, 1, clarity), depths.x);
+    float shallowAtten = lerp(1.0, 0.7, smoothstep(0.0, 0.04, depths.x));
+    float3 passed = under.rgb * lerp(shallowAtten, lerp(tint.rgb * clarity, 1, clarity), depths.x);
     return float4(passed, 1);
 }
 
@@ -241,18 +241,17 @@ float4 getPointLightSpecular(float3 waveN, float4 lightPos, float3 surfacePos, f
     return under;
 }
 
-// Shoreline: alpha fades out in shallow water, the edge moving over an animated sine grid.
+// Shoreline: alpha fades smoothly in shallow water with a subtle non-grid ripple perturbation.
 float4 getShoreFade(PS_INPUT v, float depth, float speed, float reach, float4 under){
-    float tile = 0.07;
-    float rate = speed * 0.1;
-    float range = reach * 0.1;
-
-    float wave = sin(v.LTEXCOORD_7.x/tile + TESR_GameTime.x * rate);
-    wave *= cos(v.LTEXCOORD_7.y/tile + TESR_GameTime.x * rate);
-    wave = compress(wave);	// grid of 0..1 cells
-
-    float edge = smoothstep(saturate(range) * compress(sin(TESR_GameTime.x * rate) * wave), 0, depth);
-    under.a = 1 - edge;
+    float tile = 0.07f;
+    float rate = speed * 0.1f;
+    float baseSpan = clamp(reach * 0.015f, 0.005f, 0.12f);
+    float2 p = v.LTEXCOORD_7.xy / tile;
+    float wave = 0.5f * sin(dot(p, float2(0.83f, 0.56f)) + TESR_GameTime.x * rate)
+               + 0.5f * sin(dot(p, float2(-0.42f, 0.91f)) - TESR_GameTime.x * rate * 0.73f);
+    float shoreSpan = baseSpan * (0.85f + 0.15f * wave);
+    float edge = smoothstep(shoreSpan, 0.0f, depth);
+    under.a = 1.0f - edge;
     return under;
 }
 

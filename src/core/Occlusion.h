@@ -198,6 +198,7 @@ namespace Occlusion {
 	inline float SrcMinNear = 1.0f;
 	inline std::vector<float> Level[kLevels];
 	inline UINT LevelW[kLevels] = {}, LevelH[kLevels] = {};
+	inline UINT CpuWMax = kMaxCpuW;
 	inline std::vector<UInt8> LevelSet;
 	inline bool Valid = false, Checking = false;
 	inline int SlowLockLogs = 0;
@@ -290,6 +291,7 @@ namespace Occlusion {
 		ComputeMipLayout(GridW, GridH, layout, &totalElems);
 		const UINT cpuWMax = GridW > kMaxCpuW ? (GridW + 1) / 2 : GridW;
 		const UINT cpuHMax = GridW > kMaxCpuW ? (GridH + 1) / 2 : GridH;
+		CpuWMax = cpuWMax;
 
 		// Try DXVK compute + async readback first
 		if (DxvkCompute::Available() && DxvkCompute::HasSpirv("OcclusionGrid") && DxvkCompute::HasSpirv("OcclusionHizMip") && !DxvkCompute::KeptOnD3D9("Occlusion")) {
@@ -521,7 +523,7 @@ namespace Occlusion {
 			LastHizRectW = rectW;
 			LastHizRectH = rectH;
 
-			const int cpuL = (w > kMaxCpuW) ? 1 : 0;
+			const int cpuL = (w > CpuWMax) ? 1 : 0;
 			const UINT cpuW = lvl[cpuL].w, cpuH = lvl[cpuL].h;
 			const UINT cpuBytes = cpuW * cpuH * 8u;
 			const UINT rbSlot = f & 3;
@@ -911,7 +913,12 @@ namespace Occlusion {
 		return true;
 	}
 
+	inline bool IsWorkerBusy();
+	inline void WaitGridReady();
+	inline void WaitBatchDone();
+
 	inline bool Covered(const float (*c)[3], float* outBounds = nullptr) {
+		if (!Checking && GetCurrentThreadId() == MainThread && IsWorkerBusy()) WaitGridReady();
 		if (!Valid) return false;
 		S.tests += 1;
 		bool offView = false;
@@ -947,6 +954,7 @@ namespace Occlusion {
 
 	inline UInt32 Hash(void* key) { UInt32 h = (UInt32)key; h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; h ^= h >> 16; return h; }
 	inline void Rebuild(UInt32 capacity, UInt32 keepAfter) {
+		if (GetCurrentThreadId() == MainThread && IsWorkerBusy()) WaitBatchDone();
 		std::vector<Record> kept;
 		kept.reserve(Records.size());
 		for (Record& r : Records) if (r.key && r.lastFrame >= keepAfter) kept.push_back(r);
@@ -976,6 +984,7 @@ namespace Occlusion {
 			if (TableCount * 3 > Table.size()) Rebuild((UInt32)Table.size() * 2, keep);
 			return Find(key, h);
 		}
+		if (GetCurrentThreadId() == MainThread && IsWorkerBusy()) WaitBatchDone();
 		const UInt32 idx = (UInt32)Records.size();
 		Records.push_back(Record());
 		Records[idx].key = key;
@@ -1232,12 +1241,27 @@ namespace Occlusion {
 			if (signalEvents) SetEvent(BatchDone);
 		}
 
+		inline bool RunJobBodyGuarded() {
+			__try { RunJobBody(true); return true; }
+			__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+		}
+
 		inline DWORD WINAPI Loop(void*) {
 			for (;;) {
 				if (WaitForSingleObject(Go, INFINITE) != WAIT_OBJECT_0) return 0;
 				if (StopFlag) return 0;
 				UseControlWords();
-				RunJobBody(true);
+				if (!RunJobBodyGuarded()) {
+					Faulted = true;
+					Valid = false;
+					Mode = 0;
+					InterlockedExchange(&Phase1Pending, 0);
+					Busy = 0;
+					SetEvent(GridReady);
+					SetEvent(BatchDone);
+					Logger::Log("[ERROR] UNOFFICIAL Occlusion: an exception in the occlusion worker; occlusion culling is off for this session");
+					return 0;
+				}
 			}
 		}
 
@@ -1373,12 +1397,13 @@ namespace Occlusion {
 	inline bool SweptCovered(void* node, const float* c, float r, const float* dir, float length) {
 		if (!Valid && !Worker::Busy) return false;
 		if (Mode == 0) return false;
-		WaitGridReady();
+		if (Worker::Busy && Worker::Phase1Pending) return false;
 		if (!Valid) return false;
+		if ((NowFrame - SrcFrame) > 2u || Worker::JobMoved2 > 1024.0f) return false; // skip when grid >2 frames stale or moved >32u^2
 		LARGE_INTEGER t0; if (GpuTimer::Enabled) QueryPerformanceCounter(&t0);
 		S.sunCasters += 1;
 		const Record* rec = FindExisting(node);
-		if (!rec || !rec->geoms || rec->kind == kMoving || rec->kind == kSkip || rec->kind == kNone || NowFrame - rec->lastFrame > 2 || rec->streak < 2) {
+		if (!rec || !rec->geoms || rec->kind == kMoving || rec->kind == kSkip || rec->kind == kNone || NowFrame - rec->lastFrame > 2 || rec->streak < 4) {
 			if (GpuTimer::Enabled) S.sunMs += MsSince(t0);
 			return false;
 		}
@@ -1398,7 +1423,7 @@ namespace Occlusion {
 			const float a = length * (float)k / (float)pieces, b = length * (float)(k + 1) / (float)pieces;
 			for (int i = 0; i < 3; i++) {
 				const float p = dir[i] * a, q = dir[i] * b;
-				mn[i] = bmn[i] + (std::min)(p, q); mx[i] = bmx[i] + (std::max)(p, q);
+				mn[i] = bmn[i] + (std::min)(p, q) - 32.0f; mx[i] = bmx[i] + (std::max)(p, q) + 32.0f;
 			}
 			if (DistanceToBox(Now.pos, mn, mx) < kNearDistance) { covered = false; S.sunNear += 1; break; }
 			AxisCorners(mn, mx, corner);
@@ -1443,12 +1468,13 @@ namespace Occlusion {
 	inline std::vector<float> HiddenBoxes[4];
 	inline UInt32 HiddenFrame[4] = {};
 	inline bool Decide(Record& rec, bool covered, double& tested, double& hidden, const float* dbgBounds = nullptr) {
-		if (rec.lastTested == NowFrame) return rec.streak >= 2 && Mode == 1;
+		const UInt8 needStreak = (rec.kind == kObject && rec.bound[3] > 0.0f && rec.bound[3] < 128.0f) ? 4u : 2u;
+		if (rec.lastTested == NowFrame) return rec.streak >= needStreak && Mode == 1;
 		if (rec.lastTested + 1 != NowFrame) rec.streak = 0;
 		rec.lastTested = NowFrame;
 		tested += 1;
 		rec.streak = covered ? (UInt8)(std::min)(rec.streak + 1, 250) : 0;
-		if (rec.streak >= 2 && Mode == 1) {
+		if (rec.streak >= needStreak && Mode == 1) {
 			if (GpuTimer::Enabled || DebugOverlay) {
 				std::vector<float>& v = HiddenBoxes[NowFrame & 3];
 				if (HiddenFrame[NowFrame & 3] != NowFrame) { v.clear(); HiddenFrame[NowFrame & 3] = NowFrame; }
@@ -1465,7 +1491,7 @@ namespace Occlusion {
 				PushDebugBox(bounds[0], bounds[1], bounds[2], bounds[3], 0);
 			}
 		}
-		const bool hide = rec.streak >= 2;
+		const bool hide = rec.streak >= needStreak;
 		if (hide) hidden += 1;
 		return hide && Mode == 1;
 	}
@@ -1553,6 +1579,7 @@ namespace Occlusion {
 
 	typedef bool(__thiscall* WithinFrustum_t)(void*, void*);
 	inline bool CollectMultiBound(void* node, void* culler) {
+		if (!node || !culler) return false;
 		void* mb = At<void*>(node, Game::MBNode_MultiBound);
 		void* shape = mb ? At<void*>(mb, Game::MB_Shape) : nullptr;
 		const UInt16 children = At<UInt16>(node, Game::Node_ChildSize);
@@ -1560,10 +1587,11 @@ namespace Occlusion {
 		const float* c = &At<float>(shape, Game::MBAABB_Center);
 		const float* h = &At<float>(shape, Game::MBAABB_HalfExtents);
 		if (!(h[0] > 0.0f && h[1] > 0.0f && h[2] >= 0.0f && h[0] < 1.0e6f && h[1] < 1.0e6f && h[2] < 1.0e6f)) return false;
-		void* child = *At<void**>(node, Game::Node_ChildBase);
+		void** childBase = At<void**>(node, Game::Node_ChildBase);
+		void* child = childBase ? *childBase : nullptr;
+		if (!child) return false;
 		UInt8 kind = kNone;
 		if (children == 1 && h[0] == 1024.0f && h[1] == 1024.0f && child && IsKindOf(child, Game::RTTI_NiGeometry)) kind = kLand;
-		else if (children == 1 && child && NameIs(At<void*>(node, Game::Ni_Parent), "Grass") && strcmp(RttiName(child), "TallGrassTriStrips") == 0) kind = kGrass;
 		else {
 			void* p = At<void*>(node, Game::Ni_Parent);
 			for (int i = 0; p && i < 4 && !kind; ++i, p = At<void*>(p, Game::Ni_Parent)) if (NameIs(p, "LandLOD")) kind = kLod;
@@ -1657,7 +1685,10 @@ namespace Occlusion {
 					zmin, umin, umax, wmin, wmax, worst);
 			}
 		}
-		Valid = valid; InGridView = inGrid; SameAim = aim; TestView = saved; Checking = false;
+		Valid = valid; InGridView = inGrid; SameAim = aim;
+		if (saved.valid) SetProjection(saved);
+		else TestView = saved;
+		Checking = false;
 		HiddenBoxes[slot].clear();
 	}
 
@@ -1707,7 +1738,16 @@ namespace Occlusion {
 			VertexBudget = kVertexBudget;
 		}
 		float savedLodAdj = 0.0f;
-		const bool lockLod0 = (GetCurrentThreadId() == MainThread) && camera && GpuDrivenWorld::IsOuterActive();
+		bool lockLod0 = false;
+		if (main) {
+			static UInt32 sLodLockHold = 0u;
+			const bool isExterior = Player && Player->GetWorldSpace() != nullptr;
+			const bool outerNow = GpuDrivenWorld::IsOuterActive();
+			if (!isExterior) sLodLockHold = 0u;
+			else if (outerNow) sLodLockHold = 90u;
+			else if (sLodLockHold > 0u) sLodLockHold--;
+			lockLod0 = isExterior && (outerNow || sLodLockHold > 0u);
+		}
 		if (lockLod0) {
 			NiCamera* cam = (NiCamera*)camera;
 			savedLodAdj = cam->LODAdjust;

@@ -424,6 +424,7 @@ void ShaderManager::Initialize() {
 		{ "TESR_SunPosition", &sm->ShaderConst.SunPosition },
 		{ "TESR_SunTiming", &sm->ShaderConst.SunTiming },
 		{ "TESR_SunAmount", &sm->ShaderConst.SunAmount },
+		{ "TESR_MoonDisc", &sm->ShaderConst.MoonDisc },
 		{ "TESR_GameTime", &sm->ShaderConst.GameTime },
 		{ "TESR_CapturedNormalsData", &CapturedNormals::Data },	// UNOFFICIAL 2026-10-28 CapturedNormals
 		{ "TESR_MaterialBufferData", &CapturedNormals::MaterialData },
@@ -916,6 +917,7 @@ void ShaderManager::EndExtraCamera() {
 
 void ShaderManager::InitializeConstants() {
 	ShaderConst.pWeather = nullptr;	// no weather seen yet
+	ShaderConst.MoonDisc = D3DXVECTOR4(0.0f, 0.0f, 1.0f, 2.0f);
 	if (Effects.WaterLens) Effects.WaterLens->Reset();	// UNOFFICIAL 2026-11-20: clear WaterLens state on save load / init
 
 	// x, y: one pixel in uv; z: the aspect ratio; w: kept for the field of view (0 until set).
@@ -1140,7 +1142,7 @@ void ShaderManager::UpdateConstants() {
 	// so switching RealSunPath 1/2 <-> 0 or entering interiors/night reverts cleanly without stale coordinates.
 	static UInt32 sunPathRev = ~0u;
 	static int realSunPathCfg = 0;
-	static bool physSunCfg = true, physSunArcCfg = true;
+	static bool physSunCfg = true, physSunArcCfg = true, physTwilightCfg = true;
 	static float sunNoonElevCfg = 45.0f, sunAzimuthOffCfg = 0.0f;
 	if (TheSettingManager && sunPathRev != TheSettingManager->SettingsRevision) {
 		sunPathRev = TheSettingManager->SettingsRevision;
@@ -1150,6 +1152,7 @@ void ShaderManager::UpdateConstants() {
 		SettingManager::Configuration::ConfigNode node;
 		physSunCfg = TheSettingManager->Config.FillNode(&node, "Shaders.ShadowsExteriors.Deferred", "PhysicalSun") ? node.BoolValue : true;
 		physSunArcCfg = TheSettingManager->Config.FillNode(&node, "Shaders.ShadowsExteriors.Deferred", "PhysicalSunArc") ? node.BoolValue : true;
+		physTwilightCfg = TheSettingManager->Config.FillNode(&node, "Shaders.ShadowsExteriors.Deferred", "PhysicalTwilight") ? node.BoolValue : true;
 	}
 	static NiPoint3 gameSunPos = {}, writtenSunPos = {};
 	static bool haveWrittenSunPos = false;
@@ -1214,10 +1217,58 @@ void ShaderManager::UpdateConstants() {
 	}
 	D3DXVECTOR3 moonDir;
 	float moonDist = 0.0f, moonRad = 0.0f;
-	const bool followMoonDisc = GameState.isExterior && GameState.dayLight <= 0.5f &&
-		VolumetricCloudsEffect::MoonPlace(theSky, moonDir, moonDist, moonRad) && moonDir.z > 0.05f;
+	const bool haveMoon = GameState.isExterior && VolumetricCloudsEffect::MoonPlace(theSky, moonDir, moonDist, moonRad);
+	if (haveMoon && moonDist > 1.0f && moonRad > 0.0f && moonRad < moonDist && moonDir.z > -0.15f) {
+		ShaderConst.MoonDisc = D3DXVECTOR4(moonDir.x, moonDir.y, moonDir.z, cosf(atan2f(moonRad * 0.68f, moonDist)));
+	} else {
+		ShaderConst.MoonDisc = D3DXVECTOR4(0.0f, 0.0f, 1.0f, 2.0f);
+	}
+	const bool followMoonDisc = haveMoon && GameState.dayLight <= 0.5f && moonDir.z > 0.05f;
 	const int effectiveSunPath = realSunPathCfg > 0 ? realSunPathCfg : ((physSunCfg && physSunArcCfg) ? 1 : 0);
 	const bool realSunActive = !followMoonDisc && effectiveSunPath > 0 && GameState.isExterior && GameState.dayLight > 0.45f;
+	ShaderConst.PhysicalSunTrue = D3DXVECTOR4(0.0f, 0.0f, 1.0f, 0.0f);
+	auto computePhysicalSunDir = [&](float minSinEl, D3DXVECTOR3& outVec) {
+		const float riseMid = 0.5f * (riseStart + riseEnd);
+		const float setMid = 0.5f * (setStart + setEnd);
+		const float daySpan = (setMid - riseMid) > 1.0f ? (setMid - riseMid) : 1.0f;
+		float u = (gameHour - riseMid) / daySpan;
+		if (physTwilightCfg) u = u < -0.18f ? -0.18f : (u > 1.18f ? 1.18f : u);
+		else u = u < 0.0f ? 0.0f : (u > 1.0f ? 1.0f : u);
+		float noonDeg = sunNoonElevCfg < 20.0f ? 20.0f : (sunNoonElevCfg > 75.0f ? 75.0f : sunNoonElevCfg);
+		if (effectiveSunPath >= 2) {
+			TimeGlobals* tg = TimeGlobals::Get();
+			if (tg && tg->GameMonth && tg->GameDay) {
+				const float dayOfYear = tg->GameMonth->data * 30.4375f + tg->GameDay->data;
+				const float decl = -23.44f * cosf(2.0f * 3.14159265f * (dayOfYear + 10.0f) / 365.25f);
+				noonDeg += decl * 0.55f;
+				noonDeg = noonDeg < 22.0f ? 22.0f : (noonDeg > 75.0f ? 75.0f : noonDeg);
+			}
+		}
+		const float theta = (u - 0.5f) * 3.14159265f;
+		const float maxEl = noonDeg * (3.14159265f / 180.0f);
+		const float rawSinEl = cosf(theta) * sinf(maxEl);
+		const float sinEl = rawSinEl > minSinEl ? rawSinEl : minSinEl;
+		const float cosEl = sqrtf((1.0f - sinEl * sinEl) > 1.0e-5f ? (1.0f - sinEl * sinEl) : 1.0e-5f);
+		const float east = -sinf(theta);
+		const float south = -cosf(theta) * cosf(maxEl);
+		const float hLen = sqrtf(east * east + south * south);
+		float hx = hLen > 1.0e-5f ? (east / hLen) : 0.0f;
+		float hy = hLen > 1.0e-5f ? (south / hLen) : -1.0f;
+		if (sunAzimuthOffCfg != 0.0f) {
+			const float azRad = sunAzimuthOffCfg * (3.14159265f / 180.0f);
+			const float cAz = cosf(azRad), sAz = sinf(azRad);
+			const float rx = hx * cAz - hy * sAz;
+			const float ry = hx * sAz + hy * cAz;
+			hx = rx; hy = ry;
+		}
+		outVec = D3DXVECTOR3(hx * cosEl, hy * cosEl, sinEl);
+		D3DXVec3Normalize(&outVec, &outVec);
+	};
+	if (effectiveSunPath > 0 && physTwilightCfg && GameState.isExterior) {
+		D3DXVECTOR3 trueArc;
+		computePhysicalSunDir(-0.35f, trueArc);
+		ShaderConst.PhysicalSunTrue = D3DXVECTOR4(trueArc.x, trueArc.y, trueArc.z, 1.0f);
+	}
 	if (!realSunActive && haveWrittenSunPos) {
 		applySunNodePos(gameSunPos);
 		haveWrittenSunPos = false;
@@ -1233,56 +1284,30 @@ void ShaderManager::UpdateConstants() {
 		haveWrittenLightDir = true;
 	}
 	else if (realSunActive) {
-		const float riseMid = 0.5f * (riseStart + riseEnd);
-		const float setMid = 0.5f * (setStart + setEnd);
-		const float daySpan = (setMid - riseMid) > 1.0f ? (setMid - riseMid) : 1.0f;
-		float u = (gameHour - riseMid) / daySpan;
-		u = u < 0.0f ? 0.0f : (u > 1.0f ? 1.0f : u);
-		float noonDeg = sunNoonElevCfg < 20.0f ? 20.0f : (sunNoonElevCfg > 75.0f ? 75.0f : sunNoonElevCfg);
-		if (effectiveSunPath >= 2) {
-			TimeGlobals* tg = TimeGlobals::Get();
-			if (tg && tg->GameMonth && tg->GameDay) {
-				const float dayOfYear = tg->GameMonth->data * 30.4375f + tg->GameDay->data;
-				const float decl = -23.44f * cosf(2.0f * 3.14159265f * (dayOfYear + 10.0f) / 365.25f);
-				noonDeg += decl * 0.55f;
-				noonDeg = noonDeg < 22.0f ? 22.0f : (noonDeg > 75.0f ? 75.0f : noonDeg);
-			}
-		}
-		const float theta = (u - 0.5f) * 3.14159265f;
-		const float maxEl = noonDeg * (3.14159265f / 180.0f);
-		const float rawSinEl = cosf(theta) * sinf(maxEl);
-		const float sinEl = rawSinEl > 0.08f ? rawSinEl : 0.08f;
-		const float cosEl = sqrtf((1.0f - sinEl * sinEl) > 1.0e-5f ? (1.0f - sinEl * sinEl) : 1.0e-5f);
-		const float east = -sinf(theta);
-		const float south = -cosf(theta) * cosf(maxEl);
-		const float hLen = sqrtf(east * east + south * south);
-		float hx = hLen > 1.0e-5f ? (east / hLen) : 0.0f;
-		float hy = hLen > 1.0e-5f ? (south / hLen) : -1.0f;
-		if (sunAzimuthOffCfg != 0.0f) {
-			const float azRad = sunAzimuthOffCfg * (3.14159265f / 180.0f);
-			const float cAz = cosf(azRad), sAz = sinf(azRad);
-			const float rx = hx * cAz - hy * sAz;
-			const float ry = hx * sAz + hy * cAz;
-			hx = rx; hy = ry;
-		}
-		D3DXVECTOR3 realSun(hx * cosEl, hy * cosEl, sinEl);
-		D3DXVec3Normalize(&realSun, &realSun);
+		D3DXVECTOR3 realSunShadow, realSunDisc;
+		computePhysicalSunDir(0.08f, realSunShadow);
+		if (physTwilightCfg) computePhysicalSunDir(-0.12f, realSunDisc);
+		else realSunDisc = realSunShadow;
 		const float dayBlend = step(0.45f, 0.65f, GameState.dayLight);
-		D3DXVECTOR3 blendedSun(sunPos.x * (1.0f - dayBlend) + realSun.x * dayBlend,
-			sunPos.y * (1.0f - dayBlend) + realSun.y * dayBlend,
-			sunPos.z * (1.0f - dayBlend) + realSun.z * dayBlend);
-		D3DXVec3Normalize(&blendedSun, &blendedSun);
+		D3DXVECTOR3 blendedDisc(sunPos.x * (1.0f - dayBlend) + realSunDisc.x * dayBlend,
+			sunPos.y * (1.0f - dayBlend) + realSunDisc.y * dayBlend,
+			sunPos.z * (1.0f - dayBlend) + realSunDisc.z * dayBlend);
+		D3DXVec3Normalize(&blendedDisc, &blendedDisc);
+		D3DXVECTOR3 blendedShadow(sunPos.x * (1.0f - dayBlend) + realSunShadow.x * dayBlend,
+			sunPos.y * (1.0f - dayBlend) + realSunShadow.y * dayBlend,
+			sunPos.z * (1.0f - dayBlend) + realSunShadow.z * dayBlend);
+		D3DXVec3Normalize(&blendedShadow, &blendedShadow);
 
 		const float rawLenSq = gameSunPos.x * gameSunPos.x + gameSunPos.y * gameSunPos.y + gameSunPos.z * gameSunPos.z;
 		const float discRadius = rawLenSq > 100.0f ? sqrtf(rawLenSq) : 400.0f;
-		const NiPoint3 newSunPos = { blendedSun.x * discRadius, blendedSun.y * discRadius, blendedSun.z * discRadius };
+		const NiPoint3 newSunPos = { blendedDisc.x * discRadius, blendedDisc.y * discRadius, blendedDisc.z * discRadius };
 		applySunNodePos(newSunPos);
 		writtenSunPos = newSunPos;
 		haveWrittenSunPos = true;
 
-		sunPos = D3DXVECTOR4(blendedSun.x, blendedSun.y, blendedSun.z, 1.0f);
-		sunDir = sunPos;
-		writtenLightDir = NiPoint3(-blendedSun.x, -blendedSun.y, -blendedSun.z);
+		sunPos = D3DXVECTOR4(blendedDisc.x, blendedDisc.y, blendedDisc.z, 1.0f);
+		sunDir = D3DXVECTOR4(blendedShadow.x, blendedShadow.y, blendedShadow.z, 1.0f);
+		writtenLightDir = NiPoint3(-blendedShadow.x, -blendedShadow.y, -blendedShadow.z);
 		dirLight->direction = writtenLightDir;
 		haveWrittenLightDir = true;
 	}
@@ -1299,7 +1324,9 @@ void ShaderManager::UpdateConstants() {
 
 	// Outdoors by day the sun disc's position is followed instead; otherwise the position is mirrored below the horizon.
 	const bool followSunDisc = GameState.isExterior && GameState.dayLight > 0.5;
-	if (followSunDisc) sunDir = sunPos;
+	if (followSunDisc) {
+		if (!realSunActive) sunDir = sunPos;
+	}
 	else sunPos.z = -sunPos.z;
 
 	// The same direction in clip space and in view space, for the screen-space effects.
@@ -2095,11 +2122,12 @@ void ShaderManager::GetNearbyLights(ShadowSceneLight* ShadowLightsList[], NiPoin
 	// lights as before and still counts for the darkening, as a fill light does). LogLamps lists every light's answer once.
 	const bool indoorsForward = viewTest && !GameState.isExterior;
 	const float invisibleStrength = indoorsForward ? lampCfg->Forward.InvisibleLightShadowStrength : 1.0f;
-	const bool classifyLamps = indoorsForward && (invisibleStrength < 1.0f || lampCfg->Forward.InvisibleLightSize > 0.0f ||
+	const bool physLights = TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Deferred", "PhysicalLights") != 0;
+	const bool classifyLamps = (indoorsForward && (invisibleStrength < 1.0f || lampCfg->Forward.InvisibleLightSize > 0.0f ||
 		!lampCfg->Forward.LampModelShadows || lampCfg->Forward.InvisibleShadowFromLamp > 0.0f || !LampFixtures::NoShadowWords.empty() || logLamps ||
 		lampCfg->Forward.SkipOwnFixture ||	// UNOFFICIAL 2026-11-11 (its fixture list)
-		(lampCfg->Forward.ShadowClusterEnabled && lampCfg->Forward.ShadowClusterInvisibleOnly));	// (they need the cell's lamps listed)
-	if (classifyLamps) LampFixtures::Update(Player->parentCell, logLamps);
+		(lampCfg->Forward.ShadowClusterEnabled && lampCfg->Forward.ShadowClusterInvisibleOnly))) || physLights;
+	if (classifyLamps && Player && Player->parentCell) LampFixtures::Update(Player->parentCell, logLamps && indoorsForward, GameState.isExterior);
 	LampFixtures::LogModels = logLamps;
 
 	auto reachesView = [&](const D3DXVECTOR4& lightPosition, float reach) {

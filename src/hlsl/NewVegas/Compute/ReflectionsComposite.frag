@@ -117,11 +117,11 @@ float DecodeGBufferF0(vec2 ruv) {
         float a = textureLod(sampler2D(t_capNormals, POINT_S), ruv, 0.0).a;
         float q = (a > 0.99 && a < 2.005) ? floor(abs(a - (a > 1.5 ? 2.0 : 1.0)) * 1024.0 + 0.5) : 0.0;
         float s = floor((q + 0.5) / 48.0);
-        if (s > 0.5) f0 = (s - 1.0) * 0.01;
+        if (s > 0.5) f0 = max((s - 1.0) * 0.01, 0.02);
     }
     if (mod(cb.material2.x, 2.0) > 0.5) {
         float b = textureLod(sampler2D(t_matbuf, POINT_S), ruv, 0.0).b;
-        if (b < -1.99 && b > -3.01) f0 = 0.0;   // CapturedNoHighlight matte draw
+        if (b < -1.99 && b > -3.01) f0 = 0.02;   // CapturedNoHighlight matte draw
     }
     return f0;
 }
@@ -261,9 +261,10 @@ void main() {
         return;
     }
     vec3 N = ViewNormal(ruv);
-    vec3 dNdx = dFdx(N);
-    vec3 dNdy = dFdy(N);
-    float normalVar = min(dot(dNdx, dNdx) + dot(dNdy, dNdy), 0.5) * step(dZ, depth * 0.05 + 2.0);
+    vec3 Ns = SmoothViewNormal(ruv);
+    vec3 dNdx = dFdx(Ns);
+    vec3 dNdy = dFdy(Ns);
+    float normalVar = min(dot(dNdx, dNdx) + dot(dNdy, dNdy), 0.25) * step(dZ, depth * 0.05 + 2.0);
     float roughness;
     float amount = Reflectivity(ruv, depth, N, roughness);
     if (SurfaceWater) { o_color = color; return; }   // UNOFFICIAL 2026-10-31 RT water: the water shaders lay it on next frame
@@ -297,7 +298,7 @@ void main() {
         }
     }
     bool hasCoat = dot(vmCoat, vec4(1.0)) > 0.001;
-    float effRough = pixelWeapon ? sqrt(clamp(roughness * roughness + normalVar * 0.55, 0.0004, 1.0)) : roughness;
+    float effRough = pixelWeapon ? sqrt(clamp(roughness * roughness + min(normalVar * 0.12, 0.03), 0.0004, 1.0)) : roughness;
     vec3 surfPos = SurfacePosition(ruv, depth);
     vec3 V = normalize(surfPos);   // (2026-10-30: the weapon's own FOV)
     vec4 reflection = vec4(0.0);
@@ -370,7 +371,7 @@ void main() {
     // instead of letting dark diffuse albedo crush metal reflections down to dielectric 0.04.
     vec4 albedoSample = cb.wetFx2.z > 0.5 ? textureLod(sampler2D(t_albedo, POINT_S), ruv, 0.0) : vec4(0.0);
     bool albedoKnown = albedoSample.a > 0.5;
-    float baseDielectricF0 = DecodeGBufferF0(ruv);
+    float baseDielectricF0 = SurfaceGlass ? 0.04 : DecodeGBufferF0(ruv);
     // (2026-12-01 PBR puddles) Real water has IOR 1.33 -> F0 = 0.02 (~2% looking straight down so submerged mud/pebbles stay clear,
     // rising naturally to 40-85% at grazing angles), instead of dry stone's 0.04.
     float waterMask = saturate(max(SurfaceWetShare, SurfaceStanding));
@@ -436,12 +437,12 @@ void main() {
                 : saturate(amount * EnvironmentFresnelF0(0.06, NdotV, vec3(0.04)) * clearcoatAmt) * saturate(reflection.a))
             : vec3(0.0);
         if (vmCoat.r > 0.001) vmCoatShare = coatShare;
-        float weaponRoughFade = pixelWeapon ? (1.0 - smoothstep(0.45, 0.78, effRough)) : 1.0;
+        float weaponRoughFade = pixelWeapon ? mix(1.0 - smoothstep(0.60, 0.92, effRough), 1.0, SurfaceMetal) : 1.0;
         vec3 baseShare = saturate(amount * baseFres) * weaponRoughFade * saturate(reflection.a);
         share = saturate(baseShare * (1.0 - coatShare) + coatShare);
     }
     else {
-        float weaponRoughFade = pixelWeapon ? (1.0 - smoothstep(0.45, 0.78, effRough)) : 1.0;
+        float weaponRoughFade = pixelWeapon ? (1.0 - smoothstep(0.60, 0.92, effRough)) : 1.0;
         share = saturate(amount * EnvironmentFresnelF0(fresnelRough, NdotV, f0)) * weaponRoughFade * saturate(reflection.a);
     }
     // (2026-11-30 unified reflections step 2) Horizon occlusion: fade bumped reflections whose mirror ray dips below the smooth
@@ -474,9 +475,10 @@ void main() {
     // (2026-11-26 puddle mirror) water on the surface (SurfaceWetShare: wet film, puddles) is not occluded: its darkness is the water darkening the ground
     // (2026-11-27 upstream 1.1.5 merge: upstream's weapon term 0.75 x smoothstep(0.08, 0.45), our wet share on the world)
     float worldMetalOcc = mix(1.0, 0.55 * smoothstep(0.10, 0.55, effRough), SurfaceMetal);
+    float worldDielectricOcc = smoothstep(0.06, 0.42, effRough);
     float specOcc = pixelWeapon
         ? cb.data4.w * 0.75 * smoothstep(0.08, 0.45, effRough)
-        : cb.data4.w * (1.0 - SurfaceMirror) * (1.0 - SurfaceWetShare) * worldMetalOcc;
+        : cb.data4.w * (1.0 - SurfaceMirror) * (1.0 - SurfaceWetShare) * (SurfaceGlass ? 0.0 : 1.0) * worldMetalOcc * mix(worldDielectricOcc, 1.0, step(0.01, SurfaceMetal));
     if (SpecOccOn && specOcc > 0.0) {
         float surfaceLight = luma(linearize(color.rgb));
         float reflectedLight = max(luma(reflected) * cb.layoutData.z, 1.0e-6);

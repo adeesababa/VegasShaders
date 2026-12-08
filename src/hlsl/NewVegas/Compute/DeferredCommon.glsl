@@ -234,9 +234,11 @@ PbrV2Pixel PbrV2Setup(vec3 graded, float metal, float r, float dielF0, vec3 N, v
     const float f0Max = max(f0.x, max(f0.y, f0.z));
     const float pbrSetupF90 = clamp(50.0 * f0Max, 0.0, 1.0);
     const float reflScale = clamp(1.0 + cb.pbrMath.y, 0.0, 2.0);
-    const float s1 = 1.0 - clamp(r, 0.0, 1.0);
-    const float dielF90 = max(clamp(s1 * s1 * reflScale, 0.0, 1.0), f0Max);
-    const float metalF90 = mix(f0Max, pbrSetupF90, s1 * s1 * smoothstep(0.03, 0.25, f0Max));
+    // Keep full grazing Fresnel on glossy/satin surfaces (r <= 0.40) while rolling off grazing rim sheen on rough matte walls (r >= 0.78).
+    const float dielSmooth = smoothstep(0.88, 0.32, r);
+    const float dielF90 = max(clamp(dielSmooth * reflScale, 0.0, 1.0), f0Max);
+    const float metalSmooth = smoothstep(0.92, 0.35, r);
+    const float metalF90 = mix(f0Max, pbrSetupF90, metalSmooth * smoothstep(0.02, 0.20, f0Max));
     p.s.f90 = mix(dielF90, metalF90, metal);
     p.s.envSpec = (f0 * dfg.x + vec3(p.s.f90 * dfg.y)) * p.s.specScale;
     const vec3 kD = max(vec3(1.0) - p.s.envSpec, vec3(0.0)) * (1.0 - metal);

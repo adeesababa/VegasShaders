@@ -968,7 +968,7 @@ namespace {
 		{ "AmbientLightEstimate-gi0", 3,  0, 1 },
 		{ "AmbientLightEstimate-gi1", 3,  0, 1 },
 		{ "AmbientLightEstimate-gi2", 3,  0, 1 },
-		{ "AmbientLightGIAccumulate", 4,  0, 0 },
+		{ "AmbientLightGIAccumulate", 5,  1u << 4, 0 },
 		{ "AmbientLightApply-gi",      16, (1u << 1) | (1u << 5) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 13) | (1u << 15), 0 },
 		{ "AmbientLightApply-gi-fast", 16, (1u << 1) | (1u << 5) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 13) | (1u << 15), 0 },
 		{ "AmbientLightEstimateRT",   3,  0, 0 },	// UNOFFICIAL 2026-10-28 (fork RT): prep, the traced values (AmbientOcclusionEffect::RtRaw), the bounce light (RtGI; 2026-10-29)
@@ -1629,13 +1629,14 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 					drawn = ExtDraw(ExtBlur, targets, 1, textures, (p == 3 ? 1u : 0u) | (giNoBlur ? 2u : 0u) | (giNoBlur && giGrassBlur ? 4u : 0u), reducedRect);	// (2026-11-13 rtgi-review R1: bit 1)
 				}
 				else if (p == 4) {
-					if (giDrawn && giTest != 1) {	// (ComputeGI) the bounce light kept from frame to frame too, in the bounce history
-						IDirect3DBaseTexture9* giTextures[] = { bufferTexture[blurred], prepTexture, occlusionHistory[readIndex], historyTexture[readIndex] };
-						drawn = ExtDraw(ExtGIAccumulate, targets, 2, giTextures, giDenoised ? 1u : 0u, reducedRect);	// UNOFFICIAL 2026-11-11 (sungi) variant bit 0: GISingleHistory
-					}
-					if (!drawn) giDrawn = false;	// (ComputeGI) no accumulated light: the plain apply
 					// UNOFFICIAL 2026-10-29 ObjectMotion: its buffer when this frame's is made (variant bit 2), else a stand-in nothing reads
 					const bool objectMotion = ObjectMotion::Ready();
+					if (giDrawn && giTest != 1) {	// (ComputeGI) the bounce light kept from frame to frame too, in the bounce history
+						IDirect3DBaseTexture9* giTextures[] = { bufferTexture[blurred], prepTexture, occlusionHistory[readIndex], historyTexture[readIndex],
+							objectMotion ? (IDirect3DBaseTexture9*)ObjectMotion::Texture : nullptr };
+						drawn = ExtDraw(ExtGIAccumulate, targets, 2, giTextures, (giDenoised ? 1u : 0u) | (objectMotion ? 4u : 0u), reducedRect);	// UNOFFICIAL 2026-11-11 (sungi) variant bit 0: GISingleHistory; bit 2: ObjectMotion
+					}
+					if (!drawn) giDrawn = false;	// (ComputeGI) no accumulated light: the plain apply
 					IDirect3DBaseTexture9* textures[] = { bufferTexture[blurred], prepTexture, occlusionHistory[readIndex], objectMotion ? (IDirect3DBaseTexture9*)ObjectMotion::Texture : nullptr };
 					if (!drawn) drawn = ExtDraw(ExtAccumulate, targets, 2, textures, objectMotion ? 4u : 0u, reducedRect);
 				}

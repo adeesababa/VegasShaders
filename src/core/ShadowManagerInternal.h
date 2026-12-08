@@ -68,4 +68,17 @@ inline bool IsLodInLoadedCells(NiAVObject* Object) {
 	const NiPoint4* Range = BSShaderManager::kLoadedRange;
 	return fabsf(Bound->Center.x - Range->x) + Reach < Range->z && fabsf(Bound->Center.y - Range->y) + Reach < Range->w;
 }
+
+// Vanilla Land/Object LOD chunk fully covered by OuterRingLod's active camera-centered radius
+// (center inside outerR for leaf geometry, full bound inside outerR for container nodes).
+inline bool IsLodInOuterRadius(NiAVObject* Object, float outerR) {
+	if (outerR <= 0.0f || !Object || !TheRenderManager) return false;
+	const NiBound* Bound = Object->m_kWorldBound;
+	if (!Bound) return false;
+	const float dx = Bound->Center.x - TheRenderManager->CameraPosition.x;
+	const float dy = Bound->Center.y - TheRenderManager->CameraPosition.y;
+	const float distXY = sqrtf(dx * dx + dy * dy);
+	const float reach = Object->IsGeometry() ? 0.0f : Bound->Radius;
+	return (distXY + reach) < outerR;
+}
 }

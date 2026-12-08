@@ -125,13 +125,11 @@ void ShadowManager::WalkSunCascades(unsigned mask) {
 	}
 
 	// The LOD sections are walked only when some cascade in the mask uses LOD forms.
-	// Skip low-poly vanilla LOD shadow casters when OuterRingLod is active (its 11x11..33x33 ring
-	// already covers Cascade 3; otherwise coarse LOD meshes cast false self-shadows onto real rocks
-	// that pop out when crossing into Cascade 2).
+	// Individual LOD chunks already covered by OuterRingLod's active camera-centered radius
+	// are skipped per-node inside WalkSunChildren (so distant LOD beyond SmoothObjRadius /
+	// SmoothTerRadius keeps casting sun shadows seamlessly across cascades).
 	unsigned lodMask = 0;
-	if (!OuterRingLod::IsObjClipActive()) {
-		for (unsigned rest = mask, c; rest; ) { rest = ForEachSunCascade(rest, c); if (SunForms[c]->Lod) lodMask |= 1u << c; }
-	}
+	for (unsigned rest = mask, c; rest; ) { rest = ForEachSunCascade(rest, c); if (SunForms[c]->Lod) lodMask |= 1u << c; }
 	if (lodMask) {
 		WalkSunChildren(BGSTerrainManager::GetRootLandLODNode(), lodMask, true, true);
 		WalkSunChildren(BGSTerrainManager::GetRootObjectLODNode(), lodMask, false, true);
@@ -206,6 +204,7 @@ void ShadowManager::WalkSunChildren(NiAVObject* Root, unsigned mask, bool isLand
 	if (Root == nullptr) return;
 
 	const bool skipLoadedLod = isLOD && !isLand && TheShaderManager->Effects.ShadowsExteriors->Settings.ShadowMaps.LodSkipLoaded;
+	const float outerLodR = isLOD ? (isLand ? OuterRingLod::GetActiveTerRadius() : OuterRingLod::GetActiveObjRadius()) : 0.0f;
 	// The cascades of 'm' whose size limit this object's bound reaches (land has none).
 	auto bigEnough = [this, isLand](NiAVObject* object, unsigned m) {
 		if (isLand) return m;
@@ -242,7 +241,7 @@ void ShadowManager::WalkSunChildren(NiAVObject* Root, unsigned mask, bool isLand
 				continue;
 
 			NiAVObject* active = node->m_children.data[switchNode->m_iIndex];
-			if (!active || (skipLoadedLod && IsLodInLoadedCells(active)))
+			if (!active || (skipLoadedLod && IsLodInLoadedCells(active)) || (outerLodR > 0.0f && IsLodInOuterRadius(active, outerLodR)))
 				continue;
 			queueOrTake(active, m, false);
 			continue;
@@ -275,6 +274,7 @@ void ShadowManager::WalkSunChildren(NiAVObject* Root, unsigned mask, bool isLand
 
 			if (!WalkSunIsTree && !GpuDrivenWorld::IsOuterActive() && child->IsFadeNode() && static_cast<BSFadeNode*>(child)->FadeAlpha < TheShaderManager->Effects.ShadowsExteriors->Settings.ShadowMaps.CasterFadeMin) { FrameJournal::FadeDrops++; continue; } // stop rendering fadenodes below a certain opacity (UNOFFICIAL 2026-10-28: CasterFadeMin)
 			if (skipLoadedLod && IsLodInLoadedCells(child)) continue; // object LOD inside the loaded cells
+			if (outerLodR > 0.0f && IsLodInOuterRadius(child, outerLodR)) continue;
 			queueOrTake(child, cm, isLand && isLOD);
 		}
 	}

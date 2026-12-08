@@ -105,6 +105,7 @@ public:
 		D3DXVECTOR4	CameraDelta;		// xyz: camera position this frame minus last frame's
 		D3DXVECTOR4	Weapon;				// x: history weight scale on first-person weapon pixels
 		D3DXVECTOR4	Sharpen;			// x: sharpness of the output pass
+		D3DXVECTOR4	WaterJitter;		// xy: jitter offset in UV (unjittered DepthMap sampling while world is jittered)
 		D3DXMATRIX	PrevViewTransform;	// last frame's viewMatrix; the shader reads only its rotation
 	};
 	TAAStruct	Constants;

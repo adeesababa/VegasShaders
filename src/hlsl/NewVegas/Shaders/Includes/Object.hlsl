@@ -284,24 +284,47 @@ float3 RmaosDebug(float3 color, float3 albedo) { return color; }
 // Only alpha 1 is replaced (an object that fades keeps its own). Compiled in only when MaterialAware is on at startup
 // (REFL_MATERIAL_ON, with RMAOS_ON); otherwise the shaders are exactly what they were. Kept to a few instructions: the 6-lamp
 // interior shader (SLS2035) is near the slot count the driver refuses.
-#if defined(RMAOS) && defined(REFL_MATERIAL_ON) && REFL_MATERIAL_ON
-float4 NVR_ReflMaterial : register(c212); // yz: the reflections' roughness = the map's x y + z (RoughnessOverrides: 1, 0 = the map's) // x: 1 = this pass leaves its material in the alpha (pinned clear of every other object-shader constant; NVR_, not TESR_: ShaderRecord re-uploads every TESR_ constant when the shader binds, after the pass hook set it)
-float ReflMaterialAlpha(float alpha) {
-    // (the map's own roughness: the shader's, after SpecularAA, would bring back its whole computation into the shaders without a highlight)
-    // Metal only above 0.6 (the generated maps guess metal from grey colours, up to ~0.6: grey marble and concrete came out half metal).
+#if (defined(RMAOS) || defined(MATERIAL_RULES)) && defined(REFL_MATERIAL_ON) && REFL_MATERIAL_ON
+float4 NVR_ReflMaterial : register(c212); // yz: the reflections' roughness = the map's/rule's x y + z (RoughnessOverrides: 1, 0 = material's) // x: 1 = this pass leaves its material in the alpha (pinned clear of every other object-shader constant; NVR_, not TESR_: ShaderRecord re-uploads every TESR_ constant when the shader binds, after the pass hook set it)
+float ReflMaterialAlpha(float alpha, float surfRough, float surfMetal) {
+    #ifdef RMAOS
+        const bool hasRmaos = RMAOS_ACTIVE;
+    #else
+        const bool hasRmaos = false;
+    #endif
+    // (the material's own roughness: the shader's, after SpecularAA, would bring back its whole computation into the shaders without a highlight)
+    // Metal only above 0.6 on _rmaos maps (the generated maps guess metal from grey colours, up to ~0.6: grey marble and concrete came out half metal).
     #ifdef NVR_SLOT_TIGHT
         const float metal = 0.0f;   // the 6-lamp interior shader (SLS2035) sits at the slot count the driver refuses (run 2026-10-21 01:51: refused at +7)
+    #elif defined(RMAOS)
+        float metal = hasRmaos ? floor(saturate(RmaosValue.g * 2.5f - 1.5f) * 3.0f + 0.5f) : floor(saturate(surfMetal) * 3.0f + 0.5f);
     #else
-        float metal = floor(saturate(RmaosValue.g * 2.5f - 1.5f) * 3.0f + 0.5f);
+        float metal = floor(saturate(surfMetal) * 3.0f + 0.5f);
     #endif
-    // RoughnessOverrides (core/ReflMaterial.h): y, z = 1, 0 keep the map's roughness, 0, r give r.
-    float roughness = saturate(RmaosValue.r * NVR_ReflMaterial.y + NVR_ReflMaterial.z);
+    // RoughnessOverrides (core/ReflMaterial.h): y, z = 1, 0 keep the material's roughness, 0, r give r.
+    #ifdef RMAOS
+        float rawRough = hasRmaos ? RmaosValue.r : surfRough;
+    #else
+        float rawRough = surfRough;
+    #endif
+    float roughness = saturate(rawRough * NVR_ReflMaterial.y + NVR_ReflMaterial.z);
     float encoded = 2.0f + metal * 0.25f + roughness * 0.24f;
     return lerp(alpha, encoded, NVR_ReflMaterial.x * (alpha >= 0.999f ? 1.0f : 0.0f));
 }
 #else
-#define ReflMaterialAlpha(alpha) (alpha)
+#define ReflMaterialAlpha(alpha, surfRough, surfMetal) (alpha)
 #endif
+
+// MaterialRules / _rmaos surfaces marked reflective (glossy rule with rough <= 0.50 & reflections >= 0.50, or _rmaos) promote GBufferV2 specular bit even on non-SPECULAR meshes.
+float ObjectRuleSpecBit() {
+    #ifdef RMAOS
+        if (RMAOS_ACTIVE) return 16.0f;
+    #endif
+    #ifdef MATERIAL_RULES
+        if (TESR_MaterialRule.x > 0.5f && TESR_MaterialRule.w >= 0.50f && TESR_MaterialRough.x >= 0.0f && TESR_MaterialRough.x <= 0.50f) return 16.0f;
+    #endif
+    return 0.0f;
+}
 
 // UNOFFICIAL 2026-11-05 VanillaBridge (see the top of this file): this pixel's authored highlight, from the normal map's alpha
 // (mask) and the mesh's glossiness (shine: Toggles.z, or PSLightColor[1].w in the 4+ lamp OPT shaders). Call once per pixel before

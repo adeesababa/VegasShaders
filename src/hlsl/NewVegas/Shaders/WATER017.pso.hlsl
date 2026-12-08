@@ -25,6 +25,7 @@ uniform float4 TESR_WaterLODColor : register(c22);
 uniform float4 TESR_DebugVar : register(c23);
 uniform float4 TESR_SunAmount : register(c24);
 uniform float4 TESR_RenderScale : register(c25); // UNOFFICIAL 2026-10-27 RenderScale: xy = the internal resolution / the screen's while the world is drawn smaller (the refraction copy is made mid-scene, so its picture fills only that part), else 1
+uniform float4 TESR_WaterJitter : register(c27); // UNOFFICIAL waterline fix: jitter offset in UV for unjittered DepthMap sampling
 uniform float4 TESR_ReciprocalResolution : register(c45); // UNOFFICIAL 2026-11-16: one pixel of the screen (= the refraction copy) in uv, for refractionLookup (Includes/Water.hlsl)
 
 uniform sampler2D ReflectionMap : register(s0);
@@ -75,13 +76,14 @@ PS_OUTPUT main(PS_INPUT pa) {
     float exterior_depth_modifier = 1;			// reduce depth value for fog because of the way interior depth is encoded
 
     float lod_refraction_coeff = (saturate(flat_dist * 0.002) * (-4 + VarAmounts.w)) + 4;
+    float3 unbent_depth = float3(1.0f, 1.0f, 1.0f);
     float water_depth_x = 1.0f;
     float refraction_coeff = lod_refraction_coeff;
     [branch] if (lodfade < 1.0f) {
-        float2 water_depth = tex2Dlod(DepthMap, float4(screen_pos.xy / screen_pos.w, 0.0f, 0.0f)).xy;  // x= shallowfog, y = deepfog?
-        float depth_fog = saturate(invlerp(DepthFalloff.x, DepthFalloff.y, water_depth.y));
-        refraction_coeff = lerp((water_depth.y * depth_fog) * lod_refraction_coeff, lod_refraction_coeff, lodfade);
-        water_depth_x = water_depth.x;
+        unbent_depth = tex2Dlod(DepthMap, float4(waterDepthUV(screen_pos, TESR_WaterJitter), 0.0f, 0.0f)).rgb;  // x= shallowfog, y = deepfog?
+        float depth_fog = saturate(invlerp(DepthFalloff.x, DepthFalloff.y, unbent_depth.y));
+        refraction_coeff = lerp((unbent_depth.y * depth_fog) * lod_refraction_coeff, lod_refraction_coeff, lodfade);
+        water_depth_x = unbent_depth.x;
     }
     float4 reflection_pos = getReflectionSamplePosition(pa, surface_normal, refraction_coeff * exterior_refraction_modifier);
     float4 refl_c = getRTWaterReflection(pa, surface_normal, eye_direction, refraction_coeff * exterior_refraction_modifier, linearize(tex2Dproj(ReflectionMap, reflection_pos)), lin_horizon_color);
@@ -91,7 +93,11 @@ PS_OUTPUT main(PS_INPUT pa) {
     [branch] if (lodfade < 1.0f) {
         float4 refraction_pos = reflection_pos;
         refraction_pos.y = refraction_pos.w - reflection_pos.y;
-        float3 refracted_depth = tex2Dlod(DepthMap, float4(refraction_pos.xy / refraction_pos.w, 0.0f, 0.0f)).rgb;
+        float3 refracted_depth = tex2Dlod(DepthMap, float4(waterDepthUV(refraction_pos, TESR_WaterJitter), 0.0f, 0.0f)).rgb;
+        if (refracted_depth.x < 0.004f) {
+            refraction_pos = screen_pos;
+            refracted_depth = unbent_depth;
+        }
         float4 ref_proj = refractionLookup(refraction_pos, TESR_RenderScale, TESR_ReciprocalResolution);
         pix = linearize(tex2Dlod(RefractionMap, float4(ref_proj.xy / ref_proj.w, 0.0f, 0.0f)));
         pix = getLightTravel(refracted_depth, lin_shallow_color, lin_deep_color, sun_luma, TESR_WaterSettings, pix);

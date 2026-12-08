@@ -713,9 +713,9 @@ PS_OUTPUT main(PS_INPUT pin) {
     float3 sunTS = mul(tbnMat, SunDir.xyz);
     float sunMul = 1.0;
 #if TERRAIN_VARIATION
-    [branch] if (parallax && varFade < 0.999f && viewDist < TESR_TerrainParallaxExtraData.x) sunMul = getParallaxShadowMultipler(viewDist, offsetUV, gradX, gradY, sunTS, texLayers, blendW, hStat, BaseMap);
+    [branch] if (parallax && varFade < 0.999f && TESR_TerrainParallaxIso.w > 0.0f && viewDist < TESR_TerrainParallaxIso.w) sunMul = getParallaxShadowMultipler(viewDist, offsetUV, gradX, gradY, sunTS, texLayers, blendW, hStat, BaseMap);
 #else
-    [branch] if (parallax && viewDist < TESR_TerrainParallaxExtraData.x) sunMul = getParallaxShadowMultipler(viewDist, offsetUV, gradX, gradY, sunTS, texLayers, blendW, hStat, BaseMap);
+    [branch] if (parallax && TESR_TerrainParallaxIso.w > 0.0f && viewDist < TESR_TerrainParallaxIso.w) sunMul = getParallaxShadowMultipler(viewDist, offsetUV, gradX, gradY, sunTS, texLayers, blendW, hStat, BaseMap);
 #endif
 #if TERRAIN_BLEND_ACTIVE
     if (terrainKeep >= 0.0f && terrainKeep < 1.0f)

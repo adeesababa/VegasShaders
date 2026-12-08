@@ -93,11 +93,11 @@ vec3 SampleCatmullRom5(texture2D tex, vec2 texelCoord, vec2 invTexSize, vec2 loP
     vec2 p12 = clamp(texPos1 + offset12, loPx, hiPx) * invTexSize;
 
     vec3 result = vec3(0.0);
-    result += textureLod(sampler2D(tex, LINEAR_S), vec2(p12.x, p0.y), 0.0).rgb * (w12.x * w0.y);
-    result += textureLod(sampler2D(tex, LINEAR_S), vec2(p0.x, p12.y), 0.0).rgb * (w0.x * w12.y);
-    result += textureLod(sampler2D(tex, LINEAR_S), vec2(p12.x, p12.y), 0.0).rgb * (w12.x * w12.y);
-    result += textureLod(sampler2D(tex, LINEAR_S), vec2(p3.x, p12.y), 0.0).rgb * (w3.x * w12.y);
-    result += textureLod(sampler2D(tex, LINEAR_S), vec2(p12.x, p3.y), 0.0).rgb * (w12.x * w3.y);
+    result += safeHdr3(textureLod(sampler2D(tex, LINEAR_S), vec2(p12.x, p0.y), 0.0).rgb) * (w12.x * w0.y);
+    result += safeHdr3(textureLod(sampler2D(tex, LINEAR_S), vec2(p0.x, p12.y), 0.0).rgb) * (w0.x * w12.y);
+    result += safeHdr3(textureLod(sampler2D(tex, LINEAR_S), vec2(p12.x, p12.y), 0.0).rgb) * (w12.x * w12.y);
+    result += safeHdr3(textureLod(sampler2D(tex, LINEAR_S), vec2(p3.x, p12.y), 0.0).rgb) * (w3.x * w12.y);
+    result += safeHdr3(textureLod(sampler2D(tex, LINEAR_S), vec2(p12.x, p3.y), 0.0).rgb) * (w12.x * w3.y);
     float weights = w12.x * (w0.y + w12.y + w3.y) + w12.y * (w0.x + w3.x);
 
     return max(result / max(weights, 1e-5), vec3(0.0));
@@ -206,7 +206,7 @@ void main() {
     for (int oy = -1; oy <= 1; oy++) {
         for (int ox = -1; ox <= 1; ox++) {
             ivec2 sp = clamp(baseRPx + ivec2(ox, oy), ivec2(0), rSizeI - 1);
-            vec3 yc = RGBToYCoCg(HdrTonemap(max(texelFetch(t_color, sp, 0).rgb, vec3(0.0))));
+            vec3 yc = RGBToYCoCg(HdrTonemap(safeHdr3(texelFetch(t_color, sp, 0).rgb)));
             vec2 d = (vec2(sp) + 0.5 - cb.jitter.xy) - rCoord;
             float d2 = dot(d, d);
             float kRec = max(1.0 - 0.50 * d2, 0.0);
@@ -253,15 +253,16 @@ void main() {
     float histConf;
     if (velPx < 0.002) {
         vec4 hTap = texelFetch(t_history, px, 0);
-        histRaw = max(hTap.rgb, vec3(0.0));
-        histConf = clamp(hTap.a, 0.0, 1.0);
+        histRaw = safeHdr3(hTap.rgb);
+        histConf = (isnan(hTap.a) || isinf(hTap.a)) ? 0.0 : clamp(hTap.a, 0.0, 1.0);
     } else if (velPx < 0.25) {
         vec4 hTap = textureLod(sampler2D(t_history, LINEAR_S), prevUV, 0.0);
-        histRaw = max(hTap.rgb, vec3(0.0));
-        histConf = clamp(hTap.a, 0.0, 1.0);
+        histRaw = safeHdr3(hTap.rgb);
+        histConf = (isnan(hTap.a) || isinf(hTap.a)) ? 0.0 : clamp(hTap.a, 0.0, 1.0);
     } else {
         histRaw = SampleCatmullRom5(t_history, prevUV * cb.displaySize.xy, dTexel, vec2(0.5), cb.displaySize.xy - 0.5);
-        histConf = clamp(textureLod(sampler2D(t_history, LINEAR_S), prevUV, 0.0).a, 0.0, 1.0);
+        float hA = textureLod(sampler2D(t_history, LINEAR_S), prevUV, 0.0).a;
+        histConf = (isnan(hA) || isinf(hA)) ? 0.0 : clamp(hA, 0.0, 1.0);
     }
 
     float still = (1.0 - clamp(velPx * 2.5, 0.0, 1.0)) * (1.0 - clamp(reactive * 2.0, 0.0, 1.0));

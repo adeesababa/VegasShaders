@@ -67,7 +67,7 @@ namespace FdIndirectShaders {
 		"  float metal = saturate(frac(m.r) / 0.49f);"
 		"  if (model > 4.5f && model < 9.5f) return float4(1.0f, 0.0f, 0.5f, 0.0f);"
 		"  float b = m.b < -1.99f && m.b > -3.01f ? -2.0f - m.b : m.b; clip(b);"
-		"  return float4(saturate(b), metal, spec > 0.5f && model < 3.5f ? 1.0f : 0.5f, 0.0f); }";
+		"  return float4(saturate(b), metal, (spec > 0.5f || metal > 0.02f) && (model < 3.5f || model > 10.5f) ? 1.0f : 0.5f, 0.0f); }";
 
 	// AmbientLight's albedo (NVR_ALAlbedo, s12 of its Apply and balance passes): validates COLOR1 against TESR_DepthBuffer
 	// (via COLOR3.b camera distance and COLOR3.a written flag) so non-recording foreground geometry (corn stalks, foliage,

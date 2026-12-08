@@ -30,3 +30,9 @@ vec3 pows(vec3 a, float b) { return pow(abs(a), vec3(b)) * sign(a); }
 float pows(float a, float b) { return pow(abs(a), b) * sign(a); }
 float saturate(float x) { return clamp(x, 0.0, 1.0); }
 vec3 saturate(vec3 x) { return clamp(x, vec3(0.0), vec3(1.0)); }
+
+// Sanitize HDR RGBA16F inputs/outputs against NaN, -INF (0.0), and +INF (clamped to 65000.0).
+vec3 safeHdr3(vec3 c) {
+    vec3 r = mix(clamp(c, vec3(0.0), vec3(65000.0)), vec3(0.0), isnan(c));
+    return mix(r, mix(vec3(0.0), vec3(65000.0), greaterThan(c, vec3(0.0))), isinf(c));
+}

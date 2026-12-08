@@ -56,6 +56,7 @@ namespace {
 	constexpr UInt32 kMaxVertices         = 4194304u; // 256 MiB vertex mega-buffer
 	constexpr UInt32 kMaxIndices          = 16777216u; // 64 MiB index mega-buffer
 	constexpr UInt32 kMaxInstances        = 65536u;
+	constexpr UInt32 kMaxOuterInstances   = 131072u;   // 18 MiB persistent outer instance buffer
 	constexpr UInt32 kMaxBones            = 16384u;   // 768 KiB bone matrix buffer (3x4 camera-relative per bone)
 	constexpr UInt32 kMaxShadowInstances  = 98304u;   // 6 MiB shadow instance buffer across cube faces + sun cascades + outer ring per frame
 	constexpr UInt32 kMaxShadowBones      = 65536u;   // 3 MiB shadow bone matrix buffer across cube faces + sun cascades per frame
@@ -165,8 +166,9 @@ namespace {
 		float  outerTerClip[4];
 		float  outerGrassFade[4];
 		float  vanillaBridge[4];
+		float  outerDelta[4];
 	};
-	static_assert(sizeof(GpuWorldFrame) == 1008, "GpuWorldFrame must match GpuWorldCommon.glsl (1008 bytes)");
+	static_assert(sizeof(GpuWorldFrame) == 1024, "GpuWorldFrame must match GpuWorldCommon.glsl (1024 bytes)");
 
 	struct alignas(16) GpuGrassFrame {
 		float  vpRows[4][4];
@@ -265,9 +267,68 @@ namespace {
 		UInt32 firstIndex = 0;
 		UInt32 indexCount = 0;
 		UInt32 vertexOffset = 0;
+		UInt32 vertCount = 0;
+		mutable UInt32 lastUsedFrame = 0;
 		float  bmin[3] = {};
 		float  bmax[3] = {};
 		bool   hasTangent = false;
+		bool   pinned = false;
+	};
+
+	struct SpanAllocator {
+		struct Span { UInt32 off; UInt32 cnt; };
+		std::vector<Span> freeSpans;
+		UInt32 cap = 0u;
+		UInt32 used = 0u;
+
+		void Reset(UInt32 c) {
+			cap = c;
+			used = 0u;
+			freeSpans.clear();
+			if (c > 0u) freeSpans.push_back({ 0u, c });
+		}
+
+		bool Alloc(UInt32 n, UInt32& outOff) {
+			if (n == 0u) { outOff = 0u; return true; }
+			for (size_t i = 0; i < freeSpans.size(); i++) {
+				if (freeSpans[i].cnt >= n) {
+					outOff = freeSpans[i].off;
+					if (freeSpans[i].cnt == n) {
+						freeSpans.erase(freeSpans.begin() + i);
+					} else {
+						freeSpans[i].off += n;
+						freeSpans[i].cnt -= n;
+					}
+					used += n;
+					return true;
+				}
+			}
+			return false;
+		}
+
+		void Free(UInt32 off, UInt32 n) {
+			if (n == 0u) return;
+			used = (used >= n) ? (used - n) : 0u;
+			size_t pos = 0;
+			while (pos < freeSpans.size() && freeSpans[pos].off < off) pos++;
+			freeSpans.insert(freeSpans.begin() + pos, { off, n });
+			if (pos + 1 < freeSpans.size() && freeSpans[pos].off + freeSpans[pos].cnt == freeSpans[pos + 1].off) {
+				freeSpans[pos].cnt += freeSpans[pos + 1].cnt;
+				freeSpans.erase(freeSpans.begin() + pos + 1);
+			}
+			if (pos > 0 && freeSpans[pos - 1].off + freeSpans[pos - 1].cnt == freeSpans[pos].off) {
+				freeSpans[pos - 1].cnt += freeSpans[pos].cnt;
+				freeSpans.erase(freeSpans.begin() + pos);
+			}
+		}
+	};
+
+	struct RetiredMeshSpan {
+		UInt32 vOff = 0u;
+		UInt32 vCnt = 0u;
+		UInt32 iOff = 0u;
+		UInt32 iCnt = 0u;
+		UInt32 readyFrame = 0u;
 	};
 
 	struct VertElem {
@@ -310,11 +371,16 @@ namespace {
 	// Extension & GPU resource state
 	ID3D9NvrExtBindless*         sBindless         = nullptr;
 	ID3D9NvrExtAsset*            sAssetExt         = nullptr;
+	ID3D9NvrExtAsset2*           sAsset2           = nullptr;
 	ID3D9NvrExtReadback*         sReadback         = nullptr;
 	ID3D9NvrExtBindlessPipeline* sDrawPipe            = nullptr;
 	ID3D9NvrExtBindlessPipeline* sDrawOpaquePipe      = nullptr;
+	ID3D9NvrExtBindlessPipeline* sOuterDrawPipe       = nullptr;
+	ID3D9NvrExtBindlessPipeline* sOuterDrawOpaquePipe = nullptr;
 	ID3D9NvrExtBindlessPipeline* sShadowOpaquePipe    = nullptr;
 	ID3D9NvrExtBindlessPipeline* sShadowAlphaPipe     = nullptr;
+	ID3D9NvrExtBindlessPipeline* sOuterShadowOpaquePipe = nullptr;
+	ID3D9NvrExtBindlessPipeline* sOuterShadowAlphaPipe  = nullptr;
 	ID3D9NvrExtBindlessPipeline* sCubeShadowOpaquePipe    = nullptr;
 	ID3D9NvrExtBindlessPipeline* sCubeShadowAlphaPipe     = nullptr;
 	ID3D9NvrExtBindlessPipeline* sCubeShadowMinOpaquePipe = nullptr;
@@ -332,6 +398,7 @@ namespace {
 	ID3D9NvrExtBuffer*           sVertexBuf        = nullptr;
 	ID3D9NvrExtBuffer*           sIndexBuf         = nullptr;
 	ID3D9NvrExtBuffer*           sInstanceBuf      = nullptr;
+	ID3D9NvrExtBuffer*           sOuterInstBuf     = nullptr;
 	ID3D9NvrExtBuffer*           sBoneBuf          = nullptr;
 	ID3D9NvrExtBuffer*           sFrameBuf         = nullptr;
 	ID3D9NvrExtBuffer*           sIndirectBuf      = nullptr;
@@ -369,8 +436,12 @@ namespace {
 
 	// Mega-buffer & texture pool state
 	std::unordered_map<MeshKey, CachedMesh, MeshKeyHash> sMeshCache;
-	UInt32                       sVertexCursor = 0;
-	UInt32                       sIndexCursor  = 0;
+	SpanAllocator                sVertAlloc;
+	SpanAllocator                sIdxAlloc;
+	std::vector<RetiredMeshSpan> sRetiredMeshSpans;
+	UInt32                       sRetiredVerts = 0u;
+	UInt32                       sRetiredIndices = 0u;
+	UInt32                       sInnerFrameSeq = 0;
 	UInt32                       sTextureSlots = 0;
 	TESObjectCELL*               sLastCell     = nullptr;
 	TESWorldSpace*               sLastWorldSpace = nullptr;
@@ -501,6 +572,21 @@ namespace {
 	std::vector<float>           sTmpSkinBones;
 	FlatPtrSet                   sClaimedPasses;
 	FrameTexCache                sFrameTexCache;
+	struct GeoClaimCacheEntry {
+		const void* gd = nullptr;
+		const void* shade = nullptr;
+		const void* shader = nullptr;
+		const NiSourceTexture* diff = nullptr;
+		bool isSkinned = false;
+		bool hasOuterRef = false;
+		UInt32 outerRefFid = 0u;
+		bool hangsOnSkeleton = false;
+		bool hasMatInfo = false;
+		MaterialInfo matInfo = {};
+	};
+	std::unordered_map<const NiGeometry*, GeoClaimCacheEntry> sGeoClaimCache;
+	UInt32                       sGeoClaimCacheRev = 0u;
+	uint32_t                     sGeoClaimCacheOuterGen = 0u;
 	double                       sCamOrigin[3] = {};
 	UInt32                       sClaimedCount  = 0;
 	bool                         sHasSunClaimed = false;
@@ -535,6 +621,7 @@ namespace {
 		UInt32            partBoneBase[16] = {};
 	};
 	std::unordered_map<const NiSkinInstance*, CachedShadowSkin> sFrameShadowSkinCache;
+	std::unordered_map<const NiGeometryBufferData*, const CachedMesh*> sFrameShadowRigidCache;
 	std::vector<std::pair<const NiSkinInstance*, CachedShadowSkin>> sPendingShadowSkins;
 	UInt32                       sShadowClaimed      = 0;
 	UInt32                       sShadowSkinned      = 0;
@@ -572,7 +659,7 @@ namespace {
 	};
 	FlatPtrSet                   sClaimedGrassPasses;
 	std::unordered_map<const NiGeometry*, CachedGrassPatch> sGrassPatchCache;
-	std::unordered_map<const IDirect3DTexture9*, UINT>      sGrassNormalTexSlots;
+	std::unordered_map<const IDirect3DBaseTexture9*, UINT>  sGrassNormalTexSlots;
 	std::unordered_map<IDirect3DBaseTexture9*, UINT>        sSourceTexSlots;
 	std::vector<GpuGrassBatch>   sGrassBatches;
 	std::vector<float>           sGrassBatchDistSq;
@@ -599,8 +686,23 @@ namespace {
 
 	bool UploadBufferChunked(ID3D9NvrExt* ext, ID3D9NvrExtBuffer* buf, UINT offset, const void* data, UINT bytes) {
 		if (!ext || !buf || (!data && bytes)) return false;
+		if (bytes == 0u) return true;
 		const UInt8* src = (const UInt8*)data;
+		// Only advance pos after chunk succeeds, so fallback resumes safely from failed offset.
 		UINT pos = 0;
+		if (sAsset2 && bytes > 4096u) {
+			constexpr UINT kBulkChunkBytes = 2u * 1024u * 1024u;
+			bool bulkOk = true;
+			while (pos < bytes) {
+				const UINT chunk = (std::min)(bytes - pos, kBulkChunkBytes);
+				if (FAILED(sAsset2->UploadBufferBulk(buf, offset + pos, chunk, src + pos))) {
+					bulkOk = false;
+					break;
+				}
+				pos += chunk;
+			}
+			if (bulkOk) return true;
+		}
 		while (pos < bytes) {
 			const UINT chunk = (std::min)(bytes - pos, kUploadChunkBytes);
 			if (FAILED(ext->UpdateBuffer(buf, offset + pos, chunk, src + pos)))
@@ -631,16 +733,76 @@ namespace {
 		sGrassTuftCursor = 0u;
 	}
 
+	void DrainRetiredInnerSpans() {
+		for (size_t i = 0; i < sRetiredMeshSpans.size(); ) {
+			if ((SInt32)(sInnerFrameSeq - sRetiredMeshSpans[i].readyFrame) >= 0) {
+				sVertAlloc.Free(sRetiredMeshSpans[i].vOff, sRetiredMeshSpans[i].vCnt);
+				sIdxAlloc.Free(sRetiredMeshSpans[i].iOff, sRetiredMeshSpans[i].iCnt);
+				sRetiredVerts = (sRetiredVerts >= sRetiredMeshSpans[i].vCnt) ? (sRetiredVerts - sRetiredMeshSpans[i].vCnt) : 0u;
+				sRetiredIndices = (sRetiredIndices >= sRetiredMeshSpans[i].iCnt) ? (sRetiredIndices - sRetiredMeshSpans[i].iCnt) : 0u;
+				sRetiredMeshSpans[i] = sRetiredMeshSpans.back();
+				sRetiredMeshSpans.pop_back();
+			} else {
+				i++;
+			}
+		}
+	}
+
+	void EvictStaleInnerMeshes(UInt32 minAgeFrames, UInt32 targetFreeVerts, UInt32 targetFreeIdx) {
+		struct Cand { MeshKey key; UInt32 lastUsed; UInt32 vOff; UInt32 vCnt; UInt32 iOff; UInt32 iCnt; };
+		std::vector<Cand> cands;
+		cands.reserve(sMeshCache.size());
+		for (const auto& kv : sMeshCache) {
+			const CachedMesh& m = kv.second;
+			if (m.pinned || m.indexCount == 0u || m.vertCount == 0u) continue;
+			if ((UInt32)(sInnerFrameSeq - m.lastUsedFrame) < minAgeFrames) continue;
+			cands.push_back({ kv.first, m.lastUsedFrame, m.vertexOffset, m.vertCount, m.firstIndex, m.indexCount });
+		}
+		if (cands.empty()) return;
+		std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+			return (SInt32)(a.lastUsed - b.lastUsed) < 0;
+		});
+		UInt32 freedV = 0u, freedI = 0u, evicted = 0u;
+		for (const Cand& c : cands) {
+			if (freedV >= targetFreeVerts && freedI >= targetFreeIdx) break;
+			sMeshCache.erase(c.key);
+			sRetiredMeshSpans.push_back({ c.vOff, c.vCnt, c.iOff, c.iCnt, sInnerFrameSeq + 6u });
+			sRetiredVerts += c.vCnt;
+			sRetiredIndices += c.iCnt;
+			freedV += c.vCnt;
+			freedI += c.iCnt;
+			evicted++;
+		}
+		Stats.cachedMeshes = (unsigned)sMeshCache.size();
+		if (evicted > 0u) {
+			sFrameShadowSkinCache.clear();
+			sFrameShadowRigidCache.clear();
+			static uint32_t sEvictLogs = 0;
+			if (sEvictLogs < 16u) {
+				sEvictLogs++;
+				Logger::Log("UNOFFICIAL GpuDrivenWorld: LRU evicted %u stale inner meshes (age>=%u, freed=%uv/%ui, used=%u/%uv %u/%ui)",
+					evicted, minAgeFrames, freedV, freedI, sVertAlloc.used, kMaxVertices, sIdxAlloc.used, kMaxIndices);
+			}
+		}
+	}
+
 	void ResetPools() {
 		Logger::Log("UNOFFICIAL GpuDrivenWorld: ResetPools (verts=%u/%u idx=%u/%u tex=%u meshes=%u tufts=%u)",
-			sVertexCursor, kMaxVertices, sIndexCursor, kMaxIndices, sTextureSlots, (unsigned)sMeshCache.size(), sGrassTuftCursor);
+			sVertAlloc.used, kMaxVertices, sIdxAlloc.used, kMaxIndices, sTextureSlots, (unsigned)sMeshCache.size(), sGrassTuftCursor);
 		sMeshCache.clear();
+		sFrameShadowSkinCache.clear();
+		sFrameShadowRigidCache.clear();
+		sPendingShadowSkins.clear();
 		sGrassPatchCache.clear();
 		sGrassNormalTexSlots.clear();
 		sSourceTexSlots.clear();
 		sFrameTexCache.Clear();
-		sVertexCursor = 0;
-		sIndexCursor = 0;
+		sGeoClaimCache.clear();
+		sVertAlloc.Reset(kMaxVertices);
+		sIdxAlloc.Reset(kMaxIndices);
+		sRetiredMeshSpans.clear();
+		sRetiredVerts = 0u;
+		sRetiredIndices = 0u;
 		sGrassTuftCursor = 0;
 		sTextureSlots = 0;
 		sFramesSinceReset = 0;
@@ -733,6 +895,7 @@ namespace {
 
 		ext->QueryInterface(__uuidof(ID3D9NvrExtReadback), (void**)&sReadback);
 		ext->QueryInterface(__uuidof(ID3D9NvrExtAsset), (void**)&sAssetExt);
+		ext->QueryInterface(__uuidof(ID3D9NvrExtAsset2), (void**)&sAsset2);
 
 		auto createBuf = [&](UINT size, UINT flags, const char* dbg, ID3D9NvrExtBuffer** out) -> bool {
 			NVR_EXT_BUFFER_DESC bd = { size, flags, dbg };
@@ -743,6 +906,7 @@ namespace {
 		ok = ok && createBuf(kMaxVertices * sizeof(GpuWorldVertex), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld VertexBuf", &sVertexBuf);
 		ok = ok && createBuf(kMaxIndices * sizeof(UInt32), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_INDEX | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld IndexBuf", &sIndexBuf);
 		ok = ok && createBuf(kMaxInstances * sizeof(GpuWorldInstance), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld InstanceBuf", &sInstanceBuf);
+		ok = ok && createBuf(kMaxOuterInstances * sizeof(GpuWorldInstance), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld OuterInstBuf", &sOuterInstBuf);
 		ok = ok && createBuf(kMaxBones * 12u * sizeof(float), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld BoneBuf", &sBoneBuf);
 		ok = ok && createBuf(sizeof(GpuWorldFrame), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld FrameBuf", &sFrameBuf);
 		ok = ok && createBuf(8u * kMaxInstances * sizeof(DrawIndexedIndirectCmd), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_INDIRECT | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld IndirectBuf", &sIndirectBuf);
@@ -794,10 +958,11 @@ namespace {
 			ok = ok && CreateSpirvComputePipeline("GpuWorldCullPass2", cullB, _countof(cullB), 0, &sCull2Pipe);
 		}
 
-		// Bindless graphics pipelines (main GBuffer world + sun shadow opaque/alpha)
+		// Bindless graphics pipelines (main GBuffer world + compact outer + sun shadow opaque/alpha)
 		if (ok) {
-			std::vector<char> vsWords, fsWords, fsOpaqueWords;
+			std::vector<char> vsWords, ovsWords, fsWords, fsOpaqueWords;
 			ok = DxvkCompute::LoadSpirv("GpuWorld.vert", vsWords)
+				&& DxvkCompute::LoadSpirv("GpuWorldOuter.vert", ovsWords)
 				&& DxvkCompute::LoadSpirv("GpuWorld.frag", fsWords)
 				&& DxvkCompute::LoadSpirv("GpuWorldOpaque.frag", fsOpaqueWords);
 			if (ok) {
@@ -826,10 +991,37 @@ namespace {
 				pdesc.pDebugName         = "GpuWorld Opaque Pipeline";
 				ok = SUCCEEDED(sBindless->CreateBindlessPipeline(&pdesc, &sDrawOpaquePipe)) && sDrawOpaquePipe;
 			}
+			if (ok) {
+				NVR_EXT_BINDLESS_PIPELINE_DESC pdesc = {};
+				pdesc.pVertexSpirv       = ovsWords.data();
+				pdesc.VertexSpirvSize    = (UINT)ovsWords.size();
+				pdesc.pFragmentSpirv     = fsWords.data();
+				pdesc.FragmentSpirvSize  = (UINT)fsWords.size();
+				pdesc.StorageBufferCount = 4u;
+				pdesc.PushConstantSize   = 16u;
+				pdesc.ColorTargetCount   = 4u;
+				pdesc.Blend              = NVR_EXT_BLEND_NONE;
+				pdesc.pDebugName         = "GpuWorld Outer Pipeline";
+				ok = SUCCEEDED(sBindless->CreateBindlessPipeline(&pdesc, &sOuterDrawPipe)) && sOuterDrawPipe;
+			}
+			if (ok) {
+				NVR_EXT_BINDLESS_PIPELINE_DESC pdesc = {};
+				pdesc.pVertexSpirv       = ovsWords.data();
+				pdesc.VertexSpirvSize    = (UINT)ovsWords.size();
+				pdesc.pFragmentSpirv     = fsOpaqueWords.data();
+				pdesc.FragmentSpirvSize  = (UINT)fsOpaqueWords.size();
+				pdesc.StorageBufferCount = 4u;
+				pdesc.PushConstantSize   = 16u;
+				pdesc.ColorTargetCount   = 4u;
+				pdesc.Blend              = NVR_EXT_BLEND_NONE;
+				pdesc.pDebugName         = "GpuWorld Outer Opaque Pipeline";
+				ok = SUCCEEDED(sBindless->CreateBindlessPipeline(&pdesc, &sOuterDrawOpaquePipe)) && sOuterDrawOpaquePipe;
+			}
 		}
 		if (ok) {
-			std::vector<char> shVsWords, shOpaqueWords, shAlphaWords;
+			std::vector<char> shVsWords, shOvsWords, shOpaqueWords, shAlphaWords;
 			ok = DxvkCompute::LoadSpirv("GpuShadow.vert", shVsWords) &&
+				DxvkCompute::LoadSpirv("GpuShadowOuter.vert", shOvsWords) &&
 				DxvkCompute::LoadSpirv("GpuShadowOpaque.frag", shOpaqueWords) &&
 				DxvkCompute::LoadSpirv("GpuShadowAlpha.frag", shAlphaWords);
 			if (ok) {
@@ -849,6 +1041,20 @@ namespace {
 					pdesc.FragmentSpirvSize = (UINT)shAlphaWords.size();
 					pdesc.pDebugName        = "GpuShadow Alpha";
 					ok = SUCCEEDED(sBindless->CreateBindlessPipeline(&pdesc, &sShadowAlphaPipe)) && sShadowAlphaPipe;
+				}
+				if (ok) {
+					pdesc.pVertexSpirv      = shOvsWords.data();
+					pdesc.VertexSpirvSize   = (UINT)shOvsWords.size();
+					pdesc.pFragmentSpirv    = shOpaqueWords.data();
+					pdesc.FragmentSpirvSize = (UINT)shOpaqueWords.size();
+					pdesc.pDebugName        = "GpuShadow Outer Opaque";
+					ok = SUCCEEDED(sBindless->CreateBindlessPipeline(&pdesc, &sOuterShadowOpaquePipe)) && sOuterShadowOpaquePipe;
+				}
+				if (ok) {
+					pdesc.pFragmentSpirv    = shAlphaWords.data();
+					pdesc.FragmentSpirvSize = (UINT)shAlphaWords.size();
+					pdesc.pDebugName        = "GpuShadow Outer Alpha";
+					ok = SUCCEEDED(sBindless->CreateBindlessPipeline(&pdesc, &sOuterShadowAlphaPipe)) && sOuterShadowAlphaPipe;
 				}
 			}
 		}
@@ -1021,6 +1227,9 @@ namespace {
 
 		sReady = true;
 		sInitedResources = true;
+		sVertAlloc.Reset(kMaxVertices);
+		sIdxAlloc.Reset(kMaxIndices);
+		sRetiredMeshSpans.clear();
 		Stats.available = true;
 		Logger::Log("UNOFFICIAL GpuDrivenWorld: initialized (maxTextures=%u, indirectCount=%s, grass=%s, grassShadow=%s)",
 			info.MaxTextures, info.HasDrawIndirectCount ? "yes" : "fallback",
@@ -1180,13 +1389,18 @@ namespace {
 
 		const MeshKey key = { data, data->VBChip[0]->VB, data->IB, data->VertCount, data->TriCount, data->BaseVertexIndex, (UInt8)(isSkinned ? 1u : 0u) };
 		auto it = sMeshCache.find(key);
-		if (it != sMeshCache.end())
-			return it->second.indexCount ? &it->second : nullptr;
+		if (it != sMeshCache.end()) {
+			if (it->second.indexCount) {
+				it->second.lastUsedFrame = sInnerFrameSeq;
+				return &it->second;
+			}
+			return nullptr;
+		}
 
 		// Budget and capacity check before locking any D3D9 buffer
 		if (budgetMeshes >= kMeshBudgetCount || budgetBytes >= kMeshBudgetBytes)
 			return nullptr;
-		if (sVertexCursor + data->VertCount > kMaxVertices || sIndexCursor + data->TriCount * 3u > kMaxIndices) {
+		if ((kMaxVertices - sVertAlloc.used) < data->VertCount || (kMaxIndices - sIdxAlloc.used) < data->TriCount * 3u) {
 			sPoolHitFull = true;
 			return nullptr;
 		}
@@ -1409,8 +1623,13 @@ namespace {
 		if (rangeBad || sTmpIndices.empty()) return nullptr;
 
 		const UInt32 ic = (UInt32)sTmpIndices.size();
-		if (sVertexCursor + vc > kMaxVertices || sIndexCursor + ic > kMaxIndices) {
-			// Mega-buffer full: trigger cooldown reset on next BeginFrame
+		UInt32 vOff = 0u, iOff = 0u;
+		if (!sVertAlloc.Alloc(vc, vOff)) {
+			sPoolHitFull = true;
+			return nullptr;
+		}
+		if (!sIdxAlloc.Alloc(ic, iOff)) {
+			sVertAlloc.Free(vOff, vc);
 			sPoolHitFull = true;
 			return nullptr;
 		}
@@ -1418,21 +1637,23 @@ namespace {
 		ID3D9NvrExt* ext = DxvkCompute::Extension();
 		const UInt32 vBytes = vc * (UINT)sizeof(GpuWorldVertex);
 		const UInt32 iBytes = ic * (UINT)sizeof(UInt32);
-		if (!UploadBufferChunked(ext, sVertexBuf, sVertexCursor * sizeof(GpuWorldVertex), sTmpVerts.data(), vBytes) ||
-			!UploadBufferChunked(ext, sIndexBuf, sIndexCursor * sizeof(UInt32), sTmpIndices.data(), iBytes)) {
+		if (!UploadBufferChunked(ext, sVertexBuf, vOff * sizeof(GpuWorldVertex), sTmpVerts.data(), vBytes) ||
+			!UploadBufferChunked(ext, sIndexBuf, iOff * sizeof(UInt32), sTmpIndices.data(), iBytes)) {
+			sVertAlloc.Free(vOff, vc);
+			sIdxAlloc.Free(iOff, ic);
 			return nullptr;
 		}
 
 		CachedMesh cm = {};
-		cm.firstIndex   = sIndexCursor;
-		cm.indexCount   = ic;
-		cm.vertexOffset = sVertexCursor;
+		cm.firstIndex    = iOff;
+		cm.indexCount    = ic;
+		cm.vertexOffset  = vOff;
+		cm.vertCount     = vc;
+		cm.lastUsedFrame = sInnerFrameSeq;
 		cm.bmin[0] = bmin[0]; cm.bmin[1] = bmin[1]; cm.bmin[2] = bmin[2];
 		cm.bmax[0] = bmax[0]; cm.bmax[1] = bmax[1]; cm.bmax[2] = bmax[2];
-		cm.hasTangent   = hasTan;
+		cm.hasTangent    = hasTan;
 
-		sVertexCursor += vc;
-		sIndexCursor  += ic;
 		budgetMeshes++;
 		budgetBytes += vBytes + iBytes;
 
@@ -1527,23 +1748,32 @@ namespace {
 		auto uploadAndCache = [&](const MeshKey& key, UInt32 vc, const float bmin[3], const float bmax[3], bool hasCol) -> const CachedMesh* {
 			const UInt32 ic = (UInt32)sTmpIndices.size();
 			if (!vc || !ic) return nullptr;
-			if (sVertexCursor + vc > kMaxVertices || sIndexCursor + ic > kMaxIndices) {
+			UInt32 vOff = 0u, iOff = 0u;
+			if (!sVertAlloc.Alloc(vc, vOff)) {
 				sPoolHitFull = true;
 				return nullptr;
 			}
-			if (!UploadBufferChunked(ext, sVertexBuf, sVertexCursor * (UINT)sizeof(GpuWorldVertex), sTmpVerts.data(), vc * (UINT)sizeof(GpuWorldVertex)) ||
-				!UploadBufferChunked(ext, sIndexBuf, sIndexCursor * (UINT)sizeof(UInt32), sTmpIndices.data(), ic * (UINT)sizeof(UInt32))) {
+			if (!sIdxAlloc.Alloc(ic, iOff)) {
+				sVertAlloc.Free(vOff, vc);
+				sPoolHitFull = true;
+				return nullptr;
+			}
+			if (!UploadBufferChunked(ext, sVertexBuf, vOff * (UINT)sizeof(GpuWorldVertex), sTmpVerts.data(), vc * (UINT)sizeof(GpuWorldVertex)) ||
+				!UploadBufferChunked(ext, sIndexBuf, iOff * (UINT)sizeof(UInt32), sTmpIndices.data(), ic * (UINT)sizeof(UInt32))) {
+				sVertAlloc.Free(vOff, vc);
+				sIdxAlloc.Free(iOff, ic);
 				return nullptr;
 			}
 			CachedMesh cm = {};
-			cm.firstIndex   = sIndexCursor;
-			cm.indexCount   = ic;
-			cm.vertexOffset = sVertexCursor;
+			cm.firstIndex    = iOff;
+			cm.indexCount    = ic;
+			cm.vertexOffset  = vOff;
+			cm.vertCount     = vc;
+			cm.lastUsedFrame = sInnerFrameSeq;
 			cm.bmin[0] = bmin[0]; cm.bmin[1] = bmin[1]; cm.bmin[2] = bmin[2];
 			cm.bmax[0] = bmax[0]; cm.bmax[1] = bmax[1]; cm.bmax[2] = bmax[2];
-			cm.hasTangent   = hasCol;
-			sVertexCursor += vc;
-			sIndexCursor  += ic;
+			cm.hasTangent    = hasCol;
+			cm.pinned        = true;
 			auto inserted = sMeshCache.emplace(key, cm);
 			Stats.cachedMeshes = (unsigned)sMeshCache.size();
 			return &inserted.first->second;
@@ -1560,8 +1790,10 @@ namespace {
 				2u
 			};
 			auto it = sMeshCache.find(key);
-			if (it != sMeshCache.end())
+			if (it != sMeshCache.end()) {
+				it->second.lastUsedFrame = sInnerFrameSeq;
 				return &it->second;
+			}
 
 			VertLayout vl;
 			if (ExtractVertexLayout(data, vl)) {
@@ -1715,8 +1947,10 @@ namespace {
 
 		const MeshKey cpuKey = { data, nullptr, nullptr, gd->m_usVertices, 0u, 0u, 3u };
 		auto cpuIt = sMeshCache.find(cpuKey);
-		if (cpuIt != sMeshCache.end())
+		if (cpuIt != sMeshCache.end()) {
+			cpuIt->second.lastUsedFrame = sInnerFrameSeq;
 			return &cpuIt->second;
+		}
 
 		const UInt32 total = gd->m_usVertices;
 		const UInt32 uvSets = gd->m_usDataFlags & 0x3Fu;
@@ -1956,8 +2190,22 @@ namespace {
 		}
 
 		const BSShaderPPLightingProperty* pp = (const BSShaderPPLightingProperty*)prop;
-		const UInt32 outerRefFid = (isExterior && !isSkinned && OuterRingLod::HasRenderableData())
-			? SafeResolveGeometryRefFid(g) : 0u;
+		GeoClaimCacheEntry& ce = sGeoClaimCache[g];
+		if (ce.gd != gd || ce.shade != prop || ce.shader != g->shader || ce.isSkinned != isSkinned) {
+			ce = {};
+			ce.gd = gd;
+			ce.shade = prop;
+			ce.shader = g->shader;
+			ce.isSkinned = isSkinned;
+		}
+		UInt32 outerRefFid = 0u;
+		if (isExterior && !isSkinned && OuterRingLod::HasRenderableData()) {
+			if (!ce.hasOuterRef) {
+				ce.outerRefFid = SafeResolveGeometryRefFid(g);
+				ce.hasOuterRef = true;
+			}
+			outerRefFid = ce.outerRefFid;
+		}
 		const bool outerCovered = (outerRefFid != 0u) && OuterRingLod::IsRefCoveredByOuter(outerRefFid);
 		if (pp->fAlpha < 0.999f || (!outerCovered && pp->fFadeAlpha < 0.01f) || pp->fDepthBias != 0.0f) return FailPass(FbAlphaBias);
 
@@ -2027,13 +2275,25 @@ namespace {
 			if (rawNormTex) TextureOffload::ObserveWorldTexture(TheRenderManager->device, rawNormTex);
 			if (rawGlowTex) TextureOffload::ObserveWorldTexture(TheRenderManager->device, rawGlowTex);
 		}
-		const bool hangsOnSkeleton = HangsOnSkeleton(g);
+		bool hangsOnSkeleton = false;
 		MaterialInfo matInfo = {};
-		if (QueryMaterialOf) {
-			QueryMaterialOf(g, diffuseTex, hangsOnSkeleton, matInfo);
+		if (ce.hasMatInfo && ce.diff == diffuseTex) {
+			hangsOnSkeleton = ce.hangsOnSkeleton;
+			matInfo = ce.matInfo;
 		} else {
-			if (SkipMaterialOf && SkipMaterialOf(g, diffuseTex)) matInfo.skip = true;
-			if (hangsOnSkeleton || isSkinned) matInfo.skip = true;
+			hangsOnSkeleton = HangsOnSkeleton(g);
+			if (QueryMaterialOf) {
+				QueryMaterialOf(g, diffuseTex, hangsOnSkeleton, matInfo);
+			} else {
+				if (SkipMaterialOf && SkipMaterialOf(g, diffuseTex)) matInfo.skip = true;
+				if (hangsOnSkeleton || isSkinned) matInfo.skip = true;
+			}
+			if (!(matInfo.skip && matInfo.skipSub == 1u)) {
+				ce.diff = diffuseTex;
+				ce.hangsOnSkeleton = hangsOnSkeleton;
+				ce.matInfo = matInfo;
+				ce.hasMatInfo = true;
+			}
 		}
 		if (matInfo.skip) {
 			if (matInfo.skipSub < 7u) sSkipMatSub[matInfo.skipSub]++;
@@ -2105,12 +2365,13 @@ namespace {
 			rpv->numLights > 0u && rpv->lights && rpv->lights[0] && !rpv->lights[0]->bPointLight;
 		const bool hasSun = isExterior || (DeferredSun::Live && hasDirLight);
 		const bool isSpecular = (fl0 & BSShaderProperty::Specular) != 0u;
+		const bool ruleReflective = matInfo.hasRule && matInfo.ruleReflective;
 
 		const UInt32 clampNi = *(const UInt32*)(prop + 0xD8);
 		const bool clampU = (clampNi & 2u) == 0u;
 		const bool clampV = (clampNi & 1u) == 0u;
 		const bool hasVColor = (fl1 & BSShaderProperty::Vertex_Colors) != 0u;
-		const bool noHighlight = CapturedNormals::NoHighlightFlag && CapturedNormals::PtCodesCompiled && !isSpecular && !isEnvMapped;
+		const bool noHighlight = CapturedNormals::NoHighlightFlag && CapturedNormals::PtCodesCompiled && !isSpecular && !isEnvMapped && !hasRmaos && !ruleReflective;
 
 		UInt32 baseFlags = 0u;
 		if (twoSided)    baseFlags |= kFlagTwoSided;
@@ -2358,8 +2619,8 @@ namespace {
 
 		frame.alphaParam[0] = 0.4f;
 		frame.alphaParam[1] = 0.0f;
-		frame.alphaParam[2] = sGrassFadeStart;
-		frame.alphaParam[3] = (std::max)(sGrassFadeRange, 1.0f);
+		frame.alphaParam[2] = (sIniGrassStart && sIniGrassStart->fValue > 0.0f) ? sIniGrassStart->fValue : sGrassFadeStart;
+		frame.alphaParam[3] = (std::max)((sIniGrassRange && sIniGrassRange->fValue > 0.0f) ? sIniGrassRange->fValue : sGrassFadeRange, 1.0f);
 
 		frame.bendData[0] = grass->Constants.Bend.x;
 		frame.bendData[1] = grass->Constants.Bend.y;
@@ -2427,6 +2688,9 @@ namespace {
 		const TAAEffect* taa = TheShaderManager ? TheShaderManager->Effects.TAA : nullptr;
 		frame.extraParams[1] = taa ? (std::clamp)(taa->WorldMipBias(), -3.0f, 0.0f) : 0.0f;
 		frame.extraParams[2] = AlphaHash::Live ? 1.0f : 0.0f;
+		frame.extraParams[3] = (taa && taa->IsJitterActive())
+			? (5.588238f * (float)(TheFrameRateManager ? (TheFrameRateManager->FrameNumber % 64u) : (AlphaHash::Frame % 64u)))
+			: 0.0f;
 		frame.alphaHash[0] = AlphaHash::Constant.x;
 		frame.alphaHash[1] = AlphaHash::Constant.y;
 		frame.alphaHash[2] = AlphaHash::Constant.z;
@@ -2576,8 +2840,31 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 	LARGE_INTEGER t0;
 	QueryPerformanceCounter(&t0);
 
-	// Log previous cell summary & reset mega-pools across worldspace/interior door transitions or >1024 textures / >85% buffers
+	sInnerFrameSeq++;
+	DrainRetiredInnerSpans();
+	{
+		const UInt32 activeVerts = (sVertAlloc.used > sRetiredVerts) ? (sVertAlloc.used - sRetiredVerts) : 0u;
+		const UInt32 activeIdx   = (sIdxAlloc.used > sRetiredIndices) ? (sIdxAlloc.used - sRetiredIndices) : 0u;
+		if (activeVerts > (kMaxVertices * 85u) / 100u || activeIdx > (kMaxIndices * 85u) / 100u || sPoolHitFull) {
+			EvictStaleInnerMeshes(120u, kMaxVertices / 5u, kMaxIndices / 5u);
+			const UInt32 remVerts = (sVertAlloc.used > sRetiredVerts) ? (sVertAlloc.used - sRetiredVerts) : 0u;
+			const UInt32 remIdx   = (sIdxAlloc.used > sRetiredIndices) ? (sIdxAlloc.used - sRetiredIndices) : 0u;
+			if ((kMaxVertices - remVerts) < kMaxVertices / 10u || (kMaxIndices - remIdx) < kMaxIndices / 10u) {
+				EvictStaleInnerMeshes(12u, kMaxVertices / 5u, kMaxIndices / 5u);
+			}
+			sPoolHitFull = false;
+		}
+	}
+
+	// Log previous cell summary & recycle/reset mega-pools across transitions or bindless exhaustion
 	TESObjectCELL* cell = Player ? Player->parentCell : nullptr;
+	const uint32_t curOuterGen = OuterRingLod::GetShadowGeneration();
+	if (sGeoClaimCacheRev != sSettingsRev || sGeoClaimCacheOuterGen != curOuterGen ||
+	    (sInnerFrameSeq % 60u) == 0u || cell != sLastCell || sGeoClaimCache.size() > 8192u) {
+		sGeoClaimCache.clear();
+		sGeoClaimCacheRev = sSettingsRev;
+		sGeoClaimCacheOuterGen = curOuterGen;
+	}
 	if (cell != sLastCell) {
 		if (sLastCellStats.claimed > 0u || sLastCellStats.fallbackPasses > 0u) {
 			char fbBuf[256], flBuf[256];
@@ -2592,8 +2879,7 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 		}
 		const bool wsChanged = sLastCell && cell &&
 			(cell->worldSpace != sLastWorldSpace || cell->IsInterior() != sLastInterior);
-		if (wsChanged || sTextureSlots > 6000u || sVertexCursor > (kMaxVertices * 88u) / 100u ||
-			sIndexCursor > (kMaxIndices * 88u) / 100u) {
+		if (wsChanged || sTextureSlots > 6000u) {
 			if (wsChanged) OuterRingLod::OnWorldSpaceChanging(cell ? cell->worldSpace : nullptr);
 			ResetPools();
 		} else if (sGrassTuftCursor > (kMaxGrassTufts * 80u) / 100u) {
@@ -2604,7 +2890,9 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 		sLastInterior = cell ? cell->IsInterior() : false;
 	}
 	sFramesSinceReset++;
-	if ((sPoolHitFull || sTextureSlots > 7000u || sVertexCursor > (kMaxVertices * 96u) / 100u || sIndexCursor > (kMaxIndices * 96u) / 100u) && sFramesSinceReset >= 240u) {
+	if ((sTextureSlots > 7000u ||
+	    (sPoolHitFull && ((kMaxVertices - sVertAlloc.used) < kMaxVertices / 20u || (kMaxIndices - sIdxAlloc.used) < kMaxIndices / 20u))) &&
+	    sFramesSinceReset >= 240u) {
 		ResetPools();
 	}
 	if (sGrassTuftCursor > (kMaxGrassTufts * 85u) / 100u) {
@@ -2836,7 +3124,7 @@ bool ShouldSkipPass(const void* pass) {
 }
 
 void RenderWorld(IDirect3DDevice9* dev) {
-	if (sWanted && sAssetExt && sReady && CapturedNormals::InSpan && dev) {
+	if (sWanted && sAssetExt && sReady && !sOuterTickedThisFrame && CapturedNormals::InSpan && dev) {
 		bool outerBindlessFull = false;
 		OuterRingLod::Tick(dev, sAssetExt, &outerBindlessFull);
 		sOuterTickedThisFrame = true;
@@ -3074,8 +3362,8 @@ void RenderWorld(IDirect3DDevice9* dev) {
 	frame.outerObjClip[2] = ditherOff;
 	OuterRingLod::GetActiveTerrainClipParams(ditherOff, frame.outerTerClip);
 	frame.outerTerClip[2] = ditherOff;
-	const float liveGrassStart = (sGrassFadeStart > 100.0f) ? sGrassFadeStart : (sIniGrassStart ? sIniGrassStart->fValue : 7000.0f);
-	const float liveGrassRange = (sGrassFadeRange > 100.0f) ? sGrassFadeRange : (sIniGrassRange ? sIniGrassRange->fValue : 1500.0f);
+	const float liveGrassStart = (sIniGrassStart && sIniGrassStart->fValue > 100.0f) ? sIniGrassStart->fValue : ((sGrassFadeStart > 100.0f) ? sGrassFadeStart : 7000.0f);
+	const float liveGrassRange = (sIniGrassRange && sIniGrassRange->fValue > 100.0f) ? sIniGrassRange->fValue : ((sGrassFadeRange > 100.0f) ? sGrassFadeRange : 1500.0f);
 	OuterRingLod::GetOuterGrassFade(liveGrassStart, liveGrassRange, frame.outerGrassFade);
 
 	const bool vbOn = TheSettingManager->GetSettingI("Shaders.PBR.Main", "VanillaBridge") != 0;
@@ -3136,19 +3424,28 @@ void RenderWorld(IDirect3DDevice9* dev) {
 
 	auto emitPassDraws = [&](ID3D9NvrExtBindlessPipeline* pipe, UINT rBack, UINT cBack, UINT nBack, UINT rTwo, UINT cTwo, UINT nTwo) {
 		drawDesc.pPipeline = pipe;
+		auto logDrawErr = [](HRESULT hr) {
+			if (FAILED(hr)) {
+				static bool sWarnedWorldDraw = false;
+				if (!sWarnedWorldDraw) {
+					sWarnedWorldDraw = true;
+					Logger::Log("[WARNING] GpuDrivenWorld: world DrawBindlessIndirectCount failed (hr=0x%08lX)", hr);
+				}
+			}
+		};
 		if (nBack > 0u) {
 			drawDesc.CullMode       = NVR_EXT_CULL_BACK;
 			drawDesc.IndirectOffset = rBack * kMaxInstances * (UINT)sizeof(DrawIndexedIndirectCmd);
 			drawDesc.CountOffset    = cBack * 4u;
 			drawDesc.MaxDrawCount   = nBack;
-			sBindless->DrawBindlessIndirectCount(&drawDesc);
+			logDrawErr(sBindless->DrawBindlessIndirectCount(&drawDesc));
 		}
 		if (nTwo > 0u) {
 			drawDesc.CullMode       = NVR_EXT_CULL_NONE;
 			drawDesc.IndirectOffset = rTwo * kMaxInstances * (UINT)sizeof(DrawIndexedIndirectCmd);
 			drawDesc.CountOffset    = cTwo * 4u;
 			drawDesc.MaxDrawCount   = nTwo;
-			sBindless->DrawBindlessIndirectCount(&drawDesc);
+			logDrawErr(sBindless->DrawBindlessIndirectCount(&drawDesc));
 		}
 	};
 
@@ -3268,39 +3565,55 @@ void RenderWorld(IDirect3DDevice9* dev) {
 	if (hasOuter) {
 		ID3D9NvrExtBuffer* outerVB = OuterRingLod::GetVertexBuffer();
 		ID3D9NvrExtBuffer* outerIB = OuterRingLod::GetIndexBuffer();
-		if (outerVB && outerIB) {
-			constexpr UINT kOuterChunkCap = 32768u;
-			static std::vector<GpuWorldInstance> sOuterChunk;
-			if (sOuterChunk.capacity() < kOuterChunkCap) sOuterChunk.reserve(kOuterChunkCap);
-			frame.hizOrigin[3]   = 0.0f;
-			frame.misc2[2]       = 0.0f;
-			frame.camWorldPos[3] = 1.0f;
-			drawDesc.pStorageBuffers[2] = outerVB;
-			drawDesc.pIndexBuffer       = outerIB;
-			const UInt32 pushOuter[4]   = { 1u, 0u, 0u, 0u };
-			drawDesc.pPushData          = pushOuter;
-			drawDesc.PushDataSize       = sizeof(pushOuter);
-			OuterRingLod::BuildInstancesChunked(sCamOrigin, sOuterChunk, kOuterChunkCap, 524288u, frame.frustumPlanes,
-				[&](const std::vector<GpuWorldInstance>& batch) {
-					const UINT chunk = (UINT)batch.size();
-					if (!chunk) return;
-					frame.misc[0] = (float)chunk;
-					if (UploadBufferChunked(ext, sFrameBuf, 0, &frame, sizeof(frame)) &&
-						UploadBufferChunked(ext, sInstanceBuf, 0, batch.data(), chunk * sizeof(GpuWorldInstance)) &&
-						UploadBufferChunked(ext, sCountBuf, 0, zeros, kStatsBytes)) {
-						NVR_EXT_DISPATCH_DESC ddo = {};
-						ddo.pPipeline    = sCull1Pipe;
-						ddo.BindingCount = _countof(cullBindings);
-						ddo.pBindings    = cullBindings;
-						ddo.GroupsX      = (chunk + 63u) / 64u;
-						ddo.GroupsY      = 1u;
-						ddo.GroupsZ      = 1u;
-						ext->Dispatch(&ddo);
+		if (outerVB && outerIB && sOuterInstBuf && sOuterDrawPipe && sOuterDrawOpaquePipe) {
+			double outerAnchor[3] = {};
+			uint32_t outerTotal = 0u;
+			auto uploadOuterSpan = [&](uint32_t firstInst, const GpuWorldInstance* src, uint32_t cnt) -> bool {
+				if (!cnt || !src) return true;
+				return UploadBufferChunked(ext, sOuterInstBuf,
+					firstInst * (UINT)sizeof(GpuWorldInstance), src, cnt * (UINT)sizeof(GpuWorldInstance));
+			};
+			if (OuterRingLod::SyncPersistentInstances<GpuWorldInstance>(sCamOrigin, kMaxOuterInstances, outerAnchor, outerTotal, uploadOuterSpan) && outerTotal > 0u) {
+				frame.hizOrigin[3]   = 0.0f;
+				frame.misc2[2]       = 0.0f;
+				frame.camWorldPos[3] = 1.0f;
+				frame.misc[0]        = (float)outerTotal;
+				frame.outerDelta[0]  = (float)(sCamOrigin[0] - outerAnchor[0]);
+				frame.outerDelta[1]  = (float)(sCamOrigin[1] - outerAnchor[1]);
+				frame.outerDelta[2]  = (float)(sCamOrigin[2] - outerAnchor[2]);
+				frame.outerDelta[3]  = 0.0f;
 
-						emitPassDraws(sDrawOpaquePipe, 0u, 0u, chunk, 1u, 1u, chunk);
-						emitPassDraws(sDrawPipe,       4u, 8u, chunk, 5u, 9u, chunk);
-					}
-				});
+				const NVR_EXT_RESOURCE_BINDING outerCullBindings[] = {
+					{ 0, NVR_EXT_BIND_STORAGE_BUFFER, sFrameBuf,     0, 0, 0, FALSE },
+					{ 1, NVR_EXT_BIND_STORAGE_BUFFER, sOuterInstBuf, 0, 0, 0, FALSE },
+					{ 2, NVR_EXT_BIND_STORAGE_BUFFER, prevHizBuf,    0, 0, 0, FALSE },
+					{ 3, NVR_EXT_BIND_STORAGE_BUFFER, sMidHizBuf,    0, 0, 0, FALSE },
+					{ 4, NVR_EXT_BIND_STORAGE_BUFFER, sIndirectBuf,  0, 0, 0, FALSE },
+					{ 5, NVR_EXT_BIND_STORAGE_BUFFER, sCountBuf,     0, 0, 0, FALSE },
+					{ 6, NVR_EXT_BIND_STORAGE_BUFFER, sRejectedBuf,  0, 0, 0, FALSE },
+				};
+				if (UploadBufferChunked(ext, sFrameBuf, 0, &frame, sizeof(frame)) &&
+					UploadBufferChunked(ext, sCountBuf, 0, zeros, kStatsBytes)) {
+					NVR_EXT_DISPATCH_DESC ddo = {};
+					ddo.pPipeline    = sCull1Pipe;
+					ddo.BindingCount = _countof(outerCullBindings);
+					ddo.pBindings    = outerCullBindings;
+					ddo.GroupsX      = (outerTotal + 63u) / 64u;
+					ddo.GroupsY      = 1u;
+					ddo.GroupsZ      = 1u;
+					ext->Dispatch(&ddo);
+
+					const UInt32 pushOuter[4]   = { 1u, 0u, 0u, 0u };
+					drawDesc.pStorageBuffers[1] = sOuterInstBuf;
+					drawDesc.pStorageBuffers[2] = outerVB;
+					drawDesc.pIndexBuffer       = outerIB;
+					drawDesc.pPushData          = pushOuter;
+					drawDesc.PushDataSize       = sizeof(pushOuter);
+					const UINT capDraws = (std::min<UINT>)(outerTotal, kMaxInstances);
+					emitPassDraws(sOuterDrawOpaquePipe, 0u, 0u, capDraws, 1u, 1u, capDraws);
+					emitPassDraws(sOuterDrawPipe,       4u, 8u, capDraws, 5u, 9u, capDraws);
+				}
+			}
 		}
 	}
 
@@ -3331,6 +3644,14 @@ void RenderWorld(IDirect3DDevice9* dev) {
 
 void BeginShadowFrame() {
 	RefreshSettings();
+	if (sWanted && sAssetExt && sReady && !sOuterTickedThisFrame &&
+	    TheShaderManager && TheShaderManager->GameState.isExterior &&
+	    TheRenderManager && TheRenderManager->device) {
+		bool outerBindlessFull = false;
+		OuterRingLod::Tick(TheRenderManager->device, sAssetExt, &outerBindlessFull);
+		sOuterTickedThisFrame = true;
+		if (outerBindlessFull) sPoolHitFull = true;
+	}
 	sShadowInstCursor   = 0u;
 	sShadowBoneCursor   = 0u;
 	sShadowIndCursor    = 0u;
@@ -3348,6 +3669,7 @@ void BeginShadowFrame() {
 	sCubeMs             = 0.0f;
 	sFrameTexCache.Clear();
 	sFrameShadowSkinCache.clear();
+	sFrameShadowRigidCache.clear();
 	sPendingShadowSkins.clear();
 
 	Stats.shadowClaimed  = 0u;
@@ -3436,7 +3758,9 @@ namespace {
 		const bool checkCloth = ClothWind::S.On && ClothWind::S.CompiledIn;
 		const bool checkPlant = !isCube && PlantWind::StaticsOn;
 
-		auto processPass = [&](RenderPass* pass, bool forceAlpha, bool expectSkinned) {
+		static std::vector<NiGeometry*> sShadowClaimedScratch[3];
+		auto processPass = [&](int passIdx, RenderPass* pass, bool forceAlpha, bool expectSkinned) {
+			sShadowClaimedScratch[passIdx].clear();
 			if (!pass || pass->GeometryList.empty()) return;
 			sShadowPopScratch.clear();
 			sShadowKeepScratch.clear();
@@ -3533,7 +3857,17 @@ namespace {
 						fallbackStat++;
 						continue;
 					}
-					const CachedMesh* mesh = GetOrUploadMesh(gd->m_pkBuffData, false, 0u, 0u, sShadowBudgetMeshes, sShadowBudgetBytes);
+					const CachedMesh* mesh = nullptr;
+					{
+						auto rit = sFrameShadowRigidCache.find(gd->m_pkBuffData);
+						if (rit != sFrameShadowRigidCache.end()) {
+							mesh = rit->second;
+							mesh->lastUsedFrame = sInnerFrameSeq;
+						} else {
+							mesh = GetOrUploadMesh(gd->m_pkBuffData, false, 0u, 0u, sShadowBudgetMeshes, sShadowBudgetBytes);
+							if (mesh) sFrameShadowRigidCache.emplace(gd->m_pkBuffData, mesh);
+						}
+					}
 					if (!mesh) {
 						sShadowKeepScratch.push_back(g);
 						fallbackStat++;
@@ -3565,6 +3899,7 @@ namespace {
 					const UInt32 globalInstIdx = instBase + (UInt32)sShadowInstScratch.size();
 					sShadowInstScratch.push_back(inst);
 					sShadowIndBuckets[bucket].push_back({ mesh->indexCount, 1u, mesh->firstIndex, (SInt32)mesh->vertexOffset, globalInstIdx });
+					sShadowClaimedScratch[passIdx].push_back(g);
 					claimedStat++;
 				} else {
 					const int bucket = (wantAlpha ? 2 : 0) + ((twoSided || drawBoth || drawCw) ? 1 : 0);
@@ -3586,6 +3921,7 @@ namespace {
 							sShadowInstScratch.push_back(inst);
 							sShadowIndBuckets[bucket].push_back({ cs.meshes[i]->indexCount, 1u, cs.meshes[i]->firstIndex, (SInt32)cs.meshes[i]->vertexOffset, globalInstIdx });
 						}
+						sShadowClaimedScratch[passIdx].push_back(g);
 						claimedStat++;
 						skinnedStat++;
 						continue;
@@ -3642,6 +3978,7 @@ namespace {
 						sShadowIndBuckets[bucket].push_back({ pm->indexCount, 1u, pm->firstIndex, (SInt32)pm->vertexOffset, globalInstIdx });
 					}
 					sPendingShadowSkins.emplace_back(skin, newCached);
+					sShadowClaimedScratch[passIdx].push_back(g);
 					claimedStat++;
 					skinnedStat++;
 				}
@@ -3651,9 +3988,9 @@ namespace {
 				pass->GeometryList.push(*it);
 		};
 
-		processPass(opaquePass,  false, false);
-		processPass(alphaPass,   true,  false);
-		processPass(skinnedPass, false, true);
+		processPass(0, opaquePass,  false, false);
+		processPass(1, alphaPass,   true,  false);
+		processPass(2, skinnedPass, false, true);
 
 		UINT bucketOffset[4] = {};
 		UINT bucketCount[4]  = {};
@@ -3663,6 +4000,25 @@ namespace {
 			bucketCount[b]  = (UINT)sShadowIndBuckets[b].size();
 			totalCmds += bucketCount[b];
 		}
+
+		auto restoreClaimedCasters = [&]() {
+			RenderPass* passes[3] = { opaquePass, alphaPass, skinnedPass };
+			for (int p = 0; p < 3; p++) {
+				if (!passes[p]) continue;
+				const UInt32 restored = (UInt32)sShadowClaimedScratch[p].size();
+				for (auto it = sShadowClaimedScratch[p].rbegin(); it != sShadowClaimedScratch[p].rend(); ++it) {
+					passes[p]->GeometryList.push(*it);
+					fallbackStat++;
+				}
+				claimedStat = (claimedStat >= restored) ? (claimedStat - restored) : 0u;
+				if (p == 2) skinnedStat = (skinnedStat >= restored) ? (skinnedStat - restored) : 0u;
+				sShadowClaimedScratch[p].clear();
+			}
+			sShadowInstScratch.clear();
+			sShadowBoneScratch.clear();
+			sPendingShadowSkins.clear();
+			for (auto& b : sShadowIndBuckets) b.clear();
+		};
 
 		if (totalCmds > 0u && sShadowIndCursor + totalCmds <= kMaxShadowInstances) {
 			ID3D9NvrExt* ext = DxvkCompute::Extension();
@@ -3709,7 +4065,7 @@ namespace {
 						sunPc.vpRows[c][3] = lightVP.m[3][c];
 					}
 					sunPc.meta[0] = sShadowInstCursor;
-					sunPc.meta[1] = 2097152u;
+					sunPc.meta[1] = kMaxVertices;
 					pushPtr = &sunPc;
 					pushSize = sizeof(sunPc);
 				} else {
@@ -3772,11 +4128,20 @@ namespace {
 					}
 				}
 			} else {
+				restoreClaimedCasters();
 				static bool sWarnedShadowUpload = false;
 				if (!sWarnedShadowUpload) {
 					sWarnedShadowUpload = true;
 					Logger::Log("[WARNING] GpuDrivenWorld: shadow buffer upload failed");
 				}
+			}
+		} else if (totalCmds > 0u) {
+			restoreClaimedCasters();
+			static bool sWarnedShadowCap = false;
+			if (!sWarnedShadowCap) {
+				sWarnedShadowCap = true;
+				Logger::Log("[WARNING] GpuDrivenWorld: shadow indirect capacity reached (%u + %u > %u), falling back to D3D9",
+					sShadowIndCursor, totalCmds, kMaxShadowInstances);
 			}
 		}
 
@@ -3825,7 +4190,7 @@ namespace {
 						sShadowIndPackScratch.data(),
 						outerCmds * (UINT)sizeof(DrawIndexedIndirectCmd));
 				}
-				if (upOk) {
+				if (upOk && sOuterShadowOpaquePipe && sOuterShadowAlphaPipe) {
 					sShadowInstCursor += (UInt32)sShadowInstScratch.size();
 					sShadowIndCursor  += outerCmds;
 					claimedStat += outerCmds;
@@ -3833,7 +4198,7 @@ namespace {
 					ShadowPushData outerPc = {};
 					std::memcpy(outerPc.vpRows, vpRows, sizeof(vpRows));
 					outerPc.meta[0] = sShadowInstCursor;
-					outerPc.meta[1] = 8388608u;
+					outerPc.meta[1] = (UInt32)(outerVB->GetSize() / 32ull);
 
 					NVR_EXT_DEPTH_STENCIL odsDesc = {};
 					odsDesc.pResource        = ds.ptr;
@@ -3865,11 +4230,18 @@ namespace {
 
 					for (int b = 0; b < 4; b++) {
 						if (outerBucketCount[b] == 0u) continue;
-						odrawDesc.pPipeline      = (b < 2) ? opaquePipe : alphaPipe;
+						odrawDesc.pPipeline      = (b < 2) ? sOuterShadowOpaquePipe : sOuterShadowAlphaPipe;
 						odrawDesc.CullMode       = (b & 1) ? NVR_EXT_CULL_NONE : NVR_EXT_CULL_BACK;
 						odrawDesc.IndirectOffset = outerBucketOffset[b] * (UINT)sizeof(DrawIndexedIndirectCmd);
 						odrawDesc.MaxDrawCount   = outerBucketCount[b];
-						sBindless->DrawBindlessIndirectCount(&odrawDesc);
+						const HRESULT hrOuterDraw = sBindless->DrawBindlessIndirectCount(&odrawDesc);
+						if (FAILED(hrOuterDraw)) {
+							static bool sWarnedOuterShadowDraw = false;
+							if (!sWarnedOuterShadowDraw) {
+								sWarnedOuterShadowDraw = true;
+								Logger::Log("[WARNING] GpuDrivenWorld: outer shadow DrawBindlessIndirectCount failed (hr=0x%08lX)", hrOuterDraw);
+							}
+						}
 					}
 				}
 			}
@@ -4068,7 +4440,17 @@ void RenderReflCubePass(
 					fbCap++;
 					continue;
 				}
-				const CachedMesh* mesh = GetOrUploadMesh(gd->m_pkBuffData, false, 0u, 0u, sShadowBudgetMeshes, sShadowBudgetBytes);
+				const CachedMesh* mesh = nullptr;
+				{
+					auto rit = sFrameShadowRigidCache.find(gd->m_pkBuffData);
+					if (rit != sFrameShadowRigidCache.end()) {
+						mesh = rit->second;
+						mesh->lastUsedFrame = sInnerFrameSeq;
+					} else {
+						mesh = GetOrUploadMesh(gd->m_pkBuffData, false, 0u, 0u, sShadowBudgetMeshes, sShadowBudgetBytes);
+						if (mesh) sFrameShadowRigidCache.emplace(gd->m_pkBuffData, mesh);
+					}
+				}
 				if (!mesh) {
 					sShadowKeepScratch.push_back(g);
 					fallbackCount++;
@@ -4792,6 +5174,7 @@ void ReleaseResources() {
 	sShadowPopScratch.clear();
 	sShadowKeepScratch.clear();
 	sFrameShadowSkinCache.clear();
+	sFrameShadowRigidCache.clear();
 	sPendingShadowSkins.clear();
 	sClaimedPasses.Clear();
 	sClaimedGrassPasses.Clear();
@@ -4803,9 +5186,14 @@ void ReleaseResources() {
 	sGrassBackBatches = 0;
 	sGrassTwoBatches = 0;
 	sFrameTexCache.Clear();
+	sGeoClaimCache.clear();
 	sMeshCache.clear();
-	sVertexCursor = 0;
-	sIndexCursor  = 0;
+	sVertAlloc.Reset(kMaxVertices);
+	sIdxAlloc.Reset(kMaxIndices);
+	sRetiredMeshSpans.clear();
+	sRetiredVerts = 0u;
+	sRetiredIndices = 0u;
+	sInnerFrameSeq = 0;
 	sGrassTuftCursor = 0;
 	sGrassMaxBatchTufts = 0;
 	sGrassFadeStart = 0.0f;
@@ -4830,6 +5218,7 @@ void ReleaseResources() {
 	DxvkCompute::Drop(sVertexBuf);
 	DxvkCompute::Drop(sIndexBuf);
 	DxvkCompute::Drop(sInstanceBuf);
+	DxvkCompute::Drop(sOuterInstBuf);
 	DxvkCompute::Drop(sBoneBuf);
 	DxvkCompute::Drop(sFrameBuf);
 	DxvkCompute::Drop(sIndirectBuf);
@@ -4850,8 +5239,12 @@ void ReleaseResources() {
 	DxvkCompute::Drop(sGrassCountBuf);
 	DxvkCompute::Drop(sDrawOpaquePipe);
 	DxvkCompute::Drop(sDrawPipe);
+	DxvkCompute::Drop(sOuterDrawOpaquePipe);
+	DxvkCompute::Drop(sOuterDrawPipe);
 	DxvkCompute::Drop(sShadowOpaquePipe);
 	DxvkCompute::Drop(sShadowAlphaPipe);
+	DxvkCompute::Drop(sOuterShadowOpaquePipe);
+	DxvkCompute::Drop(sOuterShadowAlphaPipe);
 	DxvkCompute::Drop(sCubeShadowOpaquePipe);
 	DxvkCompute::Drop(sCubeShadowAlphaPipe);
 	DxvkCompute::Drop(sCubeShadowMinOpaquePipe);
@@ -4870,6 +5263,7 @@ void ReleaseResources() {
 	if (sBindless) sBindless->ResetTextures();
 	DxvkCompute::Drop(sBindless);
 	DxvkCompute::Drop(sAssetExt);
+	DxvkCompute::Drop(sAsset2);
 
 	sReady            = false;
 	sGrassReady       = false;
@@ -4880,24 +5274,50 @@ void ReleaseResources() {
 	Stats.active      = false;
 }
 
+void InvalidateMaterialCache() {
+	sFrameTexCache.Clear();
+	sGeoClaimCache.clear();
+}
+
 void ForgetRawTexture(IDirect3DTexture9* tex) {
 	if (!tex) return;
+	sFrameTexCache.Clear();
+	sGeoClaimCache.clear();
 	auto it = sGrassNormalTexSlots.find(tex);
-	if (it == sGrassNormalTexSlots.end()) return;
-	const UINT slot = it->second;
-	sGrassNormalTexSlots.erase(it);
-	if (slot != 0u && sAssetExt)
-		sAssetExt->UnregisterBindlessSlot(slot);
+	if (it != sGrassNormalTexSlots.end()) {
+		const UINT slot = it->second;
+		sGrassNormalTexSlots.erase(it);
+		if (slot != 0u && sAssetExt)
+			sAssetExt->UnregisterBindlessSlot(slot);
+	}
+	auto sit = sSourceTexSlots.find(tex);
+	if (sit != sSourceTexSlots.end()) {
+		const UINT slot = sit->second;
+		sSourceTexSlots.erase(sit);
+		if (slot != 0u && sAssetExt)
+			sAssetExt->UnregisterBindlessSlot(slot);
+	}
 }
 
 void ForgetSourceTexture(IDirect3DBaseTexture9* dTex) {
 	if (!dTex) return;
+	sFrameTexCache.Clear();
+	sGeoClaimCache.clear();
+	// Note: dTex may point to an already-destroyed texture queued by DrainPendingForgets; use as an opaque map key only.
 	auto it = sSourceTexSlots.find(dTex);
-	if (it == sSourceTexSlots.end()) return;
-	const UINT slot = it->second;
-	sSourceTexSlots.erase(it);
-	if (slot != 0u && sAssetExt)
-		sAssetExt->UnregisterBindlessSlot(slot);
+	if (it != sSourceTexSlots.end()) {
+		const UINT slot = it->second;
+		sSourceTexSlots.erase(it);
+		if (slot != 0u && sAssetExt)
+			sAssetExt->UnregisterBindlessSlot(slot);
+	}
+	auto git = sGrassNormalTexSlots.find(dTex);
+	if (git != sGrassNormalTexSlots.end()) {
+		const UINT slot = git->second;
+		sGrassNormalTexSlots.erase(git);
+		if (slot != 0u && sAssetExt)
+			sAssetExt->UnregisterBindlessSlot(slot);
+	}
 }
 
 const LiveStats& GetStats() {

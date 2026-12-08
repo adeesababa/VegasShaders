@@ -286,20 +286,16 @@ namespace FlashlightDeferred {
 	static_assert(sizeof(ComputeConstants) == (23 + 1024) * 16, "FlashlightDeferred ComputeConstants layout mismatch");
 	struct ComputePush { UInt32 linearSampler, pointSampler, flags, pad; };
 
-	inline bool TryApplyCompute(IDirect3DDevice9* d, IDirect3DSurface9* target, const D3DSURFACE_DESC& t, const FrameState& fs) {
-		if (ComputeFailed || t.Format != D3DFMT_A16B16G16R16F || t.MultiSampleType != D3DMULTISAMPLE_NONE ||
-			!DxvkCompute::PassesOnRect() || !DxvkCompute::Available() || DxvkCompute::KeptOnD3D9("FlashlightDeferred")) return false;
-		const bool depthIsLinear = !Vm.on && DeferredDepth::LinearReady();
-		IDirect3DTexture9* depthTex = Vm.on ? Vm.depthTex :
-			(depthIsLinear ? DeferredDepth::LinearTexture : (DeferredDepth::Ready() ? DeferredDepth::Texture : nullptr));
-		if (!depthTex) return false;
+	inline bool EnsureComputeResources(IDirect3DDevice9* d) {
+		if (ComputeFailed || !DxvkCompute::PassesOnRect() || !DxvkCompute::Available() ||
+			DxvkCompute::KeptOnD3D9("FlashlightDeferred")) return false;
 		if (!ComputePipeline || !ComputeUbo) {
 			if (ComputeTried) return false;
 			ComputeTried = true;
 			static const NVR_EXT_BINDING_DESC kBindings[] = {
 				{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE,  0, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_albedo
 				{ 1, 1, NVR_EXT_BIND_SAMPLED_IMAGE,  1, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_material
-				{ 1, 2, NVR_EXT_BIND_SAMPLED_IMAGE,  2, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_normals
+				{ 1, 2, NVR_EXT_BIND_SAMPLED_IMAGE,  2, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_normals (or t_vmDepth in beam-only pass)
 				{ 1, 3, NVR_EXT_BIND_SAMPLED_IMAGE,  3, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_depth
 				{ 1, 4, NVR_EXT_BIND_SAMPLED_IMAGE,  4, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_shadowMap
 				{ 1, 5, NVR_EXT_BIND_SAMPLED_IMAGE,  5, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_cookie
@@ -332,6 +328,15 @@ namespace FlashlightDeferred {
 				return false;
 			}
 		}
+		return true;
+	}
+
+	inline bool TryApplyCompute(IDirect3DDevice9* d, IDirect3DSurface9* target, const D3DSURFACE_DESC& t, const FrameState& fs) {
+		if (t.Format != D3DFMT_A16B16G16R16F || t.MultiSampleType != D3DMULTISAMPLE_NONE || !EnsureComputeResources(d)) return false;
+		const bool depthIsLinear = !Vm.on && DeferredDepth::LinearReady();
+		IDirect3DTexture9* depthTex = Vm.on ? Vm.depthTex :
+			(depthIsLinear ? DeferredDepth::LinearTexture : (DeferredDepth::Ready() ? DeferredDepth::Texture : nullptr));
+		if (!depthTex) return false;
 
 		D3DVIEWPORT9 savedVp = {}; d->GetViewport(&savedVp);
 		D3DVIEWPORT9 vp = {};
@@ -363,13 +368,14 @@ namespace FlashlightDeferred {
 			memcpy(cb.flUp, Vm.rows[1], 16);
 			memcpy(cb.flFwd, Vm.rows[2], 16);
 			cb.flFwd[3] = sceneIsLinear ? 1.0f : 0.0f;
-			const bool fromEye = TheSettingManager->GetSettingI("Shaders.Flashlight.Deferred", "ViewModelFromEye") != 0;
+			const bool muzzleAttached = f && f->Settings.attachToWeapon && f->Settings.attachToMuzzle;
+			const bool fromEye = !muzzleAttached && (TheSettingManager->GetSettingI("Shaders.Flashlight.Deferred", "ViewModelFromEye") != 0);
 			cb.flPos[0] = fromEye ? -16.0f * Vm.rows[2][0] : fs.pos.x - Vm.shift.x;
 			cb.flPos[1] = fromEye ? -16.0f * Vm.rows[2][1] : fs.pos.y - Vm.shift.y;
 			cb.flPos[2] = fromEye ? -16.0f * Vm.rows[2][2] : fs.pos.z - Vm.shift.z;
 			cb.flPos[3] = fs.reach;
-			cb.flDir[0] = fs.axis.x; cb.flDir[1] = fs.axis.y; cb.flDir[2] = fs.axis.z; cb.flDir[3] = -1.0f;
-			cb.flColor[0] = fs.linearColor.x; cb.flColor[1] = fs.linearColor.y; cb.flColor[2] = fs.linearColor.z; cb.flColor[3] = -0.999f;
+			cb.flDir[0] = fs.axis.x; cb.flDir[1] = fs.axis.y; cb.flDir[2] = fs.axis.z; cb.flDir[3] = fs.cosOuter;
+			cb.flColor[0] = fs.linearColor.x; cb.flColor[1] = fs.linearColor.y; cb.flColor[2] = fs.linearColor.z; cb.flColor[3] = fs.cosInner;
 		} else {
 			cb.flRight[0] = iv._11; cb.flRight[1] = iv._12; cb.flRight[2] = iv._13; cb.flRight[3] = tanX;
 			cb.flUp[0] = iv._21; cb.flUp[1] = iv._22; cb.flUp[2] = iv._23; cb.flUp[3] = tanY;
@@ -390,6 +396,7 @@ namespace FlashlightDeferred {
 			cb.flModel[1] = TheShaderManager->Shaders.PBR->MetalSettings.Clearcoat;
 			cb.flModel[2] = TheShaderManager->Shaders.PBR->MetalSettings.Pearlescence;
 		}
+		cb.flModel[3] = 0.0f;	// Volumetric air beam now renders post-blended via ApplyBeam in EffectChain
 		auto copyBytes = [](void* dst, const char* name, size_t bytes) {
 			auto found = TheShaderManager->FindConstant(name);
 			if (found != TheShaderManager->ConstantsTable.end() && found->second) memcpy(dst, found->second, bytes);
@@ -401,14 +408,26 @@ namespace FlashlightDeferred {
 		copyBytes(cb.lampFalloff, "TESR_LampFalloff", 16);
 		copyBytes(cb.pbrMath, "TESR_PBRMath", 16);
 
+		const bool physLights = TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Deferred", "PhysicalLights") != 0;
+		const bool physFalloff = physLights && TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Deferred", "PhysicalLightsFalloff") != 0;
+		const bool legacyLampShaped = TheSettingManager->GetSettingI("Shaders.PBR.LampFalloff", "Exterior") != 0 ||
+			TheSettingManager->GetSettingI("Shaders.PBR.LampFalloff", "Interior") != 0;
+		if (physFalloff && !legacyLampShaped) {
+			const float fVal = std::clamp(TheSettingManager->GetSettingF("Shaders.PBR.LampFalloff", "Falloff"), 0.05f, 1.0f);
+			const float bright = std::clamp(TheSettingManager->GetSettingF("Shaders.PBR.LampFalloff", "Brightness"), 0.1f, 4.0f);
+			cb.lampFalloff[0] = 1.0f;
+			cb.lampFalloff[1] = 1.0f / (fVal * fVal);
+			cb.lampFalloff[2] = PBRShaders::LampFalloffNorm(fVal) * bright;
+			cb.lampFalloff[3] = cb.lampFalloff[3] > 0.5f ? cb.lampFalloff[3] : 1.0f;
+		}
+
 		UINT flags = 0;
 		if (CapturedNormals::V2CompiledIn()) flags |= 1u << 0u;
 		flags |= 1u << 1u;	// Shaders.PBR.Linear.Enabled locked on for DeferredRenderer = 2
 		if (depthIsLinear) flags |= 1u << 2u;
 		if ((1.0 - NiDX9Renderer::GetSingleton()->m_fZClear) != 0.0) flags |= 1u << 3u;
-		if (TheSettingManager->GetSettingI("Shaders.PBR.LampFalloff", "Exterior") != 0 ||
-			TheSettingManager->GetSettingI("Shaders.PBR.LampFalloff", "Interior") != 0) flags |= 1u << 4u;
-		if (TheSettingManager->GetSettingI("Shaders.PBR.LampFalloff", "MatchEverywhere") != 0) flags |= 1u << 5u;
+		if (legacyLampShaped || physFalloff) flags |= 1u << 4u;
+		if (physFalloff || TheSettingManager->GetSettingI("Shaders.PBR.LampFalloff", "MatchEverywhere") != 0) flags |= 1u << 5u;
 		const int smith = TheSettingManager->GetSettingI("Shaders.PBR.Main", "SmithCorrelated");
 		if (smith == 1) flags |= 1u << 6u;
 		else if (smith == 2) flags |= 1u << 7u;
@@ -434,7 +453,9 @@ namespace FlashlightDeferred {
 			{ 0, NVR_EXT_BIND_SAMPLER,        DxvkCompute::LinearClamp(),       0, 0, 0, FALSE },
 			{ 1, NVR_EXT_BIND_SAMPLER,        DxvkCompute::PointClamp(),        0, 0, 0, FALSE },
 		};
-		ComputePush push = { 0, 0, flags, 0 };
+		const UInt32 beamFrame = TheFrameRateManager ? ((UInt32)TheFrameRateManager->FrameNumber & 63u) : 0u;
+		const UInt32 beamAniso = (UInt32)(std::clamp(f->Deferred.BeamAnisotropy, 0.0f, 0.92f) * 255.0f + 0.5f);
+		ComputePush push = { 0, 0, flags, beamFrame | (beamAniso << 8u) };
 		NVR_EXT_DISPATCH_DESC dispatch = {};
 		dispatch.pPipeline = ComputePipeline;
 		dispatch.BindingCount = _countof(bindings);
@@ -469,6 +490,8 @@ namespace FlashlightDeferred {
 		FrameState fs;
 		if (!BuildFrameState(fs)) { StatSkipped++; return; }
 		if (!CapturedNormals::Drawn || !CapturedNormals::AlbedoTexture || !CapturedNormals::MaterialTexture || !CapturedNormals::Texture) {
+			static bool loggedGbuf = false;
+			if (!loggedGbuf) { loggedGbuf = true; Logger::Log("[WARNING] UNOFFICIAL FlashlightDeferred: skipped because G-buffer is missing (check AlbedoBuffer/MaterialBuffer/CapturedNormals)"); }
 			StatSkipped++; return;
 		}
 		IDirect3DSurface9* target = nullptr;
@@ -476,7 +499,129 @@ namespace FlashlightDeferred {
 		if (!target) { StatSkipped++; return; }
 		D3DSURFACE_DESC t = {};
 		target->GetDesc(&t);
-		if (!TryApplyCompute(d, target, t, fs)) StatSkipped++;
+		if (!TryApplyCompute(d, target, t, fs)) {
+			static bool loggedSkip = false;
+			if (!loggedSkip) {
+				loggedSkip = true;
+				Logger::Log("[WARNING] UNOFFICIAL FlashlightDeferred: skipped compute dispatch (fmt=%d msaa=%d dxvk=%d linDepth=%d)",
+					(int)t.Format, (int)t.MultiSampleType, DxvkCompute::PassesOnRect() ? 1 : 0, DeferredDepth::LinearReady() ? 1 : 0);
+			}
+			StatSkipped++;
+		}
 		target->Release();
+	}
+
+	// Post-world pre-tonemap volumetric air beam: runs in EffectChain after RenderBlended, AmbientOcclusion,
+	// AmbientLight, Reflections, VolumetricFog, VolumetricLight, and Sandstorm so decals, foliage, railings, and
+	// smoke properly composite behind/within depth rather than punching black cutouts over the beam.
+	inline void ApplyBeam(IDirect3DDevice9* d, IDirect3DSurface9* hdrTarget, IDirect3DBaseTexture9* combinedDepthTex) {
+		if (!d || !hdrTarget || !combinedDepthTex || !TheRenderManager || !TheShaderManager) return;
+		const FlashlightEffect* f = TheShaderManager->Effects.Flashlight;
+		if (!f || !f->Enabled || f->Deferred.BeamStrength <= 0.0f || f->Deferred.DebugView != 0) return;
+		FrameState fs;
+		if (!BuildFrameState(fs)) return;
+		D3DSURFACE_DESC t = {};
+		if (FAILED(hdrTarget->GetDesc(&t)) || t.Format != D3DFMT_A16B16G16R16F || t.MultiSampleType != D3DMULTISAMPLE_NONE) return;
+		if (!EnsureComputeResources(d)) return;
+
+		const UINT rw = RenderRect::Width(t.Width);
+		const UINT rh = RenderRect::Height(t.Height);
+		if (rw == 0 || rh == 0) return;
+
+		const float gamma = LinearScene::Gamma > 1.0f ? LinearScene::Gamma : 2.2f;
+		const D3DXMATRIX& iv = TheRenderManager->InvViewMatrix;
+		const float tanX = fabsf(TheRenderManager->InvProjMatrix._11), tanY = fabsf(TheRenderManager->InvProjMatrix._22);
+		const D3DXMATRIX& proj = NiDX9Renderer::GetSingleton()->projMatrix;
+		const bool jitterExact = TheSettingManager->GetSettingI("Shaders.Flashlight.Deferred", "JitterExact") != 0;
+		const float jx = jitterExact ? proj._31 * tanX : 0.0f, jy = jitterExact ? proj._32 * tanY : 0.0f;
+		const float farZ = TheRenderManager->CameraData.y > 100.0f ? TheRenderManager->CameraData.y : 28000.0f;
+
+		ComputeConstants cb = {};
+		cb.viewport[0] = 0; cb.viewport[1] = 0; cb.viewport[2] = (int)rw; cb.viewport[3] = (int)rh;
+		cb.flDepth[0] = proj._33; cb.flDepth[1] = proj._43; cb.flDepth[2] = farZ; cb.flDepth[3] = 0.0f;
+		cb.flView[0] = 1.0f / (float)rw; cb.flView[1] = 1.0f / (float)rh; cb.flView[2] = 0.0f; cb.flView[3] = 0.0f;
+		cb.flRight[0] = iv._11; cb.flRight[1] = iv._12; cb.flRight[2] = iv._13; cb.flRight[3] = tanX;
+		cb.flUp[0] = iv._21; cb.flUp[1] = iv._22; cb.flUp[2] = iv._23; cb.flUp[3] = tanY;
+		cb.flFwd[0] = iv._31 - iv._11 * jx - iv._21 * jy;
+		cb.flFwd[1] = iv._32 - iv._12 * jx - iv._22 * jy;
+		cb.flFwd[2] = iv._33 - iv._13 * jx - iv._23 * jy;
+		cb.flFwd[3] = 0.0f;
+		cb.flPos[0] = fs.pos.x; cb.flPos[1] = fs.pos.y; cb.flPos[2] = fs.pos.z; cb.flPos[3] = fs.reach;
+		cb.flDir[0] = fs.axis.x; cb.flDir[1] = fs.axis.y; cb.flDir[2] = fs.axis.z; cb.flDir[3] = fs.cosOuter;
+		cb.flColor[0] = fs.linearColor.x; cb.flColor[1] = fs.linearColor.y; cb.flColor[2] = fs.linearColor.z; cb.flColor[3] = fs.cosInner;
+		cb.flGamma[0] = fs.hotspotLimit; cb.flGamma[1] = fs.softEdges ? 1.0f : 0.0f; cb.flGamma[2] = gamma; cb.flGamma[3] = 1.0f / gamma;
+		cb.flShadow[0] = fs.shadowed ? 1.0f : 0.0f;
+		cb.flShadow[1] = (fs.shadowed && fs.mapSize) ? 1.0f / (float)fs.mapSize : 0.0f;
+		cb.flShadow[2] = fs.shadowBias;
+		cb.flShadow[3] = fs.shadowed ? fs.softnessTexels : 0.0f;
+		cb.flLook[0] = fs.cookieStrength; cb.flLook[1] = 0.0f; cb.flLook[2] = fs.falloff; cb.flLook[3] = fs.nearFade;
+		memcpy(cb.flLightViewProj, fs.lightViewProj, sizeof(cb.flLightViewProj));
+		cb.flModel[3] = f->Deferred.BeamStrength;
+		auto copyBytes = [](void* dst, const char* name, size_t bytes) {
+			auto found = TheShaderManager->FindConstant(name);
+			if (found != TheShaderManager->ConstantsTable.end() && found->second) memcpy(dst, found->second, bytes);
+		};
+		copyBytes(cb.pbrData, "TESR_PBRData", 16);
+		copyBytes(cb.linearScales, "TESR_LinearScales", 16);
+
+		ID3D9NvrExt* ext = DxvkCompute::Extension();
+		if (FAILED(ext->UpdateBuffer(ComputeUbo, 0, (UINT)offsetof(ComputeConstants, pbrDfg), &cb))) return;
+
+		bool hasVmDepth = false;
+		IDirect3DBaseTexture9* vmDepthOrDummy = combinedDepthTex;
+		if (Player && Player->IsDrawnFirstPerson() && TheTextureManager && TheTextureManager->DepthTextureViewModel) {
+			D3DSURFACE_DESC zDesc = {};
+			if (SUCCEEDED(TheTextureManager->DepthTextureViewModel->GetLevelDesc(0, &zDesc)) &&
+				zDesc.Width == t.Width && zDesc.Height == t.Height) {
+				vmDepthOrDummy = TheTextureManager->DepthTextureViewModel;
+				hasVmDepth = true;
+			}
+		}
+
+		UINT flags = (1u << 1u) | (1u << 12u);	// kFlagLinearLighting | kFlagBeamOnly
+		if ((1.0 - NiDX9Renderer::GetSingleton()->m_fZClear) != 0.0) flags |= 1u << 3u;	// kFlagReversedZ
+		if (hasVmDepth) flags |= 1u << 13u;	// kFlagBeamHasVmDepth
+
+		IDirect3DBaseTexture9* shadowOrDummy = fs.shadowed ? static_cast<IDirect3DBaseTexture9*>(fs.shadowMap) : combinedDepthTex;
+		IDirect3DBaseTexture9* cookieOrDummy = fs.cookieTex ? fs.cookieTex : combinedDepthTex;
+		NVR_EXT_RESOURCE_BINDING bindings[] = {
+			{ 0, NVR_EXT_BIND_SAMPLED_IMAGE,  combinedDepthTex,                0, 0, 0, FALSE },
+			{ 1, NVR_EXT_BIND_SAMPLED_IMAGE,  combinedDepthTex,                0, 0, 0, FALSE },
+			{ 2, NVR_EXT_BIND_SAMPLED_IMAGE,  vmDepthOrDummy,                  0, 0, 0, FALSE },
+			{ 3, NVR_EXT_BIND_SAMPLED_IMAGE,  combinedDepthTex,                0, 0, 0, FALSE },
+			{ 4, NVR_EXT_BIND_SAMPLED_IMAGE,  shadowOrDummy,                   0, 0, 0, FALSE },
+			{ 5, NVR_EXT_BIND_SAMPLED_IMAGE,  cookieOrDummy,                   0, 0, 0, FALSE },
+			{ 6, NVR_EXT_BIND_STORAGE_IMAGE,  hdrTarget,                       0, 0, 0, FALSE },
+			{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, ComputeUbo,                      0, 0, sizeof(cb), FALSE },
+			{ 0, NVR_EXT_BIND_SAMPLER,        DxvkCompute::LinearClamp(),      0, 0, 0, FALSE },
+			{ 1, NVR_EXT_BIND_SAMPLER,        DxvkCompute::PointClamp(),       0, 0, 0, FALSE },
+		};
+		const UInt32 beamFrame = TheFrameRateManager ? ((UInt32)TheFrameRateManager->FrameNumber & 63u) : 0u;
+		const UInt32 beamAniso = (UInt32)(std::clamp(f->Deferred.BeamAnisotropy, 0.0f, 0.92f) * 255.0f + 0.5f);
+		ComputePush push = { 0, 0, flags, beamFrame | (beamAniso << 8u) };
+		NVR_EXT_DISPATCH_DESC dispatch = {};
+		dispatch.pPipeline = ComputePipeline;
+		dispatch.BindingCount = _countof(bindings);
+		dispatch.pBindings = bindings;
+		dispatch.pPushData = &push;
+		dispatch.PushDataSize = sizeof(push);
+		dispatch.GroupsX = (rw + 7u) / 8u;
+		dispatch.GroupsY = (rh + 7u) / 8u;
+		dispatch.GroupsZ = 1u;
+
+		static GpuTimer beamTimer("Flashlight beam (compute)");
+		GpuProfileScope gpu(beamTimer, d);
+		D3DVIEWPORT9 savedVp = {}; d->GetViewport(&savedVp);
+		IDirect3DSurface9* savedRt0 = nullptr; d->GetRenderTarget(0, &savedRt0);
+		DxvkCompute::PreLoad(bindings, _countof(bindings));
+		d->SetRenderTarget(0, ComputeRt0DummySurf);
+		const HRESULT hr = ext->Dispatch(&dispatch);
+		d->SetRenderTarget(0, savedRt0);
+		if (savedRt0) savedRt0->Release();
+		d->SetViewport(&savedVp);
+		if (FAILED(hr)) {
+			ComputeFailed = true;
+			Logger::Log("[WARNING] UNOFFICIAL FlashlightDeferred: beam compute dispatch failed (%08lX)", hr);
+		}
 	}
 }

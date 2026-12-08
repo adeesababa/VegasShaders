@@ -392,6 +392,22 @@ static bool IsDeadSetting(const char* section, const char* key) {
 		{ "Shaders.ShadowsInteriors.Main", "PlayerShadowFirstPerson" },	// the same
 		{ "Shaders.ShadowsInteriors.Main", "PlayerShadowThirdPerson" },	// the same
 		{ "Shaders.Snow.Main", "Flakes" },
+		{ "Shaders.GodRays.Main", "RayDensity" },			// uploaded in Constants.Ray.z, no shader reads it
+		{ "Shaders.GodRays.Main", "RayVisibility" },		// computed in GodRays.cpp, no shader reads it
+		{ "Shaders.GodRays.Main", "SunGlareEnabled" },		// read in GodRays.cpp, unused
+		{ "Shaders.Precipitations.Main", "Bloom" },			// uploaded in Constants.Aspect.z, no shader reads it
+		{ "Shaders.Sky.Clouds", "SphericalNormals" },		// SKYTEX hardcodes 1; CloudData.y is StarTwinkle
+		{ "Shaders.Tonemapping.Interiors", "SkyMultiplier" },	// Sky.cpp uses hardcoded 1.0 indoors
+		{ "Shaders.Tonemapping.Main", "PointLightMultiplier" },	// disabled in Tonemapping.cpp
+		{ "Shaders.WaterLens.Main", "Time" },				// WaterLens.cpp uses hardcoded kFadeSeconds
+		{ "Shaders.Flashlight.Deferred", "GameLight" },		// retired in Flashlight.cpp (drive = false)
+		{ "Shaders.DitherBuster.Main", "MaskPower" },		// uploaded in Constants.Data.y, no shader reads it
+		{ "Shaders.DitherBuster.Main", "Radius" },			// uploaded in Constants.Data.w, no shader reads it
+		{ "Shaders.Water.Placed", "shoreFactor" },			// WATER001/WATER018 never call getShoreFade or read PlacedWaterVolume.y
+		{ "Shaders.MotionBlur.FirstPersonView", "Enabled" },	// never read by MotionBlur.cpp
+		{ "Shaders.MotionBlur.ThirdPersonView", "Enabled" },	// never read by MotionBlur.cpp
+		{ "Shaders.Sharpening.Main", "Clamp" },				// uploaded in TESR_SharpeningData.y, no shader reads it
+		{ "Shaders.Sharpening.Interiors", "Clamp" },		// uploaded in TESR_SharpeningData.y, no shader reads it
 	};
 	for (const auto& d : dead) if (!strcmp(d[0], section) && !strcmp(d[1], key)) return true;
 	return false;
@@ -465,11 +481,12 @@ static const char* InactiveReason(const char* section, const char* key) {
 	// (2026-11-20/12-01: under UnifiedReflections, MaterialReflect/MaterialMaxRoughness read the G-buffer even without _rmaos.)
 	bool UnifiedReflectionsHidesKey(const std::string& section, const std::string& key);
 	const bool unifiedRefl = UnifiedReflectionsHidesKey("Shaders.Reflections.Main", "MaterialAware");
-	if (sec == "Shaders.Reflections.Main" && is({ "MaterialAware" }) && NumericSetting("Shaders.PBR.Rmaos", "Enabled") == 0.0f)
-		return "Only used with the _rmaos maps on ([Shaders.PBR.Rmaos] Enabled): the materials come from them.";
+	const bool hasReflMatSource = NumericSetting("Shaders.PBR.Rmaos", "Enabled") != 0.0f || NumericSetting("Shaders.PBR.MaterialRules", "Enabled") != 0.0f;
+	if (sec == "Shaders.Reflections.Main" && is({ "MaterialAware" }) && !hasReflMatSource)
+		return "Only used with _rmaos maps ([Shaders.PBR.Rmaos] Enabled) or material rules ([Shaders.PBR.MaterialRules] Enabled) on.";
 	if (sec == "Shaders.Reflections.Main" && is({ "MaterialReflect", "MaterialRoughnessScale", "MaterialMaxRoughness" }) && !unifiedRefl &&
-		NumericSetting("Shaders.PBR.Rmaos", "Enabled") == 0.0f)
-		return "Only used with the _rmaos maps on ([Shaders.PBR.Rmaos] Enabled): the materials come from them.";
+		!hasReflMatSource)
+		return "Only used with _rmaos maps ([Shaders.PBR.Rmaos] Enabled) or material rules ([Shaders.PBR.MaterialRules] Enabled) on.";
 	if (sec == "Shaders.Reflections.Main" && is({ "MaterialReflect", "MaterialRoughnessScale", "MaterialMaxRoughness" }) && NumericSetting(section, "MaterialAware") != 1.0f &&
 		!unifiedRefl)
 		return "Only used with MaterialAware 1.";
@@ -738,7 +755,10 @@ static bool IsOnOffInteger(const SettingManager::Configuration::ConfigNode& node
 		{ "Shaders.HandBlood.Main", "DebugView" },
 	};
 	for (const auto& o : onOff) if (!strcmp(o[0], node.Section) && !strcmp(o[1], node.Key)) return true;
-	return node.Description.compare(0, 5, "[0-1]") == 0;
+	if (node.Description.compare(0, 5, "[0-1]") == 0) return true;
+	float lo = 0.0f, hi = 0.0f;
+	return TheSettingManager && TheSettingManager->GetSettingRange(node.Section, node.Key, lo, hi) &&
+		std::lround(lo) == 0 && std::lround(hi) == 1;
 }
 
 // 2026-11-04 (user: "remove unofficial from all the different tooltips since we are no longer just a regular unofficial fork"):
@@ -1049,6 +1069,12 @@ static const char* const kDeferredSkinSSSModes[] = { "0 - Off", "1 - Classic blu
 static const char* const kMaterialSSSModes[] = { "0 - Off", "1 - In-pass scatter & transmission", "2 - In-pass + Burley screen scatter" };
 static const char* const kRealSunPathModes[] = { "0 - Vanilla overhead arc", "1 - Physical tilted arc", "2 - Seasonal calendar tilt" };
 static const char* const kReflectionCubeModes[] = { "0 - Screen capture only", "1 - Screen + Sky & Light Grid", "2 - 3D World Cubemap (default)" };
+static const char* const kModifiers[] = { "0 - Off", "1 - Ctrl", "2 - Alt", "3 - Shift" };
+static const char* const kRtSunModes[] = { "0 - Combine with cascades", "1 - Replace cascades" };
+static const char* const kCharMapFits[] = { "0 - Head & upper body", "1 - Whole actor" };
+static const char* const kSkyDitherPatterns[] = { "0 - Dynamic per-frame noise", "1 - Fixed screen pattern" };
+static const char* const kFootprintShapes[] = { "0 - Oval", "1 - Boot" };
+static const char* const kPtLampFalloffs[] = { "0 - Game", "1 - Inverse-square" };
 static const char* const kSmokeTests[] = {
 	"0 - Normal", "1 - Smoke in green", "2 - No muzzle flash light", "3 - Smoke not drawn", "4 - Nothing drawn at all",
 };
@@ -1077,6 +1103,12 @@ static const Choices* ChoicesFor(const char* section, const char* key) {
 		{ "Main.Main.Quality.MaterialSSS", NAMES(kMaterialSSSModes) },
 		{ "Shaders.ShadowsExteriors.Deferred.RealSunPath", NAMES(kRealSunPathModes) },
 		{ "Shaders.Reflections.Main.CubeMode", NAMES(kReflectionCubeModes) },
+		{ "Main.Menu.Keys.MasterSwitchModifier", NAMES(kModifiers) },
+		{ "Shaders.ShadowsExteriors.RT.Mode", NAMES(kRtSunModes) },
+		{ "Shaders.ShadowsExteriors.ShadowMaps.CharacterShadowMapFit", NAMES(kCharMapFits) },
+		{ "Shaders.SkyDither.Main.Pattern", NAMES(kSkyDitherPatterns) },
+		{ "Shaders.SnowAccumulation.Main.PersistentFootprintShape", NAMES(kFootprintShapes) },
+		{ "Main.Main.RayTracing.PTLampFalloff", NAMES(kPtLampFalloffs) },
 	};
 	#undef NAMES
 	const auto found = kBySetting.find(std::string(section) + "." + key);
@@ -1578,6 +1610,16 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.ShadowsExteriors.Main", "NightMinDarkness", "Shadow darkness in moonlight", nullptr, "How dark shadows stay on nights with little moon. Set to zero for no shadows when the moon is dark." },
 	{ "Shaders.ShadowsExteriors.Main", "SmoothCharacterShadows", "Smooth shadows on faces and skin", nullptr, "Shadows on faces and skin follow the smooth shape of the head instead of showing blocky facets." },
 	{ "Shaders.ShadowsExteriors.Main", "UsePointShadowsNight", "Lamp shadows outdoors at night", nullptr, "Lamps and fires outdoors cast shadows at night. Darkens the whole picture slightly." },
+	// Physical Sun, Moon & Twilight (Deferred)
+	{ "Shaders.ShadowsExteriors.Deferred", "PhysicalSun", "Physical sun lighting", nullptr, "Shapes sunlight colour and strength by solar elevation through atmospheric scattering." },
+	{ "Shaders.ShadowsExteriors.Deferred", "PhysicalSunStrength", "Physical sun irradiance", nullptr, "Multiplier for physical direct sunlight strength." },
+	{ "Shaders.ShadowsExteriors.Deferred", "PhysicalSunAmbientBalance", "Daytime ambient balance", nullptr, "Balances flat sky ambient against direct sunlight so shadows read with crisp contrast." },
+	{ "Shaders.ShadowsExteriors.Deferred", "PhysicalSunWeatherCoupling", "Weather & dust coupling", nullptr, "Ties physical sunlight haze, strength, and ambient balance to overcast clouds, rain, and sandstorms." },
+	{ "Shaders.ShadowsExteriors.Deferred", "PhysicalTwilight", "Physical dawn/dusk twilight", nullptr, "Extends physical sky and sun arc down below the horizon through civil twilight." },
+	{ "Shaders.ShadowsExteriors.Deferred", "PhysicalMoon", "Physical moon lighting", nullptr, "Phase-driven lunar irradiance, harvest-moon horizon reddening, and moon-to-ambient contrast at night." },
+	{ "Shaders.ShadowsExteriors.Deferred", "PhysicalMoonStrength", "Physical moon irradiance", nullptr, "Multiplier for physical directional moonlight strength." },
+	{ "Shaders.ShadowsExteriors.Deferred", "PhysicalMoonAmbientBalance", "Night ambient balance", nullptr, "Balances flat night ambient against bright moonlight while keeping starlight floor on new-moon nights." },
+	{ "Shaders.ShadowsExteriors.Deferred", "PhysicalMoonSkyGlow", "Lunar sky aureole glow", nullptr, "Soft physical Rayleigh and Mie scattering glow around the moon in the night sky." },
 	// Sun shadows (Sun movement)
 	{ "Shaders.ShadowsExteriors.SunSmoothing", "SmoothSun", "Smooth shadow movement", nullptr, "Shadows glide as the sun moves instead of jumping a step at a time." },
 	{ "Shaders.ShadowsExteriors.SunSmoothing", "GlideSeconds", "Shadow glide time (seconds)", nullptr, "How many real seconds each small shadow move takes. Longer is smoother but lags behind the sun." },
@@ -1626,6 +1668,13 @@ static const SimpleRow kSimpleRows[] = {
 		"How sharp each lamp shadow is. Higher costs more video memory and frame rate." },
 	{ "Shaders.ShadowsInteriors.Main", "DrawDistance", "Lamp shadow distance", nullptr, "How far from you lamps still cast shadows." },
 	{ "Shaders.ShadowsInteriors.Main", "ContactShadows", "Lamp contact shadows (where props meet floors)", nullptr, "Adds small dark lines where props meet the floor or tables meet a wall. Off at zero." },
+	// Physical Lights (Deferred)
+	{ "Shaders.ShadowsInteriors.Deferred", "PhysicalLights", "Physical lamp shaping & sizes", nullptr, "Gives lamps fixture-aware bulb sizes, hooded downward cones, invisible fill-light specular suppression, and blackbody fire flicker." },
+	{ "Shaders.ShadowsInteriors.Deferred", "PhysicalLightsFalloff", "Physical inverse-square falloff", nullptr, "Enables live Karis inverse-square lamp falloff in the deferred lamp pass." },
+	{ "Shaders.ShadowsInteriors.Deferred", "PhysicalLightsAmbientBalance", "Interior ambient balance", nullptr, "Balances flat interior room ambient down when active lamps are present for richer pools of light and shadow." },
+	{ "Shaders.ShadowsInteriors.Deferred", "PhysicalLightsConeShaping", "Fixture downward cone shaping", nullptr, "Applies a pseudo-IES downward light cone to hooded ceiling lights, hanging lamps, and streetlamps." },
+	{ "Shaders.ShadowsInteriors.Deferred", "PhysicalLightsFillSpecSuppress", "Suppress invisible fill-light glints", nullptr, "Damps fake pinpoint glossy highlights on metals and faces caused by invisible designer fill lights." },
+	{ "Shaders.ShadowsInteriors.Deferred", "PhysicalLightsFireBlackbody", "Fire & candle blackbody flicker", nullptr, "Shifts flickering fires, candles, and torches warmer when flames dip." },
 	// Lamp shadows (Per-object shadows)
 	{ "Shaders.ShadowsInteriors.Forward", "Strength", "Lamp shadow strength", nullptr, "How dark a lamp shadow is. At full strength it blocks all of that lamp's light." },
 	{ "Shaders.ShadowsInteriors.Forward", "Softness", "Lamp shadow softness", nullptr, "Zero gives hard edges and costs least. Higher gives softer edges and costs frame rate in busy rooms." },
@@ -1653,6 +1702,7 @@ static const SimpleRow kSimpleRows[] = {
 	// Skin (Main - outdoors)
 	{ "Shaders.Skin.Main", "SpecularStrength", "Skin shine (outdoors)", nullptr, "How strongly skin catches sunlight outdoors. Zero is flat and dry, high looks oily." },
 	{ "Shaders.Skin.Main", "Roughness", "Skin roughness (outdoors)", nullptr, "Outdoors: lower gives tight, oily highlights; higher gives a matte look." },
+	{ "Shaders.Skin.Main", "Saturation", "Skin saturation (outdoors)", nullptr, "Outdoors: how colourful skin is. One is unaltered, zero is greyscale, higher is more vivid." },
 	{ "Shaders.Skin.Main", "Scattering", "Skin softness (outdoors, per-pixel)", nullptr, "Outdoors: per-pixel skin softness. Replaced while Soft skin glow (ScreenSpace) is on." },
 	{ "Shaders.Skin.Main", "Translucency", "Backlit glow on ears/fingers (outdoors)", nullptr, "Outdoors: thin parts such as ears and fingers glow warm red when backlit." },
 	{ "Shaders.Skin.Main", "SkyReflection", "Sky reflection on skin (outdoors)", nullptr, "Skin reflects the sky at glancing angles. Outdoors only." },
@@ -1661,6 +1711,7 @@ static const SimpleRow kSimpleRows[] = {
 	// Skin (Interiors - indoors)
 	{ "Shaders.Skin.Interiors", "SpecularStrength", "Skin shine (indoors)", nullptr, "How strongly skin catches lamp light indoors. Zero is flat and dry, high looks oily." },
 	{ "Shaders.Skin.Interiors", "Roughness", "Skin roughness (indoors)", nullptr, "Indoors: lower gives tight, oily highlights; higher gives a matte look." },
+	{ "Shaders.Skin.Interiors", "Saturation", "Skin saturation (indoors)", nullptr, "Indoors: how colourful skin is. One is unaltered, zero is greyscale, higher is more vivid." },
 	{ "Shaders.Skin.Interiors", "Scattering", "Skin softness (indoors, per-pixel)", nullptr, "Indoors: per-pixel skin softness. Replaced while Soft skin glow (ScreenSpace) is on." },
 	{ "Shaders.Skin.Interiors", "Translucency", "Backlit glow on ears/fingers (indoors)", nullptr, "Indoors: ears and fingers glow warm red when a lamp is behind them." },
 	{ "Shaders.Skin.Interiors", "ScreenSpace", "Soft skin glow (indoors)", nullptr, "Spreads light across skin on screen for a softer look indoors." },
@@ -1777,7 +1828,6 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.GodRays.Main", "NightMultiplier", "Light shafts at night", nullptr, "How strong the light shafts are at night." },
 	{ "Shaders.GodRays.Main", "RayLength", "Light shaft length", nullptr, "How long the light shafts stretch across the screen." },
 	{ "Shaders.GodRays.Main", "RayIntensity", "Light shaft brightness", nullptr, "How bright the light shafts are." },
-	{ "Shaders.GodRays.Main", "RayVisibility", "Light shaft contrast", nullptr, "Contrast of the shafts. Higher makes them sharper and fewer." },
 	{ "Shaders.GodRays.Main", "TimeEnabled", "Strongest at sunrise and sunset", nullptr, "Shafts are strongest at sunrise and sunset and fade away at noon." },
 	// GodRays (Coloring)
 	{ "Shaders.GodRays.Coloring", "RayR", "Light shaft colour", nullptr, "The colour used for the light shafts." },
@@ -1848,7 +1898,6 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.Water.Placed", "turbidity", "Water murkiness", nullptr, "Higher makes the water murkier." },
 	{ "Shaders.Water.Placed", "refractionPower", "Refraction", nullptr, "How much the water bends the view of what lies beneath." },
 	{ "Shaders.Water.Placed", "depthDarkness", "Darkness with depth", nullptr, "How dark the water gets as it gets deeper." },
-	{ "Shaders.Water.Placed", "shoreFactor", "Shore fade width", nullptr, "How wide the soft fade is where the water meets a shallow shore." },
 	// WaterLens (Main)
 	{ "Shaders.WaterLens.Main", "Amount", "Water on the lens", nullptr, "How much water clings to the camera after you leave the water." },
 	{ "Shaders.WaterLens.Main", "Viscosity", "Droplet thickness", nullptr, "Higher makes the droplets thicker and slower to run." },
@@ -1887,8 +1936,10 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.Terrain.NightRain", "TerrainSaturation", "Ground colour strength", nullptr, "Higher gives richer ground colours; lower fades them toward grey." },
 	// Terrain (Parallax)
 	{ "Shaders.Terrain.Parallax", "Enabled", "Ground depth (parallax)", nullptr, "Gives the ground a feeling of depth, so stones and ruts look raised as you move." },
+	{ "Shaders.Terrain.Parallax", "Height", "Ground depth height", nullptr, "How deep the ground parallax relief and self-shadows reach." },
 	{ "Shaders.Terrain.Parallax", "Shadows", "Self-shadowing in the ground", nullptr, "Raised bits of ground shade their own surroundings." },
 	{ "Shaders.Terrain.Parallax", "ShadowsIntensity", "Ground self-shadow strength", nullptr, "How dark those ground shadows are." },
+	{ "Shaders.Terrain.Parallax", "ShadowsMaxDistance", "Ground self-shadow distance", nullptr, "How far from you ground parallax self-shadowing reaches (0 disables)." },
 	{ "Shaders.Terrain.Parallax", nullptr, "Quality",
 		"Low: HighQuality=false MaxDistance=1024 | Medium: HighQuality=false MaxDistance=2048 | High: HighQuality=true MaxDistance=2048 | Ultra: HighQuality=true MaxDistance=4096",
 		"How finely and how far away the ground depth is drawn. Ultra reaches twice as far and costs the most frame rate." },
@@ -1935,6 +1986,7 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.Terrain.Displacement", "BendNormals", "Light bumps as real slopes", nullptr, "Bumps are lit as slopes: the side facing the sun is brighter, the other darker." },
 	// POM (Main)
 	{ "Shaders.POM.Main", "HeightMapScale", "Rock and wall depth (parallax)", nullptr, "How deep rocks and walls with depth maps look." },
+	{ "Shaders.POM.Main", "ShadowsMaxDistance", "Rock and wall self-shadow distance", nullptr, "How far from you object parallax self-shadowing reaches (0 disables)." },
 	// POM (Displacement)
 	{ "Shaders.POM.Displacement", "Enabled", "Real 3D bumps on rocks and cliffs", nullptr, "Real 3D bumps on rocks and cliffs, not just painted shading. Needs the DXVK fork and costs frame rate." },
 	{ "Shaders.POM.Displacement", "Strength", "Bump height", nullptr, "How tall the bumps on rocks and cliffs are." },
@@ -2014,16 +2066,19 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.Exposure.Main", "AdaptWhiteBalance", "Automatic white balance", nullptr, "Automatically removes warm or blue tints from the light, as your eyes do. Only with eye adaptation." },
 	{ "Shaders.Exposure.Main", "DarkAdaptSpeed", "Speed of adjusting to dark", nullptr, "How fast the picture brightens when you go somewhere darker. Higher is faster." },
 	{ "Shaders.Exposure.Main", "LightAdaptSpeed", "Speed of adjusting to bright", nullptr, "How fast the picture darkens when you go somewhere brighter. Higher is faster." },
+	{ "Shaders.Exposure.Main", "MinMeteredLuma", "Minimum metered brightness", nullptr, "Scotopic luminance floor for classic auto-exposure (0 = off)." },
 	// Exposure (Interiors)
 	{ "Shaders.Exposure.Interiors", "AdaptExposure", "Eye adaptation strength", nullptr, "How much the brightness adjusts as you move between light and dark. Only with eye adaptation." },
 	{ "Shaders.Exposure.Interiors", "AdaptWhiteBalance", "Automatic white balance", nullptr, "Automatically removes warm or blue tints from the light, as your eyes do. Only with eye adaptation." },
 	{ "Shaders.Exposure.Interiors", "DarkAdaptSpeed", "Speed of adjusting to dark", nullptr, "How fast the picture brightens when you go somewhere darker. Higher is faster." },
 	{ "Shaders.Exposure.Interiors", "LightAdaptSpeed", "Speed of adjusting to bright", nullptr, "How fast the picture darkens when you go somewhere brighter. Higher is faster." },
+	{ "Shaders.Exposure.Interiors", "MinMeteredLuma", "Minimum metered brightness (indoors)", nullptr, "Scotopic luminance floor indoors so dark corners stay atmospheric." },
 	// Exposure (Night)
 	{ "Shaders.Exposure.Night", "AdaptExposure", "Eye adaptation strength", nullptr, "How much the brightness adjusts as you move between light and dark. Only with eye adaptation." },
 	{ "Shaders.Exposure.Night", "AdaptWhiteBalance", "Automatic white balance", nullptr, "Automatically removes warm or blue tints from the light, as your eyes do. Only with eye adaptation." },
 	{ "Shaders.Exposure.Night", "DarkAdaptSpeed", "Speed of adjusting to dark", nullptr, "How fast the picture brightens when you go somewhere darker. Higher is faster." },
 	{ "Shaders.Exposure.Night", "LightAdaptSpeed", "Speed of adjusting to bright", nullptr, "How fast the picture darkens when you go somewhere brighter. Higher is faster." },
+	{ "Shaders.Exposure.Night", "MinMeteredLuma", "Minimum metered brightness (night)", nullptr, "Scotopic luminance floor at night so dark nights are not over-brightened." },
 	// LocalExposure (Main)
 	{ "Shaders.LocalExposure.Main", "Shadows", "Lift dark areas", nullptr, "Brightens very dark parts of the picture so shaded areas show more detail." },
 	{ "Shaders.LocalExposure.Main", "Highlights", "Calm bright areas", nullptr, "Tones down very bright parts, such as bright sand or a doorway to the outside." },
@@ -2227,7 +2282,6 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.Sharpening.Interiors", "Offset", "Sharpening width", nullptr, "How wide the sharpening reaches. Wider looks coarser." },
 	// DitherBuster (Main)
 	{ "Shaders.DitherBuster.Main", "Strength", "Strength", nullptr, "How strongly the dotted patterns on edges are smoothed out." },
-	{ "Shaders.DitherBuster.Main", "Radius", "Smoothing reach", nullptr, "How far along edges the smoothing reaches." },
 	// SkyDither (Main)
 	{ "Shaders.SkyDither.Main", "Strength", "Banding removal strength", nullptr, "Hides visible bands in smooth skies with faint moving noise." },
 	{ "Shaders.SkyDither.Main", "AtToneMap", "Also fix banding over the whole picture", nullptr, "Also removes banding in fog and dark gradients across the whole picture." },
@@ -2235,6 +2289,7 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.Flashlight.Main", "Dimmer", "Brightness", nullptr, "How bright the beam is. Its colour follows your Pip-Boy colour." },
 	{ "Shaders.Flashlight.Main", "Distance", "Beam distance", nullptr, "How far the beam reaches. It fades out well before the end." },
 	{ "Shaders.Flashlight.Main", "AttachToWeapon", "Follows your weapon", nullptr, "The beam points where your weapon points instead of where the camera looks." },
+	{ "Shaders.Flashlight.Main", "AttachToMuzzle", "Attach to gun muzzle", nullptr, "Mounts the beam at the front barrel/muzzle node of your drawn firearm instead of the grip." },
 	// Flashlight (Deferred)
 	{ "Shaders.Flashlight.Deferred", "Shadows", "Flashlight shadows", nullptr, "Things in front of the beam cast shadows. Costs some frame rate while the flashlight is on." },
 	{ "Shaders.Flashlight.Deferred", nullptr, "Shadow quality",
@@ -2242,7 +2297,8 @@ static const SimpleRow kSimpleRows[] = {
 		"Higher gives sharper, softer shadow edges and uses more video memory. Needs a restart." },
 	{ "Shaders.Flashlight.Deferred", "Falloff", "Beam fade with distance", nullptr, "Higher makes the beam fade out sooner and look shorter. Lower reaches further." },
 	{ "Shaders.Flashlight.Deferred", "Cookie", "Lens pattern", nullptr, "Shows the flashlight lens pattern in the beam. Zero gives a clean, even beam." },
-	{ "Shaders.Flashlight.Deferred", "GameLight", "Lights the world like a lamp", nullptr, "Leaves, your hands and shiny surfaces react to the flashlight the way they do to a lamp at night." },
+	{ "Shaders.Flashlight.Deferred", "BeamStrength", "Volumetric beam shaft", nullptr, "Strength of the shadowed air-scattering light shaft inside the flashlight cone. Zero turns the air beam off." },
+	{ "Shaders.Flashlight.Deferred", "BeamAnisotropy", "Beam forward scatter", nullptr, "How strongly the air beam scatters forward along the beam direction (Henyey-Greenstein g)." },
 	// Grass (Interaction)
 	{ "Shaders.Grass.Interaction", "Enabled", "Grass bends as you walk", nullptr, "Grass pushes away from you as you walk through it and springs back afterwards." },
 	{ "Shaders.Grass.Interaction", "Radius", "Bend distance", nullptr, "How far around your feet the grass bends." },
@@ -2549,6 +2605,7 @@ static const std::unordered_map<std::string, FloatRange> kFloatSliders = {
 	// Skin sliders (Width = 28.6 default was nearly immobile at 0.001 drag speed)
 	{ "Shaders.Skin.Main.SpecularStrength", { 0.0f, 2.0f, "%.2f" } },
 	{ "Shaders.Skin.Main.Roughness", { 0.1f, 1.0f, "%.2f" } },
+	{ "Shaders.Skin.Main.Saturation", { 0.0f, 2.0f, "%.2f" } },
 	{ "Shaders.Skin.Main.Scattering", { 0.0f, 4.0f, "%.2f" } },
 	{ "Shaders.Skin.Main.Translucency", { 0.0f, 2.0f, "%.2f" } },
 	{ "Shaders.Skin.Main.SkyReflection", { 0.0f, 2.0f, "%.2f" } },
@@ -2556,6 +2613,7 @@ static const std::unordered_map<std::string, FloatRange> kFloatSliders = {
 	{ "Shaders.Skin.Main.VanillaMatchedHighlights", { 0.0f, 1.0f, "%.2f" } },
 	{ "Shaders.Skin.Interiors.SpecularStrength", { 0.0f, 2.0f, "%.2f" } },
 	{ "Shaders.Skin.Interiors.Roughness", { 0.1f, 1.0f, "%.2f" } },
+	{ "Shaders.Skin.Interiors.Saturation", { 0.0f, 2.0f, "%.2f" } },
 	{ "Shaders.Skin.Interiors.Scattering", { 0.0f, 4.0f, "%.2f" } },
 	{ "Shaders.Skin.Interiors.Translucency", { 0.0f, 2.0f, "%.2f" } },
 	{ "Shaders.Skin.Interiors.Width", { 0.0f, 80.0f, "%.1f" } },
@@ -2566,6 +2624,18 @@ static const std::unordered_map<std::string, FloatRange> kFloatSliders = {
 	{ "Shaders.ShadowsExteriors.Deferred.SunAzimuthOffset", { -180.0f, 180.0f, "%.0f" } },
 	{ "Shaders.ShadowsExteriors.Deferred.PhysicalSunStrength", { 0.0f, 2.5f, "%.2f" } },
 	{ "Shaders.ShadowsExteriors.Deferred.PhysicalSunAmbientBalance", { 0.25f, 1.0f, "%.2f" } },
+	{ "Shaders.ShadowsExteriors.Deferred.PhysicalMoonStrength", { 0.0f, 2.5f, "%.2f" } },
+	{ "Shaders.ShadowsExteriors.Deferred.PhysicalMoonAmbientBalance", { 0.25f, 1.0f, "%.2f" } },
+	{ "Shaders.ShadowsExteriors.Deferred.PhysicalMoonSkyGlow", { 0.0f, 2.0f, "%.2f" } },
+	{ "Shaders.ShadowsInteriors.Deferred.PhysicalLightsAmbientBalance", { 0.25f, 1.0f, "%.2f" } },
+	{ "Shaders.ShadowsInteriors.Deferred.PhysicalLightsConeShaping", { 0.0f, 1.0f, "%.2f" } },
+	{ "Shaders.ShadowsInteriors.Deferred.PhysicalLightsFillSpecSuppress", { 0.0f, 1.0f, "%.2f" } },
+	{ "Shaders.ShadowsInteriors.Deferred.PhysicalLightsFireBlackbody", { 0.0f, 1.0f, "%.2f" } },
+	{ "Shaders.Exposure.Main.MinMeteredLuma", { 0.0f, 0.5f, "%.3f" } },
+	{ "Shaders.Exposure.Interiors.MinMeteredLuma", { 0.0f, 0.5f, "%.3f" } },
+	{ "Shaders.Exposure.Night.MinMeteredLuma", { 0.0f, 0.5f, "%.3f" } },
+	{ "Shaders.Flashlight.Deferred.BeamStrength", { 0.0f, 3.0f, "%.2f" } },
+	{ "Shaders.Flashlight.Deferred.BeamAnisotropy", { 0.0f, 0.92f, "%.2f" } },
 	{ "Shaders.ShadowsExteriors.Deferred.SunSheen", { 0.0f, 2.0f, "%.2f" } },
 	{ "Shaders.ShadowsExteriors.Deferred.SunSheenRoughness", { 0.45f, 0.95f, "%.2f" } },
 	// Unified Reflections sliders

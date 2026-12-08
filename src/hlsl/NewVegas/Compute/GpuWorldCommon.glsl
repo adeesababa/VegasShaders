@@ -8,6 +8,24 @@ struct GpuWorldVertex {
     uvec4 extra;     // x = packed ABGR vertex color, y = packed 4xuint8 local bone indices, z = packed 4xunorm8 bone weights, w = 0
 }; // 64 bytes
 
+struct GpuOuterVertex {
+    float px, py, pz; // object-space pos (explicit float3 avoids std430 vec3 padding ambiguity)
+    uint  uvHalf;     // packHalf2x16(u, v)
+    uint  normOct;    // packSnorm2x16(octEncode(normal))
+    uint  tanSnorm;   // packSnorm4x8(tan.xyz, hasTangent)
+    uint  color;      // packed D3DCOLOR (A<<24 | R<<16 | G<<8 | B)
+    uint  splat;      // packed 4xuint8 terrain splat weights
+}; // 32 bytes
+
+vec3 UnpackOctSnorm2x16(uint p) {
+    vec2 e = unpackSnorm2x16(p);
+    vec3 n = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (n.z < 0.0) {
+        n.xy = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+    }
+    return normalize(n);
+}
+
 struct GpuWorldInstance {
     vec4  row0;       // cam-rel object->world affine row 0
     vec4  row1;       // cam-rel object->world affine row 1
@@ -58,6 +76,7 @@ struct GpuWorldFrame {
     vec4  outerTerClip;    // x = outerTerRadius (0 off), y = invFeather, z = ditherFrameOff, w = active
     vec4  outerGrassFade;  // x = innerStart, y = innerEnd, z = outerStart, w = outerEnd
     vec4  vanillaBridge;   // x = amount (0..1, 0 off), y = overMaps (0/1), z = dielectricMax, w = unused
+    vec4  outerDelta;      // xyz = curCam - outerAnchor, w = unused (total 1024 bytes)
 };
 
 // geom.w flags:

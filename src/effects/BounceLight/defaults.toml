@@ -1,8 +1,8 @@
 [_Shaders.BounceLight.Main]
-Strength = 1.5                      # UNOFFICIAL, optional: how much light bounces from lit surfaces onto nearby ones (0 = none).
-Radius = 150.0                      # How far the bounce reaches, in world units (about 70 = 1 m).
+Strength = 1.5                      # [0.0-5.0] UNOFFICIAL, optional: how much light bounces from lit surfaces onto nearby ones (0 = none).
+Radius = 150.0                      # [10.0-1000.0] How far the bounce reaches, in world units (about 70 = 1 m).
 DrawDistance = 6000.0               # Distance from the camera where the effect has faded out.
-BlurRadius = 1.5                    # Smoothing of the bounce's grain, in pixels (x6 each way).
+BlurRadius = 1.5                    # [0.0-5.0] Smoothing of the bounce's grain, in pixels (x6 each way).
 QuarterResolution = true            # Works the bounce out on a quarter of the pixels instead of half (about 1.2 instead of 1.9 ms at 1440p on a GTX 1070, no visible difference). Off = half resolution.
 OffScreenLight = 1.0                # [0-4] UNOFFICIAL: light for bounce samples that land off the screen (or behind your weapon), guessed from the ambient light and what is seen nearby, so the bounce no longer fades out toward the screen edges. 0 = off (they add nothing, as before).
 MultiBounce = 1.0                   # [0-2] UNOFFICIAL: more than one bounce: the bounce light each surface shows is passed on again the next frame (1 = all of it, up to 2). Subtle, mostly in corners. 0 = one bounce, as before.

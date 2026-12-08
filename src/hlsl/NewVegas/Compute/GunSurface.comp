@@ -226,5 +226,5 @@ void main() {
     sLin += glowAdd + flashAdd;
 
     const vec3 outRgb = cb.gamma.z > 0.5 ? sLin : pow(max(sLin, vec3(0.0)), vec3(cb.gamma.y));
-    imageStore(i_scene, px, vec4(outRgb, scene.a));
+    imageStore(i_scene, px, vec4(safeHdr3(outRgb), scene.a));
 }

@@ -516,7 +516,11 @@ PS_OUTPUT main(PS_INPUT IN) {
             [branch] if (NVR_PointShadowDebug.x > 3.5f) pout.color.rgb = float3(NVR_CapsUnshadowed > 0.5f ? 1.0f : 0.0f, 0.0f, 0.0f);
         #endif
     #endif
-    pout.color.a = ReflMaterialAlpha(OBJ_CUT_OUT(baseColor.a) * AmbientColor.a);	// UNOFFICIAL MaterialAware reflections (Object.hlsl)
+    #ifdef METAL
+        pout.color.a = ReflMaterialAlpha(OBJ_CUT_OUT(baseColor.a) * AmbientColor.a, lightRoughness, metallic);	// UNOFFICIAL MaterialAware reflections (Object.hlsl)
+    #else
+        pout.color.a = ReflMaterialAlpha(OBJ_CUT_OUT(baseColor.a) * AmbientColor.a, roughness, 0.0f);	// UNOFFICIAL MaterialAware reflections (Object.hlsl)
+    #endif
 #if CAPTURED_NORMALS_ON
     #ifdef NVR_MANY_GLOW
         pout.capturedPad1 = CapturedAlbedoOut(baseColor.rgb * (1.0f - glowDecouple));	// UNOFFICIAL 2026-10-31 AlbedoBuffer (Includes/CapturedNormals.hlsl; the pad's 0 below level 3)
@@ -550,6 +554,10 @@ PS_OUTPUT main(PS_INPUT IN) {
     #endif
     #if CAPTURED_NORMALS_ON >= 4
         pout.capturedPad2 = CapturedShadingNormal(pout.capturedPad2, gbShadingNormal);	// UNOFFICIAL 2026-11-14 GBufferV2: g / a (the deferred records too)
+        #if !defined(SPECULAR) && !defined(HAIR) && !defined(NVR_EYE)
+            const float objSpecBit = ObjectRuleSpecBit();
+            [flatten] if (objSpecBit > 0.5f && pout.capturedPad2.r > 0.5f && pout.capturedPad2.r < 15.5f) pout.capturedPad2.r += objSpecBit;
+        #endif
     #endif
     #if defined(NVR_LIGHT_DEFERRED) && CAPTURED_NORMALS_ON >= 3
         // UNOFFICIAL 2026-11-14 the lighting-free record's COLOR1.a, its one writer (Includes/DeferredPixel.hlsl FD_LF_CODE, as in the LIGHTS < 4
@@ -566,7 +574,7 @@ PS_OUTPUT main(PS_INPUT IN) {
         #elif defined(SPECULAR)
             pout.capturedPad1.a = FD_LF_CODE(FD_LF_SPEC, FD_LF_KEEP);
         #else
-            pout.capturedPad1.a = FD_LF_CODE(FD_LF_MATTE, FD_LF_KEEP);
+            pout.capturedPad1.a = FD_LF_CODE(ObjectRuleSpecBit() > 0.5f ? FD_LF_SPEC : FD_LF_MATTE, FD_LF_KEEP);
         #endif
         #undef FD_LF_KEEP
     #endif

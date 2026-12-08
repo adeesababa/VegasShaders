@@ -30,24 +30,24 @@ LampDistanceFix = true               # UNOFFICIAL, BUG FIX (2026-10-22), needs a
 LampSums = true                      # UNOFFICIAL, BUG FIX (2026-10-21; on by default 2026-10-25: owner, the hard steps in indoor lamp light at tile and object edges), needs a restart (then live), with linear lighting: surfaces reached by 3 or more lamps (many floors and walls indoors) add the light of their extra lamps exactly, the way a surface lit in one pass does. The game draws those lamps in a pass of their own and adds it on top, which with linear lighting came out too bright: lamp-rich rooms like the Ultra-Luxe hazier and brighter than the same surface lit in one pass (with FoldHighlights on, what is left of that). On, those rooms get darker and cleaner; costs about 0.3-0.4 ms indoors where such surfaces are on screen (one copy of the frame). Off: the shaders and passes exactly as before.
 HighlightSums = true                 # UNOFFICIAL, BUG FIX (2026-10-25), needs a restart (then live), with linear lighting: the highlight layers the game adds on top of some objects (parallax rubble, rocks and roads above all, and anything FoldHighlights cannot handle) are added in linear light, like the rest of the object, instead of in the stored curve. Lamp-rich pieces (3 or more lamps reaching them, common in towns like Novac even by day) came out a lot lighter than identical pieces next to them, with sharp edges, and lowering Roughness or the linear Gamma only hid it. Off: those layers exactly as before.
 Roughness = 1.0                      # Non-_rmaos (vanilla) roughness scale outdoors in dry daylight. _rmaos.dds maps use RoughnessScale instead.
-AmbientScale = 0.5                   # Ambient lighting scale.
-SkylightingScale = 0.5               # Sky-colour ambient boost. 0 disables it.
+AmbientScale = 0.5                   # [0.0-3.0] Ambient lighting scale.
+SkylightingScale = 0.5               # [0.0-3.0] Sky-colour ambient boost. 0 disables it.
 SkylightingMode = 0                  # 0 spherical harmonics, 1 directional sample. Recompiles shaders.
 SmoothObjectNormals = true           # UNOFFICIAL (2026-10-24), needs a restart (recompiles shaders): clothing, armour, hair and the older skin shaders take the smooth vertex normal for their sun and lamp shadow lookups and for the sky-colour ambient, instead of a normal built per triangle. Fixes characters whose every triangle showed as a flat facet with hard edges in lamp-lit interiors (and softer versions of it outdoors). false = as before.
 DecoupleGlowMaps = true              # UNOFFICIAL (2026-11-23), applies immediately: decouples self-illuminated glow maps from scene lighting (sun, ambient, skylight, lamps, and deferred light) so glowing weapon sights and emissive displays keep their colour outdoors instead of blowing out to white when AmbientScale or LightingScale is raised.
 GlowScale = 1.0                      # [0.0-4.0] UNOFFICIAL (2026-11-23), applies immediately: brightness multiplier for self-illuminated glow maps when DecoupleGlowMaps is on (1.0 = default).
 SkylightingDirectionality = 0.6      # Mode 1 only: 0 samples straight up, 1 along the normal.
-SkylightingSaturation = 1.0           # UNOFFICIAL: colour strength of the sky light (0 = grey, 1 = as the sky, above 1 = more colourful). Default skylighting mode (0) only.
-LightingScale = 1.15                # Directional and point light scale. UNOFFICIAL (2026-11-12) the daylight look tuned against photos of the Mojave: the default was 0.725.
-Saturation = 1.0                     # Color saturation.
+SkylightingSaturation = 1.0           # [0.0-2.0] UNOFFICIAL: colour strength of the sky light (0 = grey, 1 = as the sky, above 1 = more colourful). Default skylighting mode (0) only.
+LightingScale = 1.15                # [0.0-3.0] Directional and point light scale. UNOFFICIAL (2026-11-12) the daylight look tuned against photos of the Mojave: the default was 0.725.
+Saturation = 1.0                     # [0.0-2.0] Color saturation.
 MetalnessScale = 1.0                 # [0.0-2.0] UNOFFICIAL (2026-10-18; universal since 2026-12-01), applies immediately: universal metalness multiplier across all surfaces (with or without _rmaos maps, including first-person weapons) in this weather/time. 1.0 = as authored, 0.0 = non-metal, up to 2.0.
 AOScale = 1.0                        # [0.0-2.0] UNOFFICIAL (2026-10-18; universal since 2026-12-01), applies immediately: universal crevice ambient occlusion and micro-cavity multiplier across all surfaces (scales both _rmaos occlusion and ShadowDetail cavity/IBL AO) in this weather/time. 1.0 = as authored, 0.0 = off, up to 2.0.
 RoughnessScale = 1.07                # [0.25-2.0] UNOFFICIAL (2026-10-18; universal since 2026-12-01), applies immediately: universal roughness multiplier across all surfaces (with or without _rmaos maps) in this weather/time (<1 smoother, >1 rougher, clamped to [0.04, 1]). 1.0 = as authored.
 
 [_Shaders.PBR.Rain]
 Roughness = 1.0                      # Non-_rmaos (vanilla) roughness scale outdoors in rain. _rmaos.dds maps use RoughnessScale instead.
-AmbientScale = 0.5                   # Ambient lighting scale.
-SkylightingScale = 0.5               # Sky-colour ambient boost. 0 disables it.
+AmbientScale = 0.5                   # [0.0-3.0] Ambient lighting scale.
+SkylightingScale = 0.5               # [0.0-3.0] Sky-colour ambient boost. 0 disables it.
 SkylightingDirectionality = 0.6      # Mode 1 only: 0 samples straight up, 1 along the normal.
 SkylightingSaturation = 1.0           # UNOFFICIAL: colour strength of the sky light (0 = grey, 1 = as the sky, above 1 = more colourful). Default skylighting mode (0) only.
 LightingScale = 1.15                # Directional and point light scale. UNOFFICIAL (2026-11-12), was 1.0: the dry value ([Shaders.PBR.Main]) had gone to 0.725 and this one had not, so rain lit objects brighter than dry weather. Now the same as dry. UNOFFICIAL (2026-11-12) the daylight look tuned against photos of the Mojave: the default was 0.725.
@@ -58,8 +58,8 @@ RoughnessScale = 1.0                 # [0.25-2.0] UNOFFICIAL (2026-10-18; univer
 
 [_Shaders.PBR.Night]
 Roughness = 1.0                      # Non-_rmaos (vanilla) roughness scale outdoors at night. _rmaos.dds maps use RoughnessScale instead.
-AmbientScale = 0.5                   # Ambient lighting scale.
-SkylightingScale = 0.5               # Sky-colour ambient boost. 0 disables it.
+AmbientScale = 0.5                   # [0.0-3.0] Ambient lighting scale.
+SkylightingScale = 0.5               # [0.0-3.0] Sky-colour ambient boost. 0 disables it.
 SkylightingDirectionality = 0.6      # Mode 1 only: 0 samples straight up, 1 along the normal.
 SkylightingSaturation = 1.0           # UNOFFICIAL: colour strength of the sky light (0 = grey, 1 = as the sky, above 1 = more colourful). Default skylighting mode (0) only.
 LightingScale = 1.0                  # Directional and point light scale.
@@ -70,8 +70,8 @@ RoughnessScale = 1.0                 # [0.25-2.0] UNOFFICIAL (2026-10-18; univer
 
 [_Shaders.PBR.NightRain]
 Roughness = 1.0                      # Non-_rmaos (vanilla) roughness scale outdoors in night rain. _rmaos.dds maps use RoughnessScale instead.
-AmbientScale = 0.5                   # Ambient lighting scale.
-SkylightingScale = 0.5               # Sky-colour ambient boost. 0 disables it.
+AmbientScale = 0.5                   # [0.0-3.0] Ambient lighting scale.
+SkylightingScale = 0.5               # [0.0-3.0] Sky-colour ambient boost. 0 disables it.
 SkylightingDirectionality = 0.6      # Mode 1 only: 0 samples straight up, 1 along the normal.
 SkylightingSaturation = 1.0           # UNOFFICIAL: colour strength of the sky light (0 = grey, 1 = as the sky, above 1 = more colourful). Default skylighting mode (0) only.
 LightingScale = 1.0                  # Directional and point light scale.
@@ -160,8 +160,8 @@ Bounce = 0.3                         # UNOFFICIAL (2026-11-12) [0.0-1.0], applie
 [_Shaders.PBR.Linear]
 ExactPassSums = 0                    # UNOFFICIAL TEST (2026-10-16): objects lit in several passes add them up in linear light (the extra lamp passes and the highlight passes were each added in the stored curve: up to 3.7x too bright indoors). 0 off, 1 lamps, 2 highlights, 3 both (the numbers were listed the other way round until 2026-10-25). Test only (a full-screen fold-in per run); LampSums and HighlightSums are the play versions. Applies immediately
 PreDecode = true                     # UNOFFICIAL (2026-10-17), needs a restart: with linear lighting on, the light and ambient colours of each object are converted to linear once (on the CPU, as the game sends them) instead of again in every pixel. Same picture; measured indoors: lit objects up to -0.47 ms. Off: as before.
-Gamma = 2.2                          # [1.0-3.0] The gamma the colours are decoded with, live. 2.2 is standard; 1.0 looks the same as off.
-NightGamma = 0.0                     # [0, 1.0-3.0] UNOFFICIAL (2026-10-20), live: linear lighting's gamma outside at night; Gamma blends into it over dusk and dawn like the other day/night settings (Transitions curve). Interiors keep Gamma. 0 = the same as Gamma (off).
+Gamma = 2.2                          # [1.0-3.0] The gamma the colours are decoded with, live. 2.2 is standard; 1.0 acts as off when the deferred renderer is off (with deferred rendering active, <= 1.0 falls back to 2.2).
+NightGamma = 0.0                     # [0, 1.0-3.0] UNOFFICIAL (2026-10-20), live: linear lighting's gamma outside at night; Gamma blends into it over dusk and dawn like the other day/night settings (Transitions curve). Interiors keep Gamma. 0 = the same as Gamma (under the deferred renderer, <= 1.0 also follows Gamma).
 FalloffMatch = 1.0                   # [0.0-1.0] UNOFFICIAL (2026-10-20), live: 1 = each lamp reaches exactly as far and as strongly as in the game (its distance falloff is decoded like its colour); lamps still add up in linear light. 0 = the falloff used as is in linear light, as before: lamps 2-3.5x brighter along their reach, big rooms like Rivet City's hangar about twice too bright
 
 [_Shaders.PBR.LampFalloff]

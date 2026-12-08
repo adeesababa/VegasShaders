@@ -183,7 +183,7 @@ static bool SpecularResources(NVR_EXT_RESOURCE_BINDING* resources, IDirect3DBase
 const void* SpecularEffect::ConstantValue(const char* name) {
 	for (UInt32 c = 0; c < FloatShaderValuesCount; c++) {
 		ShaderFloatValue* constant = &FloatShaderValues[c];
-		if (!constant->Name || strcmp(constant->Name, name)) continue;
+		if (constant->Name.empty() || constant->Name != name) continue;
 		if (constant->Value == nullptr) constant->GetValueFromConstantTable();
 		return constant->Value;
 	}
@@ -194,9 +194,9 @@ const void* SpecularEffect::ConstantValue(const char* name) {
 IDirect3DBaseTexture9* SpecularEffect::TextureOf(const char* name) {
 	for (UInt32 c = 0; c < TextureShaderValuesCount; c++) {
 		ShaderTextureValue* sampler = &TextureShaderValues[c];
-		if (!sampler->Name || strcmp(sampler->Name, name) || !sampler->Texture) continue;
+		if (sampler->Name.empty() || sampler->Name != name || !sampler->Texture) continue;
 		if (sampler->Texture->TextureRef) sampler->Texture->Texture = *sampler->Texture->TextureRef;
-		if (!sampler->Texture->Texture) sampler->Texture->BindTexture(sampler->Name);
+		if (!sampler->Texture->Texture) sampler->Texture->BindTexture(sampler->Name.c_str());
 		return sampler->Texture->Texture;
 	}
 	return nullptr;

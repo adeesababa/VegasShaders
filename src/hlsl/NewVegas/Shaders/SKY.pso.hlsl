@@ -17,6 +17,8 @@ uniform float4 TESR_SkyTint: register(c19);     // UNOFFICIAL 2026-10-25 rgb: [S
 // draw, after NVR's constants are set: here it overwrote the horizon tint with (2, the sun light's red, green), so the horizon came out
 // red x 2 (a pink band, red at dusk, in the sky and its water reflection) whatever TintHorizonDay / Night or ColorLook said.
 uniform float4 TESR_SkyTintHorizon: register(c32);  // UNOFFICIAL 2026-10-26 rgb: TintHorizonDay / TintHorizonNight for this hour (white = no change)
+uniform float4 TESR_MoonDisc : register(c33);        // UNOFFICIAL 2026-12-08: xyz moon dir, w < 1.5 valid
+uniform float4 TESR_MoonAtmo : register(c34);        // UNOFFICIAL 2026-12-08: rgb lunar scattering radiance, w haze
 uniform float4 TESR_SkyLook: register(c21);     // UNOFFICIAL 2026-10-26 x: Saturation for this hour (1 = no change), y: TintGradientHeight
 // UNOFFICIAL 2026-10-26: for the true view direction (Includes/Sky.hlsl SkyViewDirection)
 uniform float4 TESR_ReciprocalResolution: register(c22);
@@ -90,13 +92,26 @@ VtxVaryings main(VtxAttrs pa) {
         float cos_bearing = (loc_horizontal > 1e-4f && sun_horizontal > 1e-4f) ? dot(eye_dir.xy, TESR_PhysSkySun.xy) / (loc_horizontal * sun_horizontal) : 1.0f;
         float2 table_uv = float2(acos(clamp(cos_bearing, -1.0f, 1.0f)) / 3.14159265f, sqrt(asin(saturate(eye_dir.z)) / 1.57079633f));
         float3 loc_phys = tex2Dlod(TESR_SkyViewLUT, float4(table_uv, 0.0f, 0.0f)).rgb * (0.001f * TESR_PhysSky.y);
-        float3 weather_hue = sky_color / max(luma(sky_color), 1e-6f);
+        loc_phys = (loc_phys >= 0.0f) ? min(loc_phys, 65000.0f) : 0.0f;
+        float3 weather_hue = min(sky_color / max(luma(sky_color), 1e-4f), 4.0f);
         sky_color = lerp(sky_color, lerp(loc_phys, luma(loc_phys) * weather_hue, TESR_PhysSky.z), TESR_PhysSky.x);
     }
 #endif
+    // UNOFFICIAL 2026-12-08 PhysicalMoon: lunar Rayleigh + Mie sky aureole when the moon is up.
+    [branch] if (TESR_MoonDisc.w < 1.5f && (TESR_MoonAtmo.x + TESR_MoonAtmo.y + TESR_MoonAtmo.z) > 1e-5f) {
+        float mu = saturate(dot(eye_dir, TESR_MoonDisc.xyz));
+        float g = 0.82f;
+        float g2 = g * g;
+        float mie = (1.0f - g2) / pow(max(1.0f + g2 - 2.0f * g * mu, 1e-3f), 1.5f);
+        float rayleigh = 0.22f * (1.0f + mu * mu) * (0.4f + 0.6f * pow(1.0f - saturate(eye_dir.z), 3.0f));
+        float3 moonGlow = TESR_MoonAtmo.rgb * (rayleigh + mie * 0.035f * TESR_MoonAtmo.w);
+        sky_color += (moonGlow >= 0.0f) ? min(moonGlow, 65000.0f) : 0.0f;
+    }
     sky_color = SkyLook(sky_color, eye_dir.z, TESR_SkyTint.rgb, TESR_SkyTintHorizon.rgb, TESR_SkyLook);   // UNOFFICIAL 2026-10-25/26 tint, horizon tint, saturation (Sky.cpp does the same to the sky light on objects)
+    sky_color *= TESR_SunsetColor.w;
+    sky_color = (sky_color >= 0.0f) ? min(sky_color, 65000.0f) : 0.0f;
 
-    pr.f_color_0 = delinearize(float4(sky_color * TESR_SunsetColor.w, 1)) ; // multiply sky strength for HDR
+    pr.f_color_0 = delinearize(float4(sky_color, 1)) ; // multiply sky strength for HDR
 
     // dithering
 	pr.f_color_0.rgb += dither_mat[ (pa.f_screen.x)%4 ][ (pa.f_screen.y)%4 ] / 255;

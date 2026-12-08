@@ -2,23 +2,23 @@
 AngleBias = 1.6                         # Value to increase the contribution of closer samples for more detail in creases.
 BlurDropThreshold = 8.0                 # Distance cutoff for areas that shouldn't be blurred together (edge aware denoise).
 BlurRadiusMultiplier = 2.0              # Blur radius to denoise AO.
-ClampStrength = 0.25                    # Lower limit to AO darkness (0 for pure black and 1 for pure white).
+ClampStrength = 0.25                    # [0.0-1.0] Lower limit to AO darkness (0 for pure black and 1 for pure white).
 Enabled = true                          # Enable Ambient occlusion in exteriors.
 LumThreshold = 0.7                      # Treshold to reduce AO strength on bright surfaces.
-Range = 30.0                            # Distance for sampling. Larger values create a softer AO, smaller creates sharper details.
+Range = 30.0                            # [1.0-150.0] Distance for sampling. Larger values create a softer AO, smaller creates sharper details.
 Samples = 5                             # Not used (currently hardcoded).
-StrengthMultiplier = 1.0                # Global AO strength/darkness multiplier.
+StrengthMultiplier = 1.0                # [0.0-5.0] Global AO strength/darkness multiplier.
 
 [_Shaders.AmbientOcclusion.Interiors]
 AngleBias = 0.0                         # Value to increase the contribution of closer samples for more detail in creases.
 BlurDropThreshold = 8.0                 # Distance cutoff for areas that shouldn't be blurred together (edge aware denoise).
 BlurRadiusMultiplier = 2.0              # Blur radius to denoise AO.
-ClampStrength = 0.2                     # Lower limit to AO darkness (0 for pure black and 1 for pure white).
+ClampStrength = 0.2                     # [0.0-1.0] Lower limit to AO darkness (0 for pure black and 1 for pure white).
 Enabled = true                          # Enable Ambient occlusion in exteriors.
 LumThreshold = 0.5                      # Treshold to reduce AO strength on bright surfaces.
-Range = 30.0                            # Distance for sampling. Larger values create a softer AO, smaller creates sharper details.
+Range = 30.0                            # [1.0-150.0] Distance for sampling. Larger values create a softer AO, smaller creates sharper details.
 Samples = 5                             # Not used (currently hardcoded).
-StrengthMultiplier = 1.0                # Global AO strength/darkness multiplier.
+StrengthMultiplier = 1.0                # [0.0-5.0] Global AO strength/darkness multiplier.
 
 [_Shaders.AmbientOcclusion.GTAO]
 Enabled = false                      # UNOFFICIAL (2026-10-16): ground-truth ambient occlusion (GTAO, Jimenez et al. 2016) instead of the old SSAO: open flat ground is no longer greyed, corners and creases darken by how closed they really are, no halo round things in front. Uses the same Range, strength and fade settings. Applies immediately
@@ -26,7 +26,7 @@ MaxRadius = 64.0                     # [4-256] Largest search radius on screen, 
 
 [_Shaders.AmbientOcclusion.Skylighting]
 Enabled = false                        # UNOFFICIAL (2026-10-17, new): outdoors, the sky's light is taken away where something above blocks the sky: under roofs, porches, bridges, overhangs and at the foot of cliffs. Uses a top-down map of the world round you and needs the ambient occlusion or (UNOFFICIAL 2026-10-20) AmbientLight on. Version 2 takes away only the sky's share of the light, so sunlit spots keep their sunlight.
-Version = 2                            # UNOFFICIAL 2026-10-17: 2 = the sky's share only, its own clean and rarely redrawn map, quarter resolution (about 0.1-0.2 ms); 1 = the first version (darkens through the ambient occlusion, whole pixel, map redrawn every 4th frame).
+Version = 2                            # [1-2] UNOFFICIAL 2026-10-17: 2 = the sky's share only, its own clean and rarely redrawn map, quarter resolution (about 0.1-0.2 ms); 1 = the first version (darkens through the ambient occlusion, whole pixel, map redrawn every 4th frame).
 Strength = 1.0                         # [0.0-1.0] How much of the blocked sky light is taken away.
 Distance = 800.0                       # [64-4000] How far (game units) to look for something above. Larger: big overhangs and cliffs count from further away; smaller: only close cover. (Version 1 was tuned at 600.)
 ShareApply = true                      # Version 2: take away only the sky's share of the light (false: the whole pixel, as a comparison).

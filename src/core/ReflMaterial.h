@@ -96,7 +96,8 @@ namespace ReflMaterial {
 		if (Startup < 0)
 			Startup = TheSettingManager->GetSettingI("Shaders.Reflections.Main", "MaterialAware") > 0 &&
 				TheSettingManager->GetSettingI("Shaders.Reflections.Status", "Enabled") &&
-				TheSettingManager->GetSettingI("Shaders.PBR.Rmaos", "Enabled") ? 1 : 0;
+				(TheSettingManager->GetSettingI("Shaders.PBR.Rmaos", "Enabled") ||
+				 TheSettingManager->GetSettingI("Shaders.PBR.MaterialRules", "Enabled")) ? 1 : 0;
 		return Startup > 0;
 	}
 

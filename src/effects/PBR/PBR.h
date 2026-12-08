@@ -125,8 +125,8 @@ public:
 		float SkylightingScale, SkylightingDirectionality;
 		float SkylightingSaturation; // UNOFFICIAL, applied to the sky irradiance on the CPU (Sky.cpp)
 		// UNOFFICIAL 2026-10-18 for materials with an _rmaos map only (idea from Physically-Based-Reloaded (Balebandro), GPL-3.0, c1415cb8):
-		float RmaosMetalnessScale;	// MetalnessScale 0-1: the map's metal (G) times this
-		float RmaosAOScale;			// AOScale 0-1: share of the map's occlusion (B), times [Shaders.PBR.Rmaos] Occlusion
+		float RmaosMetalnessScale;	// MetalnessScale 0-2: the map's metal (G) times this
+		float RmaosAOScale;			// AOScale 0-2: share of the map's occlusion (B), times [Shaders.PBR.Rmaos] Occlusion
 		float RmaosRoughnessScale;	// RoughnessScale 0.25-2.0: the map's roughness (R) times this, saturated to [0, 1]
 	};
 	struct PBRSettingsStruct {

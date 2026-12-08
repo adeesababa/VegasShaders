@@ -370,9 +370,9 @@ void EffectRecord::SetCT() {
 		// frame chain's swapped rendered buffer is picked up.
 		if (tex->TextureRef) tex->Texture = *tex->TextureRef;
 		if (!tex->Texture) {
-			tex->BindTexture(slot.Name);
-			if (tex->Texture) Logger::Log("%s : Texture %s Succesfully bound", Name, slot.Name);
-			//else Logger::Log("[ERROR] : Could not bind texture %s for effect %s", slot.Name, Name);
+			tex->BindTexture(slot.Name.c_str());
+			if (tex->Texture) Logger::Log("%s : Texture %s Succesfully bound", Name, slot.Name.c_str());
+			//else Logger::Log("[ERROR] : Could not bind texture %s for effect %s", slot.Name.c_str(), Name);
 		}
 		if (tex->Texture == nullptr) continue;
 
@@ -387,7 +387,7 @@ void EffectRecord::SetCT() {
 		ShaderFloatValue& constant = FloatShaderValues[i];
 		if (constant.Value == nullptr) constant.GetValueFromConstantTable();
 		if (constant.Value == nullptr) {
-			Logger::Log("[Error] %s : Couldn't get value for Constant %s", Name, constant.Name);
+			Logger::Log("[Error] %s : Couldn't get value for Constant %s", Name, constant.Name.c_str());
 			continue;
 		}
 
@@ -842,7 +842,7 @@ bool EffectRecord::ExtTexturePass(IDirect3DDevice9* Device, IDirect3DSurface9* R
 IDirect3DBaseTexture9* EffectRecord::ExtFileTexture(const char* SamplerName) {
 	for (UInt32 i = 0; i < TextureShaderValuesCount; i++) {
 		const ShaderTextureValue& entry = TextureShaderValues[i];
-		if (entry.Name && entry.Texture && !strcmp(entry.Name, SamplerName)) return entry.Texture->Texture;
+		if (!entry.Name.empty() && entry.Texture && entry.Name == SamplerName) return entry.Texture->Texture;
 	}
 	return nullptr;
 }

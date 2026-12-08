@@ -121,6 +121,10 @@ namespace IOWorker2 {
 		SettingManager::Configuration::ConfigNode node;
 		const bool want = TheSettingManager->Config.FillNode(&node, "Main.Main.Performance", "IOWorker2") && node.IntValue > 0;
 		if (!want) return;
+		if (GetModuleHandleA("psycho_nvse.dll") != nullptr) {
+			Logger::Log("UNOFFICIAL IOWorker2: NOT armed (psycho_nvse.dll detected; concurrent IOManager workers conflict with psycho_nvse): the game keeps its one loading thread");
+			return;
+		}
 		static const unsigned char kPush[] = { 0x6A, 0x01, 0x6A, 0x0A };
 		static const unsigned char kSite[] = { 0x8B, 0x55, 0xCC, 0x83, 0x7A, 0x0C, 0x01, 0x75, 0x6A };
 		const DWORD io = Peek(kIOManagerPtr), slot = Peek(kSelectSlot);

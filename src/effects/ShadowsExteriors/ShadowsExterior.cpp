@@ -7,6 +7,7 @@
 #include "../../core/RtSunShadows.h"	// UNOFFICIAL 2026-10-28 RT sun shadows
 #include "../../core/SunFadeDeferred.h"	// UNOFFICIAL 2026-11-15 fd-smoothsun (the deferred renderer's sun steps)
 #include "../../core/DeferredLamps.h"	// UNOFFICIAL 2026-11-23 deferred exterior night lamp shadows via ShadowAtlas
+#include "../../core/OuterRingLod.h"
 
 // UNOFFICIAL 2026-10-16 lamp contact shadows (PointShadows.fx LampContactPS, technique 2; drawn by ShaderManager after the lamp
 // pass): every number the shader needs (see the constants' comments there). Kept out of ShadowsExterior.h (widely included).
@@ -1746,8 +1747,12 @@ D3DXVECTOR3 ShadowsExteriorEffect::CalculateDeferredSunDir(D3DXVECTOR3 sunDir) {
 
 	static unsigned stepLines = 0, jumpLines = 0;
 	const bool watch = TheSettingManager->GetSettingI("Shaders.CloudShadows.Main", "FlickerWatch") != 0;
+	static uint32_t sFadeOuterGridGen = 0u;
+	const uint32_t curOuterGridGen = OuterRingLod::GetGridMoveGeneration();
+	const bool outerGridMoved = (curOuterGridGen != sFadeOuterGridGen);
+	sFadeOuterGridGen = curOuterGridGen;
 	const bool jump = DeferredSunValid && (angle > jumpLimit || teleported);
-	if (!DeferredSunValid || jump || (noMaps && angle >= stepAngle)) {
+	if (!DeferredSunValid || jump || (noMaps && angle >= stepAngle) || (outerGridMoved && (DeferredFading || DeferredCapturePending))) {
 		if (jump) {
 			DeferredJumps++;
 			if (jumpLines < 40 || watch) {

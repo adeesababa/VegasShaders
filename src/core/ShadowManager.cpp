@@ -1051,6 +1051,7 @@ void ShadowManager::AccumChildren(NiAVObject* Root, ShadowsExteriorEffect::Forms
 	auto belowMinRadius = [isLand, Forms](NiAVObject* object) { return !isLand && object->GetWorldBoundRadius() < Forms->MinRadius; };
 	const bool skipLoadedLod = isLOD && !isLand && TheShaderManager->Effects.ShadowsExteriors->Settings.ShadowMaps.LodSkipLoaded;
 	const bool lodOfLand = isLand && isLOD;
+	const float outerLodR = isLOD ? (isLand ? OuterRingLod::GetActiveTerRadius() : OuterRingLod::GetActiveObjRadius()) : 0.0f;
 
 	std::vector<NiAVObject*>& pending = containersScratch;
 	pending.clear();
@@ -1087,7 +1088,7 @@ void ShadowManager::AccumChildren(NiAVObject* Root, ShadowsExteriorEffect::Forms
 				continue;
 
 			NiAVObject* active = node->m_children.data[switchNode->m_iIndex];
-			if (!active || (skipLoadedLod && IsLodInLoadedCells(active)))
+			if (!active || (skipLoadedLod && IsLodInLoadedCells(active)) || (outerLodR > 0.0f && IsLodInOuterRadius(active, outerLodR)))
 				continue;
 			sortOrQueue(active, false);
 			continue;
@@ -1126,6 +1127,7 @@ void ShadowManager::AccumChildren(NiAVObject* Root, ShadowsExteriorEffect::Forms
 #endif
 			if (!WalkSunIsTree && !GpuDrivenWorld::IsOuterActive() && child->IsFadeNode() && static_cast<BSFadeNode*>(child)->FadeAlpha < TheShaderManager->Effects.ShadowsExteriors->Settings.ShadowMaps.CasterFadeMin) { FrameJournal::FadeDrops++; continue; } // stop rendering fadenodes below a certain opacity (UNOFFICIAL 2026-10-28: CasterFadeMin)
 			if (skipLoadedLod && IsLodInLoadedCells(child)) continue; // object LOD inside the loaded cells
+			if (outerLodR > 0.0f && IsLodInOuterRadius(child, outerLodR)) continue;
 			sortOrQueue(child, lodOfLand);
 		}
 	}
@@ -1625,7 +1627,9 @@ bool ShadowManager::RenderShadowCubeMap(ShadowSceneLight** Lights, UInt32 LightI
 		}
 	}
 	// The cube is drawn from the light (or the override eye, LampShadowMoveTolerance / InvisibleShadowFromLamp) out to its reach.
+	if (!Lights[LightIndex]) return false;
 	NiPointLight* pointLight = Lights[LightIndex]->sourceLight;
+	if (!pointLight && (!CubeEyeOverride || !(CubeRadiusOverride > 0.0f))) return false;
 	NiPoint3* eyePos = CubeEyeOverride ? CubeEyeOverride : &pointLight->m_worldTransform.pos;	// UNOFFICIAL LampShadowMoveTolerance (null: as before)
 	const float cubeRange = CubeRadiusOverride > 0.0f ? CubeRadiusOverride : pointLight->Spec.r * fx->Settings.Interiors.LightRadiusMult;	// (InvisibleShadowFromLamp)
 	// UNOFFICIAL (2026-10-07): New Vegas sets NiDynamicEffect::CanCarry itself for every light whose form has the "can be
@@ -1684,12 +1688,15 @@ bool ShadowManager::RenderShadowCubeMap(ShadowSceneLight** Lights, UInt32 LightI
 	const bool useGeometryList = Lights[LightIndex]->kGeometryList.start != nullptr;
 	cubeCasters.clear();
 	const bool dropActors = CapsuleShadows::DropActors();	// UNOFFICIAL 2026-10-31 CapsuleShadows (interiors only)
-	std::unordered_map<int, int> lampModelCache;	// UNOFFICIAL LampModelShadows: this light's answer per lamp model (LampFixtures::NearLampModel)
-	std::unordered_map<int, int> noShadowCache;		// UNOFFICIAL NoShadowLampModels (2026-10-27): the same for LampFixtures::NoShadowLampModel
+	thread_local std::unordered_map<int, int> lampModelCache;	// UNOFFICIAL LampModelShadows: this light's answer per lamp model (LampFixtures::NearLampModel)
+	thread_local std::unordered_map<int, int> noShadowCache;		// UNOFFICIAL NoShadowLampModels (2026-10-27): the same for LampFixtures::NoShadowLampModel
+	thread_local std::unordered_map<int, int> fixtureCache;
+	lampModelCache.clear();
+	noShadowCache.clear();
+	fixtureCache.clear();
 	// UNOFFICIAL SkipOwnFixture (2026-11-11, BUG FIX, indoors): the light's own fixture casts nothing into its map (LampFixtures::OwnFixture)
 	const bool skipFixture = intCfg->Forward.SkipOwnFixture && !TheShaderManager->GameState.isExterior && !LampFixtures::Fixtures.empty();
 	const int builtIntoFixture = skipFixture ? LampFixtures::BuiltIntoFixture(pointLight) : -1;
-	std::unordered_map<int, int> fixtureCache;
 	unsigned fixtureSkipped = 0;
 	if (useGeometryList) {
 		// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, lamp-caster-check-compare-not-hash (c)): in a slot lamp's static or people layer, the
@@ -2921,17 +2928,33 @@ void ShadowManager::RenderShadowMaps() {
 					}
 				}
 				static uint32_t sOuterShadowGen[4] = {};
+				static uint32_t sOuterGridGen[4] = {};
+				static uint32_t sOuterCasterGen[4] = {};
 				static UInt32 sOuterShadowFrame[4] = {};
-				if (cachedCascade && !update && i >= MapMiddle && OuterRingLod::IsObjClipActive()) {
+				static bool sPrevOuterActive[4] = {};
+				const bool outerActiveNow = OuterRingLod::IsObjClipActive();
+				if (cachedCascade && !update && i >= MapMiddle) {
 					const uint32_t outerGen = OuterRingLod::GetShadowGeneration();
-					if (outerGen != sOuterShadowGen[i] && (UInt32)(FrameCounter - sOuterShadowFrame[i]) >= 4u) {
+					const uint32_t gridGen = OuterRingLod::GetGridMoveGeneration();
+					const uint32_t casterGen = OuterRingLod::GetCasterGeneration();
+					const bool toggled = (outerActiveNow != sPrevOuterActive[i]);
+					if (i <= MapFar && gridGen != sOuterGridGen[i]) {
+						update = true;
+						cascadeWhy[i] = "outer grid";
+					} else if (i <= MapFar && casterGen != sOuterCasterGen[i]) {
+						update = true;
+						cascadeWhy[i] = "outer casters";
+					} else if (toggled || (outerGen != sOuterShadowGen[i] && (UInt32)(FrameCounter - sOuterShadowFrame[i]) >= 4u)) {
 						update = true;
 						cascadeWhy[i] = "outer stream";
 					}
 				}
 				if (update) {
 					sOuterShadowGen[i] = OuterRingLod::GetShadowGeneration();
+					sOuterGridGen[i] = OuterRingLod::GetGridMoveGeneration();
+					sOuterCasterGen[i] = OuterRingLod::GetCasterGeneration();
 					sOuterShadowFrame[i] = FrameCounter;
+					sPrevOuterActive[i] = outerActiveNow;
 					SunStats.Scheduled[i]++;
 				}
 				else if (cachedCascade && (CascadeHadMover[i] || MoversInCascade(i, sm, innerDepth))) {
@@ -3131,7 +3154,7 @@ void ShadowManager::RenderShadowMaps() {
 				GpuProfileScope gpu(atlasResolveTimer, dev);
 				bool partialResolveFailed = false;
 				for (int i = MapNear; i < MapOrtho; ++i) {
-					if (!(updatedCascades & (1u << i))) continue;
+					if (!((updatedCascades & ~layeredCascades) & (1u << i))) continue;
 					const D3DVIEWPORT9& savedViewport = fx->ShadowMaps[i].ShadowMapViewPort;
 					RECT region = {(LONG)savedViewport.X, (LONG)savedViewport.Y,
 						(LONG)(savedViewport.X + savedViewport.Width), (LONG)(savedViewport.Y + savedViewport.Height)};
@@ -3142,9 +3165,16 @@ void ShadowManager::RenderShadowMaps() {
 					}
 				}
 				if (partialResolveFailed) {
-					dev->StretchRect(fx->ShadowAtlasSurfaceMSAA, NULL,
-						fx->ShadowAtlasSurface, NULL, D3DTEXF_NONE);
-					updatedCascades = (1u << MapOrtho) - 1;
+					static bool sLoggedMsaaFail = false;
+					if (!sLoggedMsaaFail) {
+						sLoggedMsaaFail = true;
+						Logger::Log("[WARNING] ShadowManager: partial shadow atlas MSAA resolve failed (layeredCascades=0x%X)", layeredCascades);
+					}
+					if (layeredCascades == 0) {
+						dev->StretchRect(fx->ShadowAtlasSurfaceMSAA, NULL,
+							fx->ShadowAtlasSurface, NULL, D3DTEXF_NONE);
+						updatedCascades = (1u << MapOrtho) - 1;
+					}
 				}
 			}
 

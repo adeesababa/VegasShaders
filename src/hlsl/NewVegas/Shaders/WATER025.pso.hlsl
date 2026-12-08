@@ -42,6 +42,7 @@ uniform float4 TESR_RTWaterData : register(c72);
 uniform row_major float4x4 TESR_RTWaterReproject : register(c73);
 uniform sampler2D TESR_ReflectionsBuffer : register(s6) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = LINEAR; MINFILTER = LINEAR; MIPFILTER = NONE; };
 uniform samplerCUBE TESR_ReflectionsEnv : register(s7) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; ADDRESSW = CLAMP; MAGFILTER = LINEAR; MINFILTER = LINEAR; MIPFILTER = LINEAR; };
+uniform float4 TESR_WaterJitter : register(c77); // UNOFFICIAL waterline fix: jitter offset in UV for unjittered DepthMap sampling
 
 #include "Includes/Helpers.hlsl"
 #include "Includes/Water.hlsl"
@@ -66,7 +67,8 @@ PS_OUTPUT main(PS_INPUT pa, float2 pixel_pos : VPOS) {
 
     // calculate fog coeffs
     float4 screen_pos = getScreenpos(pa);                // point coordinates in screen space for water surface
-    float2 water_depth = tex2Dproj(DepthMap, screen_pos).xy;  // x= shallowfog, y = deepfog?
+    float3 unbent_depth = tex2Dlod(DepthMap, float4(waterDepthUV(screen_pos, TESR_WaterJitter), 0.0f, 0.0f)).rgb;
+    float2 water_depth = unbent_depth.xy;  // x= shallowfog, y = deepfog?
     float depth_fog = saturate(invlerp(DepthFalloff.x, DepthFalloff.y, water_depth.y));
     
     float2 faded_depth = saturate(lerp(water_depth, 1, invlerp(0, 4096, flat_dist)));
@@ -80,7 +82,11 @@ PS_OUTPUT main(PS_INPUT pa, float2 pixel_pos : VPOS) {
     //float4 reflection = linearize(tex2Dproj(ReflectionMap, reflectionPos));
     float4 refraction_pos = reflection_pos;
     refraction_pos.y = refraction_pos.w - reflection_pos.y;
-    float3 refracted_depth = tex2Dproj(DepthMap, refraction_pos).rgb * interior_depth_modifier;
+    float3 refracted_depth = tex2Dlod(DepthMap, float4(waterDepthUV(refraction_pos, TESR_WaterJitter), 0.0f, 0.0f)).rgb * interior_depth_modifier;
+    if (refracted_depth.x < 0.002f) {
+        refraction_pos = screen_pos;
+        refracted_depth = unbent_depth * interior_depth_modifier;
+    }
 
     float4 pix = linearize(tex2Dproj(RefractionMap, refractionLookup(refraction_pos, TESR_RenderScale, TESR_ReciprocalResolution)));
     pix = getLightTravel(refracted_depth, lin_shallow_color, lin_deep_color, 0.5, TESR_WaterSettings, pix);

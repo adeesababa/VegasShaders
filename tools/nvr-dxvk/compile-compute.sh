@@ -21,6 +21,18 @@ for f in *.frag *.comp; do
   spirv-val --target-env $env "$b.spv"
   n=$((n+1))
 done
+for b in GpuWorld GpuShadow; do
+  [ -e "$b.vert" ] || continue
+  [ ${#NAMES[@]} -eq 0 ] || want "$b" || want "${b}Outer" || continue
+  for variant in "" "-DOUTER_COMPACT_VERT:Outer"; do
+    def=${variant%%:*}
+    sfx=${variant#*:}
+    out="${b}${sfx}.vert.spv"
+    if ! log=$(glslangValidator -V --target-env vulkan1.2 $def -o "$out" "$b.vert" 2>&1); then echo "$log" >&2; echo "FAILED: $b.vert $def" >&2; exit 1; fi
+    spirv-val --target-env vulkan1.2 "$out"
+    n=$((n+1))
+  done
+done
 # UNOFFICIAL 2026-10-28 (RT): Rt/*.comp are the RT helper's passes (NvrRtHelper.exe, 64-bit; GL_EXT_ray_query needs SPIR-V 1.4+): Vulkan 1.2.
 for f in Rt/*.comp; do
   [ -e "$f" ] || continue

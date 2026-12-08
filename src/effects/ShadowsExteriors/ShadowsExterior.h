@@ -88,7 +88,7 @@ public:
 		int					Mode, FormatBits;
 		D3DFORMAT			Format;
 		int					CascadeResolution;
-		bool                Prefilter, MSAA, Mipmaps, LimitFrequency;
+		bool                Prefilter = false, MSAA = false, Mipmaps = false, LimitFrequency = false;
 		bool				LodSkipLoaded;	// UNOFFICIAL (Fable): object LOD inside the loaded cells casts no shadow (the full models do)
 		float				CasterFadeMin = 0.75f;	// UNOFFICIAL 2026-10-28 [Shaders.ShadowsExteriors.ShadowMaps] CasterFadeMin: a fade node casts from this fade on
 		// UNOFFICIAL 2026-11-04 (from Physically-Based-Reloaded) [Shaders.ShadowsExteriors.ShadowMaps], every quality, live:
@@ -96,7 +96,7 @@ public:
 		float				CasterMargin = 256.0f;
 		float				CasterDrop = 2048.0f;
 		bool				SkipCoveredCasters = false;	// leave out of a cascade what only an earlier one shades
-		int					Anisotropy;
+		int					Anisotropy = 0;
 		float				Distance, CascadeLambda;
 		bool				SmoothFilter;	// UNOFFICIAL 2026-10-15: PCF (Mode 3) with a 4 x 4 cubic B-spline instead of the 3 x 3
 		float				HandoverBlend = 70.0f;	// UNOFFICIAL 2026-10-21: width of the cross-fade band between sun cascades, world units (TESR_ShadowForwardData.w), live

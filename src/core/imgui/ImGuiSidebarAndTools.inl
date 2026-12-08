@@ -36,6 +36,12 @@ static void RenderContent() {
 		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.5f));
 	}
 	if (gMenu.page == "Shaders.LUT.Main") RenderLutPage();
+	if (gMenu.page == "Shaders.PBR.Main" || gMenu.page == "Shaders.PBR.Rmaos" || gMenu.page == "Shaders.PBR.MaterialRules") {
+		if (MenuWidgets::SubHeader("Material & Map Editor (Weapon / Scene)###pbr_matedit_adv", true)) {
+			MaterialEditor::DrawPanel();
+			ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.5f));
+		}
+	}
 	RenderSettingsList(rows);
 	RenderAttachedSections(gMenu.page);	// 2026-11-05
 }

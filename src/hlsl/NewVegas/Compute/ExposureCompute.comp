@@ -15,7 +15,7 @@ layout(push_constant) uniform Push {
     vec4 exposureData; // 0: TESR_ExposureData (x pivot, y strength)
     ivec2 activeSize;  // 16: active width, height
     uint inPlace;      // 24: 1 = read/write i_dst in-place, 0 = read t_src and write i_dst
-    uint pad;          // 28
+    float minMeteredLuma; // 28
 } pc;
 
 void main() {
@@ -23,7 +23,7 @@ void main() {
     if (px.x >= pc.activeSize.x || px.y >= pc.activeSize.y) return;
 
     const float floorValue = 1.0e-6;
-    const float average = max(texelFetch(t_avgLuma, ivec2(0, 0), 0).g, floorValue);
+    const float average = max(texelFetch(t_avgLuma, ivec2(0, 0), 0).g, max(pc.minMeteredLuma, floorValue));
     const float pivot = max(pc.exposureData.x, floorValue);
     const float strength = pc.exposureData.y;
 

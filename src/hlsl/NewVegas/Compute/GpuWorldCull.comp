@@ -37,6 +37,7 @@ layout(set = 0, binding = 6, std430) buffer RejectBuf  { uint rejected[]; };
 void TransformCorners(in GpuWorldInstance inst, out vec3 c[8]) {
     const vec3 b0 = inst.bmin.xyz;
     const vec3 b1 = inst.bmax.xyz;
+    const vec3 delta = (f.camWorldPos.w > 0.5) ? f.outerDelta.xyz : vec3(0.0);
     for (int k = 0; k < 8; k++) {
         const vec3 p = vec3(
             (k & 1) != 0 ? b1.x : b0.x,
@@ -45,7 +46,7 @@ void TransformCorners(in GpuWorldInstance inst, out vec3 c[8]) {
         c[k] = vec3(
             dot(inst.row0.xyz, p) + inst.row0.w,
             dot(inst.row1.xyz, p) + inst.row1.w,
-            dot(inst.row2.xyz, p) + inst.row2.w);
+            dot(inst.row2.xyz, p) + inst.row2.w) - delta;
     }
 }
 
@@ -199,7 +200,7 @@ void main() {
             invFeath = f.outerObjClip.y;
         }
         if (clipRad > 0.0) {
-            if (minDistXY > clipRad) {
+            if (minDistXY > clipRad + 64.0) {
                 atomicAdd(counts[5], 1u);
                 return;
             }

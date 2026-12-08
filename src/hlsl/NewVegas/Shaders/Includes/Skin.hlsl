@@ -42,6 +42,12 @@ float4 TESR_SkinLook     : register(c193); // x SkyReflection (0 indoors), y wet
 // then does the diffusion: doing both doubled it), y 1 while the FaceGen maps are bound to a light-only pass.
 #ifndef SKIN_IN_SCREEN_PASS	// (DeferredSkin: c194 is Object.hlsl's TESR_MicroShadow in the screen passes, which need no per-draw value)
 float4 NVR_SkinDraw      : register(c194);
+float4 TESR_SkinColor    : register(c196); // x Saturation (1 = unchanged, 0 = greyscale, 2 = vivid), y interior ambient chroma power (0 = off)
+
+float3 SkinApplySaturation(float3 linearRgb) {
+    const float y = luma(linearRgb);
+    return max(lerp(y.xxx, linearRgb, TESR_SkinColor.x), 0.0f);
+}
 #endif
 // x [Shaders.Skin.Debug] DebugView 1-7 (0 off, or one of the blur's views), y 1 while the Interiors settings are in use,
 // z 1 = LegacyFaceShadows (the template's shadow reach; see SHADOW_REACH_ALONG_RAY). Declared by the template ahead of
@@ -51,9 +57,9 @@ float4 TESR_SkinDebug    : register(c195);
 #endif
 
 #define SKIN_F0 0.028f
-#define SKIN_LOBE0 0.55f            // the sharp oily lobe's roughness, x Roughness
+#define SKIN_LOBE0 0.72f            // the sharp oily lobe's roughness, x Roughness
 #define SKIN_LOBE1 1.35f            // the broad pore lobe's
-#define SKIN_LOBE_MIX 0.22f         // the broad lobe's share
+#define SKIN_LOBE_MIX 0.32f         // the broad lobe's share
 #define SKIN_TRANSMIT_TINT float3(1.0f, 0.16f, 0.14f)   // LINEAR rosy-crimson light through flesh
 #define SKIN_TRANSMIT_DISTORTION 0.3f
 #define SKIN_TRANSMIT_POWER 4.0f
@@ -267,7 +273,17 @@ float3 SkinSkyReflection(float3 V, float3 geometricNormal, float3 N) {
 // The weather ambient plus the sky light (PBRScale.hlsl SkyAmbient), the sky read along the bumped and the blurred normal
 // and blended per colour as the direct light is; less the share the reflection took. WORLD-space normals.
 float3 SkinAmbient(float3 ambient, float3 albedo, float3 N, float3 Nsoft) {
-    const float3 flat = PBRAmbient(ambient);
+    float3 flat = PBRAmbient(ambient);
+#ifndef SKIN_IN_SCREEN_PASS
+    if (TESR_SkinColor.y > 0.0f) {
+        const float flatLum = luma(flat);
+        if (flatLum > 1.0e-6f) {
+            const float3 softFlat = pow(max(flat, 0.0f), TESR_SkinColor.y);
+            const float softLum = luma(softFlat);
+            if (softLum > 1.0e-6f) flat = softFlat * (flatLum / softLum);
+        }
+    }
+#endif
     const float3 sharp = SkyAmbient(N, 1.0f);
     const float3 soft = SkyAmbient(Nsoft, 1.0f);
     const float3 sky = float3(soft.r, lerp(sharp.g, soft.g, 0.6f), lerp(sharp.b, soft.b, 0.3f));

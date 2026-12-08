@@ -140,6 +140,7 @@ namespace GpuDrivenWorld {
 	void ReleaseResources();
 	void ForgetRawTexture(IDirect3DTexture9* tex);
 	void ForgetSourceTexture(IDirect3DBaseTexture9* dTex);
+	void InvalidateMaterialCache();
 	const LiveStats& GetStats();
 
 	struct MaterialInfo {
@@ -157,6 +158,7 @@ namespace GpuDrivenWorld {
 		float              rmaosAoStrength = 0.0f;   // _rmaos AO strength
 		bool               rmaosMetalFromMap = false;// _rmaos MetalFromMap switch
 		bool               replaceAuthored = false;  // MaterialRule authored=replace
+		bool               ruleReflective = false;   // MaterialRule roughMin <= 0.50 && reflections >= 0.50
 	};
 
 	// Optional callbacks populated by Render.cpp for Render-module helpers (ClothWind/PlantPass/MaterialRules/EnvData/SpecFade/ObjectMotion).

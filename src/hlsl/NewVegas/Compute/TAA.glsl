@@ -103,14 +103,14 @@ vec3 SampleHistory(vec2 p) {
     vec2 texPos12 = (texPos1 + offset12) * texelSize;
 
     vec3 result = vec3(0.0);
-    result += textureLod(sampler2D(t_history, LINEAR_S), vec2(texPos12.x, texPos0.y), 0.0).rgb * (w12.x * w0.y);
-    result += textureLod(sampler2D(t_history, LINEAR_S), vec2(texPos0.x, texPos12.y), 0.0).rgb * (w0.x * w12.y);
-    result += textureLod(sampler2D(t_history, LINEAR_S), vec2(texPos12.x, texPos12.y), 0.0).rgb * (w12.x * w12.y);
-    result += textureLod(sampler2D(t_history, LINEAR_S), vec2(texPos3.x, texPos12.y), 0.0).rgb * (w3.x * w12.y);
-    result += textureLod(sampler2D(t_history, LINEAR_S), vec2(texPos12.x, texPos3.y), 0.0).rgb * (w12.x * w3.y);
+    result += safeHdr3(textureLod(sampler2D(t_history, LINEAR_S), vec2(texPos12.x, texPos0.y), 0.0).rgb) * (w12.x * w0.y);
+    result += safeHdr3(textureLod(sampler2D(t_history, LINEAR_S), vec2(texPos0.x, texPos12.y), 0.0).rgb) * (w0.x * w12.y);
+    result += safeHdr3(textureLod(sampler2D(t_history, LINEAR_S), vec2(texPos12.x, texPos12.y), 0.0).rgb) * (w12.x * w12.y);
+    result += safeHdr3(textureLod(sampler2D(t_history, LINEAR_S), vec2(texPos3.x, texPos12.y), 0.0).rgb) * (w3.x * w12.y);
+    result += safeHdr3(textureLod(sampler2D(t_history, LINEAR_S), vec2(texPos12.x, texPos3.y), 0.0).rgb) * (w12.x * w3.y);
     float weights = w12.x * (w0.y + w12.y + w3.y) + w12.y * (w0.x + w3.x);
 
-    return max(result / weights, vec3(0.0));
+    return safeHdr3(result / max(weights, 1.0e-5));
 }
 
 // Pull the history toward the box centre until it lies inside the box (the HLSL ClipToBox).
@@ -147,7 +147,7 @@ TAAResult ResolveCore(vec2 p) {
     vec3 neighbourMax = vec3(-1e5);
     for (int y = -1; y <= 1; y++) {
         for (int x = -1; x <= 1; x++) {
-            vec3 c = RGBToYCoCg(textureLod(sampler2D(t_source, POINT_S), p + vec2(x, y) * texelSize, 0.0).rgb);
+            vec3 c = RGBToYCoCg(safeHdr3(textureLod(sampler2D(t_source, POINT_S), p + vec2(x, y) * texelSize, 0.0).rgb));
             if (x == 0 && y == 0) current = c;
             moment1 += c;
             moment2 += c * c;

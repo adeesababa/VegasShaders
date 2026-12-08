@@ -45,6 +45,7 @@ namespace detail {
 		bool                    ready     = false;
 		bool                    failed    = false;
 		uint8_t                 retries   = 0;
+		uint8_t                 bindlessRetries = 0;
 		uint32_t                maxDim    = 1024u;
 		uint64_t                reqId     = 0;
 		uint64_t                submitMs  = 0;
@@ -63,9 +64,13 @@ namespace detail {
 		float    pos[3];
 		float    rot[3];
 		float    scale;
+		float    rotScale[9];
+		float    boundRadius;
 		float    alphaRef;
 		float    bmin[3];
 		float    bmax[3];
+		float    worldOffMin[3];
+		float    worldOffMax[3];
 		float    emit[3];
 		float    specPower;
 		float    envMapScale;
@@ -76,6 +81,8 @@ namespace detail {
 		uint32_t refFid;
 		uint32_t xespParentFid;
 		uint32_t xespFlags;
+		bool     disabledCached;
+		bool     notCastShadowCached;
 	};
 
 	struct LoadedCell {
@@ -83,6 +90,10 @@ namespace detail {
 		int32_t               cellY = 0;
 		int32_t               distFromCam = 0;
 		bool                  loadFailed = false;
+		bool                  baseReadyCached = false;
+		uint8_t               failedReloads = 0;
+		uint64_t              nextReloadRetryMs = 0ull;
+		uint64_t              readySinceMs = 0;
 		uint32_t              vbSlot = NVR_OUTER_SLOT_NONE;
 		uint32_t              loadedMinRadius = 0u;
 		std::vector<CellInst> insts;
@@ -136,14 +147,23 @@ namespace detail {
 	inline uint64_t LastTickMs = 0;
 	inline uint32_t OuterCellGeneration = 0;
 
-	inline std::unordered_map<int64_t, LoadedCell> Cells;
-	inline std::unordered_map<int64_t, LoadedCell> TerrainCells;
-	inline std::unordered_map<int64_t, LoadedCell> GrassCells;
-	inline std::unordered_map<int64_t, uint64_t>   InnerReadyMs;
-	inline std::unordered_map<int64_t, uint64_t>   InnerLandReadyMs;
-	inline std::unordered_set<uint32_t>            OuterCoveredRefs;
-	inline std::unordered_set<uint32_t>            NearRefsSeen;
-	inline std::unordered_map<uint32_t, int64_t>   HandedOffRefs;
+	struct PendingCell {
+		LoadedCell data;
+		uint64_t   queuedMs = 0;
+	};
+	struct HandoffEntry {
+		int64_t  cellKey = 0;
+		uint32_t lastSeenTick = 0;
+	};
+	inline std::unordered_map<int64_t, LoadedCell>  Cells;
+	inline std::unordered_map<int64_t, PendingCell> PendingCells;
+	inline std::unordered_map<int64_t, LoadedCell>  TerrainCells;
+	inline std::unordered_map<int64_t, LoadedCell>  GrassCells;
+	inline std::unordered_map<int64_t, uint64_t>    InnerReadyMs;
+	inline std::unordered_map<int64_t, uint64_t>    InnerLandReadyMs;
+	inline std::unordered_set<uint32_t>             OuterCoveredRefs;
+	inline std::unordered_set<uint32_t>             NearRefsSeen;
+	inline std::unordered_map<uint32_t, HandoffEntry> HandedOffRefs;
 	inline bool                                    OuterCoveredDirty = true;
 	inline std::unordered_map<std::string, int32_t> TexPathToId;
 	inline std::vector<TexEntry>                    Textures;
@@ -168,8 +188,25 @@ namespace detail {
 	inline bool    LoggedFirstShadow = false;
 	inline bool    LoggedFirstWater  = false;
 	inline bool    LoggedVramTexCap  = false;
+	inline uint64_t BindlessRetryHoldUntilMs = 0ull;
+	inline uint32_t OuterGridMoveGeneration  = 0u;
+	inline uint32_t OuterCasterGeneration    = 0u;
 	inline int32_t LoggedObjRingMax  = 0;
 	inline int32_t LoggedTerRingMax  = 0;
+
+	inline double   OuterAnchor[3]      = {};
+	inline bool     HasOuterAnchor      = false;
+	inline bool     StaticInstsDirty    = true;
+	inline uint32_t StaticInstCount     = 0u;
+	inline bool     HasInnerTerTail     = false;
+	inline bool     HasInnerObjTail     = false;
+	inline bool     HasFadingGrass      = false;
+	inline bool     LastSmoothTerActive = false;
+	inline bool     LastSmoothObjActive = false;
+	inline float    LastShadowGenTerR   = 0.0f;
+	inline float    LastShadowGenObjR   = 0.0f;
+	inline uint32_t LastMatSettingsRev  = 0xFFFFFFFFu;
+	inline uint32_t DisabledPollCursor  = 0u;
 
 	inline void ResetSlotPools() {
 		FreeTerrainSlots.clear();
@@ -215,6 +252,12 @@ namespace detail {
 			}
 			maxDim = 512u;
 		}
+		uint64_t vramBudget = 0ull, vramUsage = 0ull;
+		if (AssetBank::GetVramBudget(vramBudget, vramUsage) && vramBudget > 0ull) {
+			const double vramFrac = (double)vramUsage / (double)vramBudget;
+			if (vramFrac >= 1.00 && maxDim > 256u)
+				maxDim = 256u;
+		}
 		return maxDim;
 	}
 
@@ -242,7 +285,7 @@ namespace detail {
 		return std::clamp(node.IntValue, 5, maxGrass) | 1; // keep odd (5..17/21) for outer grass & bushes
 	}
 
-	inline bool IsCellBaseReady(const LoadedCell& lc, bool isTerrain = false) {
+	inline bool IsCellBaseReady(const LoadedCell& lc, bool isTerrain = false, bool strict = false) {
 		if (lc.loadFailed) return false;
 		if (lc.insts.empty()) return true; // empty cell / world border never blocks a ring
 		uint32_t total = 0, ready = 0;
@@ -262,30 +305,51 @@ namespace detail {
 				checkTex(ci.extraTexId[0]); // _rmaos when present
 			}
 		}
-		if (isTerrain) return ready == total; // terrain: strict 100%
+		if (isTerrain || strict) return total == 0 || ready == total; // terrain & handoff ring: strict 100%
 		return total == 0 || ready == total || (total >= 20u && (total - ready) <= 2u);
 	}
 
+	inline bool IsCellBaseReadyCached(LoadedCell& lc, bool isTerrain = false, bool strict = false) {
+		if (lc.baseReadyCached) return true;
+		if (IsCellBaseReady(lc, isTerrain, true)) {
+			lc.baseReadyCached = true;
+			return true;
+		}
+		if (strict) return false;
+		return IsCellBaseReady(lc, isTerrain, false);
+	}
+
 	inline void ClearWorldResources(bool keepBuffers) {
-		const uint64_t waitDeadline = GetTickCount64() + 2000ull;
+		const uint64_t drainDeadline = GetTickCount64() + 250ull;
 		for (uint32_t s = 0; s < kMaxInFlightCells; s++) {
-			if (InFlightCells[s].reqId) {
-				const uint64_t now = GetTickCount64();
-				const DWORD waitMs = (waitDeadline > now) ? (DWORD)(waitDeadline - now) : 0u;
-				AssetBank::CompletionItem tmp = {};
-				if (!waitMs || !AssetBank::WaitForRequest(InFlightCells[s].reqId, tmp, waitMs)) {
-					AssetBank::CancelRequest(InFlightCells[s].reqId);
-				} else {
-					AssetBank::ReleaseCompletionItem(tmp);
-				}
-				InFlightCells[s] = {};
-			}
+			if (!InFlightCells[s].reqId) continue;
+			AssetBank::CompletionItem tmp = {};
+			const uint64_t now = GetTickCount64();
+			const DWORD waitMs = (drainDeadline > now) ? (DWORD)(drainDeadline - now) : 0u;
+			if (waitMs > 0u && AssetBank::WaitForRequest(InFlightCells[s].reqId, tmp, waitMs))
+				AssetBank::ReleaseCompletionItem(tmp);
+			else
+				AssetBank::CancelRequest(InFlightCells[s].reqId);
+			InFlightCells[s] = {};
 		}
 		if (ScanReqId) {
-			AssetBank::CancelRequest(ScanReqId);
+			AssetBank::CompletionItem tmp = {};
+			const uint64_t now = GetTickCount64();
+			const DWORD waitMs = (drainDeadline > now) ? (DWORD)(drainDeadline - now) : 0u;
+			if (waitMs > 0u && AssetBank::WaitForRequest(ScanReqId, tmp, waitMs))
+				AssetBank::ReleaseCompletionItem(tmp);
+			else
+				AssetBank::CancelRequest(ScanReqId);
 			ScanReqId = 0;
 		}
+		if (keepBuffers && AssetBank::IsReady() && !Cells.empty()) {
+			NvrAssetRequest resetReq = {};
+			resetReq.op    = NVR_ASSET_OP_EVICT_OUTER_CELL;
+			resetReq.flags = 1u;
+			AssetBank::SubmitRequest(resetReq);
+		}
 		Cells.clear();
+		PendingCells.clear();
 		TerrainCells.clear();
 		GrassCells.clear();
 		InnerReadyMs.clear();
@@ -302,7 +366,10 @@ namespace detail {
 		SmoothObjRadius  = 0.0f;
 		SmoothTerRadius  = 0.0f;
 		HasPrevGrid      = false;
-		OuterCellGeneration = 0;
+		OuterCellGeneration++;
+		OuterGridMoveGeneration++;
+		OuterCasterGeneration++;
+		BindlessRetryHoldUntilMs = 0ull;
 		WorldScanned     = false;
 		ScanReqId        = 0;
 		ScanSubmitMs     = 0;
@@ -318,6 +385,17 @@ namespace detail {
 		LoggedTerRingMax  = 0;
 		LoggedVramBudgetCap = false;
 		LiveTexVramBytes  = 0;
+		HasOuterAnchor    = false;
+		StaticInstsDirty  = true;
+		StaticInstCount   = 0u;
+		HasInnerTerTail   = false;
+		HasInnerObjTail   = false;
+		HasFadingGrass    = false;
+		LastSmoothTerActive = false;
+		LastSmoothObjActive = false;
+		LastShadowGenTerR   = 0.0f;
+		LastShadowGenObjR   = 0.0f;
+		DisabledPollCursor = 0u;
 
 		for (int32_t pid : PendingTexIds) {
 			if (pid >= 0 && (size_t)pid < Textures.size() && Textures[pid].reqId)
@@ -379,7 +457,7 @@ namespace detail {
 
 	inline void DrainPendingTextures(bool* outBindlessFull = nullptr) {
 		const uint64_t nowMs = GetTickCount64();
-		if (AssetExt) {
+		if (AssetExt && nowMs >= BindlessRetryHoldUntilMs) {
 			for (size_t i = 0; i < RetryTexIds.size(); ) {
 				const int32_t id = RetryTexIds[i];
 				TexEntry& te = Textures[id];
@@ -435,14 +513,23 @@ namespace detail {
 					te.slot      = slot;
 					te.ready     = true;
 					te.retries   = 0;
+					te.bindlessRetries = 0;
 					LiveTexVramBytes += te.vramBytes;
+					StaticInstsDirty = true;
 				} else {
 					item.image->Release();
 					if (item.comp.resourceId) AssetBank::ReleaseRemoteResource(item.comp.resourceId);
 					if (hrReg == D3DERR_OUTOFVIDEOMEMORY || !AssetExt) {
-						if (hrReg == D3DERR_OUTOFVIDEOMEMORY && outBindlessFull) *outBindlessFull = true;
-						te.requested = false;
-						RetryTexIds.push_back(id);
+						if (hrReg == D3DERR_OUTOFVIDEOMEMORY) {
+							if (outBindlessFull) *outBindlessFull = true;
+							const uint8_t shift = (te.bindlessRetries < 3u) ? te.bindlessRetries : 3u;
+							if (te.bindlessRetries < 255u) te.bindlessRetries++;
+							BindlessRetryHoldUntilMs = nowMs + (1000ull << shift);
+							te.requested = false;
+							RetryTexIds.push_back(id);
+						} else {
+							te.failed = true;
+						}
 					} else {
 						te.failed = true;
 					}
@@ -515,17 +602,19 @@ namespace detail {
 		}
 		worldFile = modName;
 
-		if (pluginList.size() > AssetBank::GetBulkBytes()) {
-			Logger::Log("[WARNING] UNOFFICIAL OuterRingLod: StartWorldScan failed (pluginList %u > bulk %u)",
-				(unsigned)pluginList.size(), (unsigned)AssetBank::GetBulkBytes());
+		if (pluginList.size() > NVR_ASSET_BULK_CTRL_BYTES ||
+		    NVR_ASSET_BULK_CTRL_OFFSET + pluginList.size() > AssetBank::GetBulkBytes()) {
+			Logger::Log("[WARNING] UNOFFICIAL OuterRingLod: StartWorldScan failed (pluginList %u > ctrl %u / bulk %u)",
+				(unsigned)pluginList.size(), (unsigned)NVR_ASSET_BULK_CTRL_BYTES, (unsigned)AssetBank::GetBulkBytes());
 			return false;
 		}
-		memcpy(AssetBank::GetBulkPtr(), pluginList.data(), pluginList.size());
+		memcpy(AssetBank::GetBulkPtr() + NVR_ASSET_BULK_CTRL_OFFSET, pluginList.data(), pluginList.size());
 
 		NvrAssetRequest req = {};
-		req.op    = NVR_ASSET_OP_SCAN_WORLD;
-		req.size  = pluginList.size();
-		req.extra = world->refID & 0x00FFFFFFu;
+		req.op         = NVR_ASSET_OP_SCAN_WORLD;
+		req.resourceId = NVR_ASSET_BULK_CTRL_OFFSET;
+		req.size       = pluginList.size();
+		req.extra      = world->refID & 0x00FFFFFFu;
 		strncpy_s(req.relPath, sizeof(req.relPath), worldFile.c_str(), _TRUNCATE);
 		ScanReqId = AssetBank::SubmitRequestBlocking(req, 2000);
 		if (!ScanReqId) {
@@ -535,6 +624,34 @@ namespace detail {
 		}
 		ScanSubmitMs = GetTickCount64();
 		return true;
+	}
+
+	inline bool RefreshCellDisabled(LoadedCell& cell) {
+		bool changed = false;
+		for (CellInst& ci : cell.insts) {
+			bool dis = false, noSh = false;
+			if (ci.refFid) {
+				TESForm* ref = CdeclCall<TESForm*>(0x4839C0, ci.refFid);
+				if (ref) {
+					if (ref->flags & 0x800u) dis = true;
+					if (ref->flags & 0x200u) noSh = true;
+				}
+			}
+			if (!dis && ci.xespParentFid) {
+				TESForm* par = CdeclCall<TESForm*>(0x4839C0, ci.xespParentFid);
+				if (par) {
+					const bool parDisabled = (par->flags & 0x800u) != 0;
+					const bool opposite    = (ci.xespFlags & 1u) != 0;
+					if (parDisabled != opposite) dis = true;
+				}
+			}
+			if (ci.disabledCached != dis) {
+				ci.disabledCached = dis;
+				changed = true;
+			}
+			ci.notCastShadowCached = noSh;
+		}
+		return changed;
 	}
 
 } // namespace detail
@@ -547,8 +664,12 @@ namespace detail {
 	}
 
 	inline void OnDisabled() {
-		detail::SmoothObjRadius = 0.0f;
-		detail::SmoothTerRadius = 0.0f;
+		detail::SmoothObjRadius   = 0.0f;
+		detail::SmoothTerRadius   = 0.0f;
+		detail::LastShadowGenObjR = 0.0f;
+		detail::LastShadowGenTerR = 0.0f;
+		detail::OuterCellGeneration++;
+		detail::OuterCasterGeneration++;
 	}
 
 	inline void OnReenabled() {
@@ -557,6 +678,8 @@ namespace detail {
 		detail::ScanRetryAfterMs = 0;
 		detail::LoggedObjRingMax = 0;
 		detail::LoggedTerRingMax = 0;
+		detail::OuterCellGeneration++;
+		detail::OuterCasterGeneration++;
 	}
 
 	inline void OnWorldSpaceChanging(TESWorldSpace* nextWorld) {
@@ -601,8 +724,28 @@ namespace detail {
 			const bool got = AssetBank::TryTakeCompletion(slotSt.reqId, cc);
 			const bool timedOut = !got && slotSt.submitMs && (nowMs - slotSt.submitMs) > detail::kReqTimeoutMs && !AssetBank::HasCompletion(slotSt.reqId);
 			if (!got && !timedOut) continue;
-			if (got) AssetBank::ReleaseCompletionItem(cc);
-			else AssetBank::CancelRequest(slotSt.reqId);
+			if (got) {
+				if (slotSt.mode == 0 && cc.comp.status == 0 &&
+				    detail::Cells.find(detail::CellKey(slotSt.cx, slotSt.cy)) == detail::Cells.end()) {
+					NvrAssetRequest evReq = {};
+					evReq.op         = NVR_ASSET_OP_EVICT_OUTER_CELL;
+					evReq.minMip     = (uint32_t)slotSt.cx;
+					evReq.maxDim     = (uint32_t)slotSt.cy;
+					evReq.resourceId = slotSt.reqId;
+					AssetBank::SubmitRequest(evReq);
+				}
+				AssetBank::ReleaseCompletionItem(cc);
+			} else {
+				if (slotSt.mode == 0) {
+					NvrAssetRequest evReq = {};
+					evReq.op         = NVR_ASSET_OP_EVICT_OUTER_CELL;
+					evReq.minMip     = (uint32_t)slotSt.cx;
+					evReq.maxDim     = (uint32_t)slotSt.cy;
+					evReq.resourceId = slotSt.reqId;
+					AssetBank::SubmitRequest(evReq);
+				}
+				AssetBank::CancelRequest(slotSt.reqId);
+			}
 			if (slotSt.mode == 1 && slotSt.vbSlot != NVR_OUTER_SLOT_NONE)
 				detail::FreeTerrainSlots.push_back(slotSt.vbSlot);
 			else if (slotSt.mode == 2 && slotSt.vbSlot != NVR_OUTER_SLOT_NONE)
@@ -618,8 +761,16 @@ namespace detail {
 	// (e.g. entering/leaving an interior cell) so existing 64-bit shared images get fresh slots.
 	inline void OnBindlessReset() {
 		if (!detail::AssetExt) return;
+		detail::StaticInstsDirty = true;
+		detail::OuterCellGeneration++;
+		detail::OuterCasterGeneration++;
+		detail::BindlessRetryHoldUntilMs = 0ull;
+		for (auto& kv : detail::Cells) kv.second.baseReadyCached = false;
+		for (auto& kv : detail::TerrainCells) kv.second.baseReadyCached = false;
+		for (auto& kv : detail::PendingCells) kv.second.data.baseReadyCached = false;
 		for (size_t id = 0; id < detail::Textures.size(); id++) {
 			detail::TexEntry& te = detail::Textures[id];
+			te.bindlessRetries = 0u;
 			if (te.ready && te.image) {
 				UINT newSlot = 0;
 				const HRESULT hr = detail::AssetExt->RegisterSharedImage(te.image, FALSE, &newSlot);
@@ -779,6 +930,14 @@ namespace detail {
 						Logger::Log("[WARNING] UNOFFICIAL OuterRingLod: cell (%d,%d) mode=%d timed out after 30s; retrying",
 							slotSt.cx, slotSt.cy, slotSt.mode);
 					}
+					if (slotSt.mode == 0) {
+						NvrAssetRequest evReq = {};
+						evReq.op         = NVR_ASSET_OP_EVICT_OUTER_CELL;
+						evReq.minMip     = (uint32_t)slotSt.cx;
+						evReq.maxDim     = (uint32_t)slotSt.cy;
+						evReq.resourceId = slotSt.reqId;
+						AssetBank::SubmitRequest(evReq);
+					}
 					AssetBank::CancelRequest(slotSt.reqId);
 					if (slotSt.mode == 1 && slotSt.vbSlot != NVR_OUTER_SLOT_NONE)
 						detail::FreeTerrainSlots.push_back(slotSt.vbSlot);
@@ -807,7 +966,10 @@ namespace detail {
 				const uint8_t* bulk = AssetBank::GetBulkPtr() + slotOff;
 				NvrOuterCellHeader hdr = {};
 				memcpy(&hdr, bulk, sizeof(hdr));
-				if (hdr.totalBytes <= cc.comp.bufferSize && hdr.texTableOffset >= sizeof(hdr)) {
+				const size_t maxInsts = (hdr.texTableOffset >= sizeof(hdr)) ? ((hdr.texTableOffset - sizeof(hdr)) / sizeof(NvrOuterSubmeshInst)) : 0u;
+				const size_t texRegionBytes = (hdr.totalBytes >= hdr.texTableOffset) ? (hdr.totalBytes - hdr.texTableOffset) : 0u;
+				if (hdr.totalBytes <= cc.comp.bufferSize && hdr.texTableOffset >= sizeof(hdr) &&
+				    hdr.texTableOffset <= hdr.totalBytes && hdr.instCount <= maxInsts && hdr.texCount <= texRegionBytes) {
 					std::vector<int32_t> localTexMap(hdr.texCount, -1);
 					const char* tp = (const char*)(bulk + hdr.texTableOffset);
 					const char* tend = (const char*)(bulk + hdr.totalBytes);
@@ -853,8 +1015,30 @@ namespace detail {
 						ci.refFid       = s.refFid;
 						ci.xespParentFid= s.xespParentFid;
 						ci.xespFlags    = s.xespFlags;
+						float rMat[3][3];
+						detail::EulerXYZ(ci.rot[0], ci.rot[1], ci.rot[2], rMat);
+						for (int row = 0; row < 3; row++)
+							for (int col = 0; col < 3; col++)
+								ci.rotScale[row * 3 + col] = rMat[row][col] * ci.scale;
+						for (int row = 0; row < 3; row++) {
+							float mn = 0.0f, mx = 0.0f;
+							for (int col = 0; col < 3; col++) {
+								const float m = ci.rotScale[row * 3 + col];
+								const float a = m * ci.bmin[col];
+								const float b = m * ci.bmax[col];
+								if (a < b) { mn += a; mx += b; }
+								else       { mn += b; mx += a; }
+							}
+							ci.worldOffMin[row] = mn;
+							ci.worldOffMax[row] = mx;
+						}
+						const float dxL = ci.bmax[0] - ci.bmin[0];
+						const float dyL = ci.bmax[1] - ci.bmin[1];
+						const float dzL = ci.bmax[2] - ci.bmin[2];
+						ci.boundRadius = 0.5f * ci.scale * sqrtf(dxL * dxL + dyL * dyL + dzL * dzL);
 						lc.insts.push_back(ci);
 					}
+					detail::RefreshCellDisabled(lc);
 				}
 			} else if (cc.comp.status != 0) {
 				lc.loadFailed = true;
@@ -867,9 +1051,15 @@ namespace detail {
 			}
 
 			const int64_t key = detail::CellKey(cx, cy);
-			if (mode != 2 && !lc.loadFailed && !lc.insts.empty())
-				detail::OuterCellGeneration++;
+			const int32_t curGx = (Tes && Tes->gridCellArray) ? Tes->gridCellArray->worldX : detail::LastGridX;
+			const int32_t curGy = (Tes && Tes->gridCellArray) ? Tes->gridCellArray->worldY : detail::LastGridY;
+			const int32_t nearCheb = (std::max)(std::abs(cx - curGx), std::abs(cy - curGy));
+			const int32_t nearLim = detail::LastRIn + 1;
 			if (mode == 1) {
+				if (!lc.loadFailed && !lc.insts.empty()) {
+					detail::OuterCellGeneration++;
+					if (nearCheb <= nearLim) detail::OuterCasterGeneration++;
+				}
 				if (lc.insts.empty() || lc.loadFailed) {
 					if (vbSlot != NVR_OUTER_SLOT_NONE) detail::FreeTerrainSlots.push_back(vbSlot);
 					lc.vbSlot = NVR_OUTER_SLOT_NONE;
@@ -881,23 +1071,78 @@ namespace detail {
 					detail::RetiredTerrainSlots.push_back({ prevIt->second.vbSlot, detail::TickCounter });
 				}
 				detail::TerrainCells[key] = std::move(lc);
+				detail::StaticInstsDirty = true;
 			} else if (mode == 2) {
 				if (lc.insts.empty() || lc.loadFailed) {
 					if (vbSlot != NVR_OUTER_SLOT_NONE) detail::FreeGrassSlots.push_back(vbSlot);
 					lc.vbSlot = NVR_OUTER_SLOT_NONE;
 				} else {
 					lc.vbSlot = vbSlot;
+					lc.readySinceMs = GetTickCount64();
+					detail::HasFadingGrass = true;
 				}
 				auto prevIt = detail::GrassCells.find(key);
 				if (prevIt != detail::GrassCells.end() && prevIt->second.vbSlot != NVR_OUTER_SLOT_NONE) {
 					detail::RetiredGrassSlots.push_back({ prevIt->second.vbSlot, detail::TickCounter });
 				}
 				detail::GrassCells[key] = std::move(lc);
+				detail::StaticInstsDirty = true;
 			} else {
-				if (lc.loadFailed && detail::Cells.find(key) != detail::Cells.end())
-					continue;
-				detail::Cells[key] = std::move(lc);
-				detail::OuterCoveredDirty = true;
+				if (lc.loadFailed) {
+					auto exIt = detail::Cells.find(key);
+					if (exIt != detail::Cells.end()) {
+						if (exIt->second.failedReloads < 255u) exIt->second.failedReloads++;
+						exIt->second.nextReloadRetryMs = GetTickCount64() + 5000ull * (uint64_t)exIt->second.failedReloads;
+						continue;
+					}
+				}
+				if (!lc.loadFailed && (cc.comp.flags & 1u) != 0u) {
+					auto exIt = detail::Cells.find(key);
+					if (exIt != detail::Cells.end() && exIt->second.insts.size() >= lc.insts.size()) {
+						if (exIt->second.failedReloads < 255u) exIt->second.failedReloads++;
+						exIt->second.nextReloadRetryMs = GetTickCount64() + 5000ull * (uint64_t)exIt->second.failedReloads;
+						continue;
+					}
+					const uint8_t prevFails = (exIt != detail::Cells.end()) ? exIt->second.failedReloads : 0u;
+					lc.loadedMinRadius   = 0xFFFFFFFFu;
+					lc.failedReloads     = (prevFails < 255u) ? (uint8_t)(prevFails + 1u) : 255u;
+					lc.nextReloadRetryMs = GetTickCount64() + 5000ull * (uint64_t)lc.failedReloads;
+				}
+				if (detail::Cells.find(key) != detail::Cells.end() && !lc.loadFailed && !detail::IsCellBaseReady(lc, false)) {
+					detail::PendingCell pc;
+					pc.data     = std::move(lc);
+					pc.queuedMs = GetTickCount64();
+					detail::PendingCells[key] = std::move(pc);
+				} else {
+					if (!lc.loadFailed && !lc.insts.empty()) {
+						detail::OuterCellGeneration++;
+						if (nearCheb <= nearLim) detail::OuterCasterGeneration++;
+					}
+					detail::PendingCells.erase(key);
+					detail::Cells[key] = std::move(lc);
+					detail::OuterCoveredDirty = true;
+					detail::StaticInstsDirty  = true;
+				}
+			}
+		}
+
+		if (!detail::PendingCells.empty()) {
+			const uint64_t pendNow = GetTickCount64();
+			const int32_t curGx = (Tes && Tes->gridCellArray) ? Tes->gridCellArray->worldX : detail::LastGridX;
+			const int32_t curGy = (Tes && Tes->gridCellArray) ? Tes->gridCellArray->worldY : detail::LastGridY;
+			const int32_t nearLim = detail::LastRIn + 1;
+			for (auto pit = detail::PendingCells.begin(); pit != detail::PendingCells.end(); ) {
+				if (detail::IsCellBaseReadyCached(pit->second.data, false) || pendNow >= pit->second.queuedMs + 5000ull) {
+					const int32_t nearCheb = (std::max)(std::abs(pit->second.data.cellX - curGx), std::abs(pit->second.data.cellY - curGy));
+					if (nearCheb <= nearLim) detail::OuterCasterGeneration++;
+					detail::Cells[pit->first] = std::move(pit->second.data);
+					detail::OuterCoveredDirty = true;
+					detail::StaticInstsDirty  = true;
+					detail::OuterCellGeneration++;
+					pit = detail::PendingCells.erase(pit);
+				} else {
+					++pit;
+				}
 			}
 		}
 
@@ -909,6 +1154,10 @@ namespace detail {
 		const bool gridMoved = detail::HasPrevGrid && (gx != prevGx || gy != prevGy);
 		const int32_t cellJump = gridMoved ? (std::max)(std::abs(gx - prevGx), std::abs(gy - prevGy)) : 0;
 		detail::HasPrevGrid = true;
+		if (gridMoved) {
+			detail::StaticInstsDirty = true;
+			detail::OuterGridMoveGeneration++;
+		}
 		if (gridMoved || !detail::OuterCoveredDirty) detail::OuterCoveredDirty = gridMoved ? true : detail::OuterCoveredDirty;
 		const int32_t rIn       = (int32_t)(grid->size / 2u);
 		const int32_t rOutObj   = (objGridTarget >= 7)   ? (int32_t)(objGridTarget / 2)   : rIn;
@@ -920,14 +1169,28 @@ namespace detail {
 		detail::LastROutObj = rOutObj; detail::LastROutTree = rOutTree; detail::LastROutGrass = rOutGrass;
 		detail::LastROut = (std::max)(rOutCell, (std::max)(rOutTer, rOutGrass));
 
-		if (gridMoved && !detail::HandedOffRefs.empty()) {
+		if (!detail::HandedOffRefs.empty()) {
+			uint32_t checkedUnloaded = 0u;
 			for (auto it = detail::HandedOffRefs.begin(); it != detail::HandedOffRefs.end(); ) {
-				const int32_t cx = (int32_t)(it->second >> 32);
-				const int32_t cy = (int32_t)(uint32_t)it->second;
-				if (std::abs(cx - gx) > rIn || std::abs(cy - gy) > rIn)
+				const int32_t cx = (int32_t)(it->second.cellKey >> 32);
+				const int32_t cy = (int32_t)(uint32_t)it->second.cellKey;
+				if (std::abs(cx - gx) > rIn || std::abs(cy - gy) > rIn) {
 					it = detail::HandedOffRefs.erase(it);
-				else
-					++it;
+					continue;
+				}
+				if ((uint32_t)(detail::TickCounter - it->second.lastSeenTick) > 4u && checkedUnloaded < 64u) {
+					checkedUnloaded++;
+					TESForm* ref = CdeclCall<TESForm*>(0x4839C0, it->first);
+					const bool alive = ref && !(ref->flags & 0x800u) &&
+						(ref->formType != 0x3Au || ((TESObjectREFR*)ref)->GetNode() != nullptr);
+					if (!alive) {
+						it = detail::HandedOffRefs.erase(it);
+						detail::StaticInstsDirty = true;
+						continue;
+					}
+					it->second.lastSeenTick = detail::TickCounter;
+				}
+				++it;
 			}
 		}
 
@@ -935,11 +1198,34 @@ namespace detail {
 		{
 			bool evictedAny = false;
 			const int32_t evictObj = (std::max)(rOutCell, 9);
+			for (auto it = detail::PendingCells.begin(); it != detail::PendingCells.end(); ) {
+				if (std::abs(it->second.data.cellX - gx) > evictObj || std::abs(it->second.data.cellY - gy) > evictObj) {
+					if (detail::Cells.find(it->first) == detail::Cells.end()) {
+						NvrAssetRequest evReq = {};
+						evReq.op     = NVR_ASSET_OP_EVICT_OUTER_CELL;
+						evReq.minMip = (uint32_t)it->second.data.cellX;
+						evReq.maxDim = (uint32_t)it->second.data.cellY;
+						evReq.flags  = 0u;
+						AssetBank::SubmitRequest(evReq);
+					}
+					it = detail::PendingCells.erase(it);
+					evictedAny = true;
+				} else
+					++it;
+			}
 			for (auto it = detail::Cells.begin(); it != detail::Cells.end(); ) {
 				if (std::abs(it->second.cellX - gx) > evictObj || std::abs(it->second.cellY - gy) > evictObj) {
+					NvrAssetRequest evReq = {};
+					evReq.op     = NVR_ASSET_OP_EVICT_OUTER_CELL;
+					evReq.minMip = (uint32_t)it->second.cellX;
+					evReq.maxDim = (uint32_t)it->second.cellY;
+					evReq.flags  = 0u;
+					AssetBank::SubmitRequest(evReq);
 					it = detail::Cells.erase(it);
 					evictedAny = true;
 					detail::OuterCoveredDirty = true;
+					detail::StaticInstsDirty  = true;
+					detail::OuterCellGeneration++;
 				} else
 					++it;
 			}
@@ -950,6 +1236,8 @@ namespace detail {
 						detail::RetiredTerrainSlots.push_back({ it->second.vbSlot, detail::TickCounter });
 					it = detail::TerrainCells.erase(it);
 					evictedAny = true;
+					detail::StaticInstsDirty = true;
+					detail::OuterCellGeneration++;
 				} else
 					++it;
 			}
@@ -960,6 +1248,8 @@ namespace detail {
 						detail::RetiredGrassSlots.push_back({ it->second.vbSlot, detail::TickCounter });
 					it = detail::GrassCells.erase(it);
 					evictedAny = true;
+					detail::StaticInstsDirty = true;
+					detail::OuterCellGeneration++;
 				} else
 					++it;
 			}
@@ -977,6 +1267,13 @@ namespace detail {
 				markMap(detail::TerrainCells);
 				markMap(detail::Cells);
 				markMap(detail::GrassCells);
+				for (const auto& kv : detail::PendingCells) {
+					for (const detail::CellInst& ci : kv.second.data.insts) {
+						auto mark = [&](int32_t tid) { if (tid >= 0 && (size_t)tid < used.size()) used[tid] = 1u; };
+						mark(ci.diffTexId); mark(ci.normTexId); mark(ci.glowTexId);
+						for (int e = 0; e < 5; e++) mark(ci.extraTexId[e]);
+					}
+				}
 
 				for (size_t i = 0; i < detail::PendingTexIds.size(); ) {
 					const int32_t pid = detail::PendingTexIds[i];
@@ -1005,10 +1302,12 @@ namespace detail {
 						i++;
 					}
 				}
+				bool anyTexFreed = false;
 				for (size_t ti = 0; ti < detail::Textures.size(); ti++) {
 					if (used[ti]) continue;
 					detail::TexEntry& te = detail::Textures[ti];
 					if (!te.ready && !te.image && !te.remoteId && te.path.empty()) continue;
+					if (te.ready) anyTexFreed = true;
 					if (te.slot != 0u && detail::AssetExt) detail::AssetExt->UnregisterBindlessSlot(te.slot);
 					if (te.image) te.image->Release();
 					if (te.remoteId) AssetBank::ReleaseRemoteResource(te.remoteId);
@@ -1016,6 +1315,9 @@ namespace detail {
 					if (!te.path.empty()) detail::TexPathToId.erase(te.path);
 					te = detail::TexEntry{};
 					detail::FreeTexIds.push_back((int32_t)ti);
+				}
+				if (anyTexFreed) {
+					detail::OuterCellGeneration++;
 				}
 				detail::MatCache.clear();
 			}
@@ -1106,11 +1408,19 @@ namespace detail {
 		bool anyRing3TerOrObjMissing = false;
 		const uint32_t vramMB = AssetBank::GetDeviceLocalVramMB();
 		const bool is8GbGpu = (vramMB > 0u && vramMB <= 8704u);
-		const int32_t kFullDetailObjRing = is8GbGpu ? 8 : 12; // 17x17 full detail on <=8.5GB GPUs (25x25 on >8.5GB); outer rings to 33x33 use 96u landmark tier
-		const uint64_t outerTexBudgetBytes = is8GbGpu ? (512ull << 20) : ((vramMB <= 12800u) ? (1536ull << 20) : (3072ull << 20));
+		const int32_t kFullDetailObjRing = is8GbGpu ? 9 : 12;
+		uint64_t vramBudget = 0ull, vramUsage = 0ull;
+		double vramFrac = 0.0;
+		if (AssetBank::GetVramBudget(vramBudget, vramUsage) && vramBudget > 0ull)
+			vramFrac = (double)vramUsage / (double)vramBudget;
+		const uint64_t outerTexBudgetBytes = is8GbGpu
+			? ((AssetBank::SupportsSlabs() && vramFrac < 0.96) ? (768ull << 20) : (512ull << 20))
+			: ((vramMB <= 12800u) ? (1536ull << 20) : (3072ull << 20));
+		const size_t maxLiveTexCap = is8GbGpu ? ((AssetBank::SupportsSlabs() && vramFrac < 0.96) ? 3200u : 2400u) : 4800u;
 
 		// 1. Scan outer terrain ring
 		detail::ActiveTerrainKeys.clear();
+		detail::HasInnerTerTail = false;
 		int32_t maxTerRing = rIn;
 		std::vector<int32_t> tCounts(rOutTer + 1, 0), tReady(rOutTer + 1, 0);
 		std::vector<int32_t> tFwdCounts(rOutTer + 1, 0), tFwdReady(rOutTer + 1, 0);
@@ -1121,8 +1431,10 @@ namespace detail {
 					const int32_t cx = gx + dx, cy = gy + dy;
 					const int64_t k = detail::CellKey(cx, cy);
 					if (cheb <= rIn) {
-						if (!isInnerLandHandedOff(k) && detail::TerrainCells.find(k) != detail::TerrainCells.end())
+						if (!isInnerLandHandedOff(k) && detail::TerrainCells.find(k) != detail::TerrainCells.end()) {
 							detail::ActiveTerrainKeys.emplace_back(k, dx * dx + dy * dy);
+							detail::HasInnerTerTail = true;
+						}
 						continue;
 					}
 					tCounts[cheb]++;
@@ -1130,7 +1442,7 @@ namespace detail {
 					if (fwd) tFwdCounts[cheb]++;
 					auto it = detail::TerrainCells.find(k);
 					if (it != detail::TerrainCells.end()) {
-						if (detail::IsCellBaseReady(it->second, true)) {
+						if (detail::IsCellBaseReadyCached(it->second, true)) {
 							tReady[cheb]++;
 							if (fwd) tFwdReady[cheb]++;
 						}
@@ -1162,6 +1474,7 @@ namespace detail {
 
 		// 2. Scan outer static object + tree/bush ring
 		detail::ActiveOuterKeys.clear();
+		detail::HasInnerObjTail = false;
 		int32_t maxObjRing = rIn;
 		std::vector<int32_t> oCounts(rOutCell + 1, 0), oReady(rOutCell + 1, 0);
 		std::vector<int32_t> oFwdCounts(rOutCell + 1, 0), oFwdReady(rOutCell + 1, 0);
@@ -1184,23 +1497,44 @@ namespace detail {
 									break;
 								}
 							}
-							if (anyPending)
+							if (anyPending) {
 								detail::ActiveOuterKeys.emplace_back(k, dx * dx + dy * dy);
+								detail::HasInnerObjTail = true;
+							}
+						}
+						if (cheb == rIn) {
+							auto pendIt = detail::PendingCells.find(k);
+							const bool pendFull = (pendIt != detail::PendingCells.end() && pendIt->second.data.loadedMinRadius == 0u);
+							if (itIn == detail::Cells.end()) {
+								if (!pendFull && !isCellInFlight(0, cx, cy)) {
+									const int32_t prio = cellLoadPriority(dx, dy);
+									cands.push_back({ 0, cx, cy, cheb, prio * 4 + 3, 0u });
+								}
+							} else if (itIn->second.loadedMinRadius > 0u && !pendFull && !isCellInFlight(0, cx, cy) &&
+							           itIn->second.failedReloads < 3u && nowMs >= itIn->second.nextReloadRetryMs) {
+								const int32_t prio = cellLoadPriority(dx, dy);
+								cands.push_back({ 0, cx, cy, cheb, prio * 4 + 3, 0u });
+							}
 						}
 						continue;
 					}
 					oCounts[cheb]++;
 					const bool fwd = isFwdCell(dx, dy);
 					if (fwd) oFwdCounts[cheb]++;
-					const uint32_t wantMinRad = (cheb <= kFullDetailObjRing) ? 0u : 96u;
+					const uint32_t wantMinRad = is8GbGpu
+						? ((cheb <= 5) ? 0u : ((cheb <= 7) ? 24u : ((cheb <= 9) ? 56u : 120u)))
+						: ((cheb <= 7) ? 0u : ((cheb <= 10) ? 24u : ((cheb <= 12) ? 56u : 120u)));
 					auto it = detail::Cells.find(k);
 					if (it != detail::Cells.end()) {
-						if (detail::IsCellBaseReady(it->second, false)) {
+						if (detail::IsCellBaseReadyCached(it->second, false, cheb <= rIn + 1)) {
 							oReady[cheb]++;
 							if (fwd) oFwdReady[cheb]++;
 						}
 						detail::ActiveOuterKeys.emplace_back(k, dx * dx + dy * dy);
-						if (it->second.loadedMinRadius > wantMinRad && !isCellInFlight(0, cx, cy)) {
+						auto pendIt = detail::PendingCells.find(k);
+						const bool pendCoversTier = (pendIt != detail::PendingCells.end() && pendIt->second.data.loadedMinRadius <= wantMinRad);
+						if (it->second.loadedMinRadius > wantMinRad && !pendCoversTier && !isCellInFlight(0, cx, cy) &&
+						    it->second.failedReloads < 3u && nowMs >= it->second.nextReloadRetryMs) {
 							const int32_t prio = cellLoadPriority(dx, dy);
 							cands.push_back({ 0, cx, cy, cheb, prio * 4 + 1, wantMinRad });
 						}
@@ -1232,17 +1566,20 @@ namespace detail {
 		// Smooth camera-centered circular horizon radius update with hysteresis (no collapse on fast flight!)
 		auto updateSmoothRadius = [&](float& smoothR, int32_t maxRing, int32_t ring3FwdReady, int32_t ring3FwdTotal) {
 			const float targetR = (maxRing > rIn) ? ((float)maxRing * 4096.0f - 256.0f) : 0.0f;
-			if (cellJump >= 3) {
+			if (cellJump >= 8) {
 				smoothR = targetR;
 			} else if (targetR <= 0.0f) {
-				if (smoothR > 0.0f && ring3FwdTotal > 0 && ring3FwdReady * 2 >= ring3FwdTotal)
-					smoothR = (std::max)((float)rIn * 4096.0f + 1024.0f, smoothR - 6144.0f * dt);
-				else
-					smoothR = 0.0f;
+				if (smoothR > 0.0f) {
+					if (ring3FwdTotal > 0 && ring3FwdReady * 2 >= ring3FwdTotal)
+						smoothR = (std::max)((float)rIn * 4096.0f + 1024.0f, smoothR - 6144.0f * dt);
+					else
+						smoothR = (std::max)(0.0f, smoothR - 8192.0f * dt);
+				}
 			} else if (smoothR <= 0.0f) {
 				smoothR = (std::min)(targetR, (float)rIn * 4096.0f + 14336.0f * dt);
 			} else if (targetR < smoothR) {
-				smoothR = (std::max)(targetR, smoothR - 8192.0f * dt);
+				if (smoothR - targetR > 2048.0f)
+					smoothR = (std::max)(targetR, smoothR - 4096.0f * dt);
 			} else {
 				smoothR = (std::min)(targetR, smoothR + 14336.0f * dt);
 			}
@@ -1250,6 +1587,34 @@ namespace detail {
 		const int32_t ring3Idx = rIn + 1;
 		updateSmoothRadius(detail::SmoothTerRadius, maxTerRing, (rOutTer > rIn) ? tFwdReady[ring3Idx] : 0, (rOutTer > rIn) ? tFwdCounts[ring3Idx] : 0);
 		updateSmoothRadius(detail::SmoothObjRadius, maxObjRing, (rOutObj > rIn) ? oFwdReady[ring3Idx] : 0, (rOutObj > rIn) ? oFwdCounts[ring3Idx] : 0);
+		const bool terActiveNow = detail::SmoothTerRadius > 0.0f;
+		const bool objActiveNow = detail::SmoothObjRadius > 0.0f;
+		if (terActiveNow != detail::LastSmoothTerActive || objActiveNow != detail::LastSmoothObjActive) {
+			detail::LastSmoothTerActive = terActiveNow;
+			detail::LastSmoothObjActive = objActiveNow;
+			detail::StaticInstsDirty = true;
+			detail::LastShadowGenTerR = detail::SmoothTerRadius;
+			detail::LastShadowGenObjR = detail::SmoothObjRadius;
+			detail::OuterCellGeneration++;
+		} else if (fabsf(detail::SmoothTerRadius - detail::LastShadowGenTerR) >= 1024.0f ||
+		           fabsf(detail::SmoothObjRadius - detail::LastShadowGenObjR) >= 1024.0f) {
+			detail::LastShadowGenTerR = detail::SmoothTerRadius;
+			detail::LastShadowGenObjR = detail::SmoothObjRadius;
+			detail::OuterCellGeneration++;
+		}
+		if (!detail::ActiveOuterKeys.empty()) {
+			const size_t nCells = detail::ActiveOuterKeys.size();
+			const size_t nPoll = (std::min<size_t>)(nCells, 4u);
+			for (size_t k = 0; k < nPoll; k++) {
+				const size_t idx = (detail::DisabledPollCursor + k) % nCells;
+				auto cit = detail::Cells.find(detail::ActiveOuterKeys[idx].first);
+				if (cit != detail::Cells.end() && detail::RefreshCellDisabled(cit->second)) {
+					detail::StaticInstsDirty = true;
+					detail::OuterCasterGeneration++;
+				}
+			}
+			detail::DisabledPollCursor = (uint32_t)((detail::DisabledPollCursor + nPoll) % nCells);
+		}
 
 		// 3. Scan outer batched grass ring (starts at cheb >= rIn to bridge the engine grass fade cleanly)
 		detail::ActiveGrassKeys.clear();
@@ -1287,12 +1652,13 @@ namespace detail {
 			size_t slotIdx = 0;
 			for (size_t i = 0; i < cands.size() && slotIdx < freeSlots.size(); i++) {
 				const CandCell& c = cands[i];
-				if ((liveTex > (is8GbGpu ? 2400u : 4800u) || detail::LiveTexVramBytes >= outerTexBudgetBytes) && c.cheb > kFullDetailObjRing) {
-					if (!detail::LoggedVramBudgetCap && detail::LiveTexVramBytes >= outerTexBudgetBytes) {
+				if (c.mode != 1 && c.cheb > kFullDetailObjRing &&
+				    (liveTex > maxLiveTexCap || detail::LiveTexVramBytes >= outerTexBudgetBytes || vramFrac >= 0.99)) {
+					if (!detail::LoggedVramBudgetCap) {
 						detail::LoggedVramBudgetCap = true;
-						Logger::Log("UNOFFICIAL OuterRingLod: outer texture VRAM budget reached (%.1f/%.1f MB, liveTex=%u) - pausing far landmark rings beyond %dx%d",
+						Logger::Log("UNOFFICIAL OuterRingLod: outer texture VRAM budget reached (%.1f/%.1f MB, liveTex=%u, vram=%.1f%%) - pausing far landmark rings beyond %dx%d",
 							(double)detail::LiveTexVramBytes / (1024.0 * 1024.0), (double)outerTexBudgetBytes / (1024.0 * 1024.0),
-							(unsigned)liveTex, kFullDetailObjRing * 2 + 1, kFullDetailObjRing * 2 + 1);
+							(unsigned)liveTex, vramFrac * 100.0, kFullDetailObjRing * 2 + 1, kFullDetailObjRing * 2 + 1);
 					}
 					continue;
 				}
@@ -1337,6 +1703,14 @@ namespace detail {
 		return detail::SmoothObjRadius > 0.0f;
 	}
 
+	inline float GetActiveObjRadius() {
+		return detail::SmoothObjRadius;
+	}
+
+	inline float GetActiveTerRadius() {
+		return detail::SmoothTerRadius;
+	}
+
 	inline bool IsStreamingHot() {
 		return !detail::WorldScanned
 			|| detail::ActiveMaxObjRing <= detail::LastRIn
@@ -1355,7 +1729,7 @@ namespace detail {
 
 	inline bool GetActiveTreeBillboardClipParams(float ditherOff, float outClip[4]) {
 		if (detail::SmoothObjRadius <= 0.0f || detail::LastROutGrass < detail::LastRIn + 1) return false;
-		const float bushRad = ((float)detail::LastROutGrass - 0.15f) * 4096.0f;
+		const float bushRad = ((float)detail::LastROutGrass + 0.15f) * 4096.0f;
 		const float r = (std::min)(detail::SmoothObjRadius, bushRad);
 		if (r <= (float)detail::LastRIn * 4096.0f) return false;
 		outClip[0] = r;
@@ -1367,6 +1741,14 @@ namespace detail {
 
 	inline uint32_t GetShadowGeneration() {
 		return detail::OuterCellGeneration;
+	}
+
+	inline uint32_t GetGridMoveGeneration() {
+		return detail::OuterGridMoveGeneration;
+	}
+
+	inline uint32_t GetCasterGeneration() {
+		return detail::OuterCasterGeneration;
 	}
 
 	inline bool GetActiveTerrainClipParams(float ditherOff, float outClip[4]) {
@@ -1394,333 +1776,420 @@ namespace detail {
 		outFade[3] = outerEnd;
 	}
 
-	template <typename Vec, typename FlushFn>
-	inline void BuildInstancesChunked(const double camOrigin[3], Vec& out, uint32_t chunkCap, uint32_t maxInstances, const float (*frustumPlanes)[4], FlushFn&& onFlush) {
-		out.clear();
-		if (!HasRenderableData() || !chunkCap || !maxInstances) return;
+	namespace detail {
+		template <typename InstT>
+		inline bool PackOuterInstance(
+			const CellInst& src,
+			const double anchor[3],
+			float instFade,
+			int32_t cellCheb,
+			bool isBush,
+			bool isOuterGrass,
+			bool isOuterWater,
+			bool isTerrainSplat,
+			InstT& inst)
+		{
+			if (isOuterWater) return false;
+			auto resolveSlot = [](int32_t tid) -> UINT {
+				if (tid >= 0 && (size_t)tid < Textures.size() && Textures[tid].ready)
+					return Textures[tid].slot;
+				return 0u;
+			};
+			const UINT diffSlot = resolveSlot(src.diffTexId);
+			if (!isTerrainSplat && !isOuterWater && diffSlot == 0u) return false;
 
-		constexpr uint64_t kHoldMs = 250ull;
-		constexpr uint64_t kFadeMs = 600ull;
+			const UINT normSlot = resolveSlot(src.normTexId);
+			const UINT glowSlot = resolveSlot(src.glowTexId);
+
+			inst = {};
+			inst.row0[0] = src.rotScale[0]; inst.row0[1] = src.rotScale[1]; inst.row0[2] = src.rotScale[2];
+			inst.row0[3] = (float)((double)src.pos[0] - anchor[0]);
+			inst.row1[0] = src.rotScale[3]; inst.row1[1] = src.rotScale[4]; inst.row1[2] = src.rotScale[5];
+			inst.row1[3] = (float)((double)src.pos[1] - anchor[1]);
+			inst.row2[0] = src.rotScale[6]; inst.row2[1] = src.rotScale[7]; inst.row2[2] = src.rotScale[8];
+			inst.row2[3] = (float)((double)src.pos[2] - anchor[2]) - ((isOuterWater && cellCheb <= LastRIn) ? 2.0f : 0.0f);
+
+			inst.bmin[0] = src.bmin[0]; inst.bmin[1] = src.bmin[1]; inst.bmin[2] = src.bmin[2];
+			inst.bmin[3] = src.alphaRef;
+			inst.bmax[0] = src.bmax[0]; inst.bmax[1] = src.bmax[1]; inst.bmax[2] = src.bmax[2];
+			inst.bmax[3] = instFade;
+
+			inst.geom[0] = src.firstIndex;
+			inst.geom[1] = src.indexCount;
+			inst.geom[2] = (UInt32)src.vertexOffset;
+			uint32_t fl  = src.flags | 0x0008u | 0x2000u; // HAS_SUN | IS_EXTERIOR
+			if (isBush) fl |= 0x00040000u; // GW_FLAG_OUTER_BUSH (tied to grass distance)
+			if (((fl >> 8u) & 0xFu) == 0u) fl |= (1u << 8u); // default matClass=1 for non-terrain
+			if (!isTerrainSplat && glowSlot == 0u) fl &= ~0x8000u;
+
+			if (isTerrainSplat) {
+				inst.geom[3] = fl;
+				const UINT d0 = diffSlot;
+				const UINT d1 = glowSlot;
+				const UINT d2 = resolveSlot(src.extraTexId[0]);
+				const UINT d3 = resolveSlot(src.extraTexId[1]);
+				const UINT dFall = d0 ? d0 : (d1 ? d1 : (d2 ? d2 : d3));
+				inst.tex[0] = d0 ? d0 : dFall;
+				inst.tex[1] = d1 ? d1 : dFall;
+				inst.tex[2] = d2 ? d2 : dFall;
+				inst.tex[3] = d3 ? d3 : dFall;
+
+				const uint32_t nSlots[4] = {
+					normSlot,
+					resolveSlot(src.extraTexId[2]),
+					resolveSlot(src.extraTexId[3]),
+					resolveSlot(src.extraTexId[4])
+				};
+				memcpy(inst.matParams, nSlots, sizeof(nSlots));
+				inst.matParams2[0] = 0.0f;
+				inst.matParams2[1] = 0.04f;
+				inst.matParams2[2] = 10.0f;
+				inst.matParams2[3] = -1.0f;
+			} else if (isOuterWater) {
+				inst.geom[3] = fl;
+				inst.tex[0] = diffSlot;
+				inst.tex[1] = normSlot ? normSlot : diffSlot;
+				inst.tex[2] = 0u;
+				inst.tex[3] = 0u;
+				inst.matParams[0]  = -1.0f;
+				inst.matParams[1]  = 0.0f;
+				inst.matParams[2]  = src.emit[0];
+				inst.matParams[3]  = src.emit[1];
+				inst.matParams2[0] = src.emit[2];
+				inst.matParams2[1] = 0.02f;
+				inst.matParams2[2] = 10.0f;
+				inst.matParams2[3] = -1.0f;
+			} else {
+				const UINT envMaskSlot = (!isOuterGrass && src.extraTexId[1] >= 0) ? resolveSlot(src.extraTexId[1]) : 0u;
+				const bool hasEnvMask  = !isOuterGrass && (src.extraTexId[1] >= 0) && (envMaskSlot != 0u);
+				const float emitLuma   = 0.2126f * src.emit[0] + 0.7152f * src.emit[1] + 0.0722f * src.emit[2];
+				const bool isEmissive  = emitLuma > 0.25f;
+
+				OuterMatResolved mr = {};
+				if (!isOuterGrass && MatResolver && src.diffTexId >= 0 && (size_t)src.diffTexId < Textures.size()) {
+					const uint64_t mkey = ((uint64_t)(uint32_t)src.diffTexId << 16)
+						| (uint64_t)(fl & 0xC004u)
+						| (hasEnvMask ? 1ull : 0ull)
+						| (isEmissive ? 2ull : 0ull);
+					auto mit = MatCache.find(mkey);
+					if (mit != MatCache.end()) {
+						mr = mit->second;
+					} else {
+						MatResolver(Textures[src.diffTexId].path.c_str(), fl, src.envMapScale, hasEnvMask, src.specPower, isEmissive, mr);
+						if (MatCache.size() >= 8192u) MatCache.clear();
+						MatCache.emplace(mkey, mr);
+					}
+					if (mr.matClass > 0u && mr.matClass <= 15u)
+						fl = (fl & ~0x0F00u) | ((uint32_t)mr.matClass << 8u);
+				}
+				const UINT rmaosSlot = (!isOuterGrass && mr.rmaosOn) ? resolveSlot(src.extraTexId[0]) : 0u;
+
+				const bool isSpecular  = (fl & 0x0004u) != 0u;
+				const bool isEnvMapped = (fl & 0x4000u) != 0u;
+				const bool useEnvMap   = !isOuterGrass && (rmaosSlot == 0u) && isEnvMapped && mr.envLive;
+				if (!useEnvMap) fl &= ~0x4000u;
+				if (mr.noHighlightGlobal && !isSpecular && !useEnvMap) fl |= 0x0080u;
+				inst.geom[3] = fl;
+
+				inst.tex[0] = diffSlot;
+				inst.tex[1] = normSlot;
+				inst.tex[2] = glowSlot;
+				inst.tex[3] = (rmaosSlot != 0u) ? rmaosSlot : (useEnvMap ? envMaskSlot : 0u);
+
+				const float baseShine = std::clamp(src.specPower, 2.0f, 2048.0f);
+				const float packedShine = mr.replaceAuthored ? -baseShine : baseShine;
+				if (rmaosSlot != 0u) {
+					inst.matParams[0]  = mr.roughMin;
+					inst.matParams[1]  = (mr.hasRule && mr.metal <= 0.0f) ? -1.0f : 0.0f;
+					inst.matParams[2]  = src.emit[0];
+					inst.matParams[3]  = src.emit[1];
+					inst.matParams2[0] = src.emit[2];
+					inst.matParams2[1] = -(1.0f + std::clamp(mr.rmaosAoStrength, 0.0f, 4.0f) + (mr.rmaosMetalFromMap ? 8.0f : 0.0f));
+					inst.matParams2[2] = packedShine;
+					inst.matParams2[3] = mr.roughMax;
+				} else {
+					inst.matParams[0]  = mr.roughMin;
+					inst.matParams[1]  = useEnvMap ? (std::clamp(src.envMapScale, 0.0f, 4.0f) * mr.envAmount) : mr.metal;
+					inst.matParams[2]  = src.emit[0];
+					inst.matParams[3]  = src.emit[1];
+					inst.matParams2[0] = src.emit[2];
+					inst.matParams2[1] = useEnvMap ? mr.envNoMask : 0.04f;
+					inst.matParams2[2] = packedShine;
+					inst.matParams2[3] = mr.roughMax;
+				}
+			}
+			return true;
+		}
+	} // namespace detail
+
+	template <typename InstT, typename UploadFn>
+	inline bool SyncPersistentInstances(
+		const double camOrigin[3],
+		uint32_t maxInstances,
+		double outAnchor[3],
+		uint32_t& outTotalCount,
+		UploadFn&& uploadSpan)
+	{
+		outTotalCount = 0u;
+		if (!HasRenderableData() || maxInstances <= 4096u) {
+			detail::NearRefsSeen.clear();
+			return false;
+		}
+
+		if (!detail::HasOuterAnchor ||
+		    fabs(camOrigin[0] - detail::OuterAnchor[0]) > 65536.0 ||
+		    fabs(camOrigin[1] - detail::OuterAnchor[1]) > 65536.0 ||
+		    fabs(camOrigin[2] - detail::OuterAnchor[2]) > 65536.0) {
+			detail::OuterAnchor[0] = camOrigin[0];
+			detail::OuterAnchor[1] = camOrigin[1];
+			detail::OuterAnchor[2] = camOrigin[2];
+			detail::HasOuterAnchor   = true;
+			detail::StaticInstsDirty = true;
+		}
+		if (TheSettingManager) {
+			const uint32_t rev = TheSettingManager->SettingsRevision;
+			if (rev != detail::LastMatSettingsRev) {
+				detail::LastMatSettingsRev = rev;
+				detail::MatCache.clear();
+				detail::StaticInstsDirty = true;
+			}
+		}
+		outAnchor[0] = detail::OuterAnchor[0];
+		outAnchor[1] = detail::OuterAnchor[1];
+		outAnchor[2] = detail::OuterAnchor[2];
+
+		constexpr uint64_t kHoldMs    = 250ull;
+		constexpr uint64_t kFadeMs    = 600ull;
 		constexpr uint64_t kHandoffMs = kHoldMs + kFadeMs;
 		const uint64_t nowMs = GetTickCount64();
 
-		auto boxOutsideCam = [&](int32_t cellX, int32_t cellY) -> bool {
-			if (!frustumPlanes) return false;
-			const float x0 = (float)((double)cellX * 4096.0 - camOrigin[0]) - 1024.0f;
-			const float y0 = (float)((double)cellY * 4096.0 - camOrigin[1]) - 1024.0f;
-			const float z0 = (float)(-32768.0 - camOrigin[2]);
-			const float x1 = (float)((double)(cellX + 1) * 4096.0 - camOrigin[0]) + 1024.0f;
-			const float y1 = (float)((double)(cellY + 1) * 4096.0 - camOrigin[1]) + 1024.0f;
-			const float z1 = (float)(98304.0 - camOrigin[2]);
-			const float cx = 0.5f * (x0 + x1), cy = 0.5f * (y0 + y1), cz = 0.5f * (z0 + z1);
-			const float ex = 0.5f * (x1 - x0), ey = 0.5f * (y1 - y0), ez = 0.5f * (z1 - z0);
-			for (int p = 0; p < 6; p++) {
-				const float* pl = frustumPlanes[p];
-				const float d = pl[0] * cx + pl[1] * cy + pl[2] * cz + pl[3];
-				const float r = fabsf(pl[0]) * ex + fabsf(pl[1]) * ey + fabsf(pl[2]) * ez;
-				if (d + r < -2048.0f) return true;
-			}
-			return false;
-		};
+		static std::vector<InstT> sTailScratch;
+		const uint32_t staticCap = maxInstances - 4096u;
 
-		double fwdX = 0.0, fwdY = 0.0, fwdZ = 0.0;
-		bool hasFwd = false;
-		if (TheRenderManager) {
-			const double fx = TheRenderManager->CameraForward.x;
-			const double fy = TheRenderManager->CameraForward.y;
-			const double fz = TheRenderManager->CameraForward.z;
-			const double fl = sqrt(fx * fx + fy * fy + fz * fz);
-			if (fl > 1.0e-4) { fwdX = fx / fl; fwdY = fy / fl; fwdZ = fz / fl; hasFwd = true; }
+		if (detail::HasFadingGrass) {
+			static uint64_t sLastGrassPromoteMs = 0ull;
+			bool anyExpired = false;
+			bool anyStillInTail = false;
+			for (const auto& kd : detail::ActiveGrassKeys) {
+				auto cit = detail::GrassCells.find(kd.first);
+				if (cit == detail::GrassCells.end() || cit->second.readySinceMs == 0ull) continue;
+				if (nowMs >= cit->second.readySinceMs + 500ull)
+					anyExpired = true;
+				else
+					anyStillInTail = true;
+			}
+			const bool promoteNow = anyExpired && (detail::StaticInstsDirty || (nowMs >= sLastGrassPromoteMs + 500ull));
+			if (promoteNow) {
+				sLastGrassPromoteMs = nowMs;
+				for (const auto& kd : detail::ActiveGrassKeys) {
+					auto cit = detail::GrassCells.find(kd.first);
+					if (cit != detail::GrassCells.end() && cit->second.readySinceMs != 0ull && nowMs >= cit->second.readySinceMs + 500ull)
+						cit->second.readySinceMs = 0ull;
+				}
+				detail::StaticInstsDirty = true;
+			}
+			detail::HasFadingGrass = anyStillInTail || (anyExpired && !promoteNow);
 		}
 
-		uint32_t bushEmitted = 0;
-		uint32_t waterEmitted = 0;
-		uint32_t grassEmitted = 0;
-		uint32_t totalEmitted = 0;
-		auto emitCellList = [&](const std::vector<std::pair<int64_t, int32_t>>& keys, const std::unordered_map<int64_t, detail::LoadedCell>& cellMap, bool filterObjTree, bool allowBehindCull, bool outerClipReady, bool isGrassList) {
-		for (const auto& kd : keys) {
-			if (totalEmitted >= maxInstances) break;
-			auto cit = cellMap.find(kd.first);
-			if (cit == cellMap.end()) continue;
-			if (boxOutsideCam(cit->second.cellX, cit->second.cellY)) continue;
-			if (!frustumPlanes && allowBehindCull && hasFwd && fabs(fwdZ) < 0.70) {
-				// Fallback behind-cull when frustum planes aren't passed
-				const double relX = ((double)cit->second.cellX + 0.5) * 4096.0 - camOrigin[0];
-				const double relY = ((double)cit->second.cellY + 0.5) * 4096.0 - camOrigin[1];
-				const double hLen = sqrt(fwdX * fwdX + fwdY * fwdY);
-				if (hLen > 1.0e-4 && (relX * (fwdX / hLen) + relY * (fwdY / hLen)) < -8192.0) continue;
-			}
-			const int32_t cellCheb = (std::max)(std::abs(cit->second.cellX - detail::LastGridX), std::abs(cit->second.cellY - detail::LastGridY));
-			if (!filterObjTree && !isGrassList && cellCheb > detail::LastRIn && !outerClipReady) continue;
+		if (detail::StaticInstsDirty) {
+			std::vector<InstT> staticScratch;
+			staticScratch.reserve(4096u);
+			uint32_t bushEmitted = 0u, waterEmitted = 0u, grassEmitted = 0u;
+			const int grassGridSetting = detail::ReadOuterGrassGridSetting();
 
-			float cellFade = 1.0f;
-			if (!filterObjTree && !isGrassList && cellCheb <= detail::LastRIn) {
-				cellFade = -1.0f; // negative sign marks handing-off outer terrain cell for Z-nudge + complementary IGN
-				auto rit = detail::InnerLandReadyMs.find(kd.first);
-				if (rit != detail::InnerLandReadyMs.end() && nowMs > rit->second + kHoldMs) {
-					const uint64_t el = nowMs - (rit->second + kHoldMs);
-					if (el >= kFadeMs) continue;
-					cellFade = -std::clamp(1.0f - (float)el / (float)kFadeMs, 0.02f, 0.995f);
-				}
-			}
+			auto emitStaticCells = [&](const std::vector<std::pair<int64_t, int32_t>>& keys, const std::unordered_map<int64_t, detail::LoadedCell>& cellMap, bool filterObjTree, bool outerClipReady, bool isGrassList) {
+				for (const auto& kd : keys) {
+					if (staticScratch.size() >= staticCap) break;
+					auto cit = cellMap.find(kd.first);
+					if (cit == cellMap.end()) continue;
+					const int32_t cellCheb = (std::max)(std::abs(cit->second.cellX - detail::LastGridX), std::abs(cit->second.cellY - detail::LastGridY));
+					if (!isGrassList && cellCheb <= detail::LastRIn) continue;
+					if (isGrassList && cit->second.readySinceMs != 0ull) continue;
+					if (!filterObjTree && !isGrassList && !outerClipReady) continue;
 
-			for (const detail::CellInst& src : cit->second.insts) {
-				if (totalEmitted >= maxInstances) break;
-				const bool isTree = (src.xespFlags & 0x80u) != 0u;
-				const bool isBush = (src.xespFlags & 0x40u) != 0u;
-				const bool isSpt  = (src.xespFlags & 0x20u) != 0u;
-				if (filterObjTree) {
-					if (isBush) {
-						if (detail::LastROutGrass < detail::LastRIn || detail::ReadOuterGrassGridSetting() < 5 || cellCheb > detail::LastROutGrass) continue;
-					} else {
-						if (cellCheb > detail::LastRIn && !outerClipReady) continue;
-						if (isTree ? (cellCheb > detail::LastROutTree) : (cellCheb > detail::LastROutObj)) continue;
+					for (const detail::CellInst& src : cit->second.insts) {
+						if (staticScratch.size() >= staticCap) break;
+						if (src.disabledCached) continue;
+						const bool isTree = (src.xespFlags & 0x80u) != 0u;
+						const bool isBush = (src.xespFlags & 0x40u) != 0u;
+						if (filterObjTree) {
+							if (isBush) {
+								if (detail::LastROutGrass < detail::LastRIn || grassGridSetting < 5 || cellCheb > detail::LastROutGrass) continue;
+							} else {
+								if (!outerClipReady) continue;
+								if (isTree ? (cellCheb > detail::LastROutTree) : (cellCheb > detail::LastROutObj)) continue;
+							}
+						}
+						const bool isTerrainSplat = (((src.flags >> 8u) & 0xFu) == 4u);
+						const bool isOuterGrass   = (src.flags & 0x00020000u) != 0u;
+						const bool isOuterWater   = (src.flags & 0x00080000u) != 0u;
+
+						InstT inst;
+						if (!detail::PackOuterInstance(src, detail::OuterAnchor, 1.0f, cellCheb, isBush, isOuterGrass, isOuterWater, isTerrainSplat, inst))
+							continue;
+						if (isBush) bushEmitted++;
+						if (isOuterWater) waterEmitted++;
+						if (isOuterGrass) grassEmitted++;
+						staticScratch.push_back(inst);
 					}
 				}
+			};
 
-				float instFade = cellFade;
-				TESForm* ref = src.refFid ? CdeclCall<TESForm*>(0x4839C0, src.refFid) : nullptr;
-				if (ref && (ref->flags & 0x800u)) continue; // live disabled check
+			emitStaticCells(detail::ActiveTerrainKeys, detail::TerrainCells, false, detail::SmoothTerRadius > 0.0f, false);
+			emitStaticCells(detail::ActiveOuterKeys,   detail::Cells,        true,  detail::SmoothObjRadius > 0.0f, false);
+			emitStaticCells(detail::ActiveGrassKeys,   detail::GrassCells,   false, true,                           true);
 
-				if (filterObjTree && cellCheb <= detail::LastRIn) {
-					if (src.refFid != 0u) {
-						if (detail::HandedOffRefs.find(src.refFid) != detail::HandedOffRefs.end()) continue;
-						if (detail::NearRefsSeen.find(src.refFid) != detail::NearRefsSeen.end()) {
-							detail::HandedOffRefs[src.refFid] = kd.first;
-							continue;
+			if (!staticScratch.empty()) {
+				if (!uploadSpan(0u, staticScratch.data(), (uint32_t)staticScratch.size()))
+					return false;
+			}
+			detail::StaticInstCount  = (uint32_t)staticScratch.size();
+			detail::StaticInstsDirty = false;
+
+			if (!detail::LoggedFirstGrass && grassEmitted > 0u) {
+				detail::LoggedFirstGrass = true;
+				Logger::Log("UNOFFICIAL OuterRingLod: outer grass active (%u grass batches across %u grass cells, 0B 32-bit VA)",
+					grassEmitted, (unsigned)detail::ActiveGrassKeys.size());
+			}
+			if (!detail::LoggedFirstBush && bushEmitted > 0u) {
+				detail::LoggedFirstBush = true;
+				Logger::Log("UNOFFICIAL OuterRingLod: outer bushes active (%u bush instances across %u object cells)",
+					bushEmitted, (unsigned)detail::ActiveOuterKeys.size());
+			}
+			if (!detail::LoggedFirstWater && waterEmitted > 0u) {
+				detail::LoggedFirstWater = true;
+				Logger::Log("UNOFFICIAL OuterRingLod: outer water active (%u water instances across %u terrain + %u object cells)",
+					waterEmitted, (unsigned)detail::ActiveTerrainKeys.size(), (unsigned)detail::ActiveOuterKeys.size());
+			}
+			if (!detail::LoggedFirstRender && detail::StaticInstCount > 0u) {
+				detail::LoggedFirstRender = true;
+				Logger::Log("UNOFFICIAL OuterRingLod: first persistent outer-ring draw (%u static instances across %u terrain + %u object cells, 0B 32-bit VA)",
+					detail::StaticInstCount, (unsigned)detail::ActiveTerrainKeys.size(), (unsigned)detail::ActiveOuterKeys.size());
+			}
+		}
+
+		// Rebuild ONLY the tiny inner-ring handoff tail (cellCheb <= LastRIn) + newly fading-in grass cells
+		sTailScratch.clear();
+		const uint32_t tailCap = (maxInstances > detail::StaticInstCount) ? (maxInstances - detail::StaticInstCount) : 0u;
+		if (tailCap > 0u && (detail::HasInnerTerTail || detail::HasInnerObjTail || detail::HasFadingGrass)) {
+			const int grassGridSetting = detail::ReadOuterGrassGridSetting();
+			if (detail::HasInnerTerTail) {
+				for (const auto& kd : detail::ActiveTerrainKeys) {
+					if (sTailScratch.size() >= tailCap) break;
+					auto cit = detail::TerrainCells.find(kd.first);
+					if (cit == detail::TerrainCells.end()) continue;
+					const int32_t cellCheb = (std::max)(std::abs(cit->second.cellX - detail::LastGridX), std::abs(cit->second.cellY - detail::LastGridY));
+					if (cellCheb > detail::LastRIn) continue;
+
+					float cellFade = -1.0f;
+					auto rit = detail::InnerLandReadyMs.find(kd.first);
+					if (rit != detail::InnerLandReadyMs.end() && nowMs > rit->second + kHoldMs) {
+						const uint64_t el = nowMs - (rit->second + kHoldMs);
+						if (el >= kFadeMs) continue;
+						cellFade = -std::clamp(1.0f - (float)el / (float)kFadeMs, 0.02f, 0.995f);
+					}
+					for (const detail::CellInst& src : cit->second.insts) {
+						if (sTailScratch.size() >= tailCap) break;
+						if (src.disabledCached) continue;
+						const bool isTerrainSplat = (((src.flags >> 8u) & 0xFu) == 4u);
+						const bool isOuterWater   = (src.flags & 0x00080000u) != 0u;
+						InstT inst;
+						if (detail::PackOuterInstance(src, detail::OuterAnchor, cellFade, cellCheb, false, false, isOuterWater, isTerrainSplat, inst))
+							sTailScratch.push_back(inst);
+					}
+				}
+			}
+
+			if (detail::HasInnerObjTail) {
+				for (const auto& kd : detail::ActiveOuterKeys) {
+					if (sTailScratch.size() >= tailCap) break;
+					auto cit = detail::Cells.find(kd.first);
+					if (cit == detail::Cells.end()) continue;
+					const int32_t cellCheb = (std::max)(std::abs(cit->second.cellX - detail::LastGridX), std::abs(cit->second.cellY - detail::LastGridY));
+					if (cellCheb > detail::LastRIn) continue;
+
+					auto rit = detail::InnerReadyMs.find(kd.first);
+					for (const detail::CellInst& src : cit->second.insts) {
+						if (sTailScratch.size() >= tailCap) break;
+						if (src.disabledCached) continue;
+						const bool isTree = (src.xespFlags & 0x80u) != 0u;
+						const bool isBush = (src.xespFlags & 0x40u) != 0u;
+						const bool isSpt  = (src.xespFlags & 0x20u) != 0u;
+						if (isBush) {
+							if (detail::LastROutGrass < detail::LastRIn || grassGridSetting < 5 || cellCheb > detail::LastROutGrass) continue;
+						} else {
+							if (isTree ? (cellCheb > detail::LastROutTree) : (cellCheb > detail::LastROutObj)) continue;
 						}
-						if (ref && ref->formType == 0x3Au) {
-							TESObjectREFR* refr = (TESObjectREFR*)ref;
-							if (!refr->baseForm || refr->baseForm->formType != TESForm::kFormType_StaticCollection) {
-								const float dx = refr->pos.x - src.pos[0];
-								const float dy = refr->pos.y - src.pos[1];
-								const float dz = refr->pos.z - src.pos[2];
-								if (dx * dx + dy * dy + dz * dz > 16384.0f) {
-									detail::HandedOffRefs[src.refFid] = kd.first;
-									continue;
-								}
+						if (src.refFid != 0u) {
+							if (detail::NearRefsSeen.find(src.refFid) != detail::NearRefsSeen.end()) {
+								detail::HandedOffRefs[src.refFid] = { kd.first, detail::TickCounter };
+								continue;
 							}
-							if (NiNode* rnode = refr->GetNode()) {
-								auto rit = detail::InnerReadyMs.find(kd.first);
+							if (detail::HandedOffRefs.find(src.refFid) != detail::HandedOffRefs.end()) continue;
+							TESForm* ref = CdeclCall<TESForm*>(0x4839C0, src.refFid);
+							if (ref && (ref->flags & 0x800u)) continue;
+							if (ref && ref->formType == 0x3Au) {
+								TESObjectREFR* refr = (TESObjectREFR*)ref;
+								if (!refr->baseForm || refr->baseForm->formType != TESForm::kFormType_StaticCollection) {
+									const float dx = refr->pos.x - src.pos[0];
+									const float dy = refr->pos.y - src.pos[1];
+									const float dz = refr->pos.z - src.pos[2];
+									if (dx * dx + dy * dy + dz * dz > 16384.0f) {
+										detail::HandedOffRefs[src.refFid] = { kd.first, detail::TickCounter };
+										continue;
+									}
+								}
 								if (!isSpt) {
-									if (BSFadeNode* fn = rnode->IsFadeNode()) {
-										if (fn->FadeAlpha >= 0.98f && rit != detail::InnerReadyMs.end() && nowMs > rit->second + 1500ull) {
-											detail::HandedOffRefs[src.refFid] = kd.first;
-											continue;
+									if (NiNode* rnode = refr->GetNode()) {
+										if (BSFadeNode* fn = rnode->IsFadeNode()) {
+											if (fn->FadeAlpha >= 0.98f && rit != detail::InnerReadyMs.end() && nowMs > rit->second + 1500ull) {
+												detail::HandedOffRefs[src.refFid] = { kd.first, detail::TickCounter };
+												continue;
+											}
 										}
 									}
 								}
 							}
-						}
-					} else {
-						auto rit = detail::InnerReadyMs.find(kd.first);
-						if (rit != detail::InnerReadyMs.end() && nowMs > rit->second + kHandoffMs) continue;
-					}
-					instFade = -1.0f; // atomic zero-fade: solid until near 5x5 mesh renders
-				}
-
-				if (src.xespParentFid) {
-					TESForm* par = CdeclCall<TESForm*>(0x4839C0, src.xespParentFid);
-					if (par) {
-						const bool parDisabled = (par->flags & 0x800u) != 0;
-						const bool opposite    = (src.xespFlags & 1u) != 0;
-						if (parDisabled != opposite) continue;
-					}
-				}
-
-				const bool isTerrainSplat = (((src.flags >> 8u) & 0xFu) == 4u);
-				const bool isOuterGrass   = (src.flags & 0x00020000u) != 0u;
-				const bool isOuterWater   = (src.flags & 0x00080000u) != 0u;
-				auto resolveSlot = [](int32_t tid) -> UINT {
-					if (tid >= 0 && (size_t)tid < detail::Textures.size() && detail::Textures[tid].ready)
-						return detail::Textures[tid].slot;
-					return 0u;
-				};
-				UINT diffSlot = resolveSlot(src.diffTexId);
-				if (!isTerrainSplat && !isOuterWater && diffSlot == 0u) continue; // wait until object diffuse is resident in 64-bit VRAM
-				if (isBush) bushEmitted++;
-				if (isOuterWater) waterEmitted++;
-
-				UINT normSlot = resolveSlot(src.normTexId);
-				UINT glowSlot = resolveSlot(src.glowTexId);
-
-				float r[3][3];
-				detail::EulerXYZ(src.rot[0], src.rot[1], src.rot[2], r);
-				const float sc = src.scale;
-
-				typename Vec::value_type inst = {};
-				inst.row0[0] = r[0][0] * sc; inst.row0[1] = r[0][1] * sc; inst.row0[2] = r[0][2] * sc;
-				inst.row0[3] = (float)((double)src.pos[0] - camOrigin[0]);
-				inst.row1[0] = r[1][0] * sc; inst.row1[1] = r[1][1] * sc; inst.row1[2] = r[1][2] * sc;
-				inst.row1[3] = (float)((double)src.pos[1] - camOrigin[1]);
-				inst.row2[0] = r[2][0] * sc; inst.row2[1] = r[2][1] * sc; inst.row2[2] = r[2][2] * sc;
-				inst.row2[3] = (float)((double)src.pos[2] - camOrigin[2]) - ((isOuterWater && cellCheb <= detail::LastRIn) ? 2.0f : 0.0f);
-
-				inst.bmin[0] = src.bmin[0]; inst.bmin[1] = src.bmin[1]; inst.bmin[2] = src.bmin[2];
-				inst.bmin[3] = src.alphaRef;
-				inst.bmax[0] = src.bmax[0]; inst.bmax[1] = src.bmax[1]; inst.bmax[2] = src.bmax[2];
-				inst.bmax[3] = instFade;
-
-				inst.geom[0] = src.firstIndex;
-				inst.geom[1] = src.indexCount;
-				inst.geom[2] = (UInt32)src.vertexOffset;
-				uint32_t fl  = src.flags | 0x0008u | 0x2000u; // HAS_SUN | IS_EXTERIOR
-				if (isBush) fl |= 0x00040000u; // GW_FLAG_OUTER_BUSH (tied to grass distance)
-				if (((fl >> 8u) & 0xFu) == 0u) fl |= (1u << 8u); // default matClass=1 for non-terrain
-				if (!isTerrainSplat && glowSlot == 0u) fl &= ~0x8000u;
-
-				if (isTerrainSplat) {
-					inst.geom[3] = fl;
-					const UINT d0 = diffSlot;
-					const UINT d1 = glowSlot;
-					const UINT d2 = resolveSlot(src.extraTexId[0]);
-					const UINT d3 = resolveSlot(src.extraTexId[1]);
-					const UINT dFall = d0 ? d0 : (d1 ? d1 : (d2 ? d2 : d3));
-					inst.tex[0] = d0 ? d0 : dFall;
-					inst.tex[1] = d1 ? d1 : dFall;
-					inst.tex[2] = d2 ? d2 : dFall;
-					inst.tex[3] = d3 ? d3 : dFall;
-
-					const uint32_t nSlots[4] = {
-						normSlot,
-						resolveSlot(src.extraTexId[2]),
-						resolveSlot(src.extraTexId[3]),
-						resolveSlot(src.extraTexId[4])
-					};
-					memcpy(inst.matParams, nSlots, sizeof(nSlots));
-					inst.matParams2[0] = 0.0f;
-					inst.matParams2[1] = 0.04f;
-					inst.matParams2[2] = 10.0f;
-					inst.matParams2[3] = -1.0f;
-				} else if (isOuterWater) {
-					inst.geom[3] = fl;
-					inst.tex[0] = diffSlot;
-					inst.tex[1] = normSlot ? normSlot : diffSlot;
-					inst.tex[2] = 0u;
-					inst.tex[3] = 0u;
-					inst.matParams[0]  = -1.0f;
-					inst.matParams[1]  = 0.0f;
-					inst.matParams[2]  = src.emit[0];
-					inst.matParams[3]  = src.emit[1];
-					inst.matParams2[0] = src.emit[2];
-					inst.matParams2[1] = 0.02f;
-					inst.matParams2[2] = 10.0f;
-					inst.matParams2[3] = -1.0f;
-				} else {
-					const UINT envMaskSlot = (!isOuterGrass && src.extraTexId[1] >= 0) ? resolveSlot(src.extraTexId[1]) : 0u;
-					const bool hasEnvMask  = !isOuterGrass && (src.extraTexId[1] >= 0) && (envMaskSlot != 0u);
-					const float emitLuma   = 0.2126f * src.emit[0] + 0.7152f * src.emit[1] + 0.0722f * src.emit[2];
-					const bool isEmissive  = emitLuma > 0.25f;
-
-					OuterMatResolved mr = {};
-					if (!isOuterGrass && detail::MatResolver && src.diffTexId >= 0 && (size_t)src.diffTexId < detail::Textures.size()) {
-						const uint64_t mkey = ((uint64_t)(uint32_t)src.diffTexId << 16)
-							| (uint64_t)(fl & 0xC004u)
-							| (hasEnvMask ? 1ull : 0ull)
-							| (isEmissive ? 2ull : 0ull);
-						auto mit = detail::MatCache.find(mkey);
-						if (mit != detail::MatCache.end()) {
-							mr = mit->second;
 						} else {
-							detail::MatResolver(detail::Textures[src.diffTexId].path.c_str(), fl, src.envMapScale, hasEnvMask, src.specPower, isEmissive, mr);
-							if (detail::MatCache.size() >= 8192u) detail::MatCache.clear();
-							detail::MatCache.emplace(mkey, mr);
+							if (rit != detail::InnerReadyMs.end() && nowMs > rit->second + kHandoffMs) continue;
 						}
-						if (mr.matClass > 0u && mr.matClass <= 15u)
-							fl = (fl & ~0x0F00u) | ((uint32_t)mr.matClass << 8u);
-					}
-					const UINT rmaosSlot = (!isOuterGrass && mr.rmaosOn) ? resolveSlot(src.extraTexId[0]) : 0u;
-
-					const bool isSpecular  = (fl & 0x0004u) != 0u;
-					const bool isEnvMapped = (fl & 0x4000u) != 0u;
-					const bool useEnvMap   = !isOuterGrass && (rmaosSlot == 0u) && isEnvMapped && mr.envLive;
-					if (!useEnvMap) fl &= ~0x4000u;
-					if (mr.noHighlightGlobal && !isSpecular && !useEnvMap) fl |= 0x0080u;
-					inst.geom[3] = fl;
-
-					inst.tex[0] = diffSlot;
-					inst.tex[1] = normSlot;
-					inst.tex[2] = glowSlot;
-					inst.tex[3] = (rmaosSlot != 0u) ? rmaosSlot : (useEnvMap ? envMaskSlot : 0u);
-
-					const float baseShine = std::clamp(src.specPower, 2.0f, 2048.0f);
-					const float packedShine = mr.replaceAuthored ? -baseShine : baseShine;
-					if (rmaosSlot != 0u) {
-						inst.matParams[0]  = mr.roughMin;
-						inst.matParams[1]  = (mr.hasRule && mr.metal <= 0.0f) ? -1.0f : 0.0f;
-						inst.matParams[2]  = src.emit[0];
-						inst.matParams[3]  = src.emit[1];
-						inst.matParams2[0] = src.emit[2];
-						inst.matParams2[1] = -(1.0f + std::clamp(mr.rmaosAoStrength, 0.0f, 4.0f) + (mr.rmaosMetalFromMap ? 8.0f : 0.0f));
-						inst.matParams2[2] = packedShine;
-						inst.matParams2[3] = mr.roughMax;
-					} else {
-						inst.matParams[0]  = mr.roughMin; // -1.0f unless a MaterialRule overrides
-						inst.matParams[1]  = useEnvMap ? (std::clamp(src.envMapScale, 0.0f, 4.0f) * mr.envAmount) : mr.metal;
-						inst.matParams[2]  = src.emit[0];
-						inst.matParams[3]  = src.emit[1];
-						inst.matParams2[0] = src.emit[2];
-						inst.matParams2[1] = useEnvMap ? mr.envNoMask : 0.04f;
-						inst.matParams2[2] = packedShine;
-						inst.matParams2[3] = mr.roughMax;
+						const bool isTerrainSplat = (((src.flags >> 8u) & 0xFu) == 4u);
+						const bool isOuterGrass   = (src.flags & 0x00020000u) != 0u;
+						const bool isOuterWater   = (src.flags & 0x00080000u) != 0u;
+						InstT inst;
+						if (detail::PackOuterInstance(src, detail::OuterAnchor, -1.0f, cellCheb, isBush, isOuterGrass, isOuterWater, isTerrainSplat, inst))
+							sTailScratch.push_back(inst);
 					}
 				}
-				if (totalEmitted >= maxInstances) break;
-				if (out.size() >= chunkCap) {
-					onFlush(out);
-					out.clear();
+			}
+
+			if (detail::HasFadingGrass) {
+				for (const auto& kd : detail::ActiveGrassKeys) {
+					if (sTailScratch.size() >= tailCap) break;
+					auto cit = detail::GrassCells.find(kd.first);
+					if (cit == detail::GrassCells.end() || cit->second.readySinceMs == 0ull) continue;
+					const uint64_t el = (nowMs > cit->second.readySinceMs) ? (nowMs - cit->second.readySinceMs) : 0ull;
+					const float gFade = (el >= 500ull) ? 1.0f : std::clamp((float)el / 500.0f, 0.02f, 0.995f);
+					const int32_t cellCheb = (std::max)(std::abs(cit->second.cellX - detail::LastGridX), std::abs(cit->second.cellY - detail::LastGridY));
+					for (const detail::CellInst& src : cit->second.insts) {
+						if (sTailScratch.size() >= tailCap) break;
+						if (src.disabledCached) continue;
+						const bool isOuterGrass = (src.flags & 0x00020000u) != 0u;
+						InstT inst;
+						if (detail::PackOuterInstance(src, detail::OuterAnchor, gFade, cellCheb, false, isOuterGrass, false, false, inst))
+							sTailScratch.push_back(inst);
+					}
 				}
-				if (isOuterGrass) grassEmitted++;
-				totalEmitted++;
-				out.push_back(inst);
+			}
+			if (!sTailScratch.empty()) {
+				if (!uploadSpan(detail::StaticInstCount, sTailScratch.data(), (uint32_t)sTailScratch.size()))
+					return false;
 			}
 		}
-		};
 
-		// Emit outer-ring terrain FIRST (never behind-culled so high-altitude downward views never show holes),
-		// then static objects/trees, then outer grass chunks
-		emitCellList(detail::ActiveTerrainKeys, detail::TerrainCells, false, false, detail::SmoothTerRadius > 0.0f, false);
-		emitCellList(detail::ActiveOuterKeys,   detail::Cells,        true,  true,  detail::SmoothObjRadius > 0.0f, false);
-		emitCellList(detail::ActiveGrassKeys,   detail::GrassCells,   false, true,  true,                           true);
-		if (!out.empty() && chunkCap < maxInstances) {
-			onFlush(out);
-			out.clear();
-		}
 		detail::NearRefsSeen.clear();
-		if (!detail::LoggedFirstGrass && grassEmitted > 0u) {
-			detail::LoggedFirstGrass = true;
-			Logger::Log("UNOFFICIAL OuterRingLod: outer grass active (%u grass batches across %u grass cells, 0B 32-bit VA)",
-				grassEmitted, (unsigned)detail::ActiveGrassKeys.size());
-		}
-
-		if (!detail::LoggedFirstBush && bushEmitted > 0u) {
-			detail::LoggedFirstBush = true;
-			Logger::Log("UNOFFICIAL OuterRingLod: outer bushes active (%u bush instances across %u object cells)",
-				bushEmitted, (unsigned)detail::ActiveOuterKeys.size());
-		}
-
-		if (!detail::LoggedFirstWater && waterEmitted > 0u) {
-			detail::LoggedFirstWater = true;
-			Logger::Log("UNOFFICIAL OuterRingLod: outer water active (%u water instances across %u terrain + %u object cells)",
-				waterEmitted, (unsigned)detail::ActiveTerrainKeys.size(), (unsigned)detail::ActiveOuterKeys.size());
-		}
-
-		if (!detail::LoggedFirstRender && totalEmitted > 0u) {
-			detail::LoggedFirstRender = true;
-			Logger::Log("UNOFFICIAL OuterRingLod: first outer-ring draw (%u instances across %u terrain + %u object cells, 0B 32-bit VA)",
-				totalEmitted, (unsigned)detail::ActiveTerrainKeys.size(), (unsigned)detail::ActiveOuterKeys.size());
-		}
-		static bool sLoggedMultiBatch = false;
-		if (!sLoggedMultiBatch && totalEmitted > 65536u) {
-			sLoggedMultiBatch = true;
-			Logger::Log("UNOFFICIAL OuterRingLod: multi-batch outer draw active (%u instances across %u terrain + %u object cells)",
-				totalEmitted, (unsigned)detail::ActiveTerrainKeys.size(), (unsigned)detail::ActiveOuterKeys.size());
-		}
-	}
-
-	template <typename Vec>
-	inline void BuildInstances(const double camOrigin[3], Vec& out, uint32_t maxInstances, const float (*frustumPlanes)[4] = nullptr) {
-		BuildInstancesChunked(camOrigin, out, maxInstances, maxInstances, frustumPlanes, [](const Vec&) {});
+		outTotalCount = detail::StaticInstCount + (uint32_t)sTailScratch.size();
+		return outTotalCount > 0u;
 	}
 
 	template <typename ShadowInstVec, typename IndCmdVec>
@@ -1823,45 +2292,18 @@ namespace detail {
 						}
 					}
 
-					TESForm* ref = src.refFid ? CdeclCall<TESForm*>(0x4839C0, src.refFid) : nullptr;
-					if (ref && ((ref->flags & 0x800u) || (ref->flags & 0x200u))) continue; // disabled or NotCastShadows
-					if (src.xespParentFid) {
-						TESForm* par = CdeclCall<TESForm*>(0x4839C0, src.xespParentFid);
-						if (par) {
-							const bool parDisabled = (par->flags & 0x800u) != 0;
-							const bool opposite    = (src.xespFlags & 1u) != 0;
-							if (parDisabled != opposite) continue;
-						}
-					}
+					if (src.disabledCached || src.notCastShadowCached) continue;
 
 					const float rx = (float)((double)src.pos[0] - camOrigin[0]);
 					const float ry = (float)((double)src.pos[1] - camOrigin[1]);
 					const float rz = (float)((double)src.pos[2] - camOrigin[2]) - (isTerrain ? landDrop : 0.0f);
 					if (!isTerrain && cellCheb > detail::LastRIn && (rx * rx + ry * ry) > objMaxDist * objMaxDist) continue;
 
-					float r[3][3];
-					detail::EulerXYZ(src.rot[0], src.rot[1], src.rot[2], r);
-					const float sc = src.scale;
+					if (!isTerrain && minCasterRadius > 0.0f && cellCheb > detail::LastRIn + 1 && (src.boundRadius * src.boundRadius) < minRadSq)
+						continue;
 
-					const float dxL = src.bmax[0] - src.bmin[0];
-					const float dyL = src.bmax[1] - src.bmin[1];
-					const float dzL = src.bmax[2] - src.bmin[2];
-					if (!isTerrain && minCasterRadius > 0.0f) {
-						const float radSq = 0.25f * sc * sc * (dxL * dxL + dyL * dyL + dzL * dzL);
-						if (radSq < minRadSq) continue;
-					}
-
-					float wb0[3] = { rx, ry, rz };
-					float wb1[3] = { rx, ry, rz };
-					for (int row = 0; row < 3; row++) {
-						for (int col = 0; col < 3; col++) {
-							const float m = r[row][col] * sc;
-							const float a = m * src.bmin[col];
-							const float b = m * src.bmax[col];
-							if (a < b) { wb0[row] += a; wb1[row] += b; }
-							else       { wb0[row] += b; wb1[row] += a; }
-						}
-					}
+					const float wb0[3] = { rx + src.worldOffMin[0], ry + src.worldOffMin[1], rz + src.worldOffMin[2] };
+					const float wb1[3] = { rx + src.worldOffMax[0], ry + src.worldOffMax[1], rz + src.worldOffMax[2] };
 					if (boxOutsideLight(wb0, wb1)) continue;
 
 					const bool wantAlpha = !isTerrain && ((src.flags & 0x0002u) != 0u);
@@ -1877,9 +2319,9 @@ namespace detail {
 					const int bucket = (wantAlpha ? 2 : 0) + (instTwoSided ? 1 : 0);
 
 					typename ShadowInstVec::value_type inst = {};
-					inst.row0[0] = r[0][0] * sc; inst.row0[1] = r[0][1] * sc; inst.row0[2] = r[0][2] * sc; inst.row0[3] = rx;
-					inst.row1[0] = r[1][0] * sc; inst.row1[1] = r[1][1] * sc; inst.row1[2] = r[1][2] * sc; inst.row1[3] = ry;
-					inst.row2[0] = r[2][0] * sc; inst.row2[1] = r[2][1] * sc; inst.row2[2] = r[2][2] * sc; inst.row2[3] = rz;
+					inst.row0[0] = src.rotScale[0]; inst.row0[1] = src.rotScale[1]; inst.row0[2] = src.rotScale[2]; inst.row0[3] = rx;
+					inst.row1[0] = src.rotScale[3]; inst.row1[1] = src.rotScale[4]; inst.row1[2] = src.rotScale[5]; inst.row1[3] = ry;
+					inst.row2[0] = src.rotScale[6]; inst.row2[1] = src.rotScale[7]; inst.row2[2] = src.rotScale[8]; inst.row2[3] = rz;
 					inst.info[0] = 0u;
 					inst.info[1] = diffSlot;
 

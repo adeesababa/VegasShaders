@@ -79,6 +79,7 @@ namespace ManyLamps {
 	// F10 statistics (one line per window)
 	inline unsigned StatFrames = 0;
 	inline unsigned long long StatDraws = 0, StatExtraDraws = 0, StatExtras = 0, StatOver = 0, StatByCount[MaxLamps + 1] = {};
+	inline int LastActiveInteriorLamps = 0;
 
 	// UNOFFICIAL 2026-10-31 SteadyLampShadows ([Shaders.ShadowsInteriors.Forward], live, off by default; user: shadow pop-in while walking,
 	// save NVRAutoTest31, Rivet City market). A many-lamp pass gives its first six lamps (the game's own entries of the pass) the
@@ -501,6 +502,47 @@ namespace ManyLamps {
 			CheckRows.assign((size_t)TableTexels * 4, 0.0f);
 			LampTableCore::FillRow(CheckRows.data(), SceneLamps.data(), n, hdr, linear, gamma, decode, FastLive ? nullptr : RowMemo);
 			if (memcmp(CheckRows.data(), row, (size_t)TableTexels * 4 * sizeof(float))) StatCheckRow++;
+		}
+		if (WorldDraw && TheShaderManager) {
+			LastActiveInteriorLamps = !TheShaderManager->GameState.isExterior ? (int)ActiveIndex.size() : 0;
+		}
+		// UNOFFICIAL 2026-12-08 PhysicalLights: per-lamp fixture classification, blackbody fire flicker, and lossless metadata packing in texel 2*k+1 .w
+		if (TheSettingManager && TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Deferred", "PhysicalLights") != 0) {
+			const float fixtureDist = TheSettingManager->GetSettingF("Shaders.ShadowsInteriors.Forward", "FixtureDistance");
+			const float coneScale = std::clamp(TheSettingManager->GetSettingF("Shaders.ShadowsInteriors.Deferred", "PhysicalLightsConeShaping"), 0.0f, 1.0f);
+			const float fillSpecSuppress = std::clamp(TheSettingManager->GetSettingF("Shaders.ShadowsInteriors.Deferred", "PhysicalLightsFillSpecSuppress"), 0.0f, 1.0f);
+			const float fireBlackbody = std::clamp(TheSettingManager->GetSettingF("Shaders.ShadowsInteriors.Deferred", "PhysicalLightsFireBlackbody"), 0.0f, 1.0f);
+			static std::unordered_map<const void*, float> firePeaks;
+			static const void* lastFireCell = nullptr;
+			const void* curCell = (Player && Player->parentCell) ? Player->parentCell : nullptr;
+			if (curCell != lastFireCell || firePeaks.size() > 2048) { firePeaks.clear(); lastFireCell = curCell; }
+			float* rowMut = FastLive ? RowStaged.data() : t;
+			for (int k = 0; k < n; k++) {
+				const NiPointLight* src = order[k] ? order[k]->sourceLight : nullptr;
+				LampFixtures::PhysicalLampMeta meta;
+				LampFixtures::ClassifyPhysical(src, SceneLamps[k].reach, fixtureDist, coneScale, fillSpecSuppress, meta);
+				float* lpTexel = rowMut + k * 8 + 4;
+				if (meta.isFire && fireBlackbody > 0.0f && src) {
+					const float curLum = 0.2126f * lpTexel[0] + 0.7152f * lpTexel[1] + 0.0722f * lpTexel[2];
+					float& peak = firePeaks[src];
+					peak = curLum > peak ? curLum : (peak * 0.992f + curLum * 0.008f);
+					if (peak > 1.0e-4f && curLum > 1.0e-5f) {
+						const float ratio = std::clamp(curLum / peak, 0.25f, 1.0f);
+						const float d = (1.0f - ratio) * fireBlackbody;
+						const float r = lpTexel[0] * (1.0f + 0.25f * d);
+						const float g = lpTexel[1] * (1.0f - 0.12f * d);
+						const float b = lpTexel[2] * (1.0f - 0.45f * d);
+						const float newLum = (std::max)(0.2126f * r + 0.7152f * g + 0.0722f * b, 1.0e-5f);
+						const float lumScale = curLum / newLum;
+						lpTexel[0] = r * lumScale; lpTexel[1] = g * lumScale; lpTexel[2] = b * lumScale;
+					}
+				}
+				const int rCode = std::clamp((int)roundf(meta.bulbRadius * 2.0f), 1, 127);
+				const int cCode = std::clamp((int)roundf(meta.coneStrength * 31.0f), 0, 31);
+				const int sCode = std::clamp((int)roundf(meta.specScale * 15.0f), 0, 15);
+				lpTexel[3] = (float)(rCode | (cCode << 7) | (sCode << 12));
+				if (FastLive) memcpy(t + k * 8 + 4, lpTexel, 4 * sizeof(float));
+			}
 		}
 		QueryPerformanceCounter(&c3);
 		ClusterLive = false;

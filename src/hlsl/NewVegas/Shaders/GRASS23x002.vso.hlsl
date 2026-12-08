@@ -103,7 +103,7 @@ VtxVaryings main(VtxAttrs va) {
     // large and the INI fade (fGrassStartFadeDistance / fGrassFadeRange) happened at 70% of its distance over 70% of its
     // range. Measure what vanilla effectively measured.
 #ifdef REVERSED_DEPTH
-    float inst_dist = length(float3(inst_clip.xy, inst_clip.w));
+    float inst_dist = length(float3(inst_clip.x * TESR_InvProjectionTransform._11, inst_clip.y * TESR_InvProjectionTransform._22, inst_clip.w));
 #else
     float inst_dist = length(float4(inst_clip.xy, inst_clip.w - inst_clip.z, inst_clip.w));
 #endif

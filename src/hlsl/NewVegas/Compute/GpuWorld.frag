@@ -145,7 +145,7 @@ void main() {
         //    < 0 (handing-off OuterRingLod cell): keep where (1.0 - ign) < absFade (strictly complementary)
         const float absFade = abs(inst.bmax.w);
         if (absFade < 0.999) {
-            const float ign = ignNoise(vpos, f.outerObjClip.z + 3.7);
+            const float ign = ignNoise(vpos, f.outerObjClip.z);
             const float n = (inst.bmax.w < 0.0) ? (1.0 - ign) : ign;
             if (absFade <= 0.001 || n >= absFade)
                 discard;
@@ -168,14 +168,14 @@ void main() {
                         : 1.0;
                     const float gCov = min(gIn, gOut);
                     if (gCov <= 0.001) discard;
-                    if (gCov < 0.999 && ignNoise(vpos, f.outerObjClip.z + 11.3) >= gCov) discard;
+                    if (gCov < 0.999 && ignNoise(vpos, f.outerObjClip.z) >= gCov) discard;
                 }
             } else if (isOuterBush) {
                 if (f.outerGrassFade.w <= 0.0) discard;
                 if (f.outerGrassFade.w > f.outerGrassFade.z) {
                     const float bOut = clamp((f.outerGrassFade.w - rDist) / max(f.outerGrassFade.w - f.outerGrassFade.z, 1.0), 0.0, 1.0);
                     if (bOut <= 0.001) discard;
-                    if (bOut < 0.999 && ignNoise(vpos, f.outerObjClip.z + 7.1) >= bOut) discard;
+                    if (bOut < 0.999 && ignNoise(vpos, f.outerObjClip.z) >= bOut) discard;
                 }
             } else {
                 if (f.outerObjClip.x > 0.0) {
@@ -412,7 +412,10 @@ void main() {
         const vec3 glowLin = (gamma > 1.0) ? pow(max(glowRaw, vec3(0.0)), vec3(gamma)) : glowRaw;
         lighting = lighting * (1.0 - glowDecouple) + baseColor * glowLin * (glowScale > 0.0 ? glowScale : 1.0);
     } else if (any(greaterThan(emitCol, vec3(0.0)))) {
-        vec3 emitLin = (gamma > 1.0) ? pow(max(emitCol, vec3(0.0)), vec3(gamma)) : emitCol;
+        const float emitPeak = max(emitCol.r, max(emitCol.g, emitCol.b));
+        const float emitScale = max(emitPeak, 1.0);
+        const vec3 emitNorm = emitCol / emitScale;
+        vec3 emitLin = ((gamma > 1.0) ? pow(max(emitNorm, vec3(0.0)), vec3(gamma)) : emitNorm) * min(emitScale, 4.0);
         lighting += baseColor * emitLin;
     }
 
@@ -472,7 +475,8 @@ void main() {
     }
 
     const float deferredSheen = f.misc.w;
-    bool outSpecBit = isTerrainSplat ? true : hasSpec;
+    const bool ruleReflective = hasRoughRule && inst.matParams.x <= 0.50 && !noHighlight;
+    bool outSpecBit = isTerrainSplat ? true : (hasSpec || hasRmaos || ruleReflective);
     if (!isTerrainSplat && !hasSpec && deferredSheen > 0.0) {
         outSpecBit = true;
         rough = deferredSheen;
@@ -487,7 +491,7 @@ void main() {
             }
             const bool metalFromMap = (-inst.matParams2.y - 1.0) >= 7.5;
             if (metalFromMap)
-                metal = clamp(rmaos.g, 0.0, 1.0) * f.pbrEnv.w;
+                metal = clamp(rmaos.g, 0.0, 1.0);
         } else if (isEnvMapped) {
             const float envMaskVal = (inst.tex.w != 0u)
                 ? sampleBindless(inst.tex.w, smpIdx, v_uv, mipBias).g
@@ -503,7 +507,7 @@ void main() {
                 rough = mix(rough, metalRough, metal);
             }
         } else if (inst.matParams.y > 0.0) {
-            metal = clamp(inst.matParams.y, 0.0, 1.0) * f.pbrEnv.w;
+            metal = clamp(inst.matParams.y, 0.0, 1.0);
             if (metal > 0.001) {
                 float metalRough = clamp((inst.matParams.x >= 0.0)
                     ? mix(inst.matParams2.w, inst.matParams.x, gloss)
@@ -532,7 +536,7 @@ void main() {
     if (!isTerrainSplat && (hasRmaos || bridgeT > 0.001)) {
         const float plainF0 = hasRmaos ? (0.04 * rmaos.a) : 0.04;
         const float cappedBridgeF0 = min(bridgeF0, f.vanillaBridge.z);
-        const float f0 = mix(plainF0, cappedBridgeF0, bridgeT) * (1.0 - glowDecouple);
+        const float f0 = max(mix(plainF0, cappedBridgeF0, bridgeT), 0.02) * (1.0 - glowDecouple);
         const float s = 1.0 + floor(clamp(f0 * 12.5, 0.0, 1.0) * 8.0 + 0.5);
         normAlpha = 1.0 + (48.0 * s) / 1024.0;
     }

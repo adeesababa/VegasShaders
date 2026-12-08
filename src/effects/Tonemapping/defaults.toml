@@ -4,10 +4,10 @@ TonemappingMode = 10                  # Tonemapping Algorithm -  0:None (vanilla
 Exposure = 2.5                        # Scales the engine lighting strength/brightness range before tonemap, useful for HDR rendering UNOFFICIAL (2026-11-12) the daylight look tuned against photos of the Mojave: the default was 1.5.
 Gamma = 2.2                           # Gamma modifier to be applied after tonemapping, delinearises output. If placed at 1.0, outputs at linear space for HDR (UI unaffected)
 Linearization = 2.2                   # Converts image to corrected linear space before tonemapping. 1.0 is non-linear, if so place Gamma at 1.0 as well
-SkyMultiplier = 0.6                   # Scales the brightness of the sky/sun textures. Requires Sky shader enabled UNOFFICIAL (2026-11-12) the daylight look tuned against photos of the Mojave: the default was 1.0.
+SkyMultiplier = 0.6                   # [0.0-3.0] Scales the brightness of the sky/sun textures. Requires Sky shader enabled UNOFFICIAL (2026-11-12) the daylight look tuned against photos of the Mojave: the default was 1.0.
 WeatherModifier = 1.0                 # Influence of the vanilla weather modifiers (brightness, contrast, saturation)
 WeatherContrast = 0.0                 # Influence of the vanilla contrast setting, applies post-tonemap. Scales atop WeatherModifier, can cause black crush
-Saturation = 1.0                      # Saturation of the image before tonemapping
+Saturation = 1.0                      # [0.0-2.0] Vanilla weather cinematic saturation/contrast/brightness scale applied before tonemapping.
 ToneMappingColor = 1.0                # Changes the strength of the vanilla tint influence (not fades)
 TonemapContrast = 1.0                 # Contrast setting for Lottes, Uchimura. UNOFFICIAL (2026-11-13) also AgX (mode 9): contrast round mid grey before its curve; 1 = AgX as it was, 1.15-1.3 = punchier, bright things reach white sooner (no hard cut)
 TonemapBrightness = 1.0               # Brightness setting for Lottes, Uncharted, Uchimura

@@ -1,6 +1,7 @@
 [_Shaders.Skin.Main]
-SpecularStrength = 1.0              # (2026-10-25) Skin highlight strength: two layers, a tight oily sheen and a broad pore haze, at real skin's reflectance (not the plastic-like shine of the object shaders). 1 reads a half-grey specular mask as full skin; 0 none; 2 double.
-Roughness = 0.45                    # (2026-10-25) Skin roughness, 0.1-1: lower is oilier (tighter, brighter highlights), higher is matte.
+SpecularStrength = 0.70             # (2026-10-25) Skin highlight strength: two layers, a tight oily sheen and a broad pore haze, at real skin's reflectance (not the plastic-like shine of the object shaders). 1 reads a half-grey specular mask as full skin; 0 none; 2 double.
+Roughness = 0.56                    # (2026-10-25) Skin roughness, 0.1-1: lower is oilier (tighter, brighter highlights), higher is matte.
+Saturation = 1.0                    # [0-2] Skin colourfulness outdoors (1 unaltered, 0 greyscale, 2 vivid).
 VanillaMatchedHighlights = 0.0      # [0-1] (2026-11-05, PB NVR's skin lighting) 1 makes skin highlights as strong as vanilla's own (its Blinn-Phong pass peaked at the specular mask), keeping the physically based shape; 0 the physically based strength. Matters most with a high Roughness.
 Scattering = 1.0                    # (2026-10-25) How far light spreads under the skin, worked out per pixel from the surface's curvature: light wraps past the shadow line (red furthest) and small features soften (nose, ears, lips, fingers). 1 = twice real skin's measured spread (the true width barely shows on a head at game distances); 0 = plain shading; up to 4. Where the screen-space blur runs ([Shaders.Skin.Scattering]) the blur takes over.
 Translucency = 0.5                  # (2026-10-25) Red light glowing through thin parts (ears, nostrils, fingers) against the light. 0 off, 2 strong.
@@ -11,8 +12,9 @@ MuteGameHighlights = true           # (2026-10-25) The skin shader draws its own
 OverrideVanillaPlusSkin = true      # (2026-10-25) With the Vanilla Plus Skin mod installed: true = this build's skin shader is used anyway; false = VPS's own lighting, with the mod's sun shadows added, which also needs the optional Vanilla Plus Skin compatibility files (SkinVPSTemplate.hlsl, Includes\\SkinVPS.hlsl, a separate download since 2026-11-02; without them this build's skin shader is used). Needs a restart.
 
 [_Shaders.Skin.Interiors]
-SpecularStrength = 1.0              # (2026-10-25) Indoors: skin highlight strength.
-Roughness = 0.45                    # (2026-10-25) Indoors: skin roughness. Lower is oilier.
+SpecularStrength = 0.65             # (2026-10-25) Indoors: skin highlight strength.
+Roughness = 0.58                    # (2026-10-25) Indoors: skin roughness. Lower is oilier.
+Saturation = 1.0                    # [0-2] Indoors: skin colourfulness (1 unaltered, 0 greyscale, 2 vivid).
 Scattering = 1.0                    # (2026-10-25) Indoors: how far light spreads under the skin (per pixel, from the curvature).
 Translucency = 0.5                  # (2026-10-25) Indoors: light through thin parts against a lamp.
 ShadowScatter = 1.0                 # (2026-10-25) Indoors: light carried across the edges of lamp shadows.

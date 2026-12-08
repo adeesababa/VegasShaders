@@ -45,7 +45,7 @@ void main() {
         high = max(high, n);
     }
     float margin = (high - low) * 0.25;
-    occlusionHistory = clamp(occlusionHistory, low - margin, high + margin);
+    occlusionHistory = clamp(occlusionHistory, low, high + margin);
     float inside = (all(greaterThan(last.xy, vec2(0.0))) && all(lessThan(last.xy, vec2(1.0))) && last.z > NearFade) ? 1.0 : 0.0;
     float moved = length((lastUV - uv) / cb.alLayout.zw);
     float keep = cb.alTemporal.x / (1.0 + moved / cb.alTemporal.y) * saturate(found * 2.0) * inside;

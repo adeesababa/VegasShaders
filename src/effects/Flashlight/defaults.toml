@@ -1,7 +1,8 @@
 [_Shaders.Flashlight.Main]
 Dimmer = 4.0                           # [0-50] How bright the flashlight is at the centre of its beam, in the lamps' units (1 is about a bright lamp up close). Its colour is your Pip-Boy's HUD colour (the game's display settings).
-Distance = 1000                        # How far the beam reaches, in game units (it fades out well before this: see Deferred's Falloff).
+Distance = 1000                        # [10-12000] How far the beam reaches, in game units (it fades out well before this: see Deferred's Falloff).
 AttachToWeapon = true                  # The flashlight rides the weapon instead of the camera (in third person: the head). It rides the weapon while aiming either way.
+AttachToMuzzle = true                  # UNOFFICIAL (2026-12-08, live): when riding a firearm, attaches to the front muzzle node (ProjectileNode) of the equipped gun (with mods/suppressors) and aligns 1st-person world space properly instead of falling back to the hand grip.
 UseOwnColour = false                   # UNOFFICIAL (2026-11-11): the beam takes ColorR/G/B below instead of your Pip-Boy's HUD colour (their hue: how bright it is stays Dimmer's). false = the Pip-Boy colour, as before.
 ColorR = 2.0                           # [0-10] UNOFFICIAL (2026-11-11): red of the beam's own colour (only with UseOwnColour; 2, 2, 1 the old flashlight's warm white).
 ColorG = 2.0                           # [0-10] UNOFFICIAL (2026-11-11): green of the beam's own colour (only with UseOwnColour).
@@ -30,7 +31,9 @@ JitterExact = true                     # UNOFFICIAL (2026-11-16), BUG FIX, live 
 SpecularBit = true                     # UNOFFICIAL (2026-11-16), BUG FIX, live (docs/next/FD-BATCH-A.md item 6): with the deferred renderer, surfaces the game draws without a highlight (matte walls, plain props) take the beam without one, as they did before the renderer and as its lamps already do. Before, the beam put a small sharp shiny hot spot on them. false = as before (a highlight on every surface).
 TestForceOn = false                    # TEST, for automatic tests: the flashlight on as if the Pip-Boy light were (and the game's Pip-Boy light switched on). Leave off.
 GameLightTest = 0                      # test only [0-99], for the bench (core/FlashlightLamp.h): 10 or more = 60 frames after each change of the value one frame of the flashlight's game light is written to the log (FLASHLAMP lines: every pass that lists it, its shaders, the device's lamp constants); a last digit of 2 = that light is never switched off for objects the light pass lights (they are then lit twice). Leave 0.
-ViewModelFromEye = true            # UNOFFICIAL (2026-11-24 fd-complete batch 2, live): with DeferredFirstPerson, the beam lights the held gun and hands from 16 units behind the eye (even, viewer-side light, as forward looked); false = from the flashlight's real place (the Pip-Boy light, low on the left: it skims the gun).
+ViewModelFromEye = false           # UNOFFICIAL (2026-11-24 fd-complete batch 2, live): with DeferredFirstPerson, the beam lights the held gun and hands from 16 units behind the eye (even, viewer-side light, as forward looked); false = from the flashlight's real place (directional cone from the weapon muzzle, not illuminating hands/scope behind the muzzle).
+BeamStrength = 1.0                     # [0.0-3.0] UNOFFICIAL (2026-12-08, live): shadowed volumetric air beam shaft for the flashlight cone (0 = off).
+BeamAnisotropy = 0.45                  # [0.0-0.92] UNOFFICIAL (2026-12-08, live): Henyey-Greenstein forward scattering asymmetry for the flashlight air beam.
 
 [_Shaders.Flashlight.Interiors]
 ColorR = -1.0                          # [-1-10] UNOFFICIAL (2026-11-11): the flashlight indoors (Main is everywhere else). Red of its own colour (only with Main's UseOwnColour). -1 = the same as Main.
@@ -38,7 +41,7 @@ ColorG = -1.0                          # [-1-10] UNOFFICIAL (2026-11-11): green 
 ColorB = -1.0                          # [-1-10] UNOFFICIAL (2026-11-11): blue of its own colour indoors (only with UseOwnColour). -1 = the same as Main.
 Dimmer = -1.0                          # [-1-50] UNOFFICIAL (2026-11-11): how bright the beam is indoors. -1 = the same as Main.
 Angle = -1.0                           # [-1-63] UNOFFICIAL (2026-11-11): the beam's cone indoors, degrees from its centre to its edge (5 at least). -1 = the same as Main.
-Distance = -1.0                        # [-1-...] UNOFFICIAL (2026-11-11): how far the beam reaches indoors, game units (10 at least). -1 = the same as Main.
+Distance = -1.0                        # [-1-12000] UNOFFICIAL (2026-11-11): how far the beam reaches indoors, game units (10 at least). -1 = the same as Main.
 NearFade = -1.0                        # [-1-1000] UNOFFICIAL (2026-11-11): Main's NearFade indoors (0 off). -1 = the same as Main.
 HotspotLimit = -1.0                    # [-1-10] UNOFFICIAL (2026-11-11): Main's HotspotLimit indoors (0 off). -1 = the same as Main.
 

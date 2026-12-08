@@ -311,6 +311,7 @@ void AttachHooks() {
 	CallChecked(Jumpers::DetectorWindow::SetNodeName, (UInt32)&DetectorWindowSetNodeName, "detector window node names");
 	kRenderInterfaceDetour.ReplaceCall(Jumpers::RenderInterface::Hook, RenderInterfaceHook);
 	InstallMenu3DGuardHook();
+	InstallVatsTargetGuardHook();
 	InstallDoFDepthGuardHooks();
 	BoneMatrixBatch::Enabled = settings->Main.BatchBoneUploads;
 	BoneMatrixBatch::Install();

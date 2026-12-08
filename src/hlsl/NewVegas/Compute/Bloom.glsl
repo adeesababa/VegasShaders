@@ -17,11 +17,13 @@ layout(push_constant) uniform Push {
 // One read, clamped inside the active RenderRect (no-op at scale 1.0).
 vec4 tap(texture2D tex, sampler smp, vec2 p) {
     vec2 hi = pc.clampBounds.x > 0.0 ? pc.clampBounds.xy : vec2(1.0);
-    return texture(sampler2D(tex, smp), clamp(p, vec2(0.0), hi));
+    vec4 v = texture(sampler2D(tex, smp), clamp(p, vec2(0.0), hi));
+    return vec4(safeHdr3(v.rgb), v.a);
 }
 vec4 tap1(texture2D tex, sampler smp, vec2 p) {
     vec2 hi = pc.clampBounds.z > 0.0 ? pc.clampBounds.zw : vec2(1.0);
-    return texture(sampler2D(tex, smp), clamp(p, vec2(0.0), hi));
+    vec4 v = texture(sampler2D(tex, smp), clamp(p, vec2(0.0), hi));
+    return vec4(safeHdr3(v.rgb), v.a);
 }
 vec2 srcUV0(vec2 uv) { return uv * (pc.renderScale.x > 0.0 ? pc.renderScale.xy : vec2(1.0)); }
 vec2 srcUV1(vec2 uv) { return uv * (pc.renderScale.z > 0.0 ? pc.renderScale.zw : vec2(1.0)); }
@@ -75,8 +77,9 @@ vec3 GlowEncode(vec3 c) {
     return max(0.662002687 * s1 + 0.684122060 * s2 - 0.323583601 * s3 - 0.0225411470 * c, vec3(0.0));
 }
 vec4 GlowTap(vec4 c, float threshold) {
-    vec3 lin = GlowLinear(max(c.rgb, vec3(0.0)));
+    vec3 lin = safeHdr3(GlowLinear(safeHdr3(c.rgb)));
     lin *= 1.0 + pc.glow.z * GlowAmount(lin, threshold);
+    lin = safeHdr3(lin);
     return vec4(pc.glowExtra.y > 0.0 ? lin : GlowEncode(lin), c.a);
 }
 
@@ -126,7 +129,7 @@ vec4 DownsampleFirst(texture2D buf, sampler smp, vec2 uv) {
             sum += boxes[n] * w;
             total += w;
         }
-        return sum / total;
+        return total > 1.0e-6 ? sum / total : vec4(0.0);
     }
     const vec2 weights = vec2(0.125, 0.5);
     return boxes[0] * weights[0] + boxes[1] * weights[0] + boxes[2] * weights[0] + boxes[3] * weights[0] + boxes[4] * weights[1];
@@ -179,5 +182,5 @@ vec4 UpsampleLast(texture2D buf, texture2D addBuf, sampler smp, vec2 uv) {
     }
     // UNOFFICIAL LinearLight: the chain held linear light; encoded again for its readers.
     if (pc.glowExtra.y > 0.0) result = delinearize(max(result, vec3(0.0)));
-    return vec4(result, 1.0);
+    return vec4(safeHdr3(result), 1.0);
 }

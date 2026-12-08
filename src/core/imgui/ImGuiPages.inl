@@ -1525,6 +1525,10 @@ static bool RenderSimpleEffectPage() {
 		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 2.0f));
 	}
 	ImGui::EndTable();
+	if (effect == "PBR") {
+		if (MenuWidgets::SubHeader("Material & Map Editor (Weapon / Scene)###pbr_matedit_simp", true))
+			MaterialEditor::DrawPanel();
+	}
 	return true;
 }
 
@@ -2510,8 +2514,12 @@ static const char* const kScopeUnderDev = "Main.Main.Quality:GearWeather, Main.M
 	"Shaders.ShadowsExteriors.Deferred:RealSunPath, Shaders.ShadowsExteriors.Deferred:SunNoonElevation, "
 	"Shaders.ShadowsExteriors.Deferred:SunAzimuthOffset, Shaders.ShadowsExteriors.Deferred:PhysicalSun, "
 	"Shaders.ShadowsExteriors.Deferred:PhysicalSunArc, Shaders.ShadowsExteriors.Deferred:PhysicalSunStrength, "
-	"Shaders.ShadowsExteriors.Deferred:PhysicalSunAmbientBalance, Shaders.ShadowsExteriors.Deferred:SunSheen, "
-	"Shaders.ShadowsExteriors.Deferred:SunSheenRoughness";
+	"Shaders.ShadowsExteriors.Deferred:PhysicalSunAmbientBalance, Shaders.ShadowsExteriors.Deferred:PhysicalSunWeatherCoupling, Shaders.ShadowsExteriors.Deferred:PhysicalTwilight, "
+	"Shaders.ShadowsExteriors.Deferred:PhysicalMoon, Shaders.ShadowsExteriors.Deferred:PhysicalMoonStrength, Shaders.ShadowsExteriors.Deferred:PhysicalMoonAmbientBalance, "
+	"Shaders.ShadowsExteriors.Deferred:PhysicalMoonSkyGlow, Shaders.ShadowsExteriors.Deferred:SunSheen, Shaders.ShadowsExteriors.Deferred:SunSheenRoughness, "
+	"Shaders.ShadowsInteriors.Deferred:PhysicalLights, Shaders.ShadowsInteriors.Deferred:PhysicalLightsFalloff, Shaders.ShadowsInteriors.Deferred:PhysicalLightsAmbientBalance, "
+	"Shaders.ShadowsInteriors.Deferred:PhysicalLightsConeShaping, Shaders.ShadowsInteriors.Deferred:PhysicalLightsFillSpecSuppress, Shaders.ShadowsInteriors.Deferred:PhysicalLightsFireBlackbody, "
+	"Shaders.Flashlight.Main:AttachToWeapon, Shaders.Flashlight.Main:AttachToMuzzle, Shaders.Flashlight.Deferred:BeamStrength, Shaders.Flashlight.Deferred:BeamAnisotropy";
 
 static void DrawGearWeatherControls() {
 	DrawSettingKey("Main.Main.Quality", "GearWeather", false);
@@ -2582,17 +2590,48 @@ static void RenderUnderDevelopmentPage() {
 		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.35f));
 	}
 
-	const bool sunMarked = ScopeMarked("Shaders.ShadowsExteriors.Deferred:RealSunPath, Shaders.ShadowsExteriors.Deferred:SunNoonElevation, Shaders.ShadowsExteriors.Deferred:SunAzimuthOffset, Shaders.ShadowsExteriors.Deferred:PhysicalSun, Shaders.ShadowsExteriors.Deferred:PhysicalSunArc, Shaders.ShadowsExteriors.Deferred:PhysicalSunStrength, Shaders.ShadowsExteriors.Deferred:PhysicalSunAmbientBalance, Shaders.ShadowsExteriors.Deferred:SunSheen, Shaders.ShadowsExteriors.Deferred:SunSheenRoughness");
+	const bool sunMarked = ScopeMarked("Shaders.ShadowsExteriors.Deferred:RealSunPath, Shaders.ShadowsExteriors.Deferred:SunNoonElevation, Shaders.ShadowsExteriors.Deferred:SunAzimuthOffset, Shaders.ShadowsExteriors.Deferred:PhysicalSun, Shaders.ShadowsExteriors.Deferred:PhysicalSunArc, Shaders.ShadowsExteriors.Deferred:PhysicalSunStrength, Shaders.ShadowsExteriors.Deferred:PhysicalSunAmbientBalance, Shaders.ShadowsExteriors.Deferred:PhysicalSunWeatherCoupling, Shaders.ShadowsExteriors.Deferred:PhysicalTwilight, Shaders.ShadowsExteriors.Deferred:SunSheen, Shaders.ShadowsExteriors.Deferred:SunSheenRoughness");
 	if (MenuWidgets::SubHeader("Natural outdoor sunlight (PhysicalSun, RealSunPath & SunSheen)###underdev_sun", true, sunMarked)) {
 		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalSun", false, "Physical sun lighting");
 		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalSunArc", false, "Physical solar arc");
 		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalSunStrength", false, "Physical sun irradiance");
 		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalSunAmbientBalance", false, "Daytime ambient balance");
+		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalSunWeatherCoupling", false, "Overcast & dust coupling");
+		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalTwilight", false, "Physical civil twilight (-6 deg)");
 		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "RealSunPath", false, "Physical sun arc override");
 		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunNoonElevation", false, "Solar noon elevation (deg)");
 		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunAzimuthOffset", false, "Compass azimuth offset (deg)");
 		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunSheen", false, "Rough diffuse & sheen (EON + Charlie)");
 		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunSheenRoughness", false, "Sheen micro-fiber width");
+		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.35f));
+	}
+
+	const bool moonMarked = ScopeMarked("Shaders.ShadowsExteriors.Deferred:PhysicalMoon, Shaders.ShadowsExteriors.Deferred:PhysicalMoonStrength, Shaders.ShadowsExteriors.Deferred:PhysicalMoonAmbientBalance, Shaders.ShadowsExteriors.Deferred:PhysicalMoonSkyGlow");
+	if (MenuWidgets::SubHeader("Physical night moonlight & lunar sky###underdev_moon", true, moonMarked)) {
+		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalMoon", false, "Physical moon lighting");
+		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalMoonStrength", false, "Physical moon irradiance");
+		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalMoonAmbientBalance", false, "Night ambient balance");
+		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalMoonSkyGlow", false, "Lunar sky aureole glow");
+		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.35f));
+	}
+
+	const bool lightsMarked = ScopeMarked("Shaders.ShadowsInteriors.Deferred:PhysicalLights, Shaders.ShadowsInteriors.Deferred:PhysicalLightsFalloff, Shaders.ShadowsInteriors.Deferred:PhysicalLightsAmbientBalance, Shaders.ShadowsInteriors.Deferred:PhysicalLightsConeShaping, Shaders.ShadowsInteriors.Deferred:PhysicalLightsFillSpecSuppress, Shaders.ShadowsInteriors.Deferred:PhysicalLightsFireBlackbody");
+	if (MenuWidgets::SubHeader("Physical lamps & interior lighting (PhysicalLights)###underdev_lights", true, lightsMarked)) {
+		DrawSettingKey("Shaders.ShadowsInteriors.Deferred", "PhysicalLights", false, "Physical lamp shaping & sizes");
+		DrawSettingKey("Shaders.ShadowsInteriors.Deferred", "PhysicalLightsFalloff", false, "Inverse-square lamp falloff");
+		DrawSettingKey("Shaders.ShadowsInteriors.Deferred", "PhysicalLightsAmbientBalance", false, "Interior ambient balance");
+		DrawSettingKey("Shaders.ShadowsInteriors.Deferred", "PhysicalLightsConeShaping", false, "Fixture downward cone shaping");
+		DrawSettingKey("Shaders.ShadowsInteriors.Deferred", "PhysicalLightsFillSpecSuppress", false, "Suppress invisible fill glints");
+		DrawSettingKey("Shaders.ShadowsInteriors.Deferred", "PhysicalLightsFireBlackbody", false, "Fire & candle blackbody flicker");
+		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.35f));
+	}
+
+	const bool flashMarked = ScopeMarked("Shaders.Flashlight.Main:AttachToWeapon, Shaders.Flashlight.Main:AttachToMuzzle, Shaders.Flashlight.Deferred:BeamStrength, Shaders.Flashlight.Deferred:BeamAnisotropy");
+	if (MenuWidgets::SubHeader("Weapon-mounted flashlight & volumetric beam###underdev_flash", true, flashMarked)) {
+		DrawSettingKey("Shaders.Flashlight.Main", "AttachToWeapon", false, "Follows your weapon");
+		DrawSettingKey("Shaders.Flashlight.Main", "AttachToMuzzle", false, "Attach to gun muzzle");
+		DrawSettingKey("Shaders.Flashlight.Deferred", "BeamStrength", false, "Volumetric beam shaft");
+		DrawSettingKey("Shaders.Flashlight.Deferred", "BeamAnisotropy", false, "Beam forward scatter");
 	}
 }
 
@@ -2933,6 +2972,10 @@ static void RenderCatLighting() {
 		s_inCategoryPage = false;
 
 		DrawSimpleEffectCard("PBR", "PBR materials & highlights", { "Main", "Metal", "Rmaos", "Linear" }, "Physically based roughness, metalness and linear lighting.");
+		if (MenuWidgets::SubHeader("Material & Map Editor (Weapon / Scene)###pbr_matedit_cat", false)) {
+			MaterialEditor::DrawPanel();
+			ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.5f));
+		}
 		DrawSimpleEffectCard("Specular", "Specular highlights", { "Exterior", "Rain" }, "Sun glints and sky sheen on surfaces.");
 
 		ImGui::TableNextColumn();

@@ -54,7 +54,7 @@ PositionLagSeconds = 0.08              # [0.0-2.0] How tightly the bend follows 
 Debug = false                          # Tints the grass the bend reaches red and logs the bend strength every two seconds (NewVegasReloaded.log), to check the bend follows you.
 
 [_Shaders.Grass.LOD]
-Enabled = true                         # Grass fades by how big it looks, not only how far it is (after Community Shaders' Grass Optimizations): small pieces go sooner, big clumps last longer, and grass too small to see is skipped before it is shaded. Works under the game's own grass fade distance.
+Enabled = false                        # Grass fades by how big it looks, not only how far it is (after Community Shaders' Grass Optimizations): small pieces go sooner, big clumps last longer, and grass too small to see is skipped before it is shaded. Works under the game's own grass fade distance (note: turning it on with high MinPixels culls tufts closer than fGrassStartFadeDistance).
 MinPixels = 8.0                        # [0-200] Grass shorter than this on screen, in pixels (at your resolution), is gone. Raise for more speed, lower to keep small grass longer. 0 turns the size fade off but keeps the detail bias.
 FadePixels = 6.0                       # [0.5-200] It fades in over this many pixels above MinPixels, so nothing pops.
 DetailVertices = 300.0                 # [1-65535] A grass mesh with this many vertices or more counts as fully detailed (rocks, flowers, dense clumps).

@@ -5,23 +5,23 @@ Exclude = "scape,probe,microbe,wardrobe,drobe,content,intent,extent,patent,poten
 ExcludeParts = "hat,helmet,head,hair,glove,boot,shoe,mask,goggle,hand,body,beard,mouth,teeth,eyes"   # (2026-10-18) A texture whose FILE NAME has one of these words is NOT cloth (a hat or gloves sharing the garment's folder do not move)
 MaskMode = 2                         # 0: the mesh's vertex colour RED says how loose each part is (1 loose ends, 0 pinned) -- for meshes authored with such a mask; 1: the whole mesh moves; 2: by height, pinned at the top (works with unauthored meshes)
 SkinMask = 1                         # (2026-10-18) Worn clothing: 1 = by height above the feet (HeightTop = pinned, HeightBottom = loosest; the vertex heights are the mesh's own, so it works whatever the pose; boots and legs below LegCut stay still); 2 = by the garment's own height range (top PinFraction stays still); 0 = the old actor-height mask (shoulders moved too)
-PinFraction = 0.4                    # (2026-10-18) SkinMask 2: the top part of a worn garment (0-0.9 of its height) that does not move at all (shoulders, chest)
+PinFraction = 0.4                    # [0.0-0.9] (2026-10-18) SkinMask 2: the top part of a worn garment (0-0.9 of its height) that does not move at all (shoulders, chest)
 SkinSpace = 1                        # (2026-10-18) Worn clothing: the space the skeleton puts vertices in: 1 = camera-relative world (verified in game), 0 = the skin root's own (the old assumption), 2 = world. Leave at 1
 HeightTop = 95.0                     # SkinMask 1 (and 0): units above the actor's feet where worn cloth is pinned (above this nothing moves; ~waist)
 HeightBottom = 25.0                  # SkinMask 1 (and 0): units above the feet where worn cloth is loosest (coat hem)
 LegCut = 14.0                        # (2026-10-18) SkinMask 1: below this height above the feet (boots, ankles) nothing moves; full strength 10 units higher
 HeightFromFeet = true                # SkinMask 0 only: measure those heights from the actor's feet (true) or from the skeleton's root (false)
 UseGameWind = true                   # Take direction and strength from the weather's wind (the values below still scale it). Outdoors only: indoors there is no weather, see Cloth > Interiors
-CalmFactor = 0.6                     # (2026-10-18) With the game's wind: the strength in dead calm as a fraction of WindIntensity (0-1.7; it rises to 1.7 in a gale). It was 0.3: in the calm desert cloth moved 4 cm, which nobody sees
+CalmFactor = 0.6                     # [0.0-1.7] (2026-10-18) With the game's wind: the strength in dead calm as a fraction of WindIntensity (0-1.7; it rises to 1.7 in a gale). It was 0.3: in the calm desert cloth moved 4 cm, which nobody sees
 WindDirX = 1.0                       # Wind direction (world, used when UseGameWind is off; indoors with Cloth > Interiors on, the draught blows this way)
 WindDirY = 0.0
 WindDirZ = 0.0
-WindSpeed = 220.0                    # How fast the billow travels along the wind (units per second)
-WindIntensity = 6.0                  # How far loose cloth moves (units; 6 is about 9 cm)
-Wavelength = 260.0                   # Length of one billow (units)
-FlutterSpeed = 3.0                   # High-frequency flutter (cycles per second)
-FlutterAmount = 0.35                 # Flutter strength (0-1)
-RippleAmount = 0.5                   # Billow out of the cloth's plane (0-1)
+WindSpeed = 220.0                    # [0.0-800.0] How fast the billow travels along the wind (units per second)
+WindIntensity = 6.0                  # [0.0-30.0] How far loose cloth moves (units; 6 is about 9 cm)
+Wavelength = 260.0                   # [16.0-1000.0] Length of one billow (units)
+FlutterSpeed = 3.0                   # [0.0-10.0] High-frequency flutter (cycles per second)
+FlutterAmount = 0.35                 # [0.0-1.0] Flutter strength
+RippleAmount = 0.5                   # [0.0-1.0] Billow out of the cloth's plane
 RippleScale = 0.012                  # Size of the small ripples (cycles per unit)
 MotionDrag = 0.1                     # (2026-10-19) Worn coats follow the wearer: how far the hem trails behind per unit/s of speed at a walk (~100 units/s: ~8 units), rising softly to MotionMax (a run: ~20 units, 30 cm). 0 = off
 MotionMax = 30.0                     # (2026-10-19) The most the hem trails behind (units, approached softly)

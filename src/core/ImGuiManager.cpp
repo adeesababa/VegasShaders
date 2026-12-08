@@ -6,6 +6,7 @@
 #include "GpuProfiler.h"
 #include "TestTools.h"
 #include "PixelInspector.h"	// UNOFFICIAL 2026-10-26 (debugging tool)
+#include "MaterialEditor.h"
 #include "MenuSkin.h"
 #include "MenuTools.h"
 #include "MenuWidgets.h"
@@ -377,6 +378,7 @@ void ImGuiManager::Initialize() {
 void ImGuiManager::Shutdown() {
 	Occlusion::ReleaseResources();
 	GpuDrivenWorld::ReleaseResources();
+	MaterialEditor::OnDeviceLost();
 	AssetBank::Shutdown();
 	if (TheShaderManager && TheShaderManager->Effects.VolumetricClouds) TheShaderManager->Effects.VolumetricClouds->OnDeviceLost();
 	CompileProgress::Finish();
@@ -615,6 +617,7 @@ static bool FollowDeviceState() {
 			MaterialSSSProto::ReleaseDefaultPool();
 			Occlusion::ReleaseResources();
 			GpuDrivenWorld::ReleaseResources();
+			MaterialEditor::OnDeviceLost();
 			AssetBank::Shutdown();
 			if (TheShaderManager && TheShaderManager->Effects.VolumetricClouds) TheShaderManager->Effects.VolumetricClouds->OnDeviceLost();
 		}
@@ -1150,8 +1153,11 @@ static void DrawMenuFrame() {
 	MenuTools::FrameUpdate();
 	if (MenuTools::ScreenshotMode) return;
 	PixelInspector::DrawUI();	// UNOFFICIAL 2026-10-26: [Main.Develop.PixelInspector] / shader counters window (only while one is on)
+	const bool wasPicking = MaterialEditor::IsPicking();
+	MaterialEditor::DrawOverlayAndFloating();
+	if (wasPicking || MaterialEditor::IsPicking()) return;
 	MenuTools::TrackCell();
-	if (CloseMenuOnEscapeOrAlt()) return;
+	if (!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) && CloseMenuOnEscapeOrAlt()) return;
 
 	ImGui::SetNextWindowSize(ImVec2(960.0f, 620.0f), ImGuiCond_FirstUseEver);
 	ImGui::SetNextWindowSizeConstraints(ImVec2(500.0f, 300.0f), ImVec2(FLT_MAX, FLT_MAX));

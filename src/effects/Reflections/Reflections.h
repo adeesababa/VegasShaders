@@ -289,6 +289,7 @@ private:
 	D3DXMATRIX			rtWaterView, rtWaterInvView, rtWaterProj;	// that frame's camera
 	D3DXVECTOR4			rtWaterCameraPos = D3DXVECTOR4(0.0f, 0.0f, 0.0f, 0.0f);
 	float				rtWaterScaleX = 1.0f, rtWaterScaleY = 1.0f;	// UNOFFICIAL 2026-11-03 that frame's RenderScale rect (1: native)
+	D3DXVECTOR2			rtWaterJitter = D3DXVECTOR2(0.0f, 0.0f);	// screen-UV jitter of TESR_ReflectionsBuffer for RT water reprojection
 	bool				rtResolved = false;	// Resolve drew this frame (the blur passes read Rt.Spread)
 	bool				rtDenoiseFrame = false;	// UNOFFICIAL 2026-11-07: this frame's RT trace feeds the RT reflection denoiser (RayGen / Resolve: rt5.x)
 	float				mirrorJitterCode = 0.0f;	// UNOFFICIAL 2026-11-08 (perf-reflfix4) this frame's MirrorJitter code (0 off): RtMirrorJitter.glsl

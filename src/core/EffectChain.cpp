@@ -163,6 +163,7 @@
 #include "PointShadowForward.h"
 #include "DeferredLamps.h"	// UNOFFICIAL 2026-11-16 fd-batchA item 2 (LampShadowsDrawn)
 #include "DeferredWetness.h"	// UNOFFICIAL 2026-11-20 DeferredWetness::Fallback before PreStep_RtCore
+#include "FlashlightDeferred.h"	// UNOFFICIAL 2026-12-08 post-blended volumetric flashlight beam pass
 #include "CapsuleShadows.h"	// UNOFFICIAL 2026-10-31 CapsuleShadows
 #include "BackDepth.h"	// UNOFFICIAL 2026-10-31 BackDepth
 #include "EffectSelfTest.h"
@@ -1126,6 +1127,7 @@ void ShaderManager::PreStep_GunFX(ChainContext& ctx) {
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
 	IDirect3DSurface9* image = Chain.IsActive() ? TheTextureManager->RenderedSurface : RenderTarget;
 	IDirect3DBaseTexture9* depthTex = Effects.CombineDepth ? Effects.CombineDepth->Textures.CombinedDepthTexture : nullptr;
+	FlashlightDeferred::ApplyBeam(Device, image, depthTex);
 	GunFX::ApplyPreTonemapVolume(Device, image, depthTex);
 	Device->SetRenderTarget(0, RenderTarget);
 }

@@ -502,7 +502,7 @@ PS_OUTPUT main(PS_INPUT pin) {
     #if HUD_RAIN
         skinSpecScale = lerp(skinSpecScale, max(skinSpecScale, 1.0f), hudRainGloss);
     #endif
-    const float3 albedo = LinColor(HudRainAlbedo(texColor.rgb));   // darker under the rain drops
+    const float3 albedo = SkinApplySaturation(LinColor(HudRainAlbedo(texColor.rgb)));   // darker under the rain drops, graded by skin Saturation
 
     // --- the sun's shadow (top level: derivatives), and vanilla's projected actor shadow (not in a lighting-free record: DeferredSun's)
     #if !defined(DIFFUSE) && SKIN_DEFERRED != 2
@@ -566,6 +566,10 @@ PS_OUTPUT main(PS_INPUT pin) {
     #endif
 
     // --- out. The light-only passes are multiplied by the texture afterwards: their highlights are divided by it here.
+    #if defined(ONLY_LIGHT) && !defined(DIFFUSE)
+        const float3 adLin = LinColor(adAlbedo);
+        diffuseLight *= SkinApplySaturation(adLin) / max(adLin, 0.05f);
+    #endif
     const float3 compensation = 1.0f / max(LinColor(adAlbedo), 0.125f);
     float4 outColor;
     outColor.rgb = LinEncode(diffuseLight + specularLight * compensation);
@@ -575,7 +579,7 @@ PS_OUTPUT main(PS_INPUT pin) {
     [branch] if (NVR_SkinDraw.x > 0.0f) {
         float3 finalDiffuse = diffuseLight;
         #if defined(ONLY_LIGHT) && !defined(DIFFUSE)
-            finalDiffuse *= LinColor(adAlbedo);
+            finalDiffuse *= adLin;
         #endif
         specularShare = LinEncode(finalDiffuse + specularLight) - LinEncode(finalDiffuse);
     }
@@ -625,9 +629,9 @@ PS_OUTPUT main(PS_INPUT pin) {
     #ifdef DIFFUSE
         pout.albedo = 1.0f;   // never written: the added passes leave the albedo target alone (its writes are masked off)
     #elif defined(ONLY_LIGHT)	// light-only pass
-        pout.albedo = float4(saturate(adAlbedo), luma(outColor.rgb * adAlbedo));   // what the engine multiplies in, and the colour once it has
+        pout.albedo = float4(saturate(lerp(luma(adAlbedo).xxx, adAlbedo, TESR_SkinColor.x)), luma(outColor.rgb * adAlbedo));   // what the engine multiplies in, and the colour once it has
     #else
-        pout.albedo = float4(saturate(texColor.rgb), luma(outColor.rgb));
+        pout.albedo = float4(saturate(lerp(luma(texColor.rgb).xxx, texColor.rgb, TESR_SkinColor.x)), luma(outColor.rgb));
     #endif
     #if SKIN_DEFERRED
         // UNOFFICIAL 2026-11-15 DeferredSkin: G-buffer v2 on COLOR1-3 (Includes/SkinDeferred.hlsl), the core binds the G-buffer's targets for this
@@ -638,7 +642,7 @@ PS_OUTPUT main(PS_INPUT pin) {
             const float skinKeep = 1.0f;	// (the AD family: no fog in this pass)
         #endif
         #ifdef ONLY_LIGHT
-            const float3 gbAlbedo = LinColor(HudRainAlbedo(adAlbedo));	// (AD: what the game's TEXTURE pass multiplies in; this pass's albedo is 1)
+            const float3 gbAlbedo = SkinApplySaturation(LinColor(HudRainAlbedo(adAlbedo)));	// (AD: what the game's TEXTURE pass multiplies in; this pass's albedo is 1)
         #else
             const float3 gbAlbedo = albedo;
         #endif

@@ -226,8 +226,13 @@ inline bool ExtractStatic(const std::vector<uint8_t>& bytes, std::vector<ParsedS
 	}
 
 	int32_t shapeCounter = 0;
+	// UNOFFICIAL 2026-12-07: a visit budget. A well-formed NIF is a tree (each block is reached once). A broken one whose nodes
+	// share a child was walked once per path: up to 2^40 visits (the depth limit), which stalled the asset server for the session.
+	uint64_t visitsLeft = (uint64_t)numBlocks * 4ull + 64ull;
 	auto walk = [&](auto& self, int32_t idx, const Xform& parentXf, int depth) -> void {
 		if (idx < 0 || (uint32_t)idx >= numBlocks || depth > 40) return;
+		if (!visitsLeft) return;
+		visitsLeft--;
 		const std::string& btype = nif.BlockType(idx);
 
 		// Skip collision / portals / billboards (walk BSMultiBoundNode & BSOrderedNode as normal NiNodes)
@@ -290,7 +295,7 @@ inline bool ExtractStatic(const std::vector<uint8_t>& bytes, std::vector<ParsedS
 		bool isDecal = false, zWrite = true;
 		float alphaRef = 0.0f, envMapScale = 0.0f;
 		float emit[3] = { 0, 0, 0 }, specPower = 10.0f;
-		std::string diffTex, normTex, glowTex, envMaskTex;
+		std::string diffTex, normTex, glowTex, envMaskTex, legacyGrassTex;
 
 		for (int32_t pIdx : av.props) {
 			const std::string& ptype = nif.BlockType(pIdx);
@@ -301,7 +306,10 @@ inline bool ExtractStatic(const std::vector<uint8_t>& bytes, std::vector<ParsedS
 				float er = pr.F32(), eg = pr.F32(), eb = pr.F32();
 				float gloss = pr.F32(), alpha = pr.F32(), emitMult = pr.F32();
 				if (alpha < 0.25f) { skipDraw = true; break; }
-				emit[0] = er * emitMult; emit[1] = eg * emitMult; emit[2] = eb * emitMult;
+				const float mult = std::isfinite(emitMult) ? std::clamp(emitMult, 0.0f, 4.0f) : 0.0f;
+				emit[0] = std::isfinite(er) ? std::clamp(er * mult, 0.0f, 4.0f) : 0.0f;
+				emit[1] = std::isfinite(eg) ? std::clamp(eg * mult, 0.0f, 4.0f) : 0.0f;
+				emit[2] = std::isfinite(eb) ? std::clamp(eb * mult, 0.0f, 4.0f) : 0.0f;
 				specPower = gloss;
 			} else if (ptype == "NiAlphaProperty") {
 				pr.I32(); uint32_t ne = pr.U32(); pr.Skip(4u * ne); pr.I32();
@@ -363,6 +371,7 @@ inline bool ExtractStatic(const std::vector<uint8_t>& bytes, std::vector<ParsedS
 				std::string tex = NormalizeTexRel(pr.SizedString());
 				const uint32_t badSf1 = (1u << 15) | (1u << 16) | (1u << 26) | (1u << 27);
 				if (sf1 & badSf1) { skipDraw = true; break; }
+				if ((sf2 & 0x1u) == 0u) zWrite = false;
 				if (sf2 & 0x10u) twoSided = true;
 				if (sf2 & 0x20u) useVColor = true;
 				clampU = (clampMode & 2u) == 0u;
@@ -391,7 +400,9 @@ inline bool ExtractStatic(const std::vector<uint8_t>& bytes, std::vector<ParsedS
 					if (alphaRef <= 0.0f) alphaRef = 0.35f;
 				}
 			} else if (ptype == "NiTexturingProperty") {
-				// Used by GRAS .nif meshes (base texture -> NiSourceTexture -> string table path)
+				// Used by GRAS .nif meshes (base texture -> NiSourceTexture -> string table path).
+				// Defer applying fallback flags until after av.props loop so an earlier NiTexturingProperty
+				// cannot clobber BSShaderNoLightingProperty alpha/blend decisions.
 				pr.I32(); uint32_t ne = pr.U32(); pr.Skip(4u * ne); pr.I32();
 				while (pr.Ok(4)) {
 					int32_t cand = 0;
@@ -406,12 +417,7 @@ inline bool ExtractStatic(const std::vector<uint8_t>& bytes, std::vector<ParsedS
 								std::string tp = LowerBackslash(nif.strings[strIdx]);
 								if (!tp.empty()) {
 									if (tp.rfind("textures\\", 0) != 0) tp.insert(0, "textures\\");
-									diffTex = tp;
-									haveShader = true;
-									twoSided = true;
-									alphaTest = true;
-									useVColor = true;
-									if (alphaRef <= 0.0f) alphaRef = 0.35f;
+									legacyGrassTex = std::move(tp);
 								}
 							}
 						}
@@ -422,7 +428,16 @@ inline bool ExtractStatic(const std::vector<uint8_t>& bytes, std::vector<ParsedS
 			}
 		}
 
-		if (alphaBlend && !alphaTest && !isWaterProp) skipDraw = true;
+		if (!haveShader && !legacyGrassTex.empty()) {
+			diffTex = std::move(legacyGrassTex);
+			haveShader = true;
+			twoSided = true;
+			alphaTest = true;
+			useVColor = true;
+			if (alphaRef <= 0.0f) alphaRef = 0.35f;
+		}
+		if (!isWaterProp && !zWrite) skipDraw = true;
+		if (alphaBlend && (!alphaTest || alphaRef <= 0.01f) && !isWaterProp) skipDraw = true;
 		if (isDecal && (!zWrite || (alphaBlend && !alphaTest))) skipDraw = true;
 		if (skipDraw || !haveShader || diffTex.empty()) return;
 

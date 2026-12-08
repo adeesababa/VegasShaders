@@ -7,6 +7,7 @@ public:
 
 	struct ValuesStruct {
 		float MinBrightness, MaxBrightness, DarkAdaptSpeed, LightAdaptSpeed;
+		float MinMeteredLuma;
 		float GT7AutoExposure, GT7WhiteBalance, GT7WeatherLight;	// UNOFFICIAL GT7 adaptation (Mode 1), 0-1 each
 	};
 
@@ -27,6 +28,7 @@ public:
 	struct ExposureStruct {
 		D3DXVECTOR4 Data;
 		D3DXVECTOR4 GT7;	// UNOFFICIAL TESR_GT7AdaptData: x GT7AutoExposure, y GT7WhiteBalance, z GT7WeatherLight (blended), w Mode
+		D3DXVECTOR4 Floor;	// UNOFFICIAL TESR_ExposureFloor: x MinMeteredLuma
 	};
 	ExposureStruct	Constants;
 

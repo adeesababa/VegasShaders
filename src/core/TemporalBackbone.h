@@ -62,15 +62,27 @@ namespace TemporalBackbone {
 		const D3DXVECTOR4& c = TheRenderManager->CameraPosition;
 		const D3DXVECTOR3 camera(c.x, c.y, c.z);
 		const D3DXVECTOR3 move = camera - LastCamera;
+		const D3DXVECTOR4& cf = TheRenderManager->CameraForward;
+		const D3DXVECTOR3 rawFwd(cf.x, cf.y, cf.z);
+		const float fwdLen = D3DXVec3Length(&rawFwd);
+		static D3DXVECTOR3 LastForward(0.0f, 1.0f, 0.0f);
+		static bool LastHaveForward = false;
+		static bool LastVats = false;
+		const D3DXVECTOR3 fwd = fwdLen > 1e-4f ? (rawFwd / fwdLen) : LastForward;
+		const bool vatsNow = TheShaderManager->GameState.VATSIsOn;
+		const bool angleSnap = LastHaveForward && D3DXVec3Dot(&fwd, &LastForward) < 0.7f;
 		const double now = TheFrameRateManager->Time;
 		const bool upscaling = taa && taa->Enabled && taa->FSRSettings.Enabled;
 		const float scale = upscaling ? taa->FSRSettings.RenderScale : 1.0f;
 		const int upscaler = upscaling ? taa->FSRSettings.Upscaler : -1;
 		const UInt32 w = TheRenderManager->width, h = TheRenderManager->height;
 		CameraOk = LastFrame != 0xFFFFFFFF && LastFrame + 1 == frame && now - LastTime >= 0.0 && now - LastTime <= 0.5 &&
-			D3DXVec3Length(&move) <= 512.0f && !TheShaderManager->GameState.isCameraCut;
+			D3DXVec3Length(&move) <= 512.0f && !TheShaderManager->GameState.isCameraCut &&
+			vatsNow == LastVats && !angleSnap;
 		Valid = CameraOk && w == LastWidth && h == LastHeight && scale == LastScale && upscaler == LastUpscaler;
 		LastFrame = frame; LastTime = now; LastCamera = camera; LastWidth = w; LastHeight = h; LastScale = scale; LastUpscaler = upscaler;
+		LastVats = vatsNow;
+		if (fwdLen > 1e-4f) { LastForward = fwd; LastHaveForward = true; }
 		Frames++;
 		if (!Valid) Resets++;
 

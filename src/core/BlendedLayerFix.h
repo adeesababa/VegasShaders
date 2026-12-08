@@ -143,6 +143,29 @@ namespace BlendedLayerFix {
 		return true;
 	}
 
+	inline bool ContainsInsensitive(const char* haystack, const char* needle) {
+		if (!haystack || !needle || !needle[0]) return false;
+		const size_t nlen = strlen(needle);
+		for (const char* p = haystack; *p; ++p) {
+			if (_strnicmp(p, needle, nlen) == 0) return true;
+		}
+		return false;
+	}
+
+	inline bool IsGlassNamedGeometry(const NiGeometry* geometry, const BSShaderProperty* shade) {
+		if (geometry && geometry->m_pcName &&
+			(ContainsInsensitive(geometry->m_pcName, "glass") || ContainsInsensitive(geometry->m_pcName, "window")))
+			return true;
+		if (shade && const_cast<BSShaderProperty*>(shade)->IsLightingProperty()) {
+			const auto* lighting = reinterpret_cast<const BSShaderPPLightingProperty*>(shade);
+			const NiSourceTexture* diffuse = lighting->ppTextures[0] ? lighting->ppTextures[0][0] : nullptr;
+			if (diffuse && diffuse->ddsPath1 &&
+				(ContainsInsensitive(diffuse->ddsPath1, "glass") || ContainsInsensitive(diffuse->ddsPath1, "window")))
+				return true;
+		}
+		return false;
+	}
+
 	inline bool IsSurfaceOverlayPass(const NiGeometry* geometry, UInt16 passEnum, bool& outSuppressNoLightZWrite, bool& outTempDecalFlag) {
 		outSuppressNoLightZWrite = false;
 		outTempDecalFlag = false;
@@ -171,7 +194,9 @@ namespace BlendedLayerFix {
 				(1u << BSSP_HAIR) | (1u << BSSP_WINDOW_ENVIRONMENT_MAPPING);
 			const bool noAlphaTest = (alpha->flags & NiAlphaProperty::TEST_ENABLE_MASK) == 0;
 			const float radius = const_cast<NiGeometry*>(geometry)->GetWorldBoundRadius();
+			const bool glassNamed = IsGlassNamedGeometry(geometry, shade);
 			const bool implicitArchOverlay =
+				!glassNamed &&
 				(shade->ulFlags[0] & kNonOverlayLitFlags) == 0 &&
 				(shade->ulFlags[1] & (1u << 15)) == 0 &&	// exclude SF2_EnvMap_Light_Fade windows/glass
 				noAlphaTest &&

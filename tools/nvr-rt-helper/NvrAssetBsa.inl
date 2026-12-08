@@ -97,15 +97,14 @@ inline bool Inflate(const uint8_t* in, size_t inSize, std::vector<uint8_t>& out,
 	if (expectedOut) out.reserve(expectedOut);
 	Bits bits { in + 2, in + inSize };
 	static Huffman fixedLiterals, fixedDistances;
-	static bool fixedBuilt = false;
-	if (!fixedBuilt) {
+	static std::once_flag fixedOnce;
+	std::call_once(fixedOnce, [&]() {
 		uint8_t lengths[288];
 		for (int i = 0; i < 288; i++) lengths[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
 		fixedLiterals.Build(lengths, 288);
 		for (int i = 0; i < 30; i++) lengths[i] = 5;
 		fixedDistances.Build(lengths, 30);
-		fixedBuilt = true;
-	}
+	});
 	Huffman literals, distances;
 	for (;;) {
 		if (!bits.Need(3)) return false;
@@ -193,6 +192,7 @@ struct BsaArchive {
 	uint32_t flags = 0;
 	uint32_t version = 0;
 	std::unordered_map<std::string, BsaEntry> entries;
+	mutable std::mutex readMutex;
 };
 
 struct AssetFilesystem {
@@ -330,7 +330,10 @@ struct AssetFilesystem {
 		uint32_t rawBytes = e.sizeRaw & 0x3FFFFFFFu;
 		if (!rawBytes || rawBytes > (256u << 20)) return false;
 		std::vector<uint8_t> raw(rawBytes);
-		if (!ReadExact(arc.file, e.offset, raw.data(), rawBytes)) return false;
+		{
+			std::lock_guard<std::mutex> lk(arc.readMutex);
+			if (!ReadExact(arc.file, e.offset, raw.data(), rawBytes)) return false;
+		}
 
 		const uint8_t* p = raw.data();
 		size_t left = raw.size();

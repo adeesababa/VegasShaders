@@ -792,7 +792,7 @@ PS_OUTPUT main(PS_INPUT pin)
     
     #ifdef PAR_LIT
         float parSelfShadow = 1.0f;
-        [branch] if (TESR_ParallaxData.x > 0.0f) parSelfShadow = getParallaxShadowMultipler(viewDist, offsetUV, gx, gy, normalize(pin.lightDir.xyz), HeightMap);
+        [branch] if (TESR_ParallaxData.x > 0.0f && TESR_ParallaxData.z > 0.0f && viewDist < TESR_ParallaxData.z) parSelfShadow = getParallaxShadowMultipler(viewDist, offsetUV, gx, gy, normalize(pin.lightDir.xyz), HeightMap);
         sunAndProj *= parSelfShadow;	// (2026-11-16 fd-sunvis: named, the lighting-free record records it for DeferredSun)
     #endif
 
@@ -982,7 +982,7 @@ PS_OUTPUT main(PS_INPUT pin)
     #elif defined(ONLY_LIGHT)	// light-only pass
         po.color.a = albedoPx.a;
     #else
-        po.color.a = ReflMaterialAlpha(texAlpha * AmbientColor.a);	// UNOFFICIAL MaterialAware reflections (Object.hlsl)
+        po.color.a = ReflMaterialAlpha(texAlpha * AmbientColor.a, rough, 0.0f);	// UNOFFICIAL MaterialAware reflections (Object.hlsl)
         #define CAP_COVERAGE (texAlpha * AmbientColor.a)	// UNOFFICIAL 2026-11-12 CapturedCoverage: the draw's own alpha, before the material code (the one-pass records only)
     #endif
     #if defined(PARALLAX_WETNESS) && defined(PUDDLES_COMPILED)
@@ -1030,6 +1030,10 @@ PS_OUTPUT main(PS_INPUT pin)
     #endif
     #if CAPTURED_NORMALS_ON >= 4 && defined(PAR_LIT) && !defined(DIFFUSE) && !defined(ONLY_SPECULAR)
         po.capturedPad2 = CapturedShadingNormal(po.capturedPad2, gbShadingNormal);	// UNOFFICIAL 2026-11-14 GBufferV2: g / a
+        #ifndef SPECULAR
+            const float parSpecBit = ObjectRuleSpecBit();
+            [flatten] if (parSpecBit > 0.5f && po.capturedPad2.r > 0.5f && po.capturedPad2.r < 15.5f) po.capturedPad2.r += parSpecBit;
+        #endif
     #endif
     // UNOFFICIAL 2026-10-28 CapturedNormals: the smooth vertex nmap, before the nmap map and the parallax offset. The displacement
     // layout (NVR DXVK object tessellation) has no channel for it (uv.zw is the object nmap there): record the geometric facing normal.
@@ -1074,7 +1078,7 @@ PS_OUTPUT main(PS_INPUT pin)
         #elif defined(SPECULAR)
             po.capturedPad1.a = FD_LF_CODE(FD_LF_SPEC, FD_LF_KEEP);
         #else
-            po.capturedPad1.a = FD_LF_CODE(FD_LF_MATTE, FD_LF_KEEP);
+            po.capturedPad1.a = FD_LF_CODE(ObjectRuleSpecBit() > 0.5f ? FD_LF_SPEC : FD_LF_MATTE, FD_LF_KEEP);
         #endif
         #undef FD_LF_KEEP
     #endif

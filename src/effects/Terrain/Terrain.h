@@ -54,7 +54,7 @@ public:
 		bool Enabled, HighQuality, Shadows;
 		bool ShadowsAtNight;	// UNOFFICIAL 2026-10-16: false = no parallax self-shadows while the sun is down (UpdateConstants)
 		bool HeightBlend;
-		float MaxDistance, Height, ShadowsIntensity;
+		float MaxDistance, Height, ShadowsIntensity, ShadowsMaxDistance;
 		bool IsoHeightTaps;		// UNOFFICIAL 2026-10-17: single isotropic tap per parallax height lookup (Parallax.hlsl)
 		bool SkipEmptyLayers;	// UNOFFICIAL 2026-10-17: no colour/normal lookups for zero-weight layers (Terrain.hlsl)
 	};
@@ -79,7 +79,7 @@ public:
 
 	struct ParallaxStruct {
 		D3DXVECTOR4     Data, ExtraData;
-		D3DXVECTOR4     IsoData;      // UNOFFICIAL x: IsoHeightTaps, y: SkipEmptyLayers (TESR_TerrainParallaxIso, c94)
+		D3DXVECTOR4     IsoData;      // UNOFFICIAL x: IsoHeightTaps, y: SkipEmptyLayers, z: ShadowBounce, w: ShadowsMaxDistance (TESR_TerrainParallaxIso, c94)
 	};
 	ParallaxStruct  ParallaxConstants;
 

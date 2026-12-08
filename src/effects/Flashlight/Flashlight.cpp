@@ -1,6 +1,7 @@
 #include "Flashlight.h"
 #include "../../core/FlashlightDeferred.h"	// UNOFFICIAL 2026-11-04 the deferred spot light (Usable)
 #include "../../core/FlashlightLamp.h"
+#include "../../core/GunFX.h"
 #include "../../core/RtPathTrace.h"	// UNOFFICIAL 2026-11-11 GameLightUnderPT (Replacing)	// UNOFFICIAL 2026-11-04 the Pip-Boy light as its real game lamp
 
 
@@ -17,6 +18,7 @@ static float FlashSettingOr(const char* section, const char* key, float fallback
 void FlashlightEffect::UpdateSettings() {
 	const char* const mainSection = "Shaders.Flashlight.Main";
 	Settings.attachToWeapon = FlashSettingI(mainSection, "AttachToWeapon") != 0;
+	Settings.attachToMuzzle = FlashSettingOr(mainSection, "AttachToMuzzle", 1.0f) != 0.0f;
 	// UNOFFICIAL 2026-11-11 (players asked for the old flashlight's settings back): its look keys on this light, each a no-op at its default.
 	// Angle: the cone's outer HALF-angle in degrees, as OuterSpotAngle, the old Angle and the 2026-11-04 fixed 30 (default 30: today's beam);
 	// the full-strength edge is half of it, the shadow map's FOV twice it (ShadowManager::RenderShadowSpotlight, so the map and the cookie
@@ -60,6 +62,8 @@ void FlashlightEffect::UpdateSettings() {
 	Deferred.TestForceOn = FlashSettingI(deferredSection, "TestForceOn") != 0;
 	Deferred.HairAndEyes = FlashSettingOr(deferredSection, "HairAndEyes", 1.0f) != 0.0f;	// UNOFFICIAL 2026-11-12 (a missing key: on, it is a bug fix)
 	Deferred.HairUnderPT = FlashSettingOr(deferredSection, "HairUnderPT", 1.0f) != 0.0f;	// UNOFFICIAL 2026-11-13 (a missing key: on, it is a bug fix)
+	Deferred.BeamStrength = std::clamp(FlashSettingOr(deferredSection, "BeamStrength", 1.0f), 0.0f, 3.0f);
+	Deferred.BeamAnisotropy = std::clamp(FlashSettingOr(deferredSection, "BeamAnisotropy", 0.45f), 0.0f, 0.92f);
 	{	// UNOFFICIAL 2026-11-13, test only (core/FlashlightLamp.h): the ones the mode, 10 or more = one frame logged
 		const int test = (int)FlashSettingOr(deferredSection, "GameLightTest", 0.0f);
 		FlashlightLamp::TestMode = test % 10; FlashlightLamp::DiagRaw = test;
@@ -177,10 +181,93 @@ void FlashlightEffect::UpdateConstants() {
 	const bool aiming = frameTime < aimingHoldUntil;
 	const bool rideWeapon = (Settings.attachToWeapon || aiming) && !meleeWeapon && Player->process->IsWeaponOut();
 
+	auto buildBeamBasis = [](const D3DXVECTOR3& fwdIn, NiMatrix33& outRot) {
+		D3DXVECTOR3 fwd = fwdIn;
+		const float fLen = D3DXVec3Length(&fwd);
+		if (fLen < 1.0e-5f) fwd = D3DXVECTOR3(0.0f, 1.0f, 0.0f);
+		else fwd /= fLen;
+		D3DXVECTOR3 upRef(0.0f, 0.0f, 1.0f);
+		if (fabsf(fwd.z) > 0.96f) upRef = D3DXVECTOR3(0.0f, 1.0f, 0.0f);
+		D3DXVECTOR3 right;
+		D3DXVec3Cross(&right, &fwd, &upRef);
+		D3DXVec3Normalize(&right, &right);
+		D3DXVECTOR3 up;
+		D3DXVec3Cross(&up, &right, &fwd);
+		D3DXVec3Normalize(&up, &up);
+		// Columns of NiMatrix33: col 0 = beam forward, col 1 = right, col 2 = up (matches PublishLightConstants & ShadowManager).
+		outRot.data[0][0] = fwd.x;   outRot.data[0][1] = right.x; outRot.data[0][2] = up.x;
+		outRot.data[1][0] = fwd.y;   outRot.data[1][1] = right.y; outRot.data[1][2] = up.y;
+		outRot.data[2][0] = fwd.z;   outRot.data[2][1] = right.z; outRot.data[2][2] = up.z;
+	};
+	auto tryWeaponMuzzle = [&](NiNode* weaponNode, NiPoint3& outPos, NiMatrix33& outRot) -> bool {
+		if (!weaponNode || (weaponNode->m_flags & NiAVObject::NiFlags::APP_CULLED)) return false;
+		const auto nearPlayer = [&](const float p[3]) {
+			if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) return false;
+			if (Player) {
+				const float dx = p[0] - Player->pos.x;
+				const float dy = p[1] - Player->pos.y;
+				const float dz = p[2] - Player->pos.z;
+				return (dx * dx + dy * dy + dz * dz) <= 220.0f * 220.0f;
+			}
+			if (!TheRenderManager) return true;
+			const float dx = p[0] - TheRenderManager->CameraPosition.x;
+			const float dy = p[1] - TheRenderManager->CameraPosition.y;
+			const float dz = p[2] - TheRenderManager->CameraPosition.z;
+			return (dx * dx + dy * dy + dz * dz) <= 220.0f * 220.0f;
+		};
+		float gripWorld[3] = {};
+		GunFX::ToWorldPoint(weaponNode, gripWorld);
+		NiAVObject* muzzle = nullptr;
+		if (Settings.attachToMuzzle) {
+			void* weapon = (void*)ThisCall(0x008A1710, (void*)Player);
+			if (!weapon && Player->ActorSkinInfo) weapon = (void*)Player->ActorSkinInfo->WeaponForm;
+			bool dummyFp = false;
+			if (weapon) muzzle = GunFX::ResolveVisibleFireNode(weapon, dummyFp);
+			if (!muzzle) muzzle = GunFX::FindNamedNodeRecursive(weaponNode, "ProjectileNode");
+			if (!muzzle) muzzle = GunFX::FindNamedNodeRecursive(weaponNode, "Muzzle");
+			if (!muzzle) muzzle = GunFX::FindNamedNodeRecursive(weaponNode, "##Muzzle");
+		}
+		if (muzzle && !(muzzle->m_flags & NiAVObject::NiFlags::APP_CULLED)) {
+			float muzzleWorld[3] = {};
+			GunFX::ToWorldPoint(muzzle, muzzleWorld);
+			if (nearPlayer(muzzleWorld)) {
+				float rear[3] = {};
+				GunFX::ExtractBarrelRearAxis(muzzle, rear);
+				D3DXVECTOR3 fwd(-rear[0], -rear[1], -rear[2]);
+				if (nearPlayer(gripWorld)) {
+					const D3DXVECTOR3 bv(muzzleWorld[0] - gripWorld[0], muzzleWorld[1] - gripWorld[1], muzzleWorld[2] - gripWorld[2]);
+					const float bLen = D3DXVec3Length(&bv);
+					if (bLen > 2.0f && D3DXVec3Dot(&fwd, &bv) < 0.0f) {
+						fwd = bv / bLen;
+					}
+				}
+				const float fwdLen = D3DXVec3Length(&fwd);
+				if (fwdLen > 1.0e-4f) fwd /= fwdLen;
+				else fwd = D3DXVECTOR3(weaponNode->m_worldTransform.rot.data[0][0], weaponNode->m_worldTransform.rot.data[1][0], weaponNode->m_worldTransform.rot.data[2][0]);
+				outPos = NiPoint3(muzzleWorld[0] + fwd.x * 4.0f, muzzleWorld[1] + fwd.y * 4.0f, muzzleWorld[2] + fwd.z * 4.0f);
+				buildBeamBasis(fwd, outRot);
+				return true;
+			}
+		}
+		if (nearPlayer(gripWorld)) {
+			if (Settings.attachToMuzzle) {
+				D3DXVECTOR3 fwd(weaponNode->m_worldTransform.rot.data[0][0], weaponNode->m_worldTransform.rot.data[1][0], weaponNode->m_worldTransform.rot.data[2][0]);
+				const float fwdLen = D3DXVec3Length(&fwd);
+				if (fwdLen > 1.0e-4f) fwd /= fwdLen;
+				outPos = NiPoint3(gripWorld[0] + fwd.x * 22.0f, gripWorld[1] + fwd.y * 22.0f, gripWorld[2] + fwd.z * 22.0f);
+			} else {
+				outPos = NiPoint3(gripWorld[0], gripWorld[1], gripWorld[2]);
+			}
+			outRot = weaponNode->m_worldTransform.rot;
+			return true;
+		}
+		return false;
+	};
+
 	if (Player->IsDrawnThirdPerson()) {
-		if (rideWeapon && Player->ActorSkinInfo && Player->ActorSkinInfo->WeaponNode) {
-			weaponPos = Player->ActorSkinInfo->WeaponNode->m_worldTransform.pos;
-			weaponRot = Player->ActorSkinInfo->WeaponNode->m_worldTransform.rot;
+		if (rideWeapon && Player->ActorSkinInfo && Player->ActorSkinInfo->WeaponNode &&
+			tryWeaponMuzzle(Player->ActorSkinInfo->WeaponNode, weaponPos, weaponRot)) {
+			// Placed at 3rd-person muzzle / weapon node
 		}
 		else if (Player->ActorSkinInfo && Player->ActorSkinInfo->HeadNode) {
 			// A turn of 90 degrees about Z, then X, applied in the head bone's own frame.
@@ -201,9 +288,9 @@ void FlashlightEffect::UpdateConstants() {
 		}
 	}
 	else {
-		if (rideWeapon && Player->firstPersonSkinInfo && Player->firstPersonSkinInfo->WeaponNode) {
-			weaponPos = Player->firstPersonSkinInfo->WeaponNode->m_worldTransform.pos;
-			weaponRot = Player->firstPersonSkinInfo->WeaponNode->m_worldTransform.rot;
+		if (rideWeapon && Player->firstPersonSkinInfo && Player->firstPersonSkinInfo->WeaponNode &&
+			tryWeaponMuzzle(Player->firstPersonSkinInfo->WeaponNode, weaponPos, weaponRot)) {
+			// Placed at 1st-person muzzle / weapon node converted to world space
 		}
 		else {
 			weaponPos = WorldSceneGraph->camera->m_worldTransform.pos;

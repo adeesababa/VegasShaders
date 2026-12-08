@@ -16,9 +16,9 @@ void main() {
         return;
     }
     if (GBufferOn && !FilmOn && cb.wetFx.x < 0.5 && Wetness <= 0.001 && !PuddlesOn &&
-        DryReflect <= 0.001 && cb.material.w <= 0.0 && !IsWeapon(pixelUV)) {
+        DryReflect <= 0.001 && (cb.material.w <= 0.0 || textureLod(sampler2D(t_glass, POINT_S), pixelUV, 0.0).r <= 0.5) && !IsWeapon(pixelUV)) {
         const float waterH = abs(cb.cameraPosition.z + toWorld(pixelUV).z * depth - cb.waterSettings.x);
-        if (!WaterRtOn || waterH >= max(2.0, depth * 0.002)) {
+        if (!WaterRtOn || waterH >= max(3.0, depth * 0.004)) {
             if (depth >= DrawDistance) {
                 o_meta = vec4(depth, DryRoughness, 0.0, 0.0);
                 o_color = vec4(0.0);
@@ -64,7 +64,7 @@ void main() {
     bool dampOnly = damp > 0.999;
     vec3 position = SurfacePosition(pixelUV, depth);   // (2026-11-27 upstream 1.1.5 merge: upstream's SurfacePosition, our damp share above)
     vec3 V = normalize(position);   // eye -> surface
-    const bool mirrorPixel = roughness < 0.03;
+    float mirrorBlend = smoothstep(0.02, 0.06, roughness);
     vec3 R;
     if (weapon || SurfaceProbeOnly) {
         // Weapons and Probe-Only tier read the pre-filtered 360-degree surroundings cubemap + light grid + sky by roughness,
@@ -81,10 +81,8 @@ void main() {
         vec3 tangent = normalize(abs(N.z) < 0.999 ? cross(N, vec3(0, 0, 1)) : cross(N, vec3(1, 0, 0)));
         vec3 bitangent = cross(N, tangent);
         vec3 H = normalize(tangent * (sinTheta * cos(phi)) + bitangent * (sinTheta * sin(phi)) + N * cosTheta);
-        // (2026-11-06) a mirror (roughness under 0.03) traces the exact mirror ray, the same every frame (no spread, a fixed march offset
-        // below): no noise to average, so ReflectionsTemporal keeps no history there (the history smeared what mirrors show)
-        // (2026-11-21) damp ground: the plain mirror direction too. (2026-11-27 upstream 1.1.5 merge: kept inside upstream's non-weapon branch)
-        if (mirrorPixel || dampOnly) H = N;
+        // Smooth transition from mirror ray at <= 0.02 to full GGX spread by 0.06 (damp ground stays pure mirror).
+        H = dampOnly ? N : normalize(mix(N, H, mirrorBlend));
         R = reflect(V, H);
         if (dot(R, N) <= 0.0) R = reflect(V, N);   // spread below the surface: the plain mirror direction
         R = AboveSurface(pixelUV, position, R);   // (2026-11-05) never under the real surface (a tilted normal map at a low angle)
@@ -96,7 +94,7 @@ void main() {
     float marchLen = SurfaceWater ? max(RayLength, 32000.0) : RayLength;
     float marchSteps = SurfaceWater ? max(Steps, 36.0) : Steps;
     if (dampOnly) marchSteps = min(marchSteps, 12.0);
-    float jitter = mirrorPixel ? 0.5 : GradientNoise(vpos + vec2(11.0, 71.0));
+    float jitter = mix(0.5, GradientNoise(vpos + vec2(11.0, 71.0)), dampOnly ? 0.0 : mirrorBlend);
     float lastT = 0.0;
     float lastZ = position.z;
     float hitT = -1.0;

@@ -101,6 +101,7 @@ layout(set = 2, binding = 0, std140) uniform Constants {
     vec4 sunDiskColor;          // TESR_SunDiskColor
     vec4 sunsetColor;           // TESR_SunsetColor
     vec4 refl2;                 // UNOFFICIAL 2026-11-30 unified reflections step 2: x BumpStrength, y WetWalls, z ProbeStrength * reflectivity, w TraceAllSurfaces
+    vec4 depthJitter;           // UNOFFICIAL 2026-12-08 TemporalBackbone::DepthJitter() (xy) in screen-rect UV space
 } cb;
 
 layout(push_constant) uniform Push {
@@ -180,7 +181,7 @@ vec2 clampToRect(vec2 ruv, vec2 texel) {
 }
 
 vec3 toWorld(vec2 tex) {
-    tex = rectToScreen(tex);   // (2026-11-03, as Includes/Depth.hlsl)
+    tex = rectToScreen(tex) + cb.depthJitter.xy;   // (2026-11-03, as Includes/Depth.hlsl; + depthJitter for RenderScale < 1 unjittered ray)
     vec3 v = vec3(cb.viewTransform[0][2], cb.viewTransform[1][2], cb.viewTransform[2][2]);
     v += (1.0 / cb.projectionTransform[0][0] * (2.0 * tex.x - 1.0)) * vec3(cb.viewTransform[0][0], cb.viewTransform[1][0], cb.viewTransform[2][0]);
     v += (-1.0 / cb.projectionTransform[1][1] * (2.0 * tex.y - 1.0)) * vec3(cb.viewTransform[0][1], cb.viewTransform[1][1], cb.viewTransform[2][1]);
@@ -199,13 +200,13 @@ float GradientNoise(vec2 pixel) {
 
 // View-space position of a screen point at a linear depth (NVR's projection has no off-centre terms).
 vec3 ViewPosition(vec2 uv, float depth) {
-    uv = rectToScreen(uv);   // (2026-11-03: uv is a texture coordinate, as in the .fx)
+    uv = rectToScreen(uv) + cb.depthJitter.xy;   // (2026-11-03: uv is a texture coordinate; + depthJitter matches unjittered frustum)
     return vec3((uv.x * 2.0 - 1.0) / cb.projectionTransform[0][0], (1.0 - uv.y * 2.0) / cb.projectionTransform[1][1], 1.0) * depth;
 }
 
 vec2 ToScreen(vec3 view) {
-    // (2026-11-03: a texture coordinate, as in the .fx: the rect's in a rect frame)
-    return screenToRect(vec2(view.x * cb.projectionTransform[0][0] / view.z * 0.5 + 0.5, 0.5 - view.y * cb.projectionTransform[1][1] / view.z * 0.5));
+    // (2026-11-03: a texture coordinate, as in the .fx: the rect's in a rect frame; - depthJitter back into jittered depth buffer space)
+    return screenToRect(vec2(view.x * cb.projectionTransform[0][0] / view.z * 0.5 + 0.5, 0.5 - view.y * cb.projectionTransform[1][1] / view.z * 0.5) - cb.depthJitter.xy);
 }
 
 bool IsWeapon(vec2 uv) {
@@ -478,6 +479,7 @@ vec3 AboveSurface(vec2 uv, vec3 p, vec3 R) {
 #define WaterRtOn (cb.sky.z > 0.5)
 #define WaterPlanarSkipped (cb.sky.z > 1.5)   // UNOFFICIAL 2026-11-05: WaterSkipPlanar (no planar map for a water miss to fall back on)
 bool SurfaceWater = false;    // set by Reflectivity: this pixel is the water (with WaterRtOn)
+bool SurfaceGlass = false;    // set by Reflectivity: this pixel is in TESR_GlassMask
 float WaterReflectivity(float depth, out float roughness) {
     if (!WaterRtOn) return 0.0;
     SurfaceWater = true;
@@ -571,7 +573,7 @@ void ComputeWetFxFilm(vec2 uv, float depth, vec3 worldNormal) {
 float MaterialReflectivity(vec2 uv, float depth, float floorShare, vec4 material, out float roughness) {
     float worldZ = cb.cameraPosition.z + toWorld(uv).z * depth;
     roughness = clamp(material.r * MaterialRoughnessScale, 0.02, 1.0);
-    if (floorShare > 0.0 && abs(worldZ - cb.waterSettings.x) < max(2.0, depth * 0.002)) return WaterReflectivity(depth, roughness);   // water reflects on its own (RT water: rays)
+    if (floorShare > 0.0 && abs(worldZ - cb.waterSettings.x) < max(3.0, depth * 0.004)) return WaterReflectivity(depth, roughness);   // water reflects on its own (RT water: rays)
     // Diffuse-only G-buffer objects (kind == 0.6: spec == 0 and metal <= 0.02) have no game specular and often carry white unauthored normal alpha;
     // keep them ineligible for dry MaterialReflect / ProbeStrength / GroundSheen so matte rocks and plaster only reflect when wet.
     bool hasSpec = (material.b > 0.75);
@@ -623,11 +625,12 @@ float ReflectivityOwn(vec2 uv, float depth, vec3 viewNormal, out float roughness
     SurfaceWetRough = 1.0;
     SurfaceRmaos = false;
     SurfaceProbeOnly = false;
+    SurfaceGlass = false;
     if (MaterialOn || GBufferOn) SurfaceMetal = 0.0;
     SurfaceGBuffer = false;
     // UNOFFICIAL 2026-10-31 RT water: the water (flat, at the water height) at any distance, before DrawDistance's cut.
     if (WaterRtOn && depth < farZ * 0.98 && !IsWeapon(uv) && ViewToWorldDir(viewNormal).z > 0.75 &&
-        abs(cb.cameraPosition.z + toWorld(uv).z * depth - cb.waterSettings.x) < max(2.0, depth * 0.002)) return WaterReflectivity(depth, roughness);
+        abs(cb.cameraPosition.z + toWorld(uv).z * depth - cb.waterSettings.x) < max(3.0, depth * 0.004)) return WaterReflectivity(depth, roughness);
     if (depth >= DrawDistance || depth >= farZ * 0.98) return 0.0;
     if (IsWeapon(uv)) {
         // UNOFFICIAL 2026-10-30 RT weapon reflections (2026-11-20 intuitive tuning):
@@ -668,8 +671,11 @@ float ReflectivityOwn(vec2 uv, float depth, vec3 viewNormal, out float roughness
                     partMetal = saturate((written.r - floor(written.r + 0.004)) / 0.49);
                 }
             }
-            roughness = (!explicitRmaos && cb.weapon.w <= 0.025) ? 0.028 : clamp(partRough, 0.02, 1.0);
-            SurfaceMetal = (cb.material2.w > 0.0 && partMetal >= 0.0) ? saturate(partMetal * min(cb.material2.w, 1.0)) : 0.0;
+            float baseRough = clamp(partRough * MaterialRoughnessScale, 0.02, 1.0);
+            roughness = (cb.weapon.w <= 0.28)
+                ? mix(0.02, baseRough, saturate((cb.weapon.w - 0.02) / (0.28 - 0.02)))
+                : mix(baseRough, 1.0, saturate((cb.weapon.w - 0.28) / (1.0 - 0.28)));
+            SurfaceMetal = (cb.material2.w > 0.0 && partMetal >= 0.0) ? saturate(partMetal * cb.material2.w) : 0.0;
             return cb.weapon.z;
         }
         roughness = cb.weapon.w;
@@ -683,10 +689,11 @@ float ReflectivityOwn(vec2 uv, float depth, vec3 viewNormal, out float roughness
 #endif
         weaponTop = max(weaponLit.r, max(weaponLit.g, weaponLit.b));
         weaponPMax = sqrt(saturate(weaponTop));
-        if (cb.weapon.w > 0.05) {
+        {
             float wScale = cb.weapon.w / 0.28;
             float brightMetal = smoothstep(0.22, 0.72, weaponPMax);
-            roughness = clamp(mix(max(roughness, 0.34 * wScale), max(roughness * 0.75, 0.12 * wScale), brightMetal), 0.02, 1.0);
+            float modulated = clamp(mix(max(roughness, 0.34 * wScale), max(roughness * 0.75, 0.12 * wScale), brightMetal), 0.02, 1.0);
+            roughness = mix(roughness, modulated, smoothstep(0.02, 0.08, cb.weapon.w));
         }
         if (cb.material2.w > 0.0) {
             float saturation = weaponTop > 1.0e-4 ? (weaponTop - min(weaponLit.r, min(weaponLit.g, weaponLit.b))) / weaponTop : 0.0;
@@ -697,6 +704,7 @@ float ReflectivityOwn(vec2 uv, float depth, vec3 viewNormal, out float roughness
         return cb.weapon.z;
     }
     if (cb.material.w > 0.0 && textureLod(sampler2D(t_glass, POINT_S), uv, 0.0).r > 0.5) {
+        SurfaceGlass = true;
         roughness = GlassRoughness;
         return cb.material.w * (1.0 - smoothstep(0.7 * DrawDistance, DrawDistance, depth));
     }
@@ -710,7 +718,7 @@ float ReflectivityOwn(vec2 uv, float depth, vec3 viewNormal, out float roughness
         if (material.b > 0.55) return MaterialReflectivity(uv, depth, floorShare, material, roughness);
     }
     float worldZ = cb.cameraPosition.z + toWorld(uv).z * depth;
-    if (floorShare > 0.0 && abs(worldZ - cb.waterSettings.x) < max(2.0, depth * 0.002)) return WaterReflectivity(depth, roughness);   // water reflects on its own (RT water: rays)
+    if (floorShare > 0.0 && abs(worldZ - cb.waterSettings.x) < max(3.0, depth * 0.004)) return WaterReflectivity(depth, roughness);   // water reflects on its own (RT water: rays)
     float fade = 1.0 - smoothstep(0.7 * DrawDistance, DrawDistance, depth);
     // Walls and steep slopes (terrain cliffs, diffuse surfaces, non-G-buffer walls): wet film when FilmOn & WetWalls > 0, else forward WetFx fallback.
     if (floorShare <= 0.0) {

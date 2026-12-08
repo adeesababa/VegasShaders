@@ -13,7 +13,8 @@ layout(set = 1, binding = 1) uniform texture2D t_avgLuma;	// TESR_AvgLumaBuffer 
 layout(push_constant) uniform Push {
     vec4 exposureData;	// 0: TESR_ExposureData (x pivot, y strength)
     uint samplerIndex;	// 16: LINEAR, CLAMP
-    uint pad[3];
+    float minMeteredLuma;
+    uint pad[2];
 } pc;
 
 void main() {
@@ -21,7 +22,7 @@ void main() {
     vec2 size = vec2(textureSize(t_rendered, 0));
     vec2 uv = gl_FragCoord.xy / size;
 
-    float average = max(textureLod(sampler2D(t_avgLuma, NVR_SAMPLER(pc.samplerIndex)), vec2(0.5), 0.0).g, floorValue);
+    float average = max(textureLod(sampler2D(t_avgLuma, NVR_SAMPLER(pc.samplerIndex)), vec2(0.5), 0.0).g, max(pc.minMeteredLuma, floorValue));
     float pivot = max(pc.exposureData.x, floorValue);
     float strength = pc.exposureData.y;
 

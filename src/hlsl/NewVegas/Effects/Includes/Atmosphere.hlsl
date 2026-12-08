@@ -34,7 +34,7 @@ float AtmChapman(float X, float h, float cosChi) {
     if (cosChi >= 0.0f) return c / (c * cosChi + 1.0f) * exp2(-h);
     float x0 = sqrt(1.0f - cosChi * cosChi) * (X + h);
     float c0 = sqrt(x0);
-    return 2.0f * c0 * exp2(X - x0) - c / (1.0f - c * cosChi) * exp2(-h);   // below the horizon: through the earth's shadow
+    return 2.0f * c0 * exp2(min(X - x0, 120.0f)) - c / (1.0f - c * cosChi) * exp2(-h);   // below the horizon: through the earth's shadow
 }
 
 // The optical depth from radius r toward the sun, cosChi the cosine of the sun's angle from straight up there.

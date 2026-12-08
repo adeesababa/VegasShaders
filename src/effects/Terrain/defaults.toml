@@ -1,13 +1,13 @@
 [_Shaders.Terrain.Main]
 UsePBR = true                       # Use PBR lighting, disable to use vanilla.
-Roughness = 1.0                     # Scale texture roughness, higher roughness decreases specular.
-Metallicness = 0.0                  # Add metallicness.
-AmbientScale = 0.5                  # Scale ambient lighting.
-SkylightingScale = 0.5              # Sky-colour ambient boost. 0 disables it.
+Roughness = 1.0                     # [0.0-2.0] Scale texture roughness, higher roughness decreases specular.
+Metallicness = 0.0                  # [0.0-1.0] Add metallicness.
+AmbientScale = 0.5                  # [0.0-3.0] Scale ambient lighting.
+SkylightingScale = 0.5              # [0.0-3.0] Sky-colour ambient boost. 0 disables it.
 SkylightingDirectionality = 0.6      # Mode 1 only: 0 samples straight up, 1 along the normal.
-SkylightingSaturation = 1.0         # UNOFFICIAL: colour strength of the sky light on terrain (0 = grey, 1 = as the sky, above 1 = more colourful). Default skylighting mode (0) only.
-LightingScale = 1.15               # Scale non-ambient lighting (sun or spotlights). UNOFFICIAL (2026-11-12) the daylight look tuned against photos of the Mojave: the default was 0.725.
-TerrainSaturation = 1.0             # Control terrain saturation.
+SkylightingSaturation = 1.0         # [0.0-2.0] UNOFFICIAL: colour strength of the sky light on terrain (0 = grey, 1 = as the sky, above 1 = more colourful). Default skylighting mode (0) only.
+LightingScale = 1.15               # [0.0-3.0] Scale non-ambient lighting (sun or spotlights). UNOFFICIAL (2026-11-12) the daylight look tuned against photos of the Mojave: the default was 0.725.
+TerrainSaturation = 1.0             # [0.0-2.0] Control terrain saturation.
 
 [_Shaders.Terrain.Rain]
 Roughness = 0.7                     # Scale texture roughness, higher roughness decreases specular.
@@ -45,9 +45,10 @@ Shadows = true 						# Turn on height based self shadowing.
 ShadowsAtNight = false              # UNOFFICIAL: keep the self shadowing at night too. Off (default): skipped while the sun is down, where the moon is too dim for it to show (measured: no changed pixels at a night test spot, about 1 ms faster there at 1440p).
 HeightBlend = true                  # Turn on height based texture blending.
 HighQuality = true                  # Turn on high quality. Double the number of steps, higher performance impact.
-MaxDistance = 9392                  # Controls the maximum distance for the parallax and shadow effects.
-Height = 0.1						# Controls the height. Changing can break the visuals, especially with low max steps.
-ShadowsIntensity = 2.0              # Intensity of self shadowing.
+MaxDistance = 9392                  # [256.0-16384.0] Controls the maximum distance for terrain parallax effects.
+Height = 0.1						# [0.0-1.0] Controls the height. Changing can break the visuals, especially with low max steps.
+ShadowsMaxDistance = 2048.0         # [0.0-9392.0] Maximum distance for terrain parallax self-shadows (0 disables).
+ShadowsIntensity = 2.0              # [0.0-8.0] Intensity of self shadowing.
 ShadowBounce = 0.0                  # UNOFFICIAL (2026-11-12) [0.0-1.0], applies immediately: light inside the ground's small shadows. The ground's relief took all of the sun out of its cracks and off the shaded sides of its bumps, so under a strong sun they went pure black. A hollow is lit by the sunlit ground beside it: with this, this share of the sun the relief took comes back, in the ground's own colour. Not inside a cast shadow. 0 = as before (black); 0.6 = a strong fill (the relief looks flatter).
 IsoHeightTaps = true                # UNOFFICIAL: the parallax height lookups take one plain filtered sample each (at the same detail level) instead of the anisotropic filtering the game's iMaxAnisotropy puts on the land maps; colour and normals keep it. Measured at noon: ground 4.0 -> 2.4 ms, a change below the frame-to-frame flicker. Off = the old lookups.
 SkipEmptyLayers = true              # UNOFFICIAL: skip the colour and normal lookups of ground layers that have no weight at a pixel (they add exactly nothing). Same picture (largest difference 3e-7); measured at noon: ground -0.36 ms on top of IsoHeightTaps.
@@ -76,15 +77,15 @@ NearStrength = 0.15         # [0.0-1.0] How much of the gullies near mountains k
 FarDetail = 1.0             # [0.0-1.0] Two more, finer gully layers on far mountains.
 
 [_Shaders.Terrain.LOD]
-LODNoiseScale = 0.7                 # Amount of noise applied to LOD.
-LODNoiseTile = 2.7                  # LOD noise texture tiling modifier.
+LODNoiseScale = 0.7                 # [0.0-1.0] Amount of noise applied to LOD.
+LODNoiseTile = 2.7                  # [0.1-10.0] LOD noise texture tiling modifier.
 
 [_Shaders.Terrain.Variation]
 Enabled = false                     # UNOFFICIAL (2026-10-19) Less repeating ground: each ground texture is read twice at shifted, randomised spots and blended, so the desert stops looking like the same tile laid over and over (slightly softer contrast in exchange). Needs a restart. Some GPU time on the ground (its first Layers textures read twice); StartDistance can keep it off nearby. Ported from Conor's (mrfury97) fork, after Community Shaders' Terrain Variation (both GPL-3.0), after Deliot and Heitz 2019. Adds to the ground shader's length on native Direct3D 9: about 170 to 190 of the driver's 4096 instruction slots at Layers 2, up to 440 at Layers 7. UNOFFICIAL (2026-11-12) default was false.
 Layers = 2                          # [1-7] (2026-10-19) How many of a ground patch's textures (the first ones) get the variation. Needs a restart. Each one doubles that texture's reads; most open ground uses one to three.
-Scale = 1.0                         # (2026-10-19) Random cells per texture repeat. Lower: bigger patches (keeps more of the texture's own large shapes); higher: changes more often but blends more, softening contrast.
+Scale = 1.0                         # [0.05-4.0] (2026-10-19) Random cells per texture repeat. Lower: bigger patches (keeps more of the texture's own large shapes); higher: changes more often but blends more, softening contrast.
 HeightInfluence = 0.3               # [0-4] (2026-10-19) How much the textures' height decides the blend between the two reads. 0: a plain crossfade (both half-visible across the seam); higher: the taller one wins its own area, so seams follow stones and cracks.
-StartDistance = 0.0                 # (2026-10-19) Game units from you before the variation starts (0: everywhere). Measured in one noon desert view (2560x1440, GTX 1070): everywhere and off cost the same within 0.1 ms. If the ground ever costs you more, 1000-2000 keeps it off under your feet.
+StartDistance = 0.0                 # [0.0-8192.0] (2026-10-19) Game units from you before the variation starts (0: everywhere). Measured in one noon desert view (2560x1440, GTX 1070): everywhere and off cost the same within 0.1 ms. If the ground ever costs you more, 1000-2000 keeps it off under your feet.
 StartFade = 512.0                   # (2026-10-19) Game units over which the variation fades in after StartDistance.
 NormalMaps = false                  # (2026-10-19) The ground's normal maps (its bumps) vary too. Off: only the colour varies, for about half the cost; the bumps keep the plain repeat.
 

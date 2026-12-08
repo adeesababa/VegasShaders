@@ -509,24 +509,37 @@ bool ScreenshotTakenThisFrame = false;
 void RenderManager::CheckAndTakeScreenShot(IDirect3DSurface9* RenderTarget, bool HDR) {
 	if (!Global->OnKeyDown(TheSettingManager->SettingsMain.Main.ScreenshotKey)) return;
 
-	char folder[MAX_PATH];
-	char stamp[80];
-	const time_t now = time(NULL);
+	DWORD cwdLen = GetCurrentDirectoryA(0, NULL);
+	if (cwdLen == 0) return;
+	std::string dir(cwdLen, '\0');
+	DWORD written = GetCurrentDirectoryA(cwdLen, &dir[0]);
+	if (written == 0 || written >= cwdLen) return;
+	dir.resize(written);
 
-	GetCurrentDirectoryA(MAX_PATH, folder);
-	strcat(folder, "\\Screenshots");
-	if (GetFileAttributesA(folder) == INVALID_FILE_ATTRIBUTES) CreateDirectoryA(folder, NULL);
-	strftime(stamp, 80, "\\%Y%m%d %H.%M.%S", localtime(&now));
-	strcat(folder, stamp);
-	strcpy_s(LastScreenshotBase, folder);  // for the reflection probe (Hooks/Render.cpp)
+	dir += "\\Screenshots";
+	if (GetFileAttributesA(dir.c_str()) == INVALID_FILE_ATTRIBUTES) CreateDirectoryA(dir.c_str(), NULL);
+
+	const time_t now = time(NULL);
+	struct tm localNow = {};
+	if (localtime_s(&localNow, &now) != 0) return;
+	char stamp[80] = {};
+	if (!strftime(stamp, sizeof(stamp), "\\%Y%m%d %H.%M.%S", &localNow)) return;
+
+	const std::string basePath = dir + stamp;
+	const std::string filePath = basePath + (HDR ? ".hdr" : ".png");
+	if (filePath.size() >= MAX_PATH) {
+		Logger::Log("[WARNING] Screenshot skipped: path exceeds MAX_PATH (%zu chars): %s", filePath.size(), filePath.c_str());
+		return;
+	}
+
+	strcpy_s(LastScreenshotBase, basePath.c_str());  // for the reflection probe (Hooks/Render.cpp)
 	strcpy_s(LastScreenshotName, stamp + 1);
 	// UNOFFICIAL 2026-10-13 (a tester: one screenshot saved a pile of pictures): the old reflection probe (P54, Hooks/Render.cpp)
 	// is no longer started by a screenshot. And one extension (it saved "<time>.jpg.png").
-	strcat(folder, HDR ? ".hdr" : ".png");
 	if (HDR)
-		D3DXSaveSurfaceToFileA(folder, D3DXIFF_HDR, RenderTarget, NULL, NULL);
+		D3DXSaveSurfaceToFileA(filePath.c_str(), D3DXIFF_HDR, RenderTarget, NULL, NULL);
 	else
-		D3DXSaveSurfaceToFileA(folder, D3DXIFF_PNG, RenderTarget, NULL, NULL);
+		D3DXSaveSurfaceToFileA(filePath.c_str(), D3DXIFF_PNG, RenderTarget, NULL, NULL);
 
 	InterfaceManager->ShowMessage("Screenshot taken!");
 }

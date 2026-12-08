@@ -1365,8 +1365,8 @@ namespace {
 								const FlashlightEffect* fe = TheShaderManager->Effects.Flashlight;
 								const PBRShaders* pbr = TheShaderManager->Shaders.PBR;
 								const bool flashLamp = fe && row[30] > 0.5f;
-								// PTFlashOwnPixels: not while the flashlight's game lamp lights those pixels itself (GameLight + GameLightUnderPT)
-								const bool gameLamp = fe && FlashlightDeferred::Usable() && fe->Deferred.GameLight && fe->Deferred.GameLightUnderPT;
+								// Flashlight.Deferred.GameLight is retired in Flashlight.cpp (drive = false).
+								const bool gameLamp = false;
 								const bool own = flashLamp && S.flashOwn && !gameLamp;
 								row[2 * kFlashOwnTexel] = own ? 1.0f : 0.0f;
 								// PTFlashRasterShape: the light pass's decode of its beam (Includes/LampFalloff.hlsl LampAtt as FlashlightDeferred.hlsl is

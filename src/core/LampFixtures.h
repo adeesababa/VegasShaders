@@ -149,7 +149,24 @@ namespace LampFixtures {
 		return sqrtf(dx * dx + dy * dy + dz * dz) - bound->Radius <= distance;
 	}
 
-	inline void ListGlows(TESObjectCELL* cell, bool log) {
+	struct LightFormInfo { float x, y, z; UInt32 flags; float fov; const char* model; };
+	inline std::vector<LightFormInfo> LightForms;
+	inline bool WasExterior = false;
+	inline SInt32 LastWorldX = 0, LastWorldY = 0;
+	inline float LastScanX = 0.0f, LastScanY = 0.0f, LastScanZ = 0.0f;
+
+	struct PhysicalLampMeta { float bulbRadius; float coneStrength; float specScale; bool isFire; bool isInvisibleFill; };
+	struct PhysicalAnswer { float x, y, z; unsigned generation; UInt32 settingsRev; float reach; PhysicalLampMeta meta; };
+	inline std::unordered_map<const void*, PhysicalAnswer> PhysicalAnswers;
+
+	inline const char* FileNameOfPath(const char* path) {
+		if (!path || !*path) return "";
+		const char* name = path;
+		for (const char* c = path; *c; c++) if (*c == '\\' || *c == '/') name = c + 1;
+		return name;
+	}
+
+	inline void ListGlows(TESObjectCELL* cell, bool log, bool exteriorScan = false) {
 		const double started = Now();
 		std::vector<Glow> found;
 		std::vector<Model> models;
@@ -158,73 +175,100 @@ namespace LampFixtures {
 		std::vector<Fixture> fixtures;								// UNOFFICIAL SkipOwnFixture (2026-11-11)
 		std::unordered_map<const void*, int> fixtureOf, fixtureRoots;
 		std::vector<NiGeometry*> refGeometries;
+		std::vector<LightFormInfo> lightForms;
 		UInt64 fixtureHash = 1469598103934665603ull;
 		UInt64 hash = 1469598103934665603ull;
 		unsigned refs = 0, geometries = 0;
-		for (TList<TESObjectREFR>::Entry* entry = &cell->objectList.First; entry; entry = entry->next) {
-			TESObjectREFR* ref = entry->item;
-			if (!ref || !ref->baseForm) continue;
-			NiNode* root = ref->GetNode();
-			if (!root) continue;
-			refs++;
-			// A lamp model (LampModelShadows): by its file name, else its root node's name; whole models up to MaxLampModel.
-			int model = -1;
-			const char* path = ModelPath(ref->baseForm);
-			const bool modelLessLight = ref->baseForm->formType == TESForm::FormType::kFormType_Light && !(path && *path);
-			if (modelLessLight) continue;	// a designer's invisible light: no model, nothing to list
-			objectRoots[root] = 1;
-			NiBound* rootBound = root->GetWorldBound();
-			if ((path && *path ? LampName(path) : LampName(root->m_pcName)) && rootBound && rootBound->Radius > 0.0f && rootBound->Radius <= MaxLampModel) {
-				model = (int)models.size();
-				models.push_back({ rootBound->Center.x, rootBound->Center.y, rootBound->Center.z, rootBound->Radius, root, {}, path && *path ? path : root->m_pcName });
-				hash = (hash ^ (UInt64)(SInt64)(rootBound->Center.x * 8.0f + rootBound->Center.y * 32.0f + rootBound->Center.z * 128.0f)) * 1099511628211ull;
-			}
-			// UNOFFICIAL SkipOwnFixture: a small static or light form with a model may be a fixture (decided after its meshes are seen)
-			const bool fixtureForm = WantFixtures && path && *path && rootBound && rootBound->Radius > 0.0f && rootBound->Radius <= MaxLampModel;
-			bool refGlows = false;
-			refGeometries.clear();
-			stack.clear();
-			stack.push_back(root);
-			while (!stack.empty()) {
-				NiAVObject* object = stack.back();
-				stack.pop_back();
-				if (!object || (object->m_flags & NiAVObject::NiFlags::APP_CULLED)) continue;
-				if (object->IsGeometry()) {
-					NiGeometry* geo = static_cast<NiGeometry*>(object);
-					geometries++;
-					if (model >= 0) {
-						modelOf[geo] = model;
-						if (NiBound* b = geo->GetWorldBound()) models[model].parts.push_back({ b->Center.x, b->Center.y, b->Center.z, b->Radius });
+		const NiPoint3 pPos = Player ? Player->pos : NiPoint3{ 0.0f, 0.0f, 0.0f };
+		const bool wantExtFilter = exteriorScan && Player != nullptr;
+
+		auto scanCell = [&](TESObjectCELL* scanC) {
+			if (!scanC) return;
+			for (TList<TESObjectREFR>::Entry* entry = &scanC->objectList.First; entry; entry = entry->next) {
+				TESObjectREFR* ref = entry->item;
+				if (!ref || !ref->baseForm) continue;
+				if (wantExtFilter) {
+					const float dx = ref->pos.x - pPos.x, dy = ref->pos.y - pPos.y;
+					if (dx * dx + dy * dy > 4200.0f * 4200.0f) continue;
+				}
+				const char* path = ModelPath(ref->baseForm);
+				const bool isLightForm = ref->baseForm->formType == TESForm::FormType::kFormType_Light;
+				if (isLightForm) {
+					const TESObjectLIGH* lform = static_cast<const TESObjectLIGH*>(ref->baseForm);
+					lightForms.push_back({ ref->pos.x, ref->pos.y, ref->pos.z, lform->lightFlags, lform->FOV, path });
+					hash = (hash ^ (UInt64)lform->lightFlags ^ ((UInt64)(SInt64)(ref->pos.x + ref->pos.y) << 12)) * 1099511628211ull;
+				}
+				NiNode* root = ref->GetNode();
+				if (!root) continue;
+				refs++;
+				int model = -1;
+				const bool modelLessLight = isLightForm && !(path && *path);
+				if (modelLessLight) continue;
+				objectRoots[root] = 1;
+				NiBound* rootBound = root->GetWorldBound();
+				if ((path && *path ? LampName(path) : LampName(root->m_pcName)) && rootBound && rootBound->Radius > 0.0f && rootBound->Radius <= MaxLampModel) {
+					model = (int)models.size();
+					models.push_back({ rootBound->Center.x, rootBound->Center.y, rootBound->Center.z, rootBound->Radius, root, {}, path && *path ? path : root->m_pcName });
+					hash = (hash ^ (UInt64)(SInt64)(rootBound->Center.x * 8.0f + rootBound->Center.y * 32.0f + rootBound->Center.z * 128.0f)) * 1099511628211ull;
+				}
+				const bool fixtureForm = !exteriorScan && WantFixtures && path && *path && rootBound && rootBound->Radius > 0.0f && rootBound->Radius <= MaxLampModel;
+				bool refGlows = false;
+				refGeometries.clear();
+				stack.clear();
+				stack.push_back(root);
+				while (!stack.empty()) {
+					NiAVObject* object = stack.back();
+					stack.pop_back();
+					if (!object || (object->m_flags & NiAVObject::NiFlags::APP_CULLED)) continue;
+					if (object->IsGeometry()) {
+						NiGeometry* geo = static_cast<NiGeometry*>(object);
+						geometries++;
+						if (model >= 0) {
+							modelOf[geo] = model;
+							if (NiBound* b = geo->GetWorldBound()) models[model].parts.push_back({ b->Center.x, b->Center.y, b->Center.z, b->Radius });
+						}
+						const float emit = Emission(geo);
+						if (fixtureForm) { refGeometries.push_back(geo); if (emit >= 0.25f) refGlows = true; }
+						if (emit < 0.25f) continue;
+						NiBound* bound = geo->GetWorldBound();
+						if (!bound || !(bound->Radius > 0.0f) || bound->Radius > MaxLampPart) continue;
+						found.push_back({ bound->Center.x, bound->Center.y, bound->Center.z, bound->Radius, emit, geo->m_pcName, root->m_pcName, model });
+						hash = (hash ^ (UInt64)(SInt64)(bound->Center.x * 4.0f + bound->Center.y * 16.0f + bound->Center.z * 64.0f)) * 1099511628211ull;
+						continue;
 					}
-					const float emit = Emission(geo);
-					if (fixtureForm) { refGeometries.push_back(geo); if (emit >= 0.25f) refGlows = true; }
-					if (emit < 0.25f) continue;
-					NiBound* bound = geo->GetWorldBound();
-					if (!bound || !(bound->Radius > 0.0f) || bound->Radius > MaxLampPart) continue;	// a lamp part (LampPart), not a light shaft
-					found.push_back({ bound->Center.x, bound->Center.y, bound->Center.z, bound->Radius, emit, geo->m_pcName, root->m_pcName, model });
-					hash = (hash ^ (UInt64)(SInt64)(bound->Center.x * 4.0f + bound->Center.y * 16.0f + bound->Center.z * 64.0f)) * 1099511628211ull;
-					continue;
+					if (NiNode* node = object->IsNiNode())
+						for (int i = 0; i < node->m_children.end; i++) stack.push_back(node->m_children.data[i]);
 				}
-				if (NiNode* node = object->IsNiNode())
-					for (int i = 0; i < node->m_children.end; i++) stack.push_back(node->m_children.data[i]);
-			}
-			if (fixtureForm && !refGeometries.empty()) {	// UNOFFICIAL SkipOwnFixture: a light form's model, a lamp by name, or it glows
-				const bool lightForm = ref->baseForm->formType == TESForm::FormType::kFormType_Light, named = LampName(path);
-				if (!lightForm && !named) refGlows = refGlows && rootBound->Radius <= MaxGlowFixture;
-				if (lightForm || named || refGlows) {
-					const int index = (int)fixtures.size();
-					fixtures.push_back({ rootBound->Center.x, rootBound->Center.y, rootBound->Center.z, rootBound->Radius, root, path, lightForm ? 'L' : named ? 'N' : 'G' });
-					fixtureRoots[root] = index;
-					for (NiGeometry* g : refGeometries) fixtureOf[g] = index;
-					fixtureHash = (fixtureHash ^ (UInt64)(SInt64)(rootBound->Center.x * 8.0f + rootBound->Center.y * 32.0f + rootBound->Center.z * 128.0f) ^
-						((UInt64)refGeometries.size() << 48)) * 1099511628211ull;
+				if (fixtureForm && !refGeometries.empty()) {
+					const bool named = LampName(path);
+					if (!isLightForm && !named) refGlows = refGlows && rootBound->Radius <= MaxGlowFixture;
+					if (isLightForm || named || refGlows) {
+						const int index = (int)fixtures.size();
+						fixtures.push_back({ rootBound->Center.x, rootBound->Center.y, rootBound->Center.z, rootBound->Radius, root, path, isLightForm ? 'L' : named ? 'N' : 'G' });
+						fixtureRoots[root] = index;
+						for (NiGeometry* g : refGeometries) fixtureOf[g] = index;
+						fixtureHash = (fixtureHash ^ (UInt64)(SInt64)(rootBound->Center.x * 8.0f + rootBound->Center.y * 32.0f + rootBound->Center.z * 128.0f) ^
+							((UInt64)refGeometries.size() << 48)) * 1099511628211ull;
+					}
 				}
 			}
+		};
+
+		if (exteriorScan && Tes && Tes->gridCellArray && Tes->gridCellArray->size > 0 && Tes->gridCellArray->gridCells) {
+			GridCellArray* grid = Tes->gridCellArray;
+			const UInt32 cellCount = (UInt32)grid->size * (UInt32)grid->size;
+			for (UInt32 c = 0; c < cellCount; ++c) {
+				TESObjectCELL* gc = grid->GetCell(c);
+				if (gc && !gc->IsInterior()) scanCell(gc);
+			}
+		} else {
+			scanCell(cell);
 		}
+
 		fixtureHash ^= fixtures.size();
 		const bool fixturesChanged = fixtureHash != FixtureHash;
 		if (fixturesChanged) { FixtureHash = fixtureHash; FixtureGeneration++; }
-		if (log && fixturesChanged && WantFixtures) {
+		if (log && fixturesChanged && WantFixtures && !exteriorScan) {
 			Logger::Log("UNOFFICIAL LampFixtures: %u fixtures (%u meshes) for SkipOwnFixture: small static / light objects that are a light form's model (L), lamps by name (N) or glow (G)",
 				(unsigned)fixtures.size(), (unsigned)fixtureOf.size());
 			for (size_t i = 0; i < fixtures.size() && i < 80; i++)
@@ -234,11 +278,12 @@ namespace LampFixtures {
 		Fixtures.swap(fixtures);
 		FixtureOf.swap(fixtureOf);
 		FixtureRoots.swap(fixtureRoots);
-		hash ^= found.size() ^ ((UInt64)models.size() << 20) ^ ((UInt64)(refs > 0) << 40);
+		LightForms.swap(lightForms);
+		hash ^= found.size() ^ ((UInt64)models.size() << 20) ^ ((UInt64)LightForms.size() << 32) ^ ((UInt64)(refs > 0) << 40);
 		Ready = refs > 0;
 		const bool changed = hash != GlowHash;
 		if (changed) { GlowHash = hash; Generation++; }
-		if (log && changed) {
+		if (log && changed && !exteriorScan) {
 			Logger::Log("UNOFFICIAL LampFixtures: %u glowing meshes and %u lamp models (%u meshes) among %u meshes of %u placed objects with 3D (listed in %.2f ms)",
 				(unsigned)found.size(), (unsigned)models.size(), (unsigned)modelOf.size(), geometries, refs, (Now() - started) * 1000.0);
 			for (size_t i = 0; i < found.size() && i < 160; i++)
@@ -384,17 +429,35 @@ namespace LampFixtures {
 		return answer == 1;
 	}
 
-	// Once per frame, indoors: list the cell's glowing meshes when the cell changed, every second for its first 10 seconds,
-	// then every 10 seconds. log: LogLamps (a line whenever the list changes).
-	inline void Update(TESObjectCELL* cell, bool log) {
+	// Once per frame: list nearby glowing meshes & fixtures when cell/grid changes, every 1s for first 10s, then every 10s.
+	inline void Update(TESObjectCELL* cell, bool log, bool exteriorScan = false) {
 		if (!cell) return;
 		const double now = Now();
-		if (cell != GlowCell) { GlowCell = cell; CellEntered = now; GlowListed = -1.0e9; Answers.clear(); Ready = false; Models.clear(); ModelOf.clear(); ObjectRoots.clear();
-			if (!Fixtures.empty()) { Fixtures.clear(); FixtureOf.clear(); FixtureRoots.clear(); FixtureHash = 0; FixtureGeneration++; } }	// UNOFFICIAL SkipOwnFixture
+		const bool isExt = exteriorScan || !cell->IsInterior();
+		bool reset = (WasExterior != isExt);
+		if (!isExt) {
+			if (cell != GlowCell) reset = true;
+		} else if (Tes && Tes->gridCellArray) {
+			if (LastWorldX != Tes->gridCellArray->worldX || LastWorldY != Tes->gridCellArray->worldY) reset = true;
+			if (Player) {
+				const float dx = Player->pos.x - LastScanX, dy = Player->pos.y - LastScanY;
+				if (dx * dx + dy * dy > 1024.0f * 1024.0f) reset = true;
+			}
+		}
+		if (reset) {
+			WasExterior = isExt;
+			GlowCell = cell;
+			if (Tes && Tes->gridCellArray) { LastWorldX = Tes->gridCellArray->worldX; LastWorldY = Tes->gridCellArray->worldY; }
+			if (Player) { LastScanX = Player->pos.x; LastScanY = Player->pos.y; LastScanZ = Player->pos.z; }
+			CellEntered = now; GlowListed = -1.0e9; Answers.clear(); PhysicalAnswers.clear(); Ready = false;
+			Models.clear(); ModelOf.clear(); ObjectRoots.clear(); LightForms.clear();
+			if (!Fixtures.empty()) { Fixtures.clear(); FixtureOf.clear(); FixtureRoots.clear(); FixtureHash = 0; FixtureGeneration++; }
+		}
 		const double period = now - CellEntered < 10.0 ? 1.0 : 10.0;
 		if (now - GlowListed < period) return;
 		GlowListed = now;
-		ListGlows(cell, log);
+		if (Player) { LastScanX = Player->pos.x; LastScanY = Player->pos.y; LastScanZ = Player->pos.z; }
+		ListGlows(cell, log, isExt);
 	}
 
 	// Distance (world units) from a light to the nearest glowing mesh's bound (0 inside it); a large number when none.
@@ -442,5 +505,101 @@ namespace LampFixtures {
 	inline bool Invisible(const NiPointLight* light, float fixtureDistance) {
 		if (!light || light->CanCarry || !Ready) return false;
 		return NearestGlow(light) > fixtureDistance;
+	}
+
+	inline void ClassifyPhysical(const NiPointLight* light, float reach, float fixtureDist, float coneScale, float fillSpecSuppress, PhysicalLampMeta& out) {
+		out = { 5.0f, 0.0f, 1.0f, false, false };
+		if (!light) return;
+		const NiPoint3& p = light->m_worldTransform.pos;
+		const UInt32 curRev = TheSettingManager ? TheSettingManager->SettingsRevision : 0u;
+		if (!light->CanCarry && Ready) {
+			auto it = PhysicalAnswers.find(light);
+			if (it != PhysicalAnswers.end() && it->second.generation == Generation &&
+				it->second.settingsRev == curRev &&
+				it->second.x == p.x && it->second.y == p.y && it->second.z == p.z &&
+				fabsf(it->second.reach - reach) < 0.5f) {
+				out = it->second.meta;
+				return;
+			}
+		}
+
+		// Match nearest light form within 16 units for TESObjectLIGH flags & model path
+		UInt32 lightFlags = 0;
+		const char* formModel = nullptr;
+		float bestLfD2 = 16.0f * 16.0f;
+		for (const LightFormInfo& lf : LightForms) {
+			const float dx = lf.x - p.x, dy = lf.y - p.y, dz = lf.z - p.z;
+			const float d2 = dx * dx + dy * dy + dz * dz;
+			if (d2 <= bestLfD2) { bestLfD2 = d2; lightFlags = lf.flags; formModel = lf.model; }
+		}
+
+		const Glow* nearGlow = NearestLampPart(light, fixtureDist);
+		float glowEdgeDist = 1.0e9f;
+		if (nearGlow) {
+			const float dx = nearGlow->x - p.x, dy = nearGlow->y - p.y, dz = nearGlow->z - p.z;
+			glowEdgeDist = (std::max)(0.0f, sqrtf(dx * dx + dy * dy + dz * dz) - nearGlow->radius);
+		}
+		const char* nearModelName = formModel;
+		if (!nearModelName || !*nearModelName) {
+			if (nearGlow && nearGlow->model >= 0 && nearGlow->model < (int)Models.size()) nearModelName = Models[nearGlow->model].name;
+			else if (nearGlow && nearGlow->root) nearModelName = nearGlow->root;
+		}
+		if (!nearModelName || !*nearModelName) {
+			float bestM = fixtureDist * 1.5f;
+			for (const Model& m : Models) {
+				const float dx = m.x - p.x, dy = m.y - p.y, dz = m.z - p.z;
+				const float edge = (std::max)(0.0f, sqrtf(dx * dx + dy * dy + dz * dz) - m.radius);
+				if (edge < bestM) { bestM = edge; nearModelName = m.name; }
+			}
+		}
+
+		char low[128];
+		const char* fn = FileNameOfPath(nearModelName);
+		size_t ln = 0;
+		for (; fn[ln] && ln < sizeof(low) - 1; ln++) low[ln] = (char)tolower((unsigned char)fn[ln]);
+		low[ln] = 0;
+
+		const bool flickerFlags = (lightFlags & (0x0008u | 0x0040u | 0x0080u | 0x0100u)) != 0u;
+		const bool warmColor = light->Diff.r > light->Diff.b * 1.35f;
+		const bool isFireName = strstr(low, "fire") || strstr(low, "flame") || strstr(low, "brazi") ||
+			strstr(low, "camp") || strstr(low, "barrel") || strstr(low, "candle") || strstr(low, "torch");
+		const bool isHoodedName = strstr(low, "street") || strstr(low, "hanging") || strstr(low, "ceiling") ||
+			strstr(low, "panel") || strstr(low, "fluores") || strstr(low, "tube") || strstr(low, "hood") ||
+			strstr(low, "worklight") || strstr(low, "desk") || strstr(low, "pendant") || strstr(low, "spot") ||
+			strstr(low, "flood") || strstr(low, "bwalk") || strstr(low, "operat") || strstr(low, "overhead");
+		const bool isBroadName = strstr(low, "chandel") || strstr(low, "globe") || strstr(low, "neon") ||
+			strstr(low, "sign") || strstr(low, "jukebox") || strstr(low, "terminal") || strstr(low, "monitor") || strstr(low, "tv");
+
+		const float partR = nearGlow ? nearGlow->radius : 0.0f;
+		const bool hasVisibleFixture = light->CanCarry || glowEdgeDist <= fixtureDist || (nearModelName && *nearModelName);
+
+		if (light->CanCarry || isFireName || (flickerFlags && warmColor)) {
+			out.isFire = true;
+			const bool smallFlame = strstr(low, "candle") || strstr(low, "torch") || light->CanCarry;
+			out.bulbRadius = smallFlame ? 3.5f : 12.0f;
+			out.coneStrength = 0.0f;
+			out.specScale = 1.0f;
+		} else if (!hasVisibleFixture && Ready) {
+			out.isInvisibleFill = true;
+			out.bulbRadius = std::clamp(0.30f * reach, 12.0f, 48.0f);
+			out.coneStrength = 0.0f;
+			out.specScale = std::clamp(1.0f - fillSpecSuppress, 0.0f, 1.0f);
+		} else if (isHoodedName || (lightFlags & 0x0200u) != 0u) {
+			out.bulbRadius = std::clamp(partR > 0.0f ? partR * 0.65f : 14.0f, 6.0f, 24.0f);
+			out.coneStrength = 0.80f * std::clamp(coneScale, 0.0f, 1.0f);
+			out.specScale = 1.0f;
+		} else if (isBroadName) {
+			out.bulbRadius = std::clamp(partR > 0.0f ? partR * 0.70f : 16.0f, 8.0f, 24.0f);
+			out.coneStrength = 0.0f;
+			out.specScale = 1.0f;
+		} else {
+			out.bulbRadius = std::clamp(partR > 0.0f ? partR * 0.50f : 5.0f, 3.0f, 9.0f);
+			out.coneStrength = strstr(low, "sconce") ? 0.35f * std::clamp(coneScale, 0.0f, 1.0f) : 0.0f;
+			out.specScale = 1.0f;
+		}
+
+		if (!light->CanCarry && Ready) {
+			PhysicalAnswers[light] = { p.x, p.y, p.z, Generation, curRev, reach, out };
+		}
 	}
 }

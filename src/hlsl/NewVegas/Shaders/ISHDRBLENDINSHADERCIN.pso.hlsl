@@ -53,9 +53,13 @@ float4 sampleBox(sampler2D buf, float2 tex_uv, float ofs){
         pix += tex2D(buf, crd) * is_valid;
         total_f += is_valid;
     }
-    pix /= total_f;
+    pix /= max(total_f, 1.0e-4f);
 
     return pix;
+}
+
+float3 SafeHdr3(float3 c) {
+    return (c >= 0.0f) ? min(c, 65000.0f) : 0.0f;
 }
 
 VtxVaryings main(VtxAttrs pa) {
@@ -67,6 +71,7 @@ VtxVaryings main(VtxAttrs pa) {
     //TODO: TESR_ToneMapping.w isn't used anymore (it was in gamma), TESR_HDRData.w isn't used anymore (it was out gamma)
 
     float4 final_c = tex2D(DestBlend, pa.f_texcoord_1.xy);
+    final_c.rgb = SafeHdr3(final_c.rgb);
     float3 tint_rgb = Tint.rgb;
     float3 fade_f = Fade.rgb;
 
@@ -84,6 +89,7 @@ VtxVaryings main(VtxAttrs pa) {
     {
         // NVR bloom
         float4 nvrbloom = linearize(tex2D(TESR_BloomBuffer, pa.f_texcoord_1.xy)); // already linear
+        nvrbloom.rgb = SafeHdr3(nvrbloom.rgb);
 
         if (gamma_space_post_process){ // Always do the new bloom in linear space as it's designed for that
             final_c.rgb = linearize(final_c.rgb);
@@ -108,7 +114,8 @@ VtxVaryings main(VtxAttrs pa) {
     
     final_c.rgb = lerp(final_c.rgb, final_c.rgb * Cinematic.w, cine_k); // apply brightness from Cinematic
     // exposure, local exposure and the night colour shift (2026-11-04, both off by default) & tonemap
-    final_c.rgb = tonemap(nightShift(localExposure(final_c.rgb * TESR_HDRData.y, pa.f_texcoord_1.xy, TESR_HDRData.y)));
+    final_c.rgb = SafeHdr3(final_c.rgb);
+    final_c.rgb = SafeHdr3(tonemap(nightShift(localExposure(final_c.rgb * TESR_HDRData.y, pa.f_texcoord_1.xy, TESR_HDRData.y))));
     // UNOFFICIAL HueSafeClip: the tonemappers (DICE, the default, among them) bring the brightness into range but can leave
     // one channel above what the 8-bit target holds; it was cut there, which shifts the hue (lit orange turned yellow,
     // red turned pink). Such a colour now loses saturation toward its own brightness, just enough for its brightest

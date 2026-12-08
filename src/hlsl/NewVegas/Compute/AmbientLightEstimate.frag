@@ -165,10 +165,10 @@ vec4 Estimate(vec2 uv) {
         }
         float sinN = sin(n);
         visibility += projectedLength * SliceArc(horizonCos0, horizonCos1, n, cosNormal, sinN);
-        weightSum += projectedLength * SliceArc(lowCos0, lowCos1, n, cosNormal, sinN);
+        float full = projectedLength * SliceArc(lowCos0, lowCos1, n, cosNormal, sinN);
+        weightSum += full;
 #ifdef NVR_GI
         // The bitmask's shares, each slice weighed as GTAO weighs it (its whole hemisphere's arc).
-        float full = projectedLength * SliceArc(lowCos0, lowCos1, n, cosNormal, sinN);
         openSum += full * (1.0 - float(bitCount(covered)) * (1.0 / 32.0));
         light += full * sliceLight * (1.0 / 32.0);
 #endif

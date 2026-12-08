@@ -160,6 +160,7 @@ void TerrainShaders::UpdateSettings() {
 	ParallaxSettings.MaxDistance = TheSettingManager->GetSettingF(parallax, "MaxDistance");
 	ParallaxSettings.Height = TheSettingManager->GetSettingF(parallax, "Height");
 	ParallaxSettings.ShadowsIntensity = TheSettingManager->GetSettingF(parallax, "ShadowsIntensity");
+	ParallaxSettings.ShadowsMaxDistance = std::clamp(TheSettingManager->GetSettingF(parallax, "ShadowsMaxDistance"), 0.0f, 9392.0f);
 	// UNOFFICIAL 2026-10-17 IsoHeightTaps (Parallax.hlsl TESR_TerrainParallaxIso): one trilinear tap per parallax height lookup.
 	ParallaxSettings.IsoHeightTaps = TheSettingManager->GetSettingI("Shaders.Terrain.Parallax", "IsoHeightTaps") != 0;
 	// UNOFFICIAL 2026-10-17 SkipEmptyLayers (Terrain.hlsl): no colour/normal lookups for layers with weight exactly 0.
@@ -320,7 +321,7 @@ void TerrainShaders::UpdateConstants() {
 	// sun's light, and at full night (dayLight 0: from an hour after sunset to an hour before sunrise) that is the moon's,
 	// too weak for them to show: switched off there they changed no pixel beyond two identical frames' noise, and saved
 	// 0.9-1.0 ms of land shading at the night test spot (GTX 1070, 1440p). ShadowsAtNight keeps them.
-	ParallaxConstants.Data.y = ParallaxSettings.Shadows && (ParallaxSettings.ShadowsAtNight || TheShaderManager->GameState.dayLight > 0.0f);
+	ParallaxConstants.Data.y = ParallaxSettings.Shadows && ParallaxSettings.ShadowsMaxDistance > 0.0f && (ParallaxSettings.ShadowsAtNight || TheShaderManager->GameState.dayLight > 0.0f);
 	ParallaxConstants.Data.z = ParallaxSettings.HeightBlend;
 	// .w: 0 = 8 steps, 1 = 16 (HighQuality), 2 = [Main.Main.ReducedQuality] ParallaxLite (Parallax.hlsl), which
 	// replaces both.
@@ -334,6 +335,7 @@ void TerrainShaders::UpdateConstants() {
 	ParallaxConstants.IsoData.y = ParallaxSettings.SkipEmptyLayers ? 1.0f : 0.0f;
 	// UNOFFICIAL 2026-11-12 ShadowBounce (TerrainTemplate.hlsl): the light a self-shadowed crack keeps from the sunlit ground beside it
 	ParallaxConstants.IsoData.z = (std::min)((std::max)(TheSettingManager->GetSettingF("Shaders.Terrain.Parallax", "ShadowBounce"), 0.0f), 1.0f);
+	ParallaxConstants.IsoData.w = ParallaxSettings.ShadowsMaxDistance;
 
 	// [Main.Main.ReducedQuality] CheapUnderwaterTerrain: ground below the water surface skips parallax and its shadows
 	// (TerrainTemplate.hlsl). .w is the camera-relative height below which terrain counts as under water: the level of

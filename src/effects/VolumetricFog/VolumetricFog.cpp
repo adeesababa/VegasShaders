@@ -105,7 +105,13 @@ void VolumetricFogEffect::UpdateConstants() {
 	const int phaseDays = (Tes->sky && Tes->sky->firstClimate) ? (int)(Tes->sky->firstClimate->phaseLength & 0x3F) : 0;
 	float phase = (phaseDays > 0) ? (fmodf(daysPassed, 8.0f * (float)phaseDays) / (float)phaseDays) : 0.0f;	// 0..8 through the moon's cycle
 	phase = std::lerp(-D3DX_PI, D3DX_PI, phase / 8) - D3DX_PI / 4;
-	Constants.Global.z = std::lerp(0.0f, nightMinDarkness, cosf(phase) * 0.5f + 0.5f);
+	const SkyShaders* skySh = TheShaderManager ? TheShaderManager->Shaders.Sky : nullptr;
+	if (skySh && skySh->Settings.PhysicalMoon) {
+		const float illumFrac = std::clamp(0.5f - 0.5f * cosf(phase), 0.0f, 1.0f);
+		Constants.Global.z = std::lerp(0.15f * nightMinDarkness, nightMinDarkness, illumFrac);
+	} else {
+		Constants.Global.z = std::lerp(0.0f, nightMinDarkness, cosf(phase) * 0.5f + 0.5f);
+	}
 
 	// UNOFFICIAL 2026-10-30 GameFogFloor (user: NVR's fog is nearly invisible in clear weather at noon; the game's own fog clearly hazes
 	// the hills): the shader tops NVR's fog up to the game's own fog curve for the weather, pow(saturate((d - near) / (far - near)), power),
@@ -1261,9 +1267,9 @@ namespace {
 IDirect3DBaseTexture9* VolumetricFogEffect::ExtTextureOf(const char* name) {
 	for (UInt32 c = 0; c < TextureShaderValuesCount; c++) {
 		ShaderTextureValue* sampler = &TextureShaderValues[c];
-		if (!sampler->Name || strcmp(sampler->Name, name) || !sampler->Texture) continue;
+		if (sampler->Name.empty() || sampler->Name != name || !sampler->Texture) continue;
 		if (sampler->Texture->TextureRef) sampler->Texture->Texture = *sampler->Texture->TextureRef;
-		if (!sampler->Texture->Texture) sampler->Texture->BindTexture(sampler->Name);
+		if (!sampler->Texture->Texture) sampler->Texture->BindTexture(sampler->Name.c_str());
 		return sampler->Texture->Texture;
 	}
 	return nullptr;

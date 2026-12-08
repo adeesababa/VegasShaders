@@ -17,20 +17,20 @@ void main() {
     vec2 axis = pc.pass == 0u ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
     vec2 uv = (vpos + 0.5) * LowTexel;
     vec4 centre = Source(uv);
-    if (centre.a < 0.0 || SurfaceProbeOnly) { o_color = centre; return; }
+    if (centre.a < 0.0) { o_color = centre; return; }
     vec2 pixelUV = uv - 0.5 * (LowTexel - cb.reciprocalResolution.xy);
     float depth = readDepthLod(pixelUV);
     if (depth >= farZ * 0.98 && !ViewModelAt(pixelUV)) { o_color = centre; return; }
     float roughness;
     float amount = Reflectivity(pixelUV, depth, ViewNormal(pixelUV), roughness);
-    if (amount <= 0.0) { o_color = centre; return; }
+    if (amount <= 0.0 || SurfaceProbeOnly) { o_color = centre; return; }
 
     // Wider on rough ground, narrow on wet ground, so puddles stay sharp.
     // (2026-11-06) mirrors get no blur: below roughness 0.03 none, full from 0.15 (a mirror needs no denoising: its rays do not scatter;
     // the old 0.5 floor blurred a perfect mirror ~6 half-res pixels each way). Rough floors keep the full radius.
-    float radius = BlurRadius * saturate(0.5 + roughness * 2.0) * smoothstep(0.03, 0.15, roughness);
+    float radius = BlurRadius * saturate(0.5 + roughness * 2.0) * smoothstep(0.02, 0.14, roughness);
     if (pc.cube.w > 0.0) radius *= mix(pc.cube.w, 1.0, textureLod(sampler2D(t_rtSpread, POINT_S), uv, 0.0).r);   // RT: sharp at contact
-    if (radius < 1.0) { o_color = centre; return; }
+    if (radius < 0.25) { o_color = centre; return; }
     float sigma = max(radius * 0.5, 0.5);
     float falloff = -0.5 / (sigma * sigma);
     float tolerance = depth * 0.03 + 4.0;
@@ -39,8 +39,9 @@ void main() {
     float weights = 1.0;
     for (int n = 1; n <= 8; n++) {
         float i = float(n);
-        if (i > radius) break;
-        float gauss = exp(falloff * i * i);
+        float frac = clamp(radius - (i - 1.0), 0.0, 1.0);
+        if (frac <= 0.0) break;
+        float gauss = exp(falloff * i * i) * frac;
         vec2 ua = clampToRect(uv + axis * i * LowTexel, LowTexel), ub = clampToRect(uv - axis * i * LowTexel, LowTexel);
         vec2 pa = ua - 0.5 * (LowTexel - cb.reciprocalResolution.xy);
         vec2 pb = ub - 0.5 * (LowTexel - cb.reciprocalResolution.xy);

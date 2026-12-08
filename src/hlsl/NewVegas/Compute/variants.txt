@@ -77,4 +77,5 @@ AmbientLightApply gi -DNVR_GI_APPLY
 RtDenoiseTemporalRgb conf -DNVR_CONFIDENCE
 DlssRRGuides mirror -DNVR_RR_MIRROR_MOTION
 DeferredSun fast -DDS_FAST_PATH
+DeferredLamps fast -DDL_FAST_PATH
 AmbientLightApply gi-fast -DNVR_GI_APPLY -DAL_FAST_PATH

@@ -174,8 +174,8 @@ void ReflectionsEffect::UpdateSettings() {
 	Settings.RtReuseRoughness = std::clamp(TheSettingManager->GetSettingF(rt, "ReuseRoughness"), 0.0f, 1.0f);
 	Settings.RtShadeOffscreen = TheSettingManager->GetSettingI(rt, "ShadeOffscreen") != 0;	// UNOFFICIAL 2026-11-05
 	const float rawRtWeapon = TheSettingManager->GetSettingF(rt, "Weapon");
-	Settings.RtWeapon = std::clamp(rawRtWeapon, 0.0f, 1.0f);	// UNOFFICIAL 2026-10-30 (clamped <= 1.0 to avoid blown-out 1-spp chrome flashes)
-	if (rawRtWeapon > 1.0f) {
+	Settings.RtWeapon = std::clamp(rawRtWeapon, 0.0f, Settings.RtEnabled ? 1.0f : 2.0f);	// clamp > 1.0 only in RT mode to avoid 1-spp chrome flashes
+	if (Settings.RtEnabled && rawRtWeapon > 1.0f) {
 		static bool warnedWeapon = false;
 		if (!warnedWeapon) {
 			warnedWeapon = true;
@@ -186,15 +186,7 @@ void ReflectionsEffect::UpdateSettings() {
 	Settings.RtSkyPanorama = TheSettingManager->GetSettingI(rt, "SkyPanorama") != 0;	// UNOFFICIAL 2026-10-31
 	Settings.RtWaterSkipPlanar = TheSettingManager->GetSettingI(rt, "WaterSkipPlanar") != 0;
 	Settings.RtWaterRoughness = std::clamp(TheSettingManager->GetSettingF(rt, "WaterRoughness"), 0.0f, 0.5f);
-	const float rawWeaponRoughness = std::clamp(TheSettingManager->GetSettingF(rt, "WeaponRoughness"), 0.02f, 1.0f);
-	Settings.RtWeaponRoughness = (std::min)(rawWeaponRoughness, Settings.RtMaxRoughness);
-	if (rawWeaponRoughness > Settings.RtMaxRoughness) {
-		static bool warnedRough = false;
-		if (!warnedRough) {
-			warnedRough = true;
-			Logger::Log("[WARNING] Reflections.RT.WeaponRoughness=%.2f > MaxRoughness=%.2f; clamped to %.2f.", rawWeaponRoughness, Settings.RtMaxRoughness, Settings.RtWeaponRoughness);
-		}
-	}
+	Settings.RtWeaponRoughness = std::clamp(TheSettingManager->GetSettingF(rt, "WeaponRoughness"), 0.02f, 1.0f);
 	if (Settings.RtEnabled && Settings.RtWeapon > 0.0f && !Settings.ReplaceForward) {
 		static bool warnedReplace = false;
 		if (!warnedReplace) {
@@ -436,8 +428,8 @@ static void LogReflShaderFiles() {
 	// (2026-11-24) written by tools\nvr-dxvk\refl-hashes.py, which compile-compute.sh runs after every build: by hand it went stale (1.1.3 and
 	// 1.1.4 shipped 10 of these 11 old, so every log called the build's own files OLD and Install check showed 1 to fix). Edit the names only.
 	static const Want wants[] = {
-		{ "ReflectionsComposite", 0xAFB9B957u }, { "ReflectionsRTResolve", 0x3F0D3DA0u }, { "ReflectionsRayGen", 0xF1698C44u }, { "ReflectionsTemporal", 0xFBDAEB6Cu },
-		{ "ReflectionsCapture", 0x88CF1A90u }, { "ReflectionsFilter", 0x596AF2BAu },
+		{ "ReflectionsComposite", 0xEBF24C52u }, { "ReflectionsRTResolve", 0x90CB9530u }, { "ReflectionsRayGen", 0x321E65EEu }, { "ReflectionsTemporal", 0x6F295722u },
+		{ "ReflectionsCapture", 0xA8A52919u }, { "ReflectionsFilter", 0x721F32C0u },
 		{ "RtReflDenoiseOursReproject", 0x68822988u }, { "Rt\\ReflectionsRT", 0x5DB278C7u },
 		{ "Rt\\ReflectionsRTAlpha", 0xDE40151Fu }, { "Rt\\ReflectionsRTTex", 0x5B941841u }, { "Rt\\ReflectionsRTTexGlow", 0xCADF2215u },
 		{ "Rt\\ReflectionsRTAlphaTex", 0xC3195738u }, { "Rt\\ReflectionsRTAlphaTexGlow", 0x77E8EF1Bu },
@@ -1046,6 +1038,7 @@ bool ReflectionsEffect::ShouldRender() {
 	if (RtPathTrace::Replacing() && TheSettingManager->GetSettingI("Main.Main.RayTracing", "PTReflectionsOff") != 0) return false;
 	const NormalsEffect* normals = TheShaderManager->Effects.Normals;
 	const bool surfaces = Constants.Data.x > 0.0f || Constants.Data.y > 0.0f || PuddlesActive || Constants.WetFx.x > 0.5f ||
+		GlassMask::ThisFrame() != nullptr ||
 		(Constants.Material.x > 0.0f && Constants.Material.z > 0.0f) ||
 		((Constants.Material.z > 0.0f || Settings.ProbeStrength > 0.0f) && GBufferFrame()) ||	// (2026-11-20/30 UnifiedReflections: smooth trace + probe-only G-buffer surfaces)
 		(DeferredWetness::FilmWhole() && TheShaderManager->GameState.isExterior && Settings.RainWetness > 0.0f);	// (2026-11-20 the film's water: Reflections.glsl FilmWetness)
@@ -1341,6 +1334,7 @@ void ReflectionsEffect::RenderBuffers(IDirect3DDevice9* Device) {
 		rtWaterProj = TheRenderManager->projMatrix;
 		rtWaterScaleX = RenderRect::Active() ? RenderRect::ScaleX : 1.0f;	// UNOFFICIAL 2026-11-03 (Buffer's drawn part this frame)
 		rtWaterScaleY = RenderRect::Active() ? RenderRect::ScaleY : 1.0f;
+		rtWaterJitter = TemporalBackbone::DepthJitter();
 	}
 
 	haveHistory = temporal && !denoised;	// (2026-11-07: the old history was not kept on a denoised frame)
@@ -1364,7 +1358,7 @@ void ReflectionsEffect::RenderBuffers(IDirect3DDevice9* Device) {
 // (sx, sy) below 1 (it drew into the top-left of its targets) pre-scaled so that the shaders' uv = clip.xy / w x (0.5, -0.5) + 0.5 comes out
 // as s x uv (as RT lamp shadows' lookup): column x' = s x + (s - 1) w, y' = s y - (s - 1) w. Native: unchanged. (2026-11-24: shared by the
 // RT water's and ReplaceForward's lookups; the water's maths as it was.)
-static void ReprojectToFrame(D3DXMATRIX& out, const D3DXMATRIX& view, const D3DXMATRIX& proj, const double (&move)[3], float sx, float sy) {
+static void ReprojectToFrame(D3DXMATRIX& out, const D3DXMATRIX& view, const D3DXMATRIX& proj, const double (&move)[3], float sx, float sy, float jitterU = 0.0f, float jitterV = 0.0f) {
 	D3DXMATRIX toView;
 	for (int i = 0; i < 3; i++) {
 		for (int j = 0; j < 3; j++) toView.m[i][j] = view.m[i][j];
@@ -1374,6 +1368,12 @@ static void ReprojectToFrame(D3DXMATRIX& out, const D3DXMATRIX& view, const D3DX
 		toView.m[3][j] = (float)(move[0] * view.m[0][j] + move[1] * view.m[1][j] + move[2] * view.m[2][j]);
 	toView.m[3][3] = 1.0f;
 	D3DXMatrixMultiply(&out, &toView, &proj);
+	if (jitterU != 0.0f || jitterV != 0.0f) {
+		for (int r = 0; r < 4; r++) {
+			out.m[r][0] -= 2.0f * jitterU * out.m[r][3];
+			out.m[r][1] += 2.0f * jitterV * out.m[r][3];
+		}
+	}
 	if (sx < 1.0f || sy < 1.0f) {
 		for (int r = 0; r < 4; r++) {
 			out.m[r][0] = sx * out.m[r][0] + (sx - 1.0f) * out.m[r][3];
@@ -1395,10 +1395,10 @@ void ReflectionsEffect::UpdateWaterConstants() {
 	if (valid) valid = move[0] * move[0] + move[1] * move[1] + move[2] * move[2] < 500.0 * 500.0;
 	// The water shaders' TEXCOORD0 is camera-relative world (WorldMat; + TESR_CameraPosition = world). UNOFFICIAL 2026-11-03 RenderScale
 	// < 1: a rect frame traced the water into the top-left of Buffer; the water's inside test reads TESR_RTWaterData.w (the scale) as the edge.
-	if (valid) ReprojectToFrame(Constants.WaterReproject, rtWaterView, rtWaterProj, move, rtWaterScaleX, rtWaterScaleY);
+	if (valid) ReprojectToFrame(Constants.WaterReproject, rtWaterView, rtWaterProj, move, rtWaterScaleX, rtWaterScaleY, rtWaterJitter.x, rtWaterJitter.y);
 	const bool skipPlanar = Settings.WaterSkipPlanar || (rtWater && Settings.RtWaterSkipPlanar);
 	const bool cubeReady = CubeReady() && Cubes.EnvSlot != nullptr;
-	Constants.WaterData = D3DXVECTOR4(valid ? 1.0f : 0.0f, valid && skipPlanar ? (cubeReady ? (2.0f + Settings.RtWaterRoughness) : 1.0f) : 0.0f, 1.0f, valid ? rtWaterScaleX : 1.0f);
+	Constants.WaterData = D3DXVECTOR4(valid ? 1.0f : 0.0f, valid && skipPlanar ? (cubeReady ? (2.0f + Settings.RtWaterRoughness) : 1.0f) : 0.0f, 1.0f, valid ? (std::min)(rtWaterScaleX, rtWaterScaleY) : 1.0f);
 
 	// UNOFFICIAL 2026-11-12 [Shaders.Reflections.Main] ReplaceForward (docs/EFFECTS.md "Reflections", "Replace, not add"). The composite lays the reflection over the
 	// lit picture by its Fresnel share only (4 % on stone or glass looking straight on), so the game's env-map pass, an additive cube map at
@@ -1808,6 +1808,7 @@ namespace {
 		D3DXVECTOR4	skySh[9];			// TESR_SkyIrradianceObjects[0..8]
 		D3DXVECTOR4	skyLowColor, sunPosition, skyData, sunAmount, sunDiskColor, sunsetColor;	// SkylightingMode 1 WetSkyReflection
 		D3DXVECTOR4	refl2;				// UNOFFICIAL 2026-11-30 unified reflections step 2: x BumpStrength, y WetWalls, z ProbeStrength * reflectivity, w TraceAllSurfaces
+		D3DXVECTOR4	depthJitter;		// UNOFFICIAL 2026-12-08 TemporalBackbone::DepthJitter() for RenderScale < 1 world-Z & reprojection alignment
 	};
 	ReflUniforms ReflUploaded;	// what the uniform buffer holds (one effect instance)
 	struct ReflPush { D3DXVECTOR4 cube; UInt32 linearIndex, pointIndex, mipIndex, pass; };
@@ -2063,9 +2064,10 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 	}
 	// x: bit 1 the roughness the shaders lit with (MaterialBufferRoughness / WetFx / GBufferV2), bit 2 the puddle mask (2026-11-12),
 	// bit 4 (2026-11-20) the 1st-person viewmodel was captured into the G-buffer this frame (so weapon pixels hold own material/albedo, not stale background)
+	// PbrMetalnessScale is already baked into partMetal inside GBufferV2 by Object.hlsl; pass RtWeaponMetal unscaled here.
 	const bool vmCaptured = CapturedNormals::VmCapturedThisFrame(TheFrameRateManager->FrameNumber);
 	uniforms.material2 = D3DXVECTOR4((matbuf && (Settings.MaterialBufferRoughness || Constants.WetFx.x > 0.5f || CapturedNormals::V2Compiled) ? 1.0f : 0.0f) +
-		(matbuf && puddleMask ? 2.0f : 0.0f) + (vmCaptured ? 4.0f : 0.0f), cloudSky ? 1.0f : 0.0f, cloudBrightness, Settings.RtWeaponMetal);	// w: WeaponMetal (2026-10-30)
+		(matbuf && puddleMask ? 2.0f : 0.0f) + (vmCaptured ? 4.0f : 0.0f), cloudSky ? 1.0f : 0.0f, cloudBrightness, Settings.RtWeaponMetal);	// w: RtWeaponMetal (unscaled; PBR.MetalnessScale already in GBufferV2)
 	// UNOFFICIAL 2026-10-31 SkyPanorama: the passes after it this frame read the panorama on t_cloudSky (y 2); its own pass reads the probe.
 	IDirect3DBaseTexture9* skySlot = cloudSky;
 	if (panoReady && techniqueIndex != 10) { skySlot = pano[panoIndex]; uniforms.material2.y = 2.0f; }
@@ -2136,6 +2138,8 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 	{
 		const float reflScale = TheShaderManager->GameState.isExterior ? Settings.ReflectivityExterior : Settings.ReflectivityInterior;
 		uniforms.refl2 = D3DXVECTOR4(Settings.BumpStrength, Settings.WetWalls, Settings.ProbeStrength * reflScale, Settings.TraceAllSurfaces ? 1.0f : 0.0f);
+		const D3DXVECTOR2 dj = !cubePass ? TemporalBackbone::DepthJitter() : D3DXVECTOR2(0.0f, 0.0f);
+		uniforms.depthJitter = D3DXVECTOR4(dj.x, dj.y, 0.0f, 0.0f);
 	}
 	// 2026-11-19 WetnessEffects consolidation + AlbedoBuffer/GBufferV2 F0 parity
 	IDirect3DBaseTexture9* albedoTex = CapturedNormals::AlbedoTexture && CapturedNormals::AlbedoData.x > 0.5f ?
@@ -2296,7 +2300,7 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 				memcpy(cb, ReflBindings, sizeof(ReflBindings));
 				cb[_countof(ReflBindings) + 0] = { 1, 33, NVR_EXT_BIND_SAMPLED_IMAGE, 32, NVR_EXT_VIEW_2D, FALSE, 0 };
 				cb[_countof(ReflBindings) + 1] = { 1, 34, NVR_EXT_BIND_SAMPLED_IMAGE, 33, NVR_EXT_VIEW_2D, FALSE, 0 };
-				cb[_countof(ReflBindings) + 2] = { 1, 35, NVR_EXT_BIND_STORAGE_IMAGE, 34, NVR_EXT_VIEW_2D, FALSE, 0 };
+				cb[_countof(ReflBindings) + 2] = { 1, 35, NVR_EXT_BIND_STORAGE_IMAGE, 34, NVR_EXT_VIEW_2D, TRUE, 0 };	// the composite writes i_scene (imageStore)
 				extCompCompositePipe = DxvkCompute::CreatePipeline("ReflectionsCompositeCompute", cb, _countof(cb), sizeof(ReflPush), true);
 				if (!extCompCompositePipe) extCompCompositeFailed = true;
 			}

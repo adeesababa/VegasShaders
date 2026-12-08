@@ -115,7 +115,7 @@ float4 ShadeSun(SunValues S, float4 tex_color, float4 vertex_color){
         tex_color.a *= S.f_day; // force alpha 1 for sun disk in the daytime
     }else{
         tex_color.rgb *= vertex_color.rgb * Params.y * lerp(TESR_SunAmount.w, 1, moon_on); // vertex color (animated by the engine)
-        if (moon_on) tex_color.rgb *= TESR_MoonData.x; // UNOFFICIAL 2026-10-25 MoonBrightness
+        if (moon_on) tex_color.rgb *= TESR_MoonData.x * TESR_MoonData.yzw; // UNOFFICIAL 2026-10-25 MoonBrightness & 2026-12-08 PhysicalMoon disc tint
         tex_color.a *= vertex_color.a;
     }
 
