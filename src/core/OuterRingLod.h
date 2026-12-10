@@ -173,6 +173,8 @@ namespace detail {
 	inline std::vector<int32_t>                     RetryTexIds;
 	inline std::vector<int32_t>                     FreeTexIds;
 	inline std::vector<uint32_t>                    FreeTerrainSlots;
+	inline uint32_t                                 TerrainSlotCount = NVR_OUTER_TERRAIN_SLOTS; // the helper's ground pool (EnsureOuterBuffersInitialized)
+	inline bool                                     LoggedTerrainPoolFull = false;
 	inline std::vector<uint32_t>                    FreeGrassSlots;
 	inline std::vector<RetiredSlot>                 RetiredTerrainSlots;
 	inline std::vector<RetiredSlot>                 RetiredGrassSlots;
@@ -197,6 +199,19 @@ namespace detail {
 	inline double   OuterAnchor[3]      = {};
 	inline bool     HasOuterAnchor      = false;
 	inline bool     StaticInstsDirty    = true;
+	// UNOFFICIAL 2026-12-08: a texture arrival only marks this; the full re-pack it needs runs at most every kTexRepackMs
+	// (every arrival re-packed and re-uploaded all active cells: up to 17 MB a frame while a ring streams in).
+	inline bool     StaticInstsDirtyTex = false;
+	inline uint64_t LastStaticRepackMs  = 0ull;
+	inline bool     LoggedInstanceCap   = false;
+	// UNOFFICIAL 2026-12-08: memory pressure caps the far rings' radius (kNoPressure = the setting's own). Over the card's VRAM
+	// budget or the 32-bit address space limit it steps in one cell every 1.5 s, never below the shipped 11-wide ring, and the
+	// cells beyond are evicted (their textures and slots freed); with room again it steps back out one cell every 5 s.
+	static constexpr int32_t kNoPressure = 1 << 20;
+	inline int32_t  PressureRing        = kNoPressure;
+	inline uint64_t PressureStepMs      = 0ull;
+	inline uint32_t PressureLogs        = 0u;
+	inline bool     PressureHot         = false; // over budget this tick: the evict window shrinks even at the smallest ring
 	inline uint32_t StaticInstCount     = 0u;
 	inline bool     HasInnerTerTail     = false;
 	inline bool     HasInnerObjTail     = false;
@@ -210,8 +225,8 @@ namespace detail {
 
 	inline void ResetSlotPools() {
 		FreeTerrainSlots.clear();
-		FreeTerrainSlots.reserve(NVR_OUTER_TERRAIN_SLOTS);
-		for (uint32_t s = NVR_OUTER_TERRAIN_SLOTS; s > 0u; s--)
+		FreeTerrainSlots.reserve(TerrainSlotCount);
+		for (uint32_t s = TerrainSlotCount; s > 0u; s--)
 			FreeTerrainSlots.push_back(s - 1u);
 		FreeGrassSlots.clear();
 		FreeGrassSlots.reserve(NVR_OUTER_GRASS_SLOTS);
@@ -235,7 +250,7 @@ namespace detail {
 		if (!TheSettingManager || !TheSettingManager->Config.FillNode(&node, "Main.Main.Performance", "GpuDrivenWorldOuterRing"))
 			return 11;
 		if (node.IntValue <= 0) return 0;
-		return std::clamp(node.IntValue, 7, 33) | 1; // keep odd (7..33) with two-tier distance streaming
+		return std::clamp(node.IntValue, 7, 129) | 1; // keep odd (7..129); owner 12-08: VRAM, not a cell cap, is the limit (the AssetBank / texture budgets pause far rings when it runs out)
 	}
 
 	inline uint32_t ReadOuterTexMaxSetting() {
@@ -264,7 +279,8 @@ namespace detail {
 	inline int ReadOuterTerrainGridSetting() {
 		const int master = ReadOuterGridSetting();
 		if (master < 7) return 0;
-		return (std::min)(master + 4, 37) | 1; // terrain extends +4 cells beyond statics (max 37x37)
+		return (std::min)(master + 4, 133) | 1; // terrain extends +4 cells beyond statics (max 133x133); the helper's ground pool is sized
+		                                        // for this ring at start-up, capped by the card's VRAM (EnsureOuterBuffersInitialized)
 	}
 
 	inline uint32_t ReadOuterTerrainTexMaxSetting() {
@@ -515,7 +531,7 @@ namespace detail {
 					te.retries   = 0;
 					te.bindlessRetries = 0;
 					LiveTexVramBytes += te.vramBytes;
-					StaticInstsDirty = true;
+					StaticInstsDirtyTex = true; // re-packed within kTexRepackMs (SyncPersistentInstances)
 				} else {
 					item.image->Release();
 					if (item.comp.resourceId) AssetBank::ReleaseRemoteResource(item.comp.resourceId);
@@ -546,9 +562,14 @@ namespace detail {
 		if (OuterVertBuf && OuterIdxBuf) return true;
 		if (!AssetBank::IsReady()) return false;
 
+		// UNOFFICIAL 2026-12-08: ask for a ground pool that holds the terrain ring set now (plus the old headroom); the helper
+		// grants what this card's VRAM tier allows. A ring raised later than that stops growing at the pool until a restart.
+		const int terGrid = ReadOuterTerrainGridSetting();
+		const uint32_t wantSlots = (terGrid >= 9) ? (uint32_t)(terGrid * terGrid) + 39u : 0u;
 		NvrAssetRequest r0 = {};
 		r0.op    = NVR_ASSET_OP_INIT_OUTER_BUFFERS;
 		r0.extra = 0u;
+		r0.flags = (std::max)(wantSlots, (uint32_t)NVR_OUTER_TERRAIN_SLOTS);
 		AssetBank::CompletionItem c0 = {};
 		if (!AssetBank::WaitForRequest(AssetBank::SubmitRequest(r0), c0, 2000) || c0.comp.status != 0 || !c0.buffer) {
 			Logger::Log("[WARNING] UNOFFICIAL OuterRingLod: init vertex mega-buffer failed (%d: %s)", c0.comp.status, c0.comp.detail);
@@ -567,9 +588,15 @@ namespace detail {
 
 		OuterVertBuf = c0.buffer;
 		OuterIdxBuf  = c1.buffer;
-		Logger::Log("UNOFFICIAL OuterRingLod: 64-bit mega-buffers ready (VB=%.0f MB, IB=%.0f MB, 0B 32-bit VA)",
+		const uint32_t granted = c0.comp.width ? c0.comp.width : (uint32_t)NVR_OUTER_TERRAIN_SLOTS;
+		if (granted != TerrainSlotCount) {
+			TerrainSlotCount = granted;
+			ResetSlotPools(); // no buffer existed until now, so no ground cell holds a slot
+		}
+		LoggedTerrainPoolFull = false;
+		Logger::Log("UNOFFICIAL OuterRingLod: 64-bit mega-buffers ready (VB=%.0f MB, IB=%.0f MB, 0B 32-bit VA, ground pool %u cells of %u asked)",
 			(double)OuterVertBuf->GetSize() / (1024.0 * 1024.0),
-			(double)OuterIdxBuf->GetSize() / (1024.0 * 1024.0));
+			(double)OuterIdxBuf->GetSize() / (1024.0 * 1024.0), granted, (unsigned)r0.flags);
 		return true;
 	}
 
@@ -670,6 +697,10 @@ namespace detail {
 		detail::LastShadowGenTerR = 0.0f;
 		detail::OuterCellGeneration++;
 		detail::OuterCasterGeneration++;
+		// (2026-12-09 audit) give back the ring's textures, cells and buffers while the GPU-driven world is off; nothing else
+		// frees them until it comes back on. ResetPools on re-enable registers everything again.
+		detail::ClearWorldResources(true);
+		detail::CurrentWorld = nullptr;
 	}
 
 	inline void OnReenabled() {
@@ -1160,10 +1191,53 @@ namespace detail {
 		}
 		if (gridMoved || !detail::OuterCoveredDirty) detail::OuterCoveredDirty = gridMoved ? true : detail::OuterCoveredDirty;
 		const int32_t rIn       = (int32_t)(grid->size / 2u);
-		const int32_t rOutObj   = (objGridTarget >= 7)   ? (int32_t)(objGridTarget / 2)   : rIn;
-		const int32_t rOutTree  = (treeGridTarget >= 7)  ? (int32_t)(treeGridTarget / 2)  : rIn;
-		const int32_t rOutTer   = (terGridTarget >= 9)   ? (int32_t)(terGridTarget / 2)   : rIn;
-		const int32_t rOutGrass = (grassGridTarget >= 5) ? (int32_t)(grassGridTarget / 2) : 0;
+		int32_t rOutObj   = (objGridTarget >= 7)   ? (int32_t)(objGridTarget / 2)   : rIn;
+		int32_t rOutTree  = (treeGridTarget >= 7)  ? (int32_t)(treeGridTarget / 2)  : rIn;
+		int32_t rOutTer   = (terGridTarget >= 9)   ? (int32_t)(terGridTarget / 2)   : rIn;
+		{	// (2026-12-09 audit) never ask for more ground than the helper's pool holds: past it the cells behind kept their slots and
+			// the ground ahead stopped loading (a ring setting above the card's VRAM tier)
+			const int32_t poolR = ((int32_t)sqrtf((float)detail::TerrainSlotCount) - 1) / 2;
+			if (rOutTer > poolR) rOutTer = (std::max)(poolR, rIn);
+		}
+		int32_t rOutGrass = (grassGridTarget >= 5) ? (int32_t)(grassGridTarget / 2) : 0;
+		{
+			// UNOFFICIAL 2026-12-08 memory pressure (see PressureRing). The whole card's VRAM against its budget, as the far-ring
+			// guard below reads it, and the game's 32-bit address space (allocations start failing above ~3200 MB: the owner's
+			// 12-08 crash came at 3601 MB).
+			uint64_t pBudget = 0ull, pUsage = 0ull;
+			const double pVram = (AssetBank::GetVramBudget(pBudget, pUsage) && pBudget > 0ull) ? (double)pUsage / (double)pBudget : 0.0;
+			MEMORYSTATUSEX ms = { sizeof(ms) };
+			const double vaMB = GlobalMemoryStatusEx(&ms) ? (double)(ms.ullTotalVirtual - ms.ullAvailVirtual) / 1048576.0 : 0.0;
+			const bool hot  = pVram >= 0.99 || vaMB >= 3300.0;
+			const bool cool = pVram < 0.92 && vaMB < 3100.0;
+			detail::PressureHot = hot;
+			const int32_t wantMax = (std::max)((std::max)(rOutObj, rOutTree), (std::max)(rOutGrass, rOutTer - 2));
+			const int32_t floorR  = (std::max)(rIn + 1, 5); // the shipped 11-wide ring
+			const uint64_t pNow = GetTickCount64();
+			const int32_t cur = (std::min)(detail::PressureRing, wantMax);
+			int32_t next = detail::PressureRing;
+			if (hot && cur > floorR && pNow - detail::PressureStepMs >= 1500ull) next = cur - 1;
+			else if (cool && detail::PressureRing != detail::kNoPressure && pNow - detail::PressureStepMs >= 5000ull)
+				next = (cur + 1 >= wantMax) ? detail::kNoPressure : cur + 1;
+			if (next != detail::PressureRing) {
+				detail::PressureRing = next;
+				detail::PressureStepMs = pNow;
+				if (detail::PressureLogs < 40u || (detail::PressureLogs % 50u) == 0u) {
+					if (next == detail::kNoPressure)
+						Logger::Log("UNOFFICIAL OuterRingLod: memory pressure gone (VRAM %.0f%%, address space %.0f MB): far rings back to the setting", pVram * 100.0, vaMB);
+					else
+						Logger::Log("UNOFFICIAL OuterRingLod: memory pressure (VRAM %.0f%%, address space %.0f MB): far rings %s to %dx%d",
+							pVram * 100.0, vaMB, hot ? "pulled in" : "growing back", next * 2 + 1, next * 2 + 1);
+				}
+				detail::PressureLogs++;
+			}
+			if (detail::PressureRing != detail::kNoPressure) {
+				rOutObj   = (std::min)(rOutObj, detail::PressureRing);
+				rOutTree  = (std::min)(rOutTree, detail::PressureRing);
+				rOutGrass = (std::min)(rOutGrass, detail::PressureRing);
+				rOutTer   = (std::min)(rOutTer, detail::PressureRing + 2);
+			}
+		}
 		const int32_t rOutCell  = (std::max)(rOutObj, (std::max)(rOutTree, rOutGrass));
 		detail::LastGridX = gx; detail::LastGridY = gy; detail::LastRIn = rIn;
 		detail::LastROutObj = rOutObj; detail::LastROutTree = rOutTree; detail::LastROutGrass = rOutGrass;
@@ -1197,7 +1271,8 @@ namespace detail {
 		// Evict distant cells & retire their GPU slots / textures BEFORE scanning & submitting new candidates
 		{
 			bool evictedAny = false;
-			const int32_t evictObj = (std::max)(rOutCell, 9);
+			const bool pressured = detail::PressureRing != detail::kNoPressure || detail::PressureHot;
+			const int32_t evictObj = pressured ? (std::max)(rOutCell + 1, rIn + 1) : (std::max)(rOutCell, 9);
 			for (auto it = detail::PendingCells.begin(); it != detail::PendingCells.end(); ) {
 				if (std::abs(it->second.data.cellX - gx) > evictObj || std::abs(it->second.data.cellY - gy) > evictObj) {
 					if (detail::Cells.find(it->first) == detail::Cells.end()) {
@@ -1229,7 +1304,7 @@ namespace detail {
 				} else
 					++it;
 			}
-			const int32_t evictTer = (std::max)(rOutTer, 11);
+			const int32_t evictTer = pressured ? (std::max)(rOutTer + 1, rIn + 1) : (std::max)(rOutTer, 11);
 			for (auto it = detail::TerrainCells.begin(); it != detail::TerrainCells.end(); ) {
 				if (std::abs(it->second.cellX - gx) > evictTer || std::abs(it->second.cellY - gy) > evictTer) {
 					if (it->second.vbSlot != NVR_OUTER_SLOT_NONE)
@@ -1413,10 +1488,14 @@ namespace detail {
 		double vramFrac = 0.0;
 		if (AssetBank::GetVramBudget(vramBudget, vramUsage) && vramBudget > 0ull)
 			vramFrac = (double)vramUsage / (double)vramBudget;
+		// UNOFFICIAL 2026-12-08: past 12.5 GB the budget is a fifth of the card (3 GB was the ceiling: a 32 GB card stalled at
+		// 25x25) and the texture count scales with it (texture ids are int16: at most 30000).
+		const uint64_t bigTexBudget = (std::max)((3072ull << 20), ((uint64_t)vramMB << 20) / 5ull);
 		const uint64_t outerTexBudgetBytes = is8GbGpu
 			? ((AssetBank::SupportsSlabs() && vramFrac < 0.96) ? (768ull << 20) : (512ull << 20))
-			: ((vramMB <= 12800u) ? (1536ull << 20) : (3072ull << 20));
-		const size_t maxLiveTexCap = is8GbGpu ? ((AssetBank::SupportsSlabs() && vramFrac < 0.96) ? 3200u : 2400u) : 4800u;
+			: ((vramMB <= 12800u) ? (1536ull << 20) : bigTexBudget);
+		const size_t maxLiveTexCap = is8GbGpu ? ((AssetBank::SupportsSlabs() && vramFrac < 0.96) ? 3200u : 2400u)
+			: (vramMB <= 12800u) ? 4800u : (size_t)(std::min)(30000ull, 4800ull * bigTexBudget / (3072ull << 20));
 
 		// 1. Scan outer terrain ring
 		detail::ActiveTerrainKeys.clear();
@@ -1616,14 +1695,16 @@ namespace detail {
 			detail::DisabledPollCursor = (uint32_t)((detail::DisabledPollCursor + nPoll) % nCells);
 		}
 
-		// 3. Scan outer batched grass ring (starts at cheb >= rIn to bridge the engine grass fade cleanly)
+		// 3. Scan outer batched grass ring (every cell to rOutGrass; the near edge is the distance fade, 2026-12-09)
 		detail::ActiveGrassKeys.clear();
 		if (grassGridTarget >= 5 && rOutGrass >= rIn) {
 			const int32_t grassPenalty = anyRing3TerOrObjMissing ? 1000 : 0;
 			for (int32_t dy = -rOutGrass; dy <= rOutGrass; dy++) {
 				for (int32_t dx = -rOutGrass; dx <= rOutGrass; dx++) {
 					const int32_t cheb = (std::max)(std::abs(dx), std::abs(dy));
-					if (cheb < rIn) continue;
+					// (2026-12-09) no per-cell inner cut: the distance fade (GetOuterGrassFade, GpuWorld.frag) is the only near limit.
+					// The old 'cheb < rIn' test dropped a whole row of tufts at once on each grid shift (pop-out) and brought the
+					// trailing row back at full density (pop-in), and it cut farther out than the fade, leaving a bare band.
 					const int32_t cx = gx + dx, cy = gy + dy;
 					const int64_t k = detail::CellKey(cx, cy);
 					auto it = detail::GrassCells.find(k);
@@ -1669,7 +1750,14 @@ namespace detail {
 				}
 				uint32_t vbSlot = NVR_OUTER_SLOT_NONE;
 				if (c.mode == 1) {
-					if (detail::FreeTerrainSlots.empty()) continue;
+					if (detail::FreeTerrainSlots.empty()) {
+						if (!detail::LoggedTerrainPoolFull) {
+							detail::LoggedTerrainPoolFull = true;
+							Logger::Log("UNOFFICIAL OuterRingLod: ground pool full (%u cells): the ground ring stops here (a larger ring set since start-up needs a restart; this card's VRAM tier may cap it)",
+								detail::TerrainSlotCount);
+						}
+						continue;
+					}
 					vbSlot = detail::FreeTerrainSlots.back();
 					detail::FreeTerrainSlots.pop_back();
 				} else if (c.mode == 2) {
@@ -1991,8 +2079,13 @@ namespace detail {
 			detail::HasFadingGrass = anyStillInTail || (anyExpired && !promoteNow);
 		}
 
+		constexpr uint64_t kTexRepackMs = 200ull;
+		if (!detail::StaticInstsDirty && detail::StaticInstsDirtyTex && nowMs - detail::LastStaticRepackMs >= kTexRepackMs)
+			detail::StaticInstsDirty = true;
 		if (detail::StaticInstsDirty) {
-			std::vector<InstT> staticScratch;
+			// reused: a fresh vector per re-pack churned up to maxInstances x sizeof(InstT) through the 32-bit heap
+			static std::vector<InstT> staticScratch;
+			staticScratch.clear();
 			staticScratch.reserve(4096u);
 			uint32_t bushEmitted = 0u, waterEmitted = 0u, grassEmitted = 0u;
 			const int grassGridSetting = detail::ReadOuterGrassGridSetting();
@@ -2045,6 +2138,13 @@ namespace detail {
 			}
 			detail::StaticInstCount  = (uint32_t)staticScratch.size();
 			detail::StaticInstsDirty = false;
+			detail::StaticInstsDirtyTex = false;
+			detail::LastStaticRepackMs  = nowMs;
+			if (staticScratch.size() >= staticCap && !detail::LoggedInstanceCap) {
+				detail::LoggedInstanceCap = true;
+				Logger::Log("UNOFFICIAL OuterRingLod: far object cap reached (%u): the farthest objects, bushes and grass are not drawn (ring too large for this card's instance buffer)",
+					staticCap);
+			}
 
 			if (!detail::LoggedFirstGrass && grassEmitted > 0u) {
 				detail::LoggedFirstGrass = true;

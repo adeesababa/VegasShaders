@@ -1,6 +1,10 @@
 [_Shaders.BloodFluid.Main]
 BMovieMode = false                   # UNOFFICIAL (2026-11-28), live: Grindhouse / B-Movie mode — cranked arterial geyser pressure, punchier crimson, sprawling mirror-wet pools, bigger wall blasts, and longer-lasting bloody bootprints.
 Strength = 1.0                       # [0.0-1.5] UNOFFICIAL (2026-11-28), live: overall blood opacity and surface wetting multiplier.
+BrightnessExterior = 0.7             # [0.0-4.0] UNOFFICIAL (2026-12-09), live: blood colour brightness OUTDOORS; 1 = the vanilla blood decal as it reads on screen, lower = darker. Outdoors the sun lights pools far more than lamps do indoors, so this starts lower.
+BrightnessInterior = 1.0             # [0.0-4.0] UNOFFICIAL (2026-12-09), live: blood colour brightness INDOORS; 1 = the vanilla blood decal as it reads on screen, lower = darker.
+SheenExterior = 1.0                  # [0.0-4.0] UNOFFICIAL (2026-12-09), live: the wet sheen on blood pools OUTDOORS (a gleam as you look along the pool, plus a glint in the sun); 0 = matte. Geysers, gibs and mist stay matte.
+SheenInterior = 1.0                  # [0.0-4.0] UNOFFICIAL (2026-12-09), live: the wet sheen on blood pools INDOORS (a gleam from the lamps' light as you look along the pool); 0 = matte.
 PoolVolume = 1.0                     # [0.2-3.0] UNOFFICIAL (2026-11-28), live: scales how much blood spills from fallen corpses and severed limbs.
 SpreadSpeed = 1.0                    # [0.2-3.0] UNOFFICIAL (2026-11-28), live: controls how quickly fresh blood creeps downhill and settles.
 Viscosity = 1.0                      # [0.3-3.0] UNOFFICIAL (2026-11-28), live: higher values make blood thicker, slower, and more clumpy.
@@ -17,7 +21,7 @@ GibBursts = true                     # UNOFFICIAL (2026-11-28), live: 3D explosi
 LensSplats = true                    # UNOFFICIAL (2026-11-28), live: close-range kills and gibs splatter wet crimson droplets onto your camera lens.
 Distance = 1800.0                    # [400.0-4000.0] UNOFFICIAL (2026-11-28), live: world distance (game units) at which blood fluid simulation and rendering fade out.
 HideVanillaDecals = false            # UNOFFICIAL (2026-12-05), live: hides vanilla ground and world blood decals while BloodFluid is enabled (keeps character wound decals and HandBlood intact).
-DebugView = 0                        # [0-1] UNOFFICIAL (2026-11-28), live, test only: 1 overlays captured floor confidence (blue seed, yellow inpainted, green observed) and fluid thickness.
+DebugView = 0                        # [0-2] UNOFFICIAL (2026-11-28), live, test only: 2 (12-09) paints blood cover, black none to white solid; 1 overlays captured floor confidence (blue seed, yellow inpainted, green observed) and fluid thickness.
 
 [_Shaders.BloodFluid.Status]
 Enabled = false                      # UNOFFICIAL (2026-11-28), live, needs DeferredRenderer + NVR DXVK: simulates viscous FP32 blood flow, pulsing arterial geysers, dripping wall blasts, and bloody bootprints in the deferred G-buffer so real shadows and lights shade it naturally.

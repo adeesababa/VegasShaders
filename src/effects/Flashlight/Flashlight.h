@@ -43,8 +43,8 @@ public:
 		float	ShadowBias;		// share of the reach
 		float	Cookie;			// the cookie texture's strength (0 none; the old Main CookieStrength's successor)
 		float	Falloff;		// > 0 a windowed inverse square, (1 - d^2/r^2)^2 / (1 + F d^2/r^2); 0 the lamps' 1 - d^2/r^2
-		bool	GameLightUnderPT;	// UNOFFICIAL 2026-11-11: GameLight also while the path traced picture replaces the scene (off: it steps aside there)
-		bool	GameLight;		// the Pip-Boy light as the beam's real game lamp for what the light pass cannot see (core/FlashlightLamp.h)
+		bool	GameLightUnderPT;	// UNOFFICIAL 2026-11-11: read, unused since GameLight was retired (1.1.6-test6)
+		bool	GameLight;		// retired 1.1.6-test6: read for old configs, unused (Flashlight.cpp drive = false; the Pip-Boy light is always culled)
 		int		DebugView;		// 1 the light alone, 2 the shadow, 3 the normal
 		bool	TestForceOn;	// test only: on as if the Pip-Boy light were (and the game's Pip-Boy light switched on)
 		bool	HairAndEyes;	// UNOFFICIAL 2026-11-12: hair and eyes take the beam in their own shaders and the light pass skips them (core/FlashlightDeferred.h BeamBegin)
@@ -58,7 +58,7 @@ public:
 	// with SpotLightWorldToLightMatrix[0]); FlashlightDeferred::ShadowMap gives the map only in that frame (an old map + matrix = wrong shadows)
 	unsigned	ShadowMapFrame = ~0u;
 
-	// The Pip-Boy light while the flashlight is on: the flashlight's game lamp (GameLight) or, with GameLight off, darkened (else the game
+	// The Pip-Boy light while the flashlight is on: always culled and darkened since GameLight was retired (1.1.6-test6) (else the game
 	// could still hand it to the objects round the player as one of their few lamps). Its own values, put back when the flashlight is off.
 	NiPointLight*	hiddenPipBoyLight = nullptr;
 	float			hiddenPipBoyDimmer = 0.0f;

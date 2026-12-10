@@ -120,7 +120,7 @@ void WetnessEffectsShaders::TickWeather() {
 	if (RainTime > 3600.0) RainTime -= 3600.0;   // keeps the drop hashes precise; one jump an hour
 
 	// (also what the water shaders' rain rings read, z, whether or not the collection is on)
-	Constants.Data = D3DXVECTOR4(Wetness, PuddleWetness, Raining, (float)RainTime);
+	Constants.Data = D3DXVECTOR4(Wetness, PuddleWetness, exterior ? Raining : 0.0f, (float)RainTime);	// (2026-12-09 audit) no rain rings on water indoors
 }
 
 void WetnessEffectsShaders::UpdateConstants() {

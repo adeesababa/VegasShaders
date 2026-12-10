@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <unordered_set>
+#include "FootPrints.h"	// UNOFFICIAL 2026-12-09 Footprints
 #include "CapturedNormals.h"	// UNOFFICIAL 2026-10-28 CapturedNormals
 #include "ObjectMotion.h"	// UNOFFICIAL 2026-10-29 ObjectMotion
 #include "ViewModelMotion.h"	// UNOFFICIAL 2026-11-21 ViewModelMotion
@@ -45,6 +46,7 @@ void TextureManager::Initialize() {
 	// UNOFFICIAL 2026-10-28 CapturedNormals (core/CapturedNormals.h): made on first use (empty until then: readers keep the depth-rebuilt normal)
 	mgr->RegisterTexture("TESR_CapturedNormalsBuffer", (IDirect3DBaseTexture9**)&CapturedNormals::Texture);
 	mgr->RegisterTexture("TESR_MaterialBuffer", (IDirect3DBaseTexture9**)&CapturedNormals::MaterialTexture);
+	mgr->RegisterTexture("TESR_FootShapes", (IDirect3DBaseTexture9**)&FootPrints::ShapeTexture);	// UNOFFICIAL 2026-12-09 Footprints: the soles (made on first use)
 	mgr->RegisterTexture("TESR_AlbedoBuffer", (IDirect3DBaseTexture9**)&CapturedNormals::AlbedoTexture);	// UNOFFICIAL 2026-10-31 AlbedoBuffer (made on first use)
 	mgr->RegisterTexture("TESR_BackDepthBuffer", (IDirect3DBaseTexture9**)&BackDepth::Texture);	// UNOFFICIAL 2026-10-31 BackDepth	// UNOFFICIAL 2026-10-29 MaterialBuffer
 	mgr->RegisterTexture("TESR_ObjectMotionBuffer", (IDirect3DBaseTexture9**)&ObjectMotion::Texture);	// UNOFFICIAL 2026-10-29 ObjectMotion (made on first use)

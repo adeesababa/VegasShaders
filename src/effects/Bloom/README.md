@@ -138,7 +138,10 @@ Upsample (techniques 8 to 14):
 
 ### The Vulkan chain (Vegas Shaders DXVK)
 
-Same passes and maths. Each downsample level below the top goes into its own target (NVR_BloomLevel0..6), so no pass reads and
+Same passes and constants, but faster blur kernels (since the perf commit 9c926f2ac, kept on purpose): the first downsample is the
+same 13-tap box, every later downsample is a 5-tap cross (the centre at 1/2 and the four diagonal texels at 1/8 each), and every
+upsample is 4 bilinear taps at 0.75 x the filter radius, averaged, instead of the 9-tap tent. So the glow's width and shape differ
+slightly from the D3D9 chain's. Each downsample level below the top goes into its own target (NVR_BloomLevel0..6), so no pass reads and
 writes one target. The upsamples write the chain's levels and read the downsample results from those targets.
 
 ### Hand-off to the game's tonemap (exact, unchanged)
@@ -156,10 +159,11 @@ buffer when Bloom is disabled.
 
 ## 6. Behaviour details
 
-- Filter kernels: the downsample is the 13-tap box filter of section 5. The upsample is the 9-tap tent.
-- Linear light (GlowBoost or LinearLight on, first downsample): each tap is converted to linear light by a square (c * c, negatives
-  clamped to 0), then the bright taps are boosted (below). Display values come back by a square root. The square pair is an exact
-  inverse of itself. It replaces the old cubic fit (see the change note in section 9).
+- Filter kernels (D3D9 chain): the downsample is the 13-tap box filter of section 5. The upsample is the 9-tap tent. The Vulkan
+  chain uses faster kernels after the first downsample (section 5, "The Vulkan chain").
+- Linear light (GlowBoost or LinearLight on, first downsample): each tap (negatives and NaN clamped to 0) is converted to linear
+  light by a cubic fit of the display encoding (GlowLinear), then the bright taps are boosted (below). Display values come back by
+  a square-root fit (GlowEncode). The wave 3 square pair of section 9 was undone (6856888f8 went back to the earlier shaders).
 - GlowBoost brightness: the Rec.709 luma of the linear tap, mixed toward its peak channel by its saturation (1 minus the minimum over
   the peak). Threshold t = max(TESR_BloomGlow.w, 0.002). Amount = clamp((brightness - t) / t, 0, 1). The tap is multiplied by
   1 + GlowBoost times the amount. Unless LinearLight is on, the tap is then encoded back to display values before the boxes are
@@ -170,14 +174,16 @@ buffer when Bloom is disabled.
 - Sky, depth, first-person weapon: no masking. Bloom reads the whole HDR scene, sky included.
 - Jitter (TAA, FSR, DLSS): not used.
 - Reversed depth: not applicable.
-- HDR vs LDR: all levels are linear HDR values, unclamped. Level 0 may be above 1.
+- HDR vs LDR: all levels are unclamped HDR values in the scene's display encoding (linear only with LinearLight on). Level 0 may
+  be above 1.
 - NaN and infinity guards: the first downsample's box weights are all positive, so the normalising sum cannot be zero. The glow
-  threshold is floored at 0.002. Negative values are clamped before the square root and the square. The blend uses a convex mix.
+  threshold is floored at 0.002. Negative values are clamped before the linear and encode fits. The blend uses a convex mix.
 - Passes below 8: levels deeper than N - 1 are not written and not read.
 - Menu scene guard: TESR_BloomExtraData.x is set to 0 for menu frames so the frozen glow is not shown in the Pip-Boy or menus.
 - RenderScale (rect frames, UNOFFICIAL): in the D3D9 chain each level draws into its top-left part; every tap (downsample and tent)
   is kept inside the drawn part (clampToRectIfOn), and after the upsample level 0 is stretched back to full size for its readers.
-  Full-size frames run the same code with no clamp. The Vulkan chain has no rect steps (section 7).
+  Full-size frames run the same code with no clamp. The Vulkan chain does the same since 2026-11-19: each level's pass covers its
+  drawn part, and its taps are scaled and clamped to it (renderScale and clampBounds in the push block).
 - Vulkan refusal: if a Vulkan pass is refused, the effect falls back to the D3D9 chain for the session and that frame is redone.
 
 ## 7. Vulkan path
@@ -194,9 +200,10 @@ buffer when Bloom is disabled.
   - The .spv files beside each .frag are compiled with tools/nvr-dxvk/compile-compute.sh.
 - Bindings (set 1): binding 0 is the first texture, binding 1 the second for the upsample passes. One LINEAR CLAMP sampler, its heap
   index in the push block at offset 64.
-- Push block (80 bytes), the same layout in every pass: offset 0 TESR_BloomData, 16 TESR_BloomResolution, 32 TESR_BloomGlow, 48
-  TESR_BloomGlowExtra, 64 sampler heap index (uint), 68..79 padding.
-- Differences from the D3D9 chain: no RenderScale rect steps, and the separate level targets described in section 5.
+- Push block (112 bytes), the same layout in every pass: offset 0 TESR_BloomData, 16 TESR_BloomResolution, 32 TESR_BloomGlow, 48
+  TESR_BloomGlowExtra, 64 sampler heap index (uint), 68..79 padding, 80 renderScale, 96 clampBounds (RenderScale rect frames).
+- Differences from the D3D9 chain: the faster downsample and upsample kernels, and the separate level targets, both described in
+  section 5.
 
 ## 8. Look and cost
 

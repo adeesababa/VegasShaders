@@ -514,7 +514,9 @@ namespace {
 			f.shape2[0] = S.TipReach; f.shape2[1] = S.Kink; f.shape2[2] = S.Droop; f.shape2[3] = S.Bend;
 			const float p11 = sqrtf(f.rows[0][0] * f.rows[0][0] + f.rows[0][1] * f.rows[0][1] + f.rows[0][2] * f.rows[0][2]);
 			f.shape3[0] = S.Flutter; f.shape3[1] = (std::max)(S.MinPixelWidth, 0.0f);
-			f.shape3[2] = p11 > 0.0f ? 2.0f / (p11 * (float)rtDesc.Width) : 0.0f; f.shape3[3] = (std::max)(S.DetailDistance, 0.0f);
+			// (2026-12-09 audit) pixels across the drawn part: at RenderScale below 1 the viewport is smaller than the target
+			const float drawnWidth = (vp.Width && vp.Width <= rtDesc.Width) ? (float)vp.Width : (float)rtDesc.Width;
+			f.shape3[2] = p11 > 0.0f ? 2.0f / (p11 * drawnWidth) : 0.0f; f.shape3[3] = (std::max)(S.DetailDistance, 0.0f);
 			if (GrassWind::On) memcpy(f.lanes, GrassWind::Lanes, 16);
 			f.misc[0] = GrassWind::ClockNow; f.misc[1] = (float)BladeCapacity; f.misc[2] = (float)S.DebugView;
 			// UNOFFICIAL 2026-11-17 fast-restart: the volumetric clouds' shadow on the strands' sun with ForwardShadows on (ForwardCloudShadows::Active:
@@ -538,7 +540,7 @@ namespace {
 				f.bend[2] = 1.0f / (std::max)(grass->Interaction.Radius, 1.0f); f.bend[3] = grass->Enabled ? grass->BendPush : 0.0f;
 			}
 			// UNOFFICIAL 2026-11-04 [Shaders.Grass.Main] Brightness and NightBrightness (eased by the day / night curve, Grass.cpp), as the card
-			// grass takes them (GRASS23x000TMS.pso: both on its lit colour; GPU grass has no lamps or highlight): one factor, made a gamma-space one
+			// grass takes them (GRASS23x000TMS.pso: both on its lit colour; GPU grass has no sun highlight; its lamps are below): one factor, made a gamma-space one
 			// with linear lighting on (the cards multiply in linear light, the strands light in the stored curve).
 			float brightness = 1.0f;
 			if (const GrassShaders* grass = TheShaderManager->Shaders.Grass) brightness = (std::max)(grass->Constants.Brightness.x * grass->Constants.Brightness.y, 0.0f);

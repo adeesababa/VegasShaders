@@ -182,6 +182,7 @@ void CameraManager::SetFrustumPlanes(NiFrustumPlanes* planesOut, D3DMATRIX* view
 
 	NiTransform placement;
 	placement.pos = NiPoint3(eyeOffset.x, eyeOffset.y, eyeOffset.z);
+	placement.scale = 1.0f;	// UNOFFICIAL 2026-12-09 (audit Q6): NiTransform has no constructor; set as ShadowCharacterAndRefl does
 	placement.rot = NiMatrix33(axis[0].x, axis[1].x, axis[2].x,
 							   axis[0].y, axis[1].y, axis[2].y,
 							   axis[0].z, axis[1].z, axis[2].z);

@@ -14,10 +14,10 @@ Outdoors, the sun's shadow term is stored in a screen-sized shadow buffer, one v
 - Enable conditions, all of which must hold for the effect to draw:
   - `[_Shaders.ShadowsExteriors.Status] Enabled` is true (the effect's own enable flag, loaded through the generic effect loader). Note: `[_Shaders.ShadowsExteriors.Main] Enabled` is a separate key that controls whether the sun shadow maps are rendered at all. The apply reads it indirectly through the constants (see section 3).
   - The game is in an exterior cell. Interiors use the separate ShadowsInteriors path.
-  - `ShouldRender()` passes. This requires either that the SunShadows effect is enabled and loaded, or that the frame is exterior. When SunShadows is not running, the pass is skipped and a one-time log line is written. The reason: without SunShadows the red channel of the shadow buffer holds only the point-light term (about zero outdoors), and the apply would darken the whole image by Darkness.
-- Night: no separate on/off switch. At night the sun factor fades (see section 6), and the darkness floor used at night is the Main setting `NightMinDarkness`, which the sun-shadow producer folds into the darkness constant.
+  - `ShouldRender()` passes. Outdoors this requires that the SunShadows effect is enabled and loaded; indoors it does not block the pass. Outdoors with `[_Shaders.ShadowsExteriors.Main] Enabled = false` the apply still runs when point shadows (`ShadowFade.z`) or SunFar need it. When SunShadows is not running outdoors, the pass is skipped and a one-time log line is written. The reason: without SunShadows the red channel of the shadow buffer holds only the point-light term (about zero outdoors), and the apply would darken the whole image by Darkness.
+- Night: no separate on/off switch. At night the sun factor fades (see section 6), and the Main setting `NightMinDarkness` sets how weak the night shadows get: at night `TESR_ShadowFade.x` follows a cosine of the moon phase between 0 (full-strength shadows) and 1 - NightMinDarkness, so the weakest night shadow has strength NightMinDarkness. The darkness constant itself is not changed.
 - Menus: not specially handled in this pass. The Render call is driven by the frame, and the menu case was not traced further (see section 9).
-- Vulkan: when the Vulkan pass path is chosen the effect's `ExtRender` is used instead of the D3D9 technique (see section 7). The Vulkan path is not used while a render rect is active (`DxvkCompute::PassesOn` returns false in rect frames), so in those frames the D3D9 technique runs.
+- Vulkan: when the Vulkan pass path is chosen the effect's `ExtRender` is used instead of the D3D9 technique (see section 7). The Vulkan path runs in render rect frames too (`ShadowsExterior.h` ExtSupportsRenderRect is true).
 
 ## 3. Inputs
 
@@ -43,8 +43,8 @@ The C++ fills these by name each draw from the shared constant table. The fx fil
 
 - `TESR_ReciprocalResolution` (declared, not used by this pass).
 - `TESR_WaterSettings` (float4): x = water height in the current cell (world units), y = water depth darkness (not used here), z = 1 when the camera is underwater, else 0. Only z and x are read by this pass, and only for the water-plane exception.
-- `TESR_ShadowData` (float4): x = Quality (0 to 4), y = Darkness (the Main `Darkness` setting, after the night floor is applied by the producer), z = near map resolution, w = far map resolution. This pass reads only y. The darkness used in the shader is `max(0, 1 - y)`.
-- `TESR_ShadowFade` (float4): x = fade of the sun shadows toward light (0 = full shadow, 1 = fully faded out; at sunrise and sunset the producer raises it; at night with the moon up it is raised toward the moon's visibility), y = 1 when the exterior shadow pass is enabled and on, z = 1 when point-light shadows are on (outdoors this follows UsePointShadowsDay / UsePointShadowsNight), w = the shadow map's far distance (not read here). This pass reads x and z.
+- `TESR_ShadowData` (float4): x = Quality (0 to 4), y = Darkness (the plain Main `Darkness` setting; the night floor works through ShadowFade.x), z = near map resolution, w = far map resolution. This pass reads only y. The darkness used in the shader is `max(0, 1 - y)`.
+- `TESR_ShadowFade` (float4): x = fade of the sun shadows toward light (0 = full shadow, 1 = fully faded out; at sunrise and sunset the producer raises it; at night with the moon up it is raised toward the moon's visibility), y = 1 when the exterior shadow pass is enabled and on, z = 1 when point-light shadows are on through the forward path (outdoors UsePointShadowsDay / UsePointShadowsNight; 0 when DeferredLamps draws them per lamp, see section 4), w = the shadow map's far distance (not read here). This pass reads x and z.
 - `TESR_SkyColor` (float4): rgb = sky colour (gamma-encoded), w = its alpha, passed through.
 - `TESR_SunAmbient` (float4): rgb = the sun ambient colour; only its luminance is read.
 - `TESR_SunFarApply` (float4): x = 1 when the SunFar pass wrote its factor this frame, else 0 (read as saturate(x)).
@@ -65,11 +65,11 @@ Constants declared in the fx file but not used by this pass's arithmetic: `TESR_
 Every key read by this pass or by its producer that changes what this pass draws. The C++ reads them under the sections shown.
 
 - `[_Shaders.ShadowsExteriors.Status] Enabled` (bool, default true): whether the effect runs at all.
-- `[_Shaders.ShadowsExteriors.Main] Enabled` (bool, default true): sun shadows rendered from shadow maps. When false, the producer does not write the sun term, and the pass is skipped by `ShouldRender` (the SunShadows check above). Visible change: no outdoor sun shadows.
+- `[_Shaders.ShadowsExteriors.Main] Enabled` (bool, default true): sun shadows rendered from shadow maps. When false, the producer does not write the sun term, and outdoors the pass is skipped by `ShouldRender` unless point shadows or SunFar need it (see above). Visible change: no outdoor sun shadows.
 - `[_Shaders.ShadowsExteriors.Main] Darkness` (float, default 0.75): how dark a fully shadowed area becomes. Passed as the `y` of `TESR_ShadowData`. Visible change: deeper or lighter shadows (0 is no darkening; 1 is full black at the shadow floor).
-- `[_Shaders.ShadowsExteriors.Main] NightMinDarkness` (float, default 0.35): darkness floor used under the dark moon. Set to 0 to make shadows vanish when there is no moon. Read by the producer into the sun fade and darkness; visible change at night only.
-- `[_Shaders.ShadowsExteriors.Main] UsePointShadowsDay` (bool, default false) and `UsePointShadowsNight` (bool, default false): whether point-light (lamp) shadows are part of the shadow buffer's green channel outdoors by day or by night. These set `TESR_ShadowFade.z`. Visible change: lamp shadows outdoors, and a slight whole-screen darkening that the setting's comment mentions.
-- `[_Shaders.ShadowsExteriors.Main] Quality` (int 0 to 4, default 4): preset that sets the sun shadow map distance and resolution. Passed as the `x` of `TESR_ShadowData`. This pass does not branch on it.
+- `[_Shaders.ShadowsExteriors.Main] NightMinDarkness` (float, default 0.65): the strength of the weakest night shadows, under the dark moon. Set to 0 to make shadows vanish when there is no moon. Read by the producer into the sun fade (ShadowFade.x); visible change at night only.
+- `[_Shaders.ShadowsExteriors.Main] UsePointShadowsDay` (bool, default false) and `UsePointShadowsNight` (bool, default true): whether point-light (lamp) shadows are drawn outdoors by day or by night. On the forward path they go into the shadow buffer's green channel and set `TESR_ShadowFade.z` = 1, with a slight whole-screen darkening. When DeferredLamps is live and RT lamp shadows are not replacing it, lamp shadows run per lamp from the shadow atlas and `ShadowFade.z` stays 0, so there is no screen darkening.
+- `[_Shaders.ShadowsExteriors.Main] Quality` (int 0 to 4, default 4): 0-3 are presets (Low to Full) that set the sun shadow map distance and resolution; 4 (the default) is Custom: distance, split and resolution come from `[ShadowMaps] Distance`, `CascadeLambda`, `CascadeResolution` and the filter keys. Passed as the `x` of `TESR_ShadowData`. This pass does not branch on it.
 - `[_Shaders.ShadowsExteriors.Main] SkipWhenFaded` (bool, default true): when on, near sunrise and sunset the producers skip work that nothing reads. This pass still runs, because the fade is 1 and the result is the same.
 - `[_Shaders.ShadowsExteriors.Main] ForwardShadows` (bool, default true): whether the sun shadow is also evaluated in the object lighting shaders. Changes which path writes the sun term, not this pass's arithmetic. Compile-time: starting with it false removes the forward path entirely.
 - `[_Shaders.ShadowsExteriors.Main] Enabled`, `TwoSidedCasters`, `FitToDepth`, `SunCascade*`, `OverheadSunFix`, `SmoothCharacterShadows`, `CharacterShadowSoftness`, `CharacterShadowReach` and the `CharacterShadowMap*` keys under `[_Shaders.ShadowsExteriors.ShadowMaps]`: these control the sun producers, not this pass. They change the shadow buffer's content only.
@@ -111,7 +111,7 @@ Each rule below is needed to match the current look.
 6. SunFar. Before anything else, the frame is multiplied per channel by the SunFar factor (read through POINT sampling, no mip). The multiply is applied as a lerp from 1, weighted by saturate of `TESR_SunFarApply.x`. When the SunFar pass did not run this frame (x is 0) the factor is 1 and nothing changes.
 7. Sky and depth. The pass does not test for sky pixels. Sky pixels get the sun term the producer wrote for them (the producer writes the buffer's sky value; not traced here). A new implementation should treat sky as "no sun shadow" unless the producer says otherwise, and must check the sky behaviour against the producer's spec.
 8. First-person weapon. The pass does not special-case the first-person weapon. The weapon is in the rendered frame like any other object, so it is darkened by the same term as the scene at its position. Any exemption lives in the producers.
-9. Render-scale and rect frames. The D3D9 technique works on whatever target it is given, so it follows the frame's size. The Vulkan pass is turned off in render-rect frames, so the D3D9 path handles them.
+9. Render-scale and rect frames. The D3D9 technique works on whatever target it is given, so it follows the frame's size. The Vulkan pass runs in render-rect frames too.
 10. Jitter (TAA). None in this pass. The sampling uses the pixel's own coordinate, with no sub-pixel offset.
 11. Reversed depth. Not used. The depth is read as linear depth normalised by the far plane, and the pass only uses it in the underwater branch.
 12. HDR and LDR. The pass works on the frame as the chain holds it, in gamma-encoded values, and applies gamma 2.2 internally. It makes no HDR-specific decision.
@@ -154,7 +154,7 @@ Each rule below is needed to match the current look.
   - Lamp-lit outdoor areas stay dark: the green term is not added.
   - The water surface is darkened when underwater: the exception is missing.
   - Sky becomes dark: the producer's sky value is wrong, not this pass.
-- Cost class: a single full-screen per-pixel pass with four to six texture reads (rendered, sun-far, point shadow, and in the underwater case depth and normals) and a few multiplies. Cheap. The underwater branch is coherent and costs extra only in that case.
+- Cost class: a single full-screen per-pixel pass with three texture reads (rendered, sun-far, point shadow), five in the underwater case (plus depth and normals) and a few multiplies. Cheap. The underwater branch is coherent and costs extra only in that case.
 
 ## 9. Open questions
 
@@ -172,11 +172,11 @@ The new shader is src/hlsl/NewVegas/Effects/ShadowsExteriors.fx.hlsl: one unname
 declaration order: RenderedBuffer s0, DepthBuffer s1, PointShadowBuffer s2, NormalsBuffer s3, SunFarBuffer s4 (POINT).
 
 Changes from the old behaviour described above:
-- Rule 1 (push toward the ambient level by the sun ambient luminance) is NOT implemented: the spec is vague about the formula. The
-  sun term is the sun factor faded by ShadowFade.x, plus the lamp term times ShadowFade.z, mapped from the darkness floor to 1.
+- Rule 1 (push toward the ambient level by the sun ambient luminance): implemented since in both shaders (`ambient = lerp(1, luma(TESR_SunAmbient),
+  DARKNESS x ShadowFade.z)` scales the sun term before the lamp term is added, then it is mapped from the darkness floor to 1).
 - Water exception (rule 5): implemented as the spec states it (world normal along -Z, dot above 0.999). A surface facing up would be
   along +Z, so this may need checking in game; left as written.
 - Depth and world position for the water test use reconstructWorldPosition (needs TESR_InvProjectionTransform and the inverse view,
   which the core registers; the spec's list did not include them).
 
-Open: the Vulkan frag (Compute/ShadowsExteriors.frag) is not written; the file is not in this worktree.
+The Vulkan frag (Compute/ShadowsExteriors.frag) has since been written.

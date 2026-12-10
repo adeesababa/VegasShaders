@@ -385,7 +385,7 @@ float SunVisibility(float3 position) {
 // VolumetricFog.fx.hlsl getHeightFog's falloff with its night and weather scaling, and HeightInfluence.
 float FogHeightWeight(float height, float nightFactor) {
 	float fogPower = lerp(1.0, TESR_FogData.w, saturate(TESR_VolumetricFogDensity.y));
-	float heightFalloff = max(0.0001, TESR_VolumetricFogShape.x) * lerp(1.0, max(0.0, TESR_VolumetricFogNight.z), nightFactor);
+	float heightFalloff = max(0.0001, TESR_VolumetricFogShape.x) * lerp(1.0, max(0.01, TESR_VolumetricFogNight.z), nightFactor);	// UNOFFICIAL 2026-12-09 (audit): night scale floored at 0.01 as VolumetricFog.fx.hlsl (0 divided by zero below)
 	float falloff = 1.5e-4 / (fogPower * heightFalloff);
 	// UNOFFICIAL 2026-11-01 HeightLayer: the layer's own density by world height (full below its base, falling off above it over its
 	// thickness), so the noise and sun averaged through the grid follow where the fog actually is. Shape.x < 0 = on: x = -1 / thickness,

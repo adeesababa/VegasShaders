@@ -43,8 +43,8 @@
 //                                       when: wouldRender(VolumetricClouds)
 //  18  AmbientLightTakeover             AmbientLight on: AmbientOcclusion and BounceLight switched off until the call returns
 //                                       when: always (sets ambientLight); sets ambientLight
-//  19  HiZ                              Hi-Z pyramid (NVR DXVK compute) for AmbientLight
-//                                       when: DxvkCompute::PassesOn() && ambientLight && HiZWanted
+//  19  (none)                           The AmbientLight Hi-Z pyramid step was retired on 2026-11-19 (no AmbientLight shader reads a Hi-Z);
+//                                       the number is left free so the rows below keep theirs
 //  20  CompositePlan                    Which pass applies the sun shadow / AO / interior darkening: the fog composite, the merged pair, AmbientLight or their own passes; FlickerWatch flags
 //                                       when: always (sets context flags); sets AO, Fog, shadowApplies, aoApplies, foldCheckFrame, interiorApplies, composite, pairApply, shadowIntoAmbientLight
 //  21  ShadowApply                      Sun-shadow apply (ShadowsExteriors) outdoors, or the interior darkening pass indoors
@@ -651,8 +651,9 @@ void ShaderManager::PreStep_CompositePlan(ChainContext& ctx) {
 	// 16-bit float as that pass's target stored it (VolumetricFog.fx CompositeFogInterior), when nothing between them reads the
 	// picture: the effects above, and the Reflections surroundings cube, whose capture (RenderCubeOnly, below) reads the scene
 	// even when no floor reflects. Only where that pass would take its dedicated path (the generic one blurs).
-	// OFF by default (2026-10-18): the same-frame check (InteriorShadowFoldCheck) still finds a few pixels a frame next to the void
-	// (ceiling gaps, the far plane: the fog's sky test) differing by a few 16-bit steps; everywhere else it matched bit for bit.
+	// ON by default since 2026-11-30 (c2fddb362; off from 2026-10-18 until then). The same-frame check (InteriorShadowFoldCheck) still
+	// finds a few pixels a frame next to the void (ceiling gaps, the far plane: the fog's sky test) differing by a few 16-bit steps,
+	// invisible; everywhere else it matched bit for bit.
 	const bool interiorFoldable = !GameState.isExterior && keepDarkening && forwardInterior &&
 		!Effects.ShadowsExteriors->Settings.Interiors.Forward.DarkeningBlur && TheSettingManager->SettingsMain.Main.InteriorShadowFold &&
 		!Effects.Reflections->CubeStandaloneRunnable() &&
@@ -1196,9 +1197,10 @@ void ShaderManager::PreStep_LumaExposureBloom(ChainContext& ctx) {
 		// calculate average luma for use by shaders
 		if (avglumaRequired) {
 			static int lumaMode = -1;
-			static unsigned lumaTick = 0;
 			const int exposureMode = Effects.Exposure ? Effects.Exposure->Settings.Mode : 0;
-			const bool runLuma = (++lumaTick <= 2) || (exposureMode != lumaMode) || ((lumaTick & 3u) == 0u);
+			// UNOFFICIAL 2026-12-09 (audit): every frame again. Each run steps the adaptation by one frame's time (gameTime.w), so the
+			// old 1-in-4 throttle made the exposure adapt 4x slower than its AdaptSpeed settings (and the DoF autofocus too).
+			const bool runLuma = true;
 			if (runLuma) {
 				GpuProfileScope gpuLuma(avgLumaTimer, Device);
 				// UNOFFICIAL 2026-10-23 (NVR DXVK): the compute version when AvgLumaCompute is on and the NVR DXVK extension is
@@ -1234,12 +1236,13 @@ void ShaderManager::PreStep_LumaExposureBloom(ChainContext& ctx) {
 			Effects.LocalExposure->RenderFrame(Device, RenderTarget);
 		}
 		{
-			static unsigned bloomTick = 0;
-			const bool runBloom = (++bloomTick <= 2) || RenderRect::ScaleChanged() || ((bloomTick & 1u) == 0u);
-			if (runBloom) {
-				GpuProfileScope gpuBloom(bloomTimer, Device);
-				Effects.Bloom->RenderBloomBuffer(RenderTarget);
-			}
+			// UNOFFICIAL 2026-12-08: every frame again (11-30 perf wave ran it on even frames only). A skipped frame left last frame's
+			// bloom on screen: a one-frame-late copy of bright lights when the camera moves. Under RenderScale < 1 it was worse: the
+			// buffer had already been stretched to full screen after last frame's upscale (RescaleAfterUpscale in Bloom.cpp), and the
+			// readers before the upscale sample it with sub-rect UVs, so every other frame the glow (lanterns, wet puddles) came out
+			// magnified and shifted: flicker / ghosting. Found by an outside developer's handoff (1.1.7-test2) and here.
+			GpuProfileScope gpuBloom(bloomTimer, Device);
+			Effects.Bloom->RenderBloomBuffer(RenderTarget);
 		}
 	}
 }

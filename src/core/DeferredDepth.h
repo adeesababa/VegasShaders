@@ -4,7 +4,7 @@
 // request: docs/next/FD-DEPTH-RESULTS.md). The deferred light passes run at the main opaque list's end (GrassFirst::MainListHook's
 // DeferredSpan, Hooks/Render.cpp) and need every pixel's exact position on native D3D9 and under the DXVK fork. The G-buffer's camera
 // distance (COLOR3.b) is a half float: fine indoors, a few units off at 2,000-16,000 units, too coarse for sun shadows there.
-// [Main.Main.Quality] DeferredDepth (0 off = default, 1, 2; read at startup):
+// The mode is always 2 since 2026-11-27 (the deferred renderer needs the depth; the [Main.Main.Quality] DeferredDepth key is retired):
 //   1: at the span's end (after CapturedNormals::EndSpan, before DeferredLamps::Apply) the world's depth buffer is copied into its own
 //      screen-sized INTZ texture, TESR_DeferredDepth, by the copy every NVR depth reader already gets (RenderManager::ResolveDepthBuffer:
 //      RESZ on AMD / Intel drivers and under any DXVK with RESZ, the fork included (patch 0007); NVAPI's StretchRectEx on NVIDIA's native

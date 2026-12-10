@@ -1,4 +1,5 @@
 #include "MaterialEditor.h"
+#include "EyeMesh.h"
 #include "DdsTranscode.h"
 #include "MenuWidgets.h"
 #include "Paths.h"
@@ -299,7 +300,7 @@ bool ExtractPartFromGeometry(NiGeometry* g, TargetPart& out) {
 	if (out.envMaskD3D) out.envMaskD3D->AddRef();
 	if (norm && norm->ddsPath1) out.normNormal = MaterialRules::Normalize(norm->ddsPath1);
 	if (mask && mask->ddsPath1) out.normEnvMask = MaterialRules::Normalize(mask->ddsPath1);
-	const UInt32 fl = prop->ulFlags[0];
+	const UInt32 fl = EyeMesh::Flags(prop);
 	out.hasSpecular = (fl & BSShaderProperty::Specular) != 0;
 	out.hasEnvMap = (fl & (1u << BSSP_ENVIRONMENT_MAPPING)) != 0 &&
 	                !(fl & ((1u << BSSP_FACEGEN) | (1u << BSSP_HAIR) | (1u << BSSP_EYE_ENVIRONMENT_MAPPING) | (1u << BSSP_WINDOW_ENVIRONMENT_MAPPING)));
@@ -603,6 +604,48 @@ IDirect3DTexture9* LiveD3DOf(const NiSourceTexture* st) {
 	return (IDirect3DTexture9*)st->rendererData->dTexture;
 }
 
+// UNOFFICIAL 2026-12-09 (owner: load the map's own values into the editor, not neutral / last-used ones): what the loaded
+// _rmaos map actually holds, measured once when it loads. The tuner's sliders start from it and show it.
+struct RmaosStats {
+	bool  valid = false;
+	float rMean = 0.0f, rMin = 0.0f, rMax = 0.0f;	// roughness (red)
+	float mMean = 0.0f, mMin = 0.0f, mMax = 0.0f;	// metalness (green)
+	float aoMean = 0.0f;							// ambient occlusion (blue)
+	float specMean = 0.0f;							// specular (alpha)
+};
+static RmaosStats sBaseStats;
+
+RmaosStats MeasureRmaos(const uint8_t* rgba, size_t pixels, size_t stride) {
+	RmaosStats s;
+	if (!rgba || !pixels) return s;
+	if (stride == 0) stride = 1;
+	double sum[4] = {};
+	uint8_t lo[2] = { 255, 255 }, hi[2] = { 0, 0 };
+	size_t count = 0;
+	for (size_t i = 0; i < pixels; i += stride, ++count) {
+		const uint8_t* px = rgba + i * 4u;
+		for (int c = 0; c < 4; ++c) sum[c] += px[c];
+		for (int c = 0; c < 2; ++c) { lo[c] = (std::min)(lo[c], px[c]); hi[c] = (std::max)(hi[c], px[c]); }
+	}
+	if (!count) return s;
+	const double k = 1.0 / (255.0 * (double)count);
+	s.rMean = (float)(sum[0] * k); s.mMean = (float)(sum[1] * k); s.aoMean = (float)(sum[2] * k); s.specMean = (float)(sum[3] * k);
+	s.rMin = lo[0] / 255.0f; s.rMax = hi[0] / 255.0f; s.mMin = lo[1] / 255.0f; s.mMax = hi[1] / 255.0f;
+	s.valid = true;
+	return s;
+}
+
+// Neutral settings for this map: its output equals the map (Min / Max at the map's own range, so nothing is clipped).
+void ResetParamsToMap(RmaosParams& p) {
+	const int fmt = p.saveFormat, res = p.saveRes;
+	p = RmaosParams();
+	p.saveFormat = fmt; p.saveRes = res;
+	if (sBaseStats.valid) {
+		p.roughMin = std::clamp(sBaseStats.rMin, 0.0f, 1.0f);
+		p.roughMax = std::clamp(sBaseStats.rMax, p.roughMin, 1.0f);
+	}
+}
+
 void AcquireBaseRmaos(const TargetPart& part) {
 	S.loadedRmaosPath = part.normDiffuse;
 	S.rmaosStatus = MaterialEditorBridge::QueryRmaos(part.normDiffuse);
@@ -673,6 +716,9 @@ void AcquireBaseRmaos(const TargetPart& part) {
 	const uint32_t pw = (std::min)(S.baseFull.width, 256u);
 	const uint32_t ph = (std::min)(S.baseFull.height, 256u);
 	DownsampleBox(S.baseFull, pw, ph, S.basePreview);
+	// Measured on the full map (min / max too: the preview's averaging would narrow the range), every pixel up to ~1M.
+	const size_t fullPx = (size_t)S.baseFull.width * S.baseFull.height;
+	sBaseStats = S.baseFull.valid() ? MeasureRmaos(S.baseFull.rgba.data(), fullPx, (std::max)((size_t)1, fullPx / (size_t)1048576u)) : RmaosStats();
 }
 
 void GradeRgba(const CpuRgbaImage& src, const RmaosParams& p, std::vector<uint8_t>& outRgba) {
@@ -1069,6 +1115,20 @@ bool RayTriangleHit(const NiPoint3& orig, const NiPoint3& dir,
 	return true;
 }
 
+// UNOFFICIAL 2026-12-08: true when the geometry keeps CPU-side triangles TestGeometryExact can read (a miss there is a real miss).
+bool CanTestExact(NiGeometry* g) {
+	const NiGeometryData* gd = g ? g->geomData : nullptr;
+	if (!gd || !gd->m_pkVertex || gd->m_usVertices < 3) return false;
+	const NiGeometryBufferData* bd = gd->m_pkBuffData;
+	if (!bd || !bd->IndexArray || bd->IndexCount < 3 || bd->TriCount == 0) return false;
+	return bd->PrimitiveType == D3DPT_TRIANGLELIST || bd->PrimitiveType == D3DPT_TRIANGLESTRIP;
+}
+
+// Distant LOD meshes (land and object LOD) are not editable PBR targets and are huge: never let them win a pick.
+bool IsLodPart(const TargetPart& part) {
+	return part.normDiffuse.compare(0, 13, "textures\\lod\\") == 0 || part.normDiffuse.find("\\lod\\") != std::string::npos;
+}
+
 bool TestGeometryExact(NiGeometry* g, const NiPoint3& rayOrig, const NiPoint3& rayDir, float maxDist, float& outT) {
 	const NiGeometryData* gd = g ? g->geomData : nullptr;
 	if (!gd || !gd->m_pkVertex || gd->m_usVertices < 3) return false;
@@ -1131,31 +1191,57 @@ bool TestGeometryExact(NiGeometry* g, const NiPoint3& rayOrig, const NiPoint3& r
 	return hit;
 }
 
+// UNOFFICIAL 2026-12-08: counts for the log line a failed pick writes, and whether grouping nodes' bounding spheres may prune
+// (the second pass ignores them, in case the game left a parent's bound stale; owner: no object could be picked, in or out).
+struct PickStats { UInt32 nodes = 0, pruned = 0, culled = 0, geoms = 0, editable = 0, exact = 0, sphere = 0; };
+static PickStats sPick;
+static bool sPickPruneNodes = true;
+
 void RaycastSceneNode(NiAVObject* obj, const NiPoint3& orig, const NiPoint3& dir, const NiAVObject* fpRoot,
                       std::unordered_set<const void*>& visited, NiGeometry*& bestExact, float& bestExactT,
                       NiGeometry*& bestSphere, float& bestSphereT, int depth) {
 	if (!obj || depth > 48 || !visited.insert(obj).second) return;
-	if (obj == fpRoot || (obj->m_flags & NiAVObject::NiFlags::APP_CULLED)) return;
+	sPick.nodes++;
+	if (obj == fpRoot || (obj->m_flags & NiAVObject::NiFlags::APP_CULLED)) { sPick.culled++; return; }
 
-	if (obj->m_kWorldBound && obj->m_kWorldBound->Radius > 0.01f) {
+	const bool isGeom = obj->IsGeometry();
+	if ((sPickPruneNodes || isGeom) && obj->m_kWorldBound && obj->m_kWorldBound->Radius > 0.01f) {
 		float sphereT = 0.0f;
-		if (!RaySphereHit(orig, dir, obj->m_kWorldBound->Center, obj->m_kWorldBound->Radius, sphereT) || sphereT >= bestExactT)
-			return;
+		if (!RaySphereHit(orig, dir, obj->m_kWorldBound->Center, obj->m_kWorldBound->Radius, sphereT) || sphereT >= bestExactT) {
+			sPick.pruned++;
+			// a geometry's own sphere may be stale too: on the second pass it still gets the triangle test below
+			if (!isGeom || sPickPruneNodes) return;
+		}
 	}
 
-	if (obj->IsGeometry()) {
+	if (isGeom) {
 		NiGeometry* g = (NiGeometry*)obj;
+		sPick.geoms++;
 		TargetPart probe;
-		if (ExtractPartFromGeometry(g, probe)) {
+		if (ExtractPartFromGeometry(g, probe) && !IsLodPart(probe)) {
+			sPick.editable++;
 			float t = 0.0f;
-			if (!g->skinInstance && TestGeometryExact(g, orig, dir, bestExactT, t)) {
-				bestExact = g;
-				bestExactT = t;
+			// UNOFFICIAL 2026-12-08: geometry with CPU triangles is judged by its triangles only (a miss is a miss). Only skinned or
+			// triangle-less geometry falls back to its bounding sphere, ranked by the ray's closest approach to the centre, so a big
+			// sphere the camera stands inside (entry distance 0) no longer beats everything (owner: every click picked one LOD piece).
+			if (!g->skinInstance && CanTestExact(g)) {
+				if (TestGeometryExact(g, orig, dir, bestExactT, t)) {
+					sPick.exact++;
+					bestExact = g;
+					bestExactT = t;
+				}
 			} else if (g->m_kWorldBound && g->m_kWorldBound->Radius > 0.01f) {
+				const NiBound* b = g->m_kWorldBound;
 				float sphereEntryT = 0.0f;
-				if (RaySphereHit(orig, dir, g->m_kWorldBound->Center, g->m_kWorldBound->Radius, sphereEntryT) && sphereEntryT < bestSphereT) {
-					bestSphere = g;
-					bestSphereT = sphereEntryT;
+				if (RaySphereHit(orig, dir, b->Center, b->Radius, sphereEntryT)) {
+					const float along = (b->Center.x - orig.x) * dir.x + (b->Center.y - orig.y) * dir.y + (b->Center.z - orig.z) * dir.z;
+					// (2026-12-09 audit) centre behind the camera: rank by where the ray leaves the sphere, not 0, so it cannot beat real hits
+					const float rankT = (along >= 0.0f) ? (std::max)(sphereEntryT, along) : along + b->Radius;
+					if (rankT < bestSphereT) {
+						sPick.sphere++;
+						bestSphere = g;
+						bestSphereT = rankT;
+					}
 				}
 			}
 		}
@@ -1210,15 +1296,37 @@ bool TryPickSceneObjectUnderCursor() {
 	if (!root) return false;
 
 	const NiAVObject* fpRoot = Player ? Player->firstPersonNiNode : nullptr;
-	std::unordered_set<const void*> visited;
 	NiGeometry* bestExact = nullptr;
 	NiGeometry* bestSphere = nullptr;
 	float bestExactT = 16000.0f;
 	float bestSphereT = 16000.0f;
-	RaycastSceneNode(root, orig, dir, fpRoot, visited, bestExact, bestExactT, bestSphere, bestSphereT, 0);
+	// UNOFFICIAL 2026-12-08: one full walk of the scene graph (WorldSceneGraph: the world's ShadowSceneNode is below it) that trusts
+	// no grouping node's bounding sphere: the log showed the world node's own bound is stale, so pruning by bounds dropped the
+	// whole scene at the root on every click. About 15-19 thousand nodes per click. (pass 0 = the old pruning walk, kept off.)
+	for (int pass = 1; pass < 2; ++pass) {
+		sPick = PickStats();
+		sPickPruneNodes = pass == 0;
+		NiNode* walkRoot = (pass == 1 && WorldSceneGraph) ? WorldSceneGraph : root;
+		std::unordered_set<const void*> visited;
+		RaycastSceneNode(walkRoot, orig, dir, fpRoot, visited, bestExact, bestExactT, bestSphere, bestSphereT, 0);
+		Logger::Log("Material editor pick: %s (%u nodes, %u culled, %u geometries, %u editable, %u triangle hits, %u bound-only hits)",
+			(bestExact || bestSphere) ? "found one" : "found nothing", sPick.nodes, sPick.culled, sPick.geoms, sPick.editable, sPick.exact, sPick.sphere);
+	}
+	sPickPruneNodes = true;
 
 	NiGeometry* hitGeo = (bestSphere && (!bestExact || bestSphereT < bestExactT)) ? bestSphere : bestExact;
-	if (!hitGeo) return false;
+	if (hitGeo) {
+		TargetPart named;
+		if (ExtractPartFromGeometry(hitGeo, named))
+			Logger::Log("Material editor pick: %s '%s' (%s) at %.0f units", hitGeo == bestExact ? "triangle hit" : "bound-only hit",
+				hitGeo->m_pcName ? hitGeo->m_pcName : "?", named.normDiffuse.c_str(), hitGeo == bestExact ? bestExactT : bestSphereT);
+	}
+	if (!hitGeo) {
+		Logger::Log("Material editor pick: nothing under the cursor at %.0f,%.0f of %.0fx%.0f; camera %.0f %.0f %.0f, ray %.2f %.2f %.2f, frustum %.3f %.3f %.3f %.3f",
+			io.MousePos.x, io.MousePos.y, io.DisplaySize.x, io.DisplaySize.y, orig.x, orig.y, orig.z, dir.x, dir.y, dir.z,
+			cam->Frustum.Left, cam->Frustum.Right, cam->Frustum.Top, cam->Frustum.Bottom);
+		return false;
+	}
 
 	TargetPart hitPart;
 	if (!ExtractPartFromGeometry(hitGeo, hitPart)) return false;
@@ -1257,8 +1365,8 @@ void SyncStateForSelectedPart() {
 	if (S.selectedPartIdx < 0 || S.selectedPartIdx >= (int)S.parts.size()) return;
 	const TargetPart& part = S.parts[S.selectedPartIdx];
 	if (S.loadedRmaosPath != part.normDiffuse) {
-		S.rmaosParams = RmaosParams();
 		AcquireBaseRmaos(part);
+		ResetParamsToMap(S.rmaosParams);	// 2026-12-09: from the map's own range, not the last part's settings
 		S.rmaosPreviewActive = S.livePreviewPaths.count(part.normDiffuse) != 0;
 		S.ruleDirty = false;
 		MaterialEditorBridge::QueryRule(part.normDiffuse, part.meshName.c_str(), S.editRule, S.ruleIsFile, S.ruleHasOverride);
@@ -1417,6 +1525,17 @@ void DrawRmaosTunerTab(const TargetPart& part) {
 
 	// Presets
 	ImGui::Spacing();
+	if (sBaseStats.valid) {
+		ImGui::Text("This map: roughness %.2f (%.2f - %.2f), metalness %.2f (%.2f - %.2f), AO %.2f, specular %.2f",
+			sBaseStats.rMean, sBaseStats.rMin, sBaseStats.rMax, sBaseStats.mMean, sBaseStats.mMin, sBaseStats.mMax, sBaseStats.aoMean, sBaseStats.specMean);
+		if (S.basePreview.valid()) {
+			static std::vector<uint8_t> graded;
+			GradeRgba(S.basePreview, S.rmaosParams, graded);
+			const RmaosStats g = MeasureRmaos(graded.data(), (size_t)S.basePreview.width * S.basePreview.height, 1);
+			ImGui::TextDisabled("With these settings: roughness %.2f (%.2f - %.2f), metalness %.2f (%.2f - %.2f), AO %.2f, specular %.2f",
+				g.rMean, g.rMin, g.rMax, g.mMean, g.mMin, g.mMax, g.aoMean, g.specMean);
+		}
+	}
 	ImGui::TextUnformatted("Quick Presets:");
 	auto applyPreset = [&](float rScale, float rBias, float rMin, float rMax, float mScale, float mBias, float ao, bool uniform) {
 		S.rmaosParams.uniformOverride = uniform;
@@ -1429,7 +1548,10 @@ void DrawRmaosTunerTab(const TargetPart& part) {
 		S.rmaosParams.aoStrength = ao;
 		UpdateLiveRmaosPreview(part.normDiffuse);
 	};
-	if (ImGui::SmallButton("Reset"))       applyPreset(1.0f, 0.0f, 0.02f, 1.0f, 1.0f, 0.0f, 1.0f, false);
+	if (ImGui::SmallButton("Reset")) {	// 2026-12-09: back to the map as it is (its own range), not a fixed 0.02 - 1
+		ResetParamsToMap(S.rmaosParams);
+		UpdateLiveRmaosPreview(part.normDiffuse);
+	}
 	ImGui::SameLine();
 	if (ImGui::SmallButton("Chrome"))      applyPreset(0.35f, -0.25f, 0.03f, 0.22f, 0.0f, 1.0f, 1.0f, false);
 	ImGui::SameLine();
@@ -1443,20 +1565,51 @@ void DrawRmaosTunerTab(const TargetPart& part) {
 
 	ImGui::Spacing();
 	bool changed = false;
-	changed |= ImGui::Checkbox("Uniform flat override (ignore base pixel detail)##rm_uni", &S.rmaosParams.uniformOverride);
+	if (ImGui::Checkbox("Uniform flat override (ignore base pixel detail)##rm_uni", &S.rmaosParams.uniformOverride)) {
+		changed = true;
+		// 2026-12-09: the flat values start at the map's own averages, and going back to per-pixel starts from the map again
+		// (the bias fields hold absolute values in flat mode: kept, they shifted the whole map when it was switched off).
+		if (S.rmaosParams.uniformOverride) {
+			S.rmaosParams.roughBias = sBaseStats.valid ? sBaseStats.rMean : 0.5f;
+			S.rmaosParams.metalBias = sBaseStats.valid ? sBaseStats.mMean : 0.0f;
+			S.rmaosParams.roughMin = 0.02f; S.rmaosParams.roughMax = 1.0f;
+		} else {
+			const float ao = S.rmaosParams.aoStrength, sp = S.rmaosParams.specF0Scale;
+			ResetParamsToMap(S.rmaosParams);
+			S.rmaosParams.aoStrength = ao; S.rmaosParams.specF0Scale = sp;
+		}
+	}
 
 	if (S.rmaosParams.uniformOverride) {
-		if (S.rmaosParams.roughBias < 0.02f) S.rmaosParams.roughBias = 0.35f;
+		if (S.rmaosParams.roughBias < 0.02f) S.rmaosParams.roughBias = 0.02f;
 		changed |= ImGui::SliderFloat("Roughness##rm_ub", &S.rmaosParams.roughBias, 0.02f, 1.00f, "%.2f");
 		changed |= ImGui::SliderFloat("Metalness##rm_mb", &S.rmaosParams.metalBias, 0.00f, 1.00f, "%.2f");
 	} else {
-		changed |= ImGui::SliderFloat("Roughness Scale##rm_rs", &S.rmaosParams.roughScale, 0.00f, 2.50f, "%.2f");
-		changed |= ImGui::SliderFloat("Roughness Bias##rm_rb",  &S.rmaosParams.roughBias, -1.00f, 1.00f, "%+.2f");
-		changed |= ImGui::SliderFloat("Roughness Min##rm_rmn",  &S.rmaosParams.roughMin, 0.02f, 1.00f, "%.2f");
-		changed |= ImGui::SliderFloat("Roughness Max##rm_rmx",  &S.rmaosParams.roughMax, 0.02f, 1.00f, "%.2f");
+		// 2026-12-09: Average = the map's mean roughness after Scale and the shift (Bias underneath): it starts at the map's own
+		// value. Scale stretches round that average and keeps it.
+		const float rMean0 = sBaseStats.valid ? sBaseStats.rMean : 0.5f;
+		float rAvg = rMean0 * S.rmaosParams.roughScale + S.rmaosParams.roughBias;
+		if (ImGui::SliderFloat("Roughness Scale (contrast)##rm_rs", &S.rmaosParams.roughScale, 0.00f, 2.50f, "%.2f")) {
+			S.rmaosParams.roughBias = rAvg - rMean0 * S.rmaosParams.roughScale;
+			changed = true;
+		}
+		if (ImGui::SliderFloat("Roughness Average##rm_rb", &rAvg, 0.00f, 1.00f, "%.2f")) {
+			S.rmaosParams.roughBias = rAvg - rMean0 * S.rmaosParams.roughScale;
+			changed = true;
+		}
+		changed |= ImGui::SliderFloat("Roughness Min##rm_rmn",  &S.rmaosParams.roughMin, 0.00f, 1.00f, "%.2f");
+		changed |= ImGui::SliderFloat("Roughness Max##rm_rmx",  &S.rmaosParams.roughMax, 0.00f, 1.00f, "%.2f");
 		if (S.rmaosParams.roughMin > S.rmaosParams.roughMax) S.rmaosParams.roughMax = S.rmaosParams.roughMin;
-		changed |= ImGui::SliderFloat("Metalness Scale##rm_ms", &S.rmaosParams.metalScale, 0.00f, 2.50f, "%.2f");
-		changed |= ImGui::SliderFloat("Metalness Bias##rm_mb2", &S.rmaosParams.metalBias, -1.00f, 1.00f, "%+.2f");
+		const float mMean0 = sBaseStats.valid ? sBaseStats.mMean : 0.0f;
+		float mAvg = mMean0 * S.rmaosParams.metalScale + S.rmaosParams.metalBias;
+		if (ImGui::SliderFloat("Metalness Scale (contrast)##rm_ms", &S.rmaosParams.metalScale, 0.00f, 2.50f, "%.2f")) {
+			S.rmaosParams.metalBias = mAvg - mMean0 * S.rmaosParams.metalScale;
+			changed = true;
+		}
+		if (ImGui::SliderFloat("Metalness Average##rm_mb2", &mAvg, 0.00f, 1.00f, "%.2f")) {
+			S.rmaosParams.metalBias = mAvg - mMean0 * S.rmaosParams.metalScale;
+			changed = true;
+		}
 	}
 	changed |= ImGui::SliderFloat("AO Strength##rm_ao",       &S.rmaosParams.aoStrength, 0.00f, 2.00f, "%.2f");
 	changed |= ImGui::SliderFloat("Specular Scale (F0)##rm_sp", &S.rmaosParams.specF0Scale, 0.00f, 1.00f, "%.2f");
@@ -1646,13 +1799,29 @@ void DrawEditorBody(bool insideFloating) {
 
 	// Part / texture dropdown
 	if (S.selectedPartIdx >= (int)S.parts.size()) S.selectedPartIdx = 0;
-	std::string previewLabel = S.parts[S.selectedPartIdx].meshName + "  [" + FileNameOf(S.parts[S.selectedPartIdx].normDiffuse) + "]";
+	// UNOFFICIAL 2026-12-08: mesh names go through PartLabel: ImGui stops drawing a label at "##" and a line break pushes it out of
+	// the box (owner: the drop-down stayed blank for the equipped weapon while the Diffuse line below showed its texture).
+	auto PartLabel = [](const TargetPart& part, bool fullPath) {
+		std::string name = part.meshName;
+		for (char& c : name) if ((unsigned char)c < 32) c = ' ';
+		for (size_t at = name.find("##"); at != std::string::npos; at = name.find("##", at)) name.replace(at, 2, "# ");
+		const size_t first = name.find_first_not_of(' ');
+		name = first == std::string::npos ? std::string() : name.substr(first);
+		if (name.empty()) name = "(unnamed)";
+		std::string path = fullPath ? part.normDiffuse : FileNameOf(part.normDiffuse);
+		for (size_t at = path.find("##"); at != std::string::npos; at = path.find("##", at)) path.replace(at, 2, "# ");
+		return name + "  [" + path + "]";
+	};
+	std::string previewLabel = PartLabel(S.parts[S.selectedPartIdx], false);
 	ImGui::SetNextItemWidth(-1.0f);
 	if (ImGui::BeginCombo("##mated_part", previewLabel.c_str())) {
 		for (int i = 0; i < (int)S.parts.size(); ++i) {
 			const bool isSel = (i == S.selectedPartIdx);
-			std::string item = S.parts[i].meshName + "  [" + S.parts[i].normDiffuse + "]";
-			if (ImGui::Selectable(item.c_str(), isSel)) {
+			std::string item = PartLabel(S.parts[i], true);
+			ImGui::PushID(i);
+			const bool picked = ImGui::Selectable(item.c_str(), isSel);
+			ImGui::PopID();
+			if (picked) {
 				S.selectedPartIdx = i;
 				S.loadedRmaosPath.clear();
 				SyncStateForSelectedPart();

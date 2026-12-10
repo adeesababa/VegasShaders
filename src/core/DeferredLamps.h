@@ -620,7 +620,7 @@ namespace DeferredLamps {
 	}
 
 	// UNOFFICIAL 2026-12-01 Indoor ShadowDetail weights ([Shaders.PBR.ShadowDetail], live):
-	// BumpedSkylight -> cb.spare[2], MicroCavity -> cb.spare[3] in DeferredLamps.comp.
+	// BumpedSkylight -> cb.spare[2], MicroCavity -> cb.spare[3] in DeferredLamps.comp (uploaded but no longer read: the shader's pixelCav is 1.0 since 1.1.7-test3).
 	inline bool ReadIntShadowDetail(float& bumpedSky, float& microCavity) {
 		bumpedSky = 0.0f;
 		microCavity = 0.0f;

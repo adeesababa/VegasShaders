@@ -32,7 +32,7 @@ Unchanged: [Shaders.Exposure.Main] MinBrightness (0.2), MaxBrightness (0.5), Dar
 
 ### Pass (technique unnamed, one pass, PS ExposurePS)
 
-- Target: the chain's spare texture or the render target, full frame, A16B16G16R16F.
+- Target: the chain's spare texture or the render target, A16B16G16R16F; the full frame, or only the drawn rect in a RenderScale rect frame (the Vulkan passes take the rect's width and height).
 - Output: RGB = the corrected colour, delinearised (the input is linearised first, the correction is applied in linear, and the result is delinearised again). Alpha = 1.
 
 ## 6. Behaviour details
@@ -61,6 +61,7 @@ Bloom, lens and the LUT run after it. Fog, AO and the sky effects run before it.
 
 ## 7. Vulkan path
 
+- Mode 0 runs as the compute pass ExposureCompute.comp (in place, or into the chain's output). Exposure.frag is used only when the compute pass cannot run (not in the chain, no AvgLuma texture, a target that is not A16B16G16R16F or is multisampled) or has failed. Technique 1 (the GT7 adaptation) has no Vulkan port and draws its D3D9 pass.
 - Exposure.frag: the same formula line for line, with the same floors. Set 1 binding 0 = the frame (texture size from textureSize), binding 1 = the AvgLuma texel (read at (0.5, 0.5)). Push: offset 0 = exposure data (x pivot, y strength), offset 16 = the sampler heap index (linear, clamp).
 - The C++ skip (MaxBrightness 0) applies before either path.
 

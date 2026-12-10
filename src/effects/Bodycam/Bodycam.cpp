@@ -396,8 +396,9 @@ void BodycamEffect::WriteText(const char* line1, const char* line2) {
 void BodycamEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* RenderedSurface, UINT techniqueIndex,
 	bool ClearRenderTarget, IDirect3DSurface9* SourceBuffer) {
 	if (!Enabled || !Effect) { EffectRecord::Render(Device, RenderTarget, RenderedSurface, techniqueIndex, ClearRenderTarget, SourceBuffer); return; }
-	const bool stale = LastRender < 0.0 || Clock - LastRender > 0.25;	// a menu, a load: start again
-	LastRender = Clock;
+	const double wall = TheFrameRateManager->Time;	// (2026-12-09 audit) the wall clock: the effect's own clock stops while it is off
+	const bool stale = LastRender < 0.0 || wall - LastRender > 0.25;	// a menu, a load, switched off and on: start again
+	LastRender = wall;
 	if (stale) { HoldValid = false; MeasureValid = false; }
 
 	if ((Constants.Adapt.x > 0.0f || Constants.Glitch.z > 0.0f) && MeasureSurface[0] && MeasureSurface[1]) {

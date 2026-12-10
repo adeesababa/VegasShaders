@@ -103,7 +103,7 @@ float4 DoF(VSOUT IN) : COLOR0
 
 	// Near and far limits of the sharp zone, from the hyperfocal distance (http://www.waloszek.de/gen_dof_e.php)
 	float nearP = focusDist * (hyperD - focalLen)/(hyperD  + focusDist - 2 * focalLen);
-	float farP = focusDist * (hyperD - focalLen)/(hyperD - focusDist);
+	float farP = focusDist * (hyperD - focalLen)/max(hyperD - focusDist, 1.0e-3);	// UNOFFICIAL 2026-12-09 (audit): kept off 0 (focus at the hyperfocal distance gave Inf, then NaN far blur), as Compute/DepthOfFieldFocus.frag
 
 	float nearB = invlerps(nearP, 0, depth);
 	float farB = invlerps(farP, farP * 2, depth) * 0.8;

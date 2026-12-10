@@ -128,6 +128,7 @@ private:
 	Print				prints[MaxPrints] = {};
 	int					printNext = 0;
 	float				printSide = 1.0f;			// +1 the left foot, -1 the right
+	uint32_t			footSeq = 0;				// UNOFFICIAL 2026-12-09 Footprints: the last foot event taken (core/FootPrints.h)
 	double				speedX = 0.0, speedY = 0.0, speedClock = -1.0;
 	bool				speedSet = false;
 	float				walkSpeed = 0.0f;			// game units a second, smoothed

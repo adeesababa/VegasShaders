@@ -1092,8 +1092,11 @@ bool AmbientLightEffect::GIActive() {
 		if (giFiles && !giLightTried) {
 			giLightTried = true;
 			const int aoDiv = TheSettingManager->SettingsMain.Main.AOLowRes ? 4 : 2;
-			const int width = fullResBuffers ? (int)TheRenderManager->width : MaxQuality::Reduced(TheRenderManager->width, aoDiv);	// the prep's size (EnsureBuffers; 2026-11-01 LowScaleFullRes)
-			const int height = fullResBuffers ? (int)TheRenderManager->height : MaxQuality::Reduced(TheRenderManager->height, aoDiv);
+			int width = fullResBuffers ? (int)TheRenderManager->width : MaxQuality::Reduced(TheRenderManager->width, aoDiv);	// the prep's size (EnsureBuffers; 2026-11-01 LowScaleFullRes)
+			int height = fullResBuffers ? (int)TheRenderManager->height : MaxQuality::Reduced(TheRenderManager->height, aoDiv);
+			// (2026-12-09 audit) the prep's real size: it was made with the AOLowRes of its own time, which a live toggle may have changed
+			D3DSURFACE_DESC prepDesc = {};
+			if (prepSurface && SUCCEEDED(prepSurface->GetDesc(&prepDesc))) { width = (int)prepDesc.Width; height = (int)prepDesc.Height; }
 			TheTextureManager->InitTexture("NVR_AmbientLightGILight", &giLightTexture, &giLightSurface, width, height, D3DFMT_A8R8G8B8);
 			if (!giLightTexture || !giLightSurface) {
 				Logger::Log("UNOFFICIAL AmbientLight: ComputeGI's light texture could not be made; off for this session.");

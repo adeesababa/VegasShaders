@@ -9,6 +9,13 @@ With `Froxels` on (the default) and the volumetric fog running, the fog applies 
 march, 8 CompositeGrid) draw only when the fog did not (`EffectChain.cpp` PreStep_VolumetricLight, `gridApplied`). A fix to how the light
 is put on the picture has to go into both.
 
+## The Vulkan march and blur
+
+The Vulkan passes (`Compute/VolumetricLightMarch.frag`, `VolumetricLightBlur.frag`) are faster than the D3D9 technique on purpose
+(perf commit c2fddb362, kept): the march takes half the `Steps`, at least 8, and the blur reads every second texel (2, 4, 6, 8 up to
+`BlurRadius`). Both run only when the grid does not: `Froxels` off, or a RenderScale frame below 1 (FSR / DLSS). The march and its
+buffers are at half resolution, a quarter with `[Main.Main.ReducedQuality] GodRaysLowRes` (on by default).
+
 ## TAA jitter and the history (2026-11-09, roadmap track 1 step 2)
 
 `[Shaders.VolumetricLight.Main] TemporalJitterFix` (on; only the half-resolution march's Temporal pass, so only with `Froxels` off): the
@@ -109,7 +116,7 @@ Full note with the measurements, the reference photographs and the targets: `doc
 - How visible the lit air and its shafts are is `[Shaders.VolumetricLight.Main]` Strength, Density, Darken, Anisotropy: the RT section has
   no look of its own.
 
-## The expanded look (2026-11-13, branch claude/rtvol2-1113, `[Shaders.VolumetricLight.RT] Expanded`, off by default)
+## The expanded look (2026-11-13, branch claude/rtvol2-1113, `[Shaders.VolumetricLight.RT] Expanded`, on by default since 2026-11-13)
 
 **Why.** The traced version only swapped the shadow lookup, so it changed the picture by the noise (section above). What a current
 game's traced / froxel volumetric light has and this did not: a lit path long enough for far casters to shade the air, dust that sits
@@ -140,4 +147,4 @@ Not covered: the game's own cloud layers' shadows (`[Shaders.CloudShadows.Main]`
 helper); DustMotes still reads the grid with even air (its motes above the eye are a little dimmer with the height falloff on).
 
 ## Idle targets (2026-11-12)
-With `[Main.Main.Performance] TargetReleaseSeconds` above 0 (default 20) the texture manager keeps 1 x 1 stand-ins in place of this effect's render targets while it is off (not made at start-up when it starts off; released that many seconds after it is switched off; made again, zero filled, before the frame draws when it is switched on). Which targets and why that is safe here: the march / blur / history / grid buffers and the RT fog visibility copy are written only behind the switch (EffectChain's wouldRender, RtFogVisibility::Wants); DustMotes reads the grid only when it was built this frame. A new reader or writer of these targets outside the effect's own switch, or a copy of their pointers kept past a frame, breaks this: then answer false in `TargetParkable` (the header). See `core/TextureManager.h`.
+With `[Main.Main.Performance] TargetReleaseSeconds` above 0 (default 0 since 2026-11-27, so this is off unless set) the texture manager keeps 1 x 1 stand-ins in place of this effect's render targets while it is off (not made at start-up when it starts off; released that many seconds after it is switched off; made again, zero filled, before the frame draws when it is switched on). Which targets and why that is safe here: the march / blur / history / grid buffers and the RT fog visibility copy are written only behind the switch (EffectChain's wouldRender, RtFogVisibility::Wants); DustMotes reads the grid only when it was built this frame. A new reader or writer of these targets outside the effect's own switch, or a copy of their pointers kept past a frame, breaks this: then answer false in `TargetParkable` (the header). See `core/TextureManager.h`.

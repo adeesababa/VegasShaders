@@ -490,8 +490,8 @@ void main() {
                 rough = clamp(mix(rough, bridgeRough, bridgeTMap), 0.02, 1.0);
             }
             const bool metalFromMap = (-inst.matParams2.y - 1.0) >= 7.5;
-            if (metalFromMap)
-                metal = clamp(rmaos.g, 0.0, 1.0);
+            if (metalFromMap)    // 2026-12-09: pbrEnv.w = [Shaders.PBR.Metal] World: 0 turns map metal off, as in Object.hlsl
+                metal = f.pbrEnv.w > 0.0 ? clamp(rmaos.g, 0.0, 1.0) : 0.0;
         } else if (isEnvMapped) {
             const float envMaskVal = (inst.tex.w != 0u)
                 ? sampleBindless(inst.tex.w, smpIdx, v_uv, mipBias).g

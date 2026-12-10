@@ -1,7 +1,8 @@
 // AmbientLight's normal smoothing (technique AmbientLightSmooth in Effects/AmbientLight.fx.hlsl) as ONE compute dispatch
 // (needs NVR DXVK: the NVR extension on DXVK's d3d9.dll). UNOFFICIAL 2026-10-25, [Main.Main.Performance] AmbientLightSmoothCompute.
 //
-// Same result as the two D3D9 passes, line for line: pass X averages the prep's normal along x (3 taps each side at r/3, 2r/3, r),
+// Same result as the two D3D9 passes, line for line: pass X averages the prep's normal along x (2 taps each side at r/2, r;
+// UNOFFICIAL 2026-12-09 (audit): was 3 at r/3, 2r/3, r, before AmbientLightSmoothPass.frag's 2026-11-29 4-tap kernel),
 // pass Y averages that along y and packs it again as Prepare does. Differences from the D3D9 route are only in where things live:
 // - X's result (the D3D9 pass writes it into NVR_AmbientLight1, A16B16G16R16F) is kept in shared memory, rounded to 16-bit floats
 //   the same way (packHalf2x16), so pass Y reads exactly the values the render target would hold, viewZ included.
@@ -94,9 +95,9 @@ vec4 SmoothX(int x, int y) {
     vec3 normal = OctDecode(Unpack2(c.y));
     if (viewZ < pc.drawDistance && pc.reach > 0.5) {
         vec3 origin = PositionFromViewZ(uv, viewZ);
-        float spacing = pc.reach / 3.0;
+        float spacing = pc.reach * 0.5;  // UNOFFICIAL 2026-12-09 (audit): 4 taps at r/2 (was 6 at r/3), as the shipped AmbientLightSmoothPass.frag; same reach
         vec3 sum = normal;
-        for (int k = -3; k <= 3; k++) {
+        for (int k = -2; k <= 2; k++) {
             if (k == 0) continue;
             float dist = abs(float(k)) * spacing;
             vec2 tapUV = uv + vec2(1.0, 0.0) * (float(k) * spacing) * vec2(pc.invWidth, pc.invHeight);
@@ -144,9 +145,9 @@ void main() {
         float viewZ = c.w >= 64000.0 ? 1.0e6 : c.w;
         if (viewZ < pc.drawDistance && pc.reach > 0.5) {
             vec3 origin = PositionFromViewZ(uv, viewZ);
-            float spacing = pc.reach / 3.0;
+            float spacing = pc.reach * 0.5;  // UNOFFICIAL 2026-12-09 (audit): 4 taps at r/2, as pass X above
             vec3 sum = normal;
-            for (int k = -3; k <= 3; k++) {
+            for (int k = -2; k <= 2; k++) {
                 if (k == 0) continue;
                 float dist = abs(float(k)) * spacing;
                 vec2 tapUV = uv + vec2(0.0, 1.0) * (float(k) * spacing) * vec2(pc.invWidth, pc.invHeight);

@@ -53,6 +53,7 @@
 // does not come from window messages (DXVK swallows them, see CLAUDE.md): the keyboard is polled with GetAsyncKeyState
 // and the wheel is read out of the DirectInput mouse buffer before the game sees it.
 
+#include "FrameGap.h"	// UNOFFICIAL 2026-12-09 (diagnostic, log only)
 extern LRESULT ImGui_ImplWin32_WndProcHandler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 namespace {
@@ -292,7 +293,9 @@ static void RevertSessionValues() {
 
 // ---- Window procedure ------------------------------------------------------------------------------------------------------
 
-static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+static double sProcSplit = -1.0;	// UNOFFICIAL 2026-12-09 FrameGap: when this procedure handed the message on (CallWindowProc)
+
+static LRESULT CALLBACK OverlayWndProcBody(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 	// A console command posted by Dev Tools runs here, outside any frame (see MenuTools.cpp)
 	if (MenuTools::HandleWindowMessage(msg, lParam)) return 0;
 
@@ -317,7 +320,20 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 		if (!keyboardMessage && ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam)) return TRUE;
 		if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) return 0;	// the wheel scrolls the menu, not the game
 	}
+	sProcSplit = FrameGap::InGap && FrameGap::Main() ? FrameGap::Now() : -1.0;
 	return CallWindowProc(gOverlay.gameWndProc, hwnd, msg, wParam, lParam);
+}
+
+// UNOFFICIAL 2026-12-09 FrameGap (core/FrameGap.h): between frames, the time of our part and of everything below CallWindowProc.
+static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+	const double t0 = FrameGap::ProcEnter();
+	const double saved = sProcSplit;
+	sProcSplit = -1.0;
+	const LRESULT result = OverlayWndProcBody(hwnd, msg, wParam, lParam);
+	const double t1 = sProcSplit;
+	sProcSplit = saved;
+	FrameGap::ProcLeave(msg, t0, t1);
+	return result;
 }
 
 // ---- Start and shutdown --------------------------------------------------------------------------------------------------

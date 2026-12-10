@@ -867,6 +867,12 @@ void SettingManager::Configuration::UpdateOldDefaults() {
 		moveBool("Shaders.Reflections.Main", "WaterReflect", false, true);
 		moveBool("Shaders.Reflections.Main", "WaterSkipPlanar", false, true);
 	}
+	// 109 (2026-12-08, owner: the ground tessellation bumps were invisible at the defaults): stronger displacement defaults.
+	if (version < 109) {
+		replace("Shaders.Terrain.Displacement", "Strength", 10.0, 32.0, false);
+		replace("Shaders.Terrain.Displacement", "Contrast", 4.0, 6.0, false);
+		replace("Shaders.Terrain.Displacement", "BumpSize", 48.0, 24.0, false);
+	}
 	if (!changed.empty())
 		Logger::Log("UNOFFICIAL settings: old defaults saved by an earlier build moved to the new defaults: %s. "
 			"Change them in the menu and press Save if you want the old values back.", changed.c_str());

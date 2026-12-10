@@ -208,6 +208,7 @@
     <ClCompile Include="..\src\core\UpscalerDlss.cpp" />
     <ClCompile Include="..\src\core\UpscalerFsr31.cpp" />
     <ClCompile Include="..\src\core\RtCore.cpp" />
+    <ClCompile Include="..\src\core\FootPrints.cpp" />
     <ClCompile Include="..\src\core\RtSunShadows.cpp" />
     <ClCompile Include="..\src\core\RtFogVisibility.cpp" />
     <ClCompile Include="..\src\core\RtPathTrace.cpp" />

@@ -215,7 +215,9 @@ namespace ReactiveMask {
 
 	// Fold smooth wet / puddle mirror film (DeferredWetness::FilmTexture) into ReactiveMask::Texture
 	// via MAX blend so FSR / TSR under RenderScale < 1 do not smear puddle reflections with ground motion vectors.
-	inline void AddWetFilm(IDirect3DDevice9* d, IDirect3DTexture9* filmTex, UINT drawW, UINT drawH) {
+	// UNOFFICIAL 2026-12-08: materialTex = CapturedNormals::MaterialTexture (r = the material class), for the grass term below;
+	// nullptr = the film only (the 100% path's callers).
+	inline void AddWetFilm(IDirect3DDevice9* d, IDirect3DTexture9* filmTex, UINT drawW, UINT drawH, IDirect3DTexture9* materialTex = nullptr) {
 		if (!d || !filmTex || Failed || WetFilmFrame == FrameNumber()) return;
 		D3DSURFACE_DESC ft = {};
 		if (FAILED(filmTex->GetLevelDesc(0, &ft)) || !ft.Width || !ft.Height) return;
@@ -225,12 +227,20 @@ namespace ReactiveMask {
 		}
 		if (!WetFilmPS) {
 			static const char* kWetPS =
-				"sampler2D F : register(s0);"
+				"sampler2D F : register(s0); sampler2D M : register(s1); float4 K : register(c0);"
 				"float4 main(float2 uv : TEXCOORD0) : COLOR0 {"
 				"  float4 f = tex2D(F, uv);"
 				"  float gloss = f.g > 0.001f ? saturate(frac(f.r) / 0.99f) : 0.0f;"
 				"  float smooth = saturate(1.0f - f.g * 3.0f);"
-				"  float r = saturate(gloss * smooth * 1.35f);"
+				// UNOFFICIAL 2026-12-08: was saturate(gloss * smooth * 1.35) = 1.0 on standing water, past TSR's reactFloor knee (0.45):
+				// ~96% of each puddle pixel came from this frame's jittered low-res picture, so puddles shimmered below RenderScale 1.
+				// 0.25 stays under the floor and gamma knees: history refreshes faster on wet mirrors (less smear) but is kept.
+				"  float r = saturate(gloss * smooth) * 0.25f;"
+				// Grass (material class 7; GBufferV2 may add 16) sways in its vertex shader with no motion vectors (ObjectMotion.h), so
+				// TSR sees it as still and locks its history for 20-100 frames: over a bright wet puddle each swaying blade left a trail
+				// (owner: ghosting "radiates from grass, not bushes"). K.x = grass's reactive value in wet frames (0 = off): no lock.
+				"  float m = floor(tex2D(M, uv).r + 0.01f); m = m >= 15.5f ? m - 16.0f : m;"
+				"  r = max(r, abs(m - 7.0f) < 0.5f ? K.x : 0.0f);"
 				"  return float4(r, r, r, 1.0f); }";
 			ID3DXBuffer* code = nullptr; ID3DXBuffer* errors = nullptr;
 			const bool ok = SUCCEEDED(D3DXCompileShader(kWetPS, (UINT)strlen(kWetPS), NULL, NULL, "main", "ps_2_0", 0, &code, &errors, NULL)) && code &&
@@ -246,10 +256,12 @@ namespace ReactiveMask {
 		IDirect3DSurface9* rt0 = nullptr; IDirect3DSurface9* zs = nullptr;
 		IDirect3DVertexShader9* vs = nullptr; IDirect3DPixelShader9* ps = nullptr;
 		IDirect3DVertexDeclaration9* decl = nullptr; DWORD fvf = 0;
-		IDirect3DBaseTexture9* tex0 = nullptr; D3DVIEWPORT9 vp = {};
+		IDirect3DBaseTexture9* tex0 = nullptr; IDirect3DBaseTexture9* tex1 = nullptr; D3DVIEWPORT9 vp = {};
+		float savedC0[4] = {};
 		d->GetRenderTarget(0, &rt0); d->GetDepthStencilSurface(&zs);
 		d->GetVertexShader(&vs); d->GetPixelShader(&ps); d->GetVertexDeclaration(&decl); d->GetFVF(&fvf);
-		d->GetTexture(0, &tex0); d->GetViewport(&vp);
+		d->GetTexture(0, &tex0); d->GetTexture(1, &tex1); d->GetViewport(&vp);
+		d->GetPixelShaderConstantF(0, savedC0, 1);
 
 		static const D3DRENDERSTATETYPE kRS[] = { D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ALPHABLENDENABLE, D3DRS_BLENDOP,
 			D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_ALPHATESTENABLE, D3DRS_STENCILENABLE, D3DRS_SCISSORTESTENABLE,
@@ -264,10 +276,10 @@ namespace ReactiveMask {
 		}
 		static const D3DSAMPLERSTATETYPE kSS[] = { D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER, D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_SRGBTEXTURE };
 		const DWORD wantS[] = { D3DTEXF_POINT, D3DTEXF_POINT, D3DTEXF_NONE, D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP, FALSE };
-		DWORD savedS[sizeof(kSS) / sizeof(kSS[0])];
-		for (unsigned i = 0; i < sizeof(kSS) / sizeof(kSS[0]); i++) {
-			if (FAILED(d->GetSamplerState(0, kSS[i], &savedS[i]))) savedS[i] = wantS[i];
-			if (savedS[i] != wantS[i]) d->SetSamplerState(0, kSS[i], wantS[i]);
+		DWORD savedS[2][sizeof(kSS) / sizeof(kSS[0])];
+		for (DWORD s = 0; s < 2; s++) for (unsigned i = 0; i < sizeof(kSS) / sizeof(kSS[0]); i++) {
+			if (FAILED(d->GetSamplerState(s, kSS[i], &savedS[s][i]))) savedS[s][i] = wantS[i];
+			if (savedS[s][i] != wantS[i]) d->SetSamplerState(s, kSS[i], wantS[i]);
 		}
 
 		const UINT rw = (drawW > 0 && drawW <= Width) ? drawW : Width;
@@ -280,6 +292,9 @@ namespace ReactiveMask {
 		state->SetPixelShader(WetFilmPS, false);
 		d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
 		d->SetTexture(0, filmTex);
+		d->SetTexture(1, materialTex ? materialTex : filmTex);	// without one K.x is 0, so what s1 holds does not matter
+		const float k[4] = { materialTex ? 0.4f : 0.0f, 0.0f, 0.0f, 0.0f };
+		d->SetPixelShaderConstantF(0, k, 1);
 		struct V { float x, y, z, w, u, v; };
 		const float wf = (float)rw, hf = (float)rh;
 		const float u1 = wf / (float)Width, v1 = hf / (float)Height;
@@ -288,7 +303,9 @@ namespace ReactiveMask {
 		ReadyFrame = FrameNumber();
 		WetFilmFrame = FrameNumber();
 
-		for (unsigned i = 0; i < sizeof(kSS) / sizeof(kSS[0]); i++) if (savedS[i] != wantS[i]) d->SetSamplerState(0, kSS[i], savedS[i]);
+		for (DWORD s = 0; s < 2; s++) for (unsigned i = 0; i < sizeof(kSS) / sizeof(kSS[0]); i++) if (savedS[s][i] != wantS[i]) d->SetSamplerState(s, kSS[i], savedS[s][i]);
+		d->SetPixelShaderConstantF(0, savedC0, 1);
+		d->SetTexture(1, tex1); if (tex1) tex1->Release();
 		for (unsigned i = 0; i < sizeof(kRS) / sizeof(kRS[0]); i++) if (savedRS[i] != want[i]) d->SetRenderState(kRS[i], savedRS[i]);
 		d->SetRenderTarget(0, rt0); if (rt0) rt0->Release();
 		d->SetDepthStencilSurface(zs); if (zs) zs->Release();

@@ -2545,7 +2545,8 @@ static bool RenderScaleCombo(const char* section, float& val) {
 // whose description opens with its limits, "[0-4] How much ...", is held to them in the menu. It cannot be dragged, typed (Ctrl+click)
 // or stepped past them, and one saved past a limit (a hand-edited file) shows the limit the effect reads it at. The limits are read from
 // the defaults' own comment, so the menu and the settings file say the same; the effects clamp what they read to the same numbers (the
-// ranges and the code's clamps were compared once: 0 differ). Only "[a-b]" counts; "[1, 2, 4, 8]" lists and plain text are left alone.
+// ranges and the code's clamps were compared once: 0 differed then; some differ now, e.g. VolumetricLight's Strength, Density, MaxDistance
+// and Temporal clamp wider than their ranges, which matters only for a hand-edited file). Only "[a-b]" counts; "[1, 2, 4, 8]" lists and plain text are left alone.
 static bool IsCubeResolutionSetting(const char* section, const char* key) {
 	return !strcmp(section, "Shaders.Reflections.Main") && !strcmp(key, "CubeResolution");
 }

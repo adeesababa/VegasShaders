@@ -10,7 +10,7 @@
 class BodycamEffect : public EffectRecord
 {
 public:
-	BodycamEffect() : EffectRecord("Bodycam") {};
+	BodycamEffect() : EffectRecord("Bodycam") { ZeroMemory(&Constants, sizeof(Constants)); };	// UNOFFICIAL 2026-12-09 (audit Q6): Motion.xy was smoothed from never-set bytes the first time it ran
 
 	struct BodycamStruct {
 		D3DXVECTOR4	Lens;	// x: fisheye strength, y: zoom that keeps the corners inside the image, z: colour fringe (pixels at 1080p), w: vignette

@@ -12,6 +12,8 @@ void HdrOutputNoteDesktop();	// in Render.cpp (UNOFFICIAL 2026-10-29)
 #include "../src/core/SessionLog.h"	// UNOFFICIAL 2026-11-01: session header, game events, exit summary
 #include "../src/core/IOWorker2.h"	// UNOFFICIAL 2026-10-20 (EXPERIMENTAL, off by default): a second loading thread for model / texture tasks
 #include "../src/core/DxvkLoader.h"	// UNOFFICIAL 2026-11-04: the DXVK fork's d3d9.dll from a mod manager's mod
+#include "../src/core/LampFixtures.h"	// 2026-12-09: a load lists the lamp fixtures again
+#include "../src/core/FrameGap.h"	// UNOFFICIAL 2026-12-09: the time between frames, split (diagnostic, log only)
 #include "../src/core/RtCore.h"	// UNOFFICIAL 2026-11-07 (rt-shutdown): RtCore::Shutdown at the game's exit
 #include "../src/core/GunFX.h"	// UNOFFICIAL 2026-11-28: G-buffer Vulkan Compute GunFX
 #include "../src/core/BloodFluid.h"	// UNOFFICIAL 2026-11-28: FP32 Vulkan Compute BloodFluid
@@ -160,6 +162,7 @@ extern "C" {
 			return;
 		case Msg::kMessage_PostLoadGame: {
 			TheSettingManager->GameLoading = false;
+			LampFixtures::ResetAsked = true;	// (2026-12-09 audit, question 3) a load into the same interior keeps the cell pointer
 			BloodFluid::RequestReset();
 			RainState::ResetState();
 			PuddleMap::ResetState();
@@ -321,6 +324,8 @@ extern "C" {
 		GunFX::InstallHooks(nvse->GameVersion);
 		LoadStep = "the HDR display check";
 		HdrOutputNoteDesktop();	// UNOFFICIAL 2026-10-29: Windows' HDR state before the game's fullscreen window changes it (HdrOutput.h)
+		LoadStep = "FrameGap";
+		FrameGap::Install();	// UNOFFICIAL 2026-12-09: before the first frame (core/FrameGap.h)
 		LoadStep = "IOWorker2";
 		IOWorker2::Install();	// UNOFFICIAL 2026-10-20: IOWorker2 = 1 only; must run before the game creates its IOManager
 		return true;

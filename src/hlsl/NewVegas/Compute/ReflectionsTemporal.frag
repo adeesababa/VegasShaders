@@ -1,4 +1,4 @@
-// Reflections technique 3 (Temporal, half resolution) as a Vulkan pass: Effects/Reflections.fx.hlsl TemporalPS line for line.
+// Reflections technique 3 (Temporal, half resolution) as a Vulkan pass: Effects/Reflections.fx.hlsl TemporalPS, except the water and mirror-ramp retune of 2026-12-08, made here only.
 #version 450
 #extension GL_GOOGLE_include_directive : enable
 #include "Reflections.glsl"
@@ -65,14 +65,16 @@ void main() {
         }
     }
 
-    vec3 world = toWorld(uv) * depth;
+    // UNOFFICIAL 2026-12-09: toWorld adds this frame's jitter since 2026-12-08 (for the trace); cb.reproject already carries the jitter's
+    // change (TemporalJitterFix, Reflections.cpp), so take it back out here or the history is read a jitter step off every frame.
+    vec3 world = toWorld(uv - screenToRect(cb.depthJitter.xy)) * depth;
     // UNOFFICIAL 2026-10-29 ObjectMotion (the HLSL's): pass bit 1 (2u) = t_ortho holds TESR_ObjectMotionBuffer (Reflections.cpp ExtRender, technique 3)
     if ((pc.pass & 2u) != 0u) world -= textureLod(sampler2D(t_ortho, POINT_S), pixelUV, 0.0).xyz;
     vec4 clip = cb.reproject * vec4(world, 1.0);
     float w = max(clip.w, 0.001);
     // (2026-11-24) the history is in the RenderScale rect too: read and edge-tested there, as the HLSL's TemporalPS (screenToRect, the
-    // rect's size as the edge). Native frames: renderScale is 1, unchanged. (Today a rect frame runs the D3D9 Temporal instead, Reflections.cpp
-    // RtPassesWanted, so this only keeps the port right for when that changes.)
+    // rect's size as the edge). Native frames: renderScale is 1, unchanged. Rect frames run this Vulkan pass too
+    // (Reflections.h ExtSupportsRenderRect is true), so this path is live in every FSR / DLSS frame below RenderScale 1.
     vec2 last = screenToRect(vec2(clip.x / w * 0.5 + 0.5, 0.5 - clip.y / w * 0.5));
     // UNOFFICIAL 2026-10-30 RT weapon reflections: the weapon moves with the camera: its history is where it is on the screen.
     if (isVm) last = uv;   // (2026-11-09: ViewModelAt: the hands move with the camera too)

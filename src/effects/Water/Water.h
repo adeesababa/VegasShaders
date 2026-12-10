@@ -3,7 +3,7 @@
 class WaterShaders : public ShaderCollection
 {
 public:
-	WaterShaders() : ShaderCollection("Water") {};
+	WaterShaders() : ShaderCollection("Water") { ZeroMemory(&Constants, sizeof(Constants)); causticsStrength = 0.0f; };	// UNOFFICIAL 2026-12-09 (audit Q6): read before the first exterior fills them (a session begun indoors)
 
 	struct WaterStruct {
 		D3DXVECTOR4		waterCoefficients, waveParams, waterVolume, waterSettings, shorelineParams;

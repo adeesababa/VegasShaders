@@ -243,9 +243,11 @@ float4 SmoothNormal(VSOUT IN, uniform bool alongY) : COLOR0 {
 		// character's triangles are hundreds of pixels across, the average still spans a couple of them (as vertex normals would blend).
 		float texelWorld = 2.0f * viewZ * NVR_ALLayout.z / max(TESR_ProjectionTransform[0][0], 1.0e-3f);
 		float reach = clamp(NVR_ALEdges.z / max(texelWorld, 1.0e-4f), NVR_ALEdges.x, 192.0f);
-		float spacing = reach / 3.0f;
+		// UNOFFICIAL 2026-12-09 (audit): 4 taps at reach / 2 (was 6 at reach / 3), the kernel the shipped Vulkan pass
+		// (Compute/AmbientLightSmoothPass.frag) has used since 2026-11-29 (Wave 4); same reach, so every path gives the same picture again
+		float spacing = reach * 0.5f;
 		float3 sum = normal;
-		[unroll] for (int k = -3; k <= 3; k++) {
+		[unroll] for (int k = -2; k <= 2; k++) {
 			if (k == 0) continue;
 			float dist = abs((float)k) * spacing;
 			float2 tapUV = uv + axis * (k * spacing) * NVR_ALLayout.zw;

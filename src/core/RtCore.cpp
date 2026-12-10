@@ -2824,8 +2824,8 @@ namespace {
 			dispLandReachCached = (std::max)(F(l, "FadeEnd", 2048.0f), landStart + 1.0f);
 			dispObjectReachCached = (std::max)(F(o, "FadeEnd", 2048.0f), objStart + 1.0f);
 			const float blocks[NVR_RT_DISPLACE_BLOCKS][6] = {
-				{ std::clamp(F(l, "Strength", 10.0f), 0.0f, 64.0f), std::clamp(F(l, "Center", 0.5f), 0.0f, 1.0f), std::clamp(F(l, "Contrast", 4.0f), 0.0f, 32.0f),
-				  floorf(std::clamp(F(l, "BumpSize", 48.0f), 0.0f, 255.0f) + 0.5f), std::clamp(F(l, "LodBias", 0.0f), -2.0f, 4.0f), (std::max)(F(l, "BorderGrid", 2048.0f), 0.0f) },
+				{ std::clamp(F(l, "Strength", 32.0f), 0.0f, 64.0f), std::clamp(F(l, "Center", 0.5f), 0.0f, 1.0f), std::clamp(F(l, "Contrast", 6.0f), 0.0f, 32.0f),
+				  floorf(std::clamp(F(l, "BumpSize", 24.0f), 0.0f, 255.0f) + 0.5f), std::clamp(F(l, "LodBias", 0.0f), -2.0f, 4.0f), (std::max)(F(l, "BorderGrid", 2048.0f), 0.0f) },
 				{ landStart, dispLandReachCached, spacing, split, refresh, 0.0f },
 				{ std::clamp(F(o, "Strength", 8.0f), 0.0f, 64.0f), std::clamp(F(o, "Center", 0.5f), 0.0f, 1.0f), std::clamp(F(o, "Contrast", 2.0f), 0.0f, 32.0f),
 				  std::clamp(F(o, "EdgeFade", 1.5f), 0.0f, 8.0f), std::clamp(F(o, "LodBias", 0.0f), -2.0f, 4.0f), 0.0f },

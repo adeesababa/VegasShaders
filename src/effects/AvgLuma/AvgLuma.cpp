@@ -91,6 +91,10 @@ bool AvgLumaEffect::ComputeReady() {
 
 bool AvgLumaEffect::RenderCompute(IDirect3DDevice9* Device) {
 	// UNOFFICIAL 2026-10-26: [Shaders.Exposure.Main] Histogram runs this path too (the trimmed average), with or without AvgLumaCompute.
+	// (2026-12-09 audit) when the D3D9 pass ran in between (AvgLumaCompute or the histogram off and on, a GT7 round trip), the compute
+	// state is the brightness from before: it is re-seeded from the texture below, so the eye adaptation goes on from where it is.
+	const bool ranLast = computeRanLast, resumed = !ranLast;
+	computeRanLast = false;
 	const ExposureEffect* exposure = TheShaderManager->Effects.Exposure;
 	const bool histogramWanted = exposure && exposure->Settings.Histogram;
 	if (!TheSettingManager->SettingsMain.Main.AvgLumaCompute && !histogramWanted) return false;
@@ -101,7 +105,7 @@ bool AvgLumaEffect::RenderCompute(IDirect3DDevice9* Device) {
 		said = true;
 		return false;
 	}
-	if (!Enabled || !ShouldRender()) return false;
+	if (!Enabled || !ShouldRender()) { computeRanLast = ranLast; return false; }	// nothing runs: the texture stays as compute left it
 	if (!ComputeReady()) {
 		static bool said = false;
 		if (histogramWanted && !said) Logger::Log("UNOFFICIAL AvgLuma: Histogram needs the Vegas Shaders DXVK fork; the exposure uses the D3D9 average");
@@ -160,6 +164,20 @@ bool AvgLumaEffect::RenderCompute(IDirect3DDevice9* Device) {
 
 	MixCheck::SetPass(Name);	// UNOFFICIAL 2026-10-30 NvrDxvkMixCheck
 	DxvkCompute::PreLoad(bindings, _countof(bindings));	// UNOFFICIAL 2026-10-26 (alflicker): managed textures on the GPU (DxvkCompute.h)
+	if (resumed && (computeFrames || histogramFrames)) {	// (not the first run: the state starts at zero then, as it always did) the texture's (luma, animated luma, focus, 1) as the state the shader reads; one GPU wait, once per switch
+		float seed[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+		IDirect3DSurface9* sys = nullptr;
+		if (Textures.AvgLumaSurface && SUCCEEDED(Device->CreateOffscreenPlainSurface(1, 1, D3DFMT_A16B16G16R16F, D3DPOOL_SYSTEMMEM, &sys, NULL))) {
+			D3DLOCKED_RECT rect;
+			if (SUCCEEDED(Device->GetRenderTargetData(Textures.AvgLumaSurface, sys)) && SUCCEEDED(sys->LockRect(&rect, NULL, D3DLOCK_READONLY))) {
+				const UInt16* h = (const UInt16*)rect.pBits;
+				for (int i = 0; i < 4; i++) { const float v = HalfToFloat(h[i]); seed[i] = (v == v && fabsf(v) < 65504.0f) ? v : 0.0f; }
+				sys->UnlockRect();
+			}
+			sys->Release();
+		}
+		ext->UpdateBuffer(stateIn, 0, sizeof(seed), seed);
+	}
 	push.phase = 0;		// one partial sum (or the histogram counts) per 16x16 tile
 	dispatch.GroupsX = gx; dispatch.GroupsY = gy; dispatch.GroupsZ = 1;
 	HRESULT result = histogram ? ext->ClearBuffer(histogramBins, 0, 0, 0) : S_OK;	// the counts start at zero every frame (in order with the dispatches)
@@ -179,6 +197,7 @@ bool AvgLumaEffect::RenderCompute(IDirect3DDevice9* Device) {
 		return false;
 	}
 	computeCurrent ^= 1;
+	computeRanLast = true;
 	if (histogram) {
 		if (++histogramFrames == 1) Logger::Log("UNOFFICIAL AvgLuma: histogram exposure running (%ux%u pixels, %u bins; the darkest %.1f %% and the brightest %.1f %% left out).",
 			computeWidth, computeHeight, AvgLumaHistogramBins, exposure->Settings.HistogramLowPercent, exposure->Settings.HistogramHighPercent);

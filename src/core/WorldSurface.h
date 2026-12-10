@@ -14,6 +14,7 @@
 #include "DeferredDepth.h"
 #include "DeferredRenderer.h"
 #include "DeferredWetness.h"	// UNOFFICIAL 2026-11-27: the land's height code in the material target
+#include "FootPrints.h"		// UNOFFICIAL 2026-12-09 Footprints: the player's prints pressed into outdoor land (sand)
 #include "DxvkCompute.h"
 #include "LinearScene.h"
 #include "PassSums.h"
@@ -59,8 +60,14 @@ namespace WorldSurface {
 		float gamma[4];      // 12: gamma, 1/gamma, isLinear, depthMode
 		float ambient[4];    // 13: flat outdoor ambient, skyScale
 		float skySH[9][4];   // 14..22: TESR_SkyIrradianceObjects[0..8]
+		// UNOFFICIAL 2026-12-09 Footprints (core/FootPrints.h): the player's prints in outdoor land
+		float sunDir[4];     // 23: toSun.xyz, w = sun weight
+		float sandInfo[4];   // 24: x = prints, y = the sole image's span, z = 0, w = 1: prints only (the rest of the pass is off)
+		float sandBound[4];  // 25: xy = a circle round the prints (relative to the camera), z = its radius
+		float sandPos[32][4];  // 26..57: xyz = the ankle (relative to the camera), w = heading (atan2 yaw)
+		float sandMeta[32][4]; // 58..89: x = foot (0 left, 1 right), y = strength, z = scale, w = 1: the sole read from the boot
 	};
-	static_assert(sizeof(ComputeConstants) == 23 * 16, "WorldSurface ComputeConstants layout mismatch");
+	static_assert(sizeof(ComputeConstants) == 90 * 16, "WorldSurface ComputeConstants layout mismatch");
 
 	inline void ReleaseCopies() {
 		for (int i = 0; i < 3; i++) {
@@ -100,6 +107,7 @@ namespace WorldSurface {
 				{ 1, 4, NVR_EXT_BIND_STORAGE_IMAGE,  4, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_scene
 				{ 1, 5, NVR_EXT_BIND_STORAGE_IMAGE,  5, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_albedo
 				{ 1, 6, NVR_EXT_BIND_STORAGE_IMAGE,  6, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_material
+				{ 1, 7, NVR_EXT_BIND_SAMPLED_IMAGE,  7, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_footShapes (2026-12-09 Footprints)
 				{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 }, // Constants
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        0, NVR_EXT_VIEW_2D, FALSE, 0 }, // pointSampler
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        1, NVR_EXT_VIEW_2D, FALSE, 4 }, // noiseSampler
@@ -158,6 +166,7 @@ namespace WorldSurface {
 			{ 4, NVR_EXT_BIND_STORAGE_IMAGE,  target,                           0, 0, 0, FALSE },
 			{ 5, NVR_EXT_BIND_STORAGE_IMAGE,  CapturedNormals::AlbedoSurface,   0, 0, 0, FALSE },
 			{ 6, NVR_EXT_BIND_STORAGE_IMAGE,  CapturedNormals::MaterialSurface, 0, 0, 0, FALSE },
+			{ 7, NVR_EXT_BIND_SAMPLED_IMAGE,  FootPrints::ShapeTexture ? static_cast<IDirect3DBaseTexture9*>(FootPrints::ShapeTexture) : static_cast<IDirect3DBaseTexture9*>(ComputeRt0DummyTex), 0, 0, 0, FALSE },
 			{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, ComputeUbo,                       0, 0, sizeof(cb), FALSE },
 			{ 0, NVR_EXT_BIND_SAMPLER,        pointSamp,                        0, 0, 0, FALSE },
 			{ 1, NVR_EXT_BIND_SAMPLER,        noiseSamp,                        0, 0, 0, FALSE },
@@ -250,11 +259,23 @@ namespace WorldSurface {
 		if (!CapturedNormals::AlbedoSurface || !CapturedNormals::MaterialSurface || !CapturedNormals::Texture) return;
 		if (!TheSettingManager || !TheShaderManager) return;
 
-		if (TheSettingManager->GetSettingI("Shaders.WorldSurface.Status", "Enabled") == 0) return;
-		if (!TheShaderManager->GameState.isExterior && TheSettingManager->GetSettingI("Shaders.WorldSurface.Main", "Interiors") == 0) return;
+		// UNOFFICIAL 2026-12-09 Footprints: the player's prints in outdoor land run through this pass even with it off (then the pass
+		// does nothing else, and only near the prints)
+		float sandPos[32][4] = {}, sandMeta[32][4] = {};
+		int sandN = 0;
+		{
+			const auto& gs0 = TheShaderManager->GameState;
+			FootPrints::Update(d);
+			const D3DXVECTOR4& c0 = TheRenderManager->CameraPosition;
+			const float cam0[3] = { c0.x, c0.y, c0.z };
+			if (gs0.isExterior && !gs0.isSnow && _finite(c0.x) && _finite(c0.y) && _finite(c0.z)) sandN = FootPrints::SandPrints(cam0, sandPos, sandMeta, 32);
+		}
+		const bool wsOn = TheSettingManager->GetSettingI("Shaders.WorldSurface.Status", "Enabled") != 0 &&
+			(TheShaderManager->GameState.isExterior || TheSettingManager->GetSettingI("Shaders.WorldSurface.Main", "Interiors") != 0);
+		if (!wsOn && sandN == 0) return;
 
-		const float strength = (std::max)(0.0f, TheSettingManager->GetSettingF("Shaders.WorldSurface.Main", "Strength"));
-		if (strength <= 1.0e-4f) return;
+		const float strength = wsOn ? (std::max)(0.0f, TheSettingManager->GetSettingF("Shaders.WorldSurface.Main", "Strength")) : 0.0f;
+		if (strength <= 1.0e-4f && sandN == 0) return;
 
 		const float detail    = (std::max)(0.0f, TheSettingManager->GetSettingF("Shaders.WorldSurface.Main", "Detail")) * strength;
 		const float dust      = TheSettingManager->GetSettingI("Shaders.WorldSurface.Dust", "Enabled") != 0
@@ -265,10 +286,11 @@ namespace WorldSurface {
 			? (std::max)(0.0f, TheSettingManager->GetSettingF("Shaders.WorldSurface.Waterline", "Strength")) * strength : 0.0f;
 		const float moss      = TheSettingManager->GetSettingI("Shaders.WorldSurface.Moss", "Enabled") != 0
 			? (std::max)(0.0f, TheSettingManager->GetSettingF("Shaders.WorldSurface.Moss", "Strength")) * strength : 0.0f;
-		const int debug       = TheSettingManager->GetSettingI("Shaders.WorldSurface.Main", "DebugView");
+		const int debug       = wsOn ? TheSettingManager->GetSettingI("Shaders.WorldSurface.Main", "DebugView") : 0;
 		const float maxDist   = std::clamp(TheSettingManager->GetSettingF("Shaders.WorldSurface.Main", "Distance"), 200.0f, 10000.0f);
 
-		if (detail <= 1.0e-4f && dust <= 1.0e-4f && rust <= 1.0e-4f && waterline <= 1.0e-4f && moss <= 1.0e-4f && debug == 0) return;
+		const bool sandOnly = detail <= 1.0e-4f && dust <= 1.0e-4f && rust <= 1.0e-4f && waterline <= 1.0e-4f && moss <= 1.0e-4f && debug == 0;
+		if (sandOnly && sandN == 0) return;
 
 		IDirect3DBaseTexture9* noiseVol = TheTextureManager
 			? TheTextureManager->GetFileTexture("Data\\Textures\\Effects\\NoiseVolume.dds", TextureRecord::TextureRecordType::VolumeBuffer)
@@ -387,13 +409,28 @@ namespace WorldSurface {
 			memcpy(cb.gamma, gammaVec, sizeof(cb.gamma));
 			memcpy(cb.ambient, &amb.x, sizeof(cb.ambient));
 			memcpy(cb.skySH, sh, sizeof(cb.skySH));
+			if (sandN > 0) {
+				const D3DXVECTOR4& sd = TheShaderManager->ShaderConst.SunDir;
+				cb.sunDir[0] = sd.x; cb.sunDir[1] = sd.y; cb.sunDir[2] = sd.z;
+				cb.sunDir[3] = gs.isExterior ? std::clamp(TheShaderManager->ShaderConst.SunAmount.x, 0.0f, 1.0f) : 0.0f;
+				float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
+				for (int i = 0; i < sandN; i++) {
+					minX = (std::min)(minX, sandPos[i][0]); maxX = (std::max)(maxX, sandPos[i][0]);
+					minY = (std::min)(minY, sandPos[i][1]); maxY = (std::max)(maxY, sandPos[i][1]);
+				}
+				cb.sandInfo[0] = (float)sandN; cb.sandInfo[1] = FootPrints::Span; cb.sandInfo[3] = sandOnly ? 1.0f : 0.0f;
+				cb.sandBound[0] = 0.5f * (minX + maxX); cb.sandBound[1] = 0.5f * (minY + maxY);
+				cb.sandBound[2] = 0.5f * sqrtf((maxX - minX) * (maxX - minX) + (maxY - minY) * (maxY - minY)) + 32.0f;
+				memcpy(cb.sandPos, sandPos, sizeof(cb.sandPos));
+				memcpy(cb.sandMeta, sandMeta, sizeof(cb.sandMeta));
+			}
 			if (TryApplyCompute(d, target, t, aDesc, mDesc, savedVp, box, depthTex, noiseVol, cb)) {
 				target->Release();
 				return;
 			}
 		}
 
-		if (!Pass || PassFailed) { target->Release(); return; }
+		if (!Pass || PassFailed || sandOnly || !wsOn) { target->Release(); return; }	// (2026-12-09: the prints are compute only)
 		const D3DFORMAT copyFmts[3] = { t.Format, aDesc.Format, mDesc.Format };
 		if (!EnsureCopies(d, t.Width, t.Height, copyFmts)) { target->Release(); return; }
 		if (!State && FAILED(d->CreateStateBlock(D3DSBT_ALL, &State))) { target->Release(); return; }

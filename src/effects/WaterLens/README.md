@@ -48,14 +48,14 @@ All keys are read from the section `Shaders.WaterLens.Main` (written with a lead
 
 | Section | Key | Type | Range | Default | Effect on the picture |
 |---|---|---|---|---|---|
-| `Shaders.WaterLens.Main` | `Amount` | float | not declared in the defaults file or menu (see section 9) | 0.1 | Overall strength. Scales the whole refraction and the highlight. Zero turns the effect off. Also the top value the fade starts from. |
+| `Shaders.WaterLens.Main` | `Amount` | float | 0.0-1.0 (defaults file; the menu holds it there) | 0.1 | Overall strength. Scales the whole refraction and the highlight. Zero turns the effect off. Also the top value the fade starts from. |
 | `Shaders.WaterLens.Main` | `TimeMultA` | float | not declared | 0.1 | Speed of the first ripple pattern's drift and wobble. Higher means faster ripple motion. |
 | `Shaders.WaterLens.Main` | `TimeMultB` | float | not declared | 0.2 | Vertical scroll speed of the second ripple pattern. Higher means the lower-frequency detail travels faster down the screen. |
-| `Shaders.WaterLens.Main` | `Viscosity` | float | not declared | 0.05 | How strongly the ripple normal tilts in the screen plane before it is normalised. Higher means stronger bending of the picture and stronger glints (the name suggests the opposite; see section 9). |
+| `Shaders.WaterLens.Main` | `Viscosity` | float | 0.0-1.0 (defaults file; the menu holds it there) | 0.05 | How strongly the ripple normal tilts in the screen plane before it is normalised. Higher means stronger bending of the picture and stronger glints (the name suggests the opposite; see section 9). |
 | `Shaders.WaterLens.Main` | `Time` | float | not declared | 180.0 | Present in the defaults file but **not read by the effect**. Has no visible effect. |
 | `Shaders.WaterLens.Status` | `Enabled` | bool | on / off | true | Turns the whole effect on or off from the menu. Read as the effect's enabled state. |
 
-No hand-written menu entry for WaterLens was found in the ImGui code; its settings are listed from the defaults file, without ranges.
+No hand-written menu entry for WaterLens was found in the ImGui code; its settings are listed from the defaults file (Amount and Viscosity with ranges, the others without).
 
 ## 5. Passes and outputs
 
@@ -85,13 +85,14 @@ Neither path needs extra render targets or a second frame copy.
 
 **Half-texel convention.** The new D3D9 pass computes everything per pixel in the pixel shader, with no half-texel shift, the same as the Vulkan pass (sub-pixel; open question 6 accepted as this).
 
-**Real time vs. game time.** The ripple motion uses `TESR_GameTime` z, which is real seconds, so it keeps moving during fades and while the game is paused. The fade itself uses game time (below).
+**Real time vs. game time.** The ripple motion uses `TESR_GameTime` z, which is real seconds, so it keeps moving during fades and while the game is paused. The fade uses the same real-time clock (`TheFrameRateManager->Time`) since 2026-11-20 (below).
 
-**Fade.** The fade value is a linear ramp in game hours (game days times 24):
+**Fade.** The fade value is a linear ramp in real time (seconds; game hours until 2026-11-20):
 - When the player goes underwater (the game's underwater flag, read from the sky): the fade is set to zero at once. No fade-out.
-- When the player leaves the water: the fade starts at 1 and falls linearly to 0 over 0.01 game hours (36 game seconds). The ramp is the strength `Amount` times the fade.
+- When the player leaves the water: the fade starts at 1 and falls linearly to 0 over 1.5 seconds. The ramp is the strength `Amount` times the fade.
 - If the player goes back underwater during the fade, the fade drops to zero at once.
 - The fade only updates while the effect is enabled. If the effect is switched off while underwater, its fade state is not updated until it is switched on again.
+- The fade is dropped to zero at once on a load, a camera cut, or a gap of 0.5 s or more between frames.
 - Game start is not underwater and the fade is zero, so nothing draws at load.
 
 **HDR vs. LDR.** The effect does no tonemapping and no clamping of its output. On an HDR chain the highlight can push values above 1, which is intended. Do not clamp the output to 1.
@@ -148,11 +149,11 @@ Neither path needs extra render targets or a second frame copy.
 
 ## 9. Open questions
 
-1. **Setting ranges.** The defaults file and the menu give no range for `Amount`, `TimeMultA`, `TimeMultB` or `Viscosity`. Ask the maintainer what a sensible range is before writing a clamp or a menu slider.
+1. **Setting ranges.** `Amount` and `Viscosity` have the range 0.0-1.0 in the defaults file; there is none for `TimeMultA` or `TimeMultB`. Ask the maintainer what a sensible range is before writing a clamp or a menu slider.
 2. **Unused key.** `Time` = 180.0 in `[Shaders.WaterLens.Main]` is in the defaults file but the effect does not read it. Confirm whether it can be removed or was meant for the fade length.
 3. **Viscosity direction.** `Viscosity` raises the strength of the bend (larger value, larger refraction), which is the opposite of what the name suggests. Confirm this is intended before a new version renames or inverts it.
-4. **Fade duration.** 0.01 game hours is about 36 game seconds. The real-time length depends on the game's time scale. Confirm the intended feel.
-5. **Fade while paused.** The fade follows game time, so it may stop while the game clock is stopped. Confirm for menus and dialogue.
+4. **Fade duration.** ANSWERED 2026-11-20: 1.5 real seconds, whatever the game's time scale.
+5. **Fade while paused.** The fade follows the plugin's real-time clock now (`TheFrameRateManager->Time`), and a gap of 0.5 s or more between frames drops it. Whether that clock runs in menus and dialogue was not checked.
 6. **Half-texel and pixel-centre convention.** The D3D9 path shifts the coordinates by half a texel and the Vulkan path does not. Confirm which one is the reference, or accept the sub-pixel difference.
 7. **Render rect.** Whether the frame sample should be limited to the render rect when render-scale frames are on (the D3D9 draw is restricted to its viewport, but the shader samples the whole target). Confirm the intended behaviour.
 8. **HUD and weapon.** The effect is drawn in the chain before the final interface and does not mask the first-person weapon. Confirm whether the HUD is in the frame at this point.

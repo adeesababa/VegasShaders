@@ -6,7 +6,7 @@ While it rains outdoors, the picture gets falling rain streaks laid over the vie
 ## 2. When it runs
 - Enabled by the settings section Shaders.Precipitations.Status, key Enabled (default true).
 - Per frame it renders only when the rain amount (TESR_RainData x, section 3) is above zero, the player is outdoors, and the camera is not underwater.
-- The rain amount is animated, not a switch. When the weather becomes rainy it rises to 1 over 0.05 game hours. When rain stops it falls to 0 over 0.07 game hours. With [Shaders.WetWorld.Main] RainStateGuard on (default) the animator is driven by the shared rain state (src/core/RainState.h, WetWorld README section 11) every frame, also while this effect is off; other effects read it. The effect keeps drawing while the amount is above zero, so the fade-out tail is visible.
+- The rain amount is animated, not a switch. It is the shared rain clock (src/core/RainState.h Rain(): Wetness Effects' Raining, eased by [Shaders.WetnessEffects.Main] WeatherTransitionSpeed), ticked every frame whatever is switched on; other effects read it too. RainStateGuard and this effect's own 0.05 / 0.07 game-hour fades were retired on 2026-11-21. The effect keeps drawing while the amount is above zero, so the fade-out tail is visible.
 - Weather state: the game's current weather is the rainy type. Setting Shaders.Precipitations.Main ForceRain (default false) makes the game count as raining outdoors in any weather and clears the snow flag while it does so. It is applied in the per-frame game-state update, before the effects run.
 - Frame order (src/core/ShaderManager.cpp): inside the weather block that runs after the TAA pass. Rain renders first of the weather effects, then Snow, then the GPU particle draw (off by default), then the legacy bloom. In the frame chain's final-effect order Rain is the first entry.
 - Final-pass rule: if Rain is the last enabled effect to draw this frame, its single pass writes straight to the game target. Otherwise it writes into the chain's spare target. Either way the output must cover the whole frame.
@@ -40,7 +40,7 @@ The Vulkan pass binds, in descriptor set 1: binding 0 source picture, 1 depth, 2
 | Section | Key | Type | Default | What it changes |
 |---|---|---|---|---|
 | Shaders.Precipitations.Status | Enabled | bool | true | Turns the effect on or off. |
-| Shaders.Precipitations.Main | VerticalScale | float | 1.6 | Length of the streaks: higher = longer, more stretched drops. |
+| Shaders.Precipitations.Main | VerticalScale | float | 1.6 | Vertical tiling of the streaks: lower = longer streaks, higher = shorter drops (it multiplies the streak texture's v coordinate). |
 | Shaders.Precipitations.Main | Speed | float | 3.0 | Fall speed multiplier. |
 | Shaders.Precipitations.Main | Opacity | float | 1.0 | How strongly the drop colour replaces the picture (scales the drop mix). |
 | Shaders.Precipitations.Main | Refraction | float | 1.0 | How far the drops shift the picture behind them. |

@@ -11,7 +11,7 @@ It is an upgrade of Wetness Effects (`src/effects/WetnessEffects`, `Shaders/Incl
 | Source | Technique | Here |
 |---|---|---|
 | Lagarde, "Water drop" 2a/2b/3a/3b (Remember Me, DONTNOD) | Two wet states: a porous surface darkens (albedo raised to a power by porosity) and gets glossier; standing water is a separate layer that hides the normal map and gives F0 0.02. Puddles fill the height map's cracks first, then the puddle areas, by a water level compared with the height. Ripples: a ring texture animated by time per drop. Streaks: a scrolling mask on vertical surfaces. | All four. The water level becomes a threshold on a world-space field (noise + the land's height), so puddles fill from the deepest points and dry from their edges. Wet ring = the porous state, puddle = the water layer. Ripples are procedural rings (no texture slot free in the object shaders). Streaks are procedural lanes. |
-| UE5 (Landscape / material wetness, Substrate water slab) | Height-blended puddle masks; a water layer with IOR 1.33 over the base; puddle normal flattened toward the vertex normal; ripples as a normal layer. | Height-blend on the land (`HeightAwareness`), IOR 1.33 Fresnel (Wetness.hlsl's F0 0.02 film), normal flattening (`Flatten`). |
+| UE5 (Landscape / material wetness, Substrate water slab) | Height-blended puddle masks; a water layer with IOR 1.33 over the base; puddle normal flattened toward the vertex normal; ripples as a normal layer. | Height-blend on the land (`HeightAwareness`), IOR 1.33 Fresnel (Wetness.hlsl's F0 0.02 film), normal flattening (the `Flatten` key is no longer read). |
 | Frostbite (Battlefield, Need for Speed) | Wet roads by roughness and albedo, not a texture swap; screen-space reflections on the wet road; stretched lamp highlights. | Roughness/albedo response; SSR via Wetness Effects' reflections. Stretched highlights: not done (section 9). |
 | Far Cry 5 | Top-down depth map of the world for rain occlusion; wetness accumulated over time. | The ortho map (s12 objects, s13 land) was already there (Wetness.hlsl `WetnessOcclusion`); the accumulation is the CPU driver below. |
 | RDR2, The Last of Us Part II, Cyberpunk 2077 | Puddle reflections from SSR, falling back to probes; Cyberpunk adds RT reflections on wet roads. | Forward sky reflection, then Wetness Effects' SSR, then the Vulkan reflection pass (SSR + RT): the puddle mask is in `Compute/Reflections.glsl`, so RT reflections see the puddles at mirror roughness. |
@@ -46,19 +46,19 @@ Two vec4 appended after `renderScale`: `puddle` (= TESR_PuddleData) and `puddle2
 | Key | Default | Meaning |
 |---|---|---|
 | Quality | 2 | 0 off (Wetness Effects' puddles), 1 low (mask, water layer, flattening), 2 medium (+ land height cavities, wet ring, land ripples), 3 high (+ ripples on objects, a third noise octave) |
-| Coverage | 0.25 | Share of flat open ground under water at a full water level |
-| Size | 420 | Puddle pattern size, game units |
+| Coverage | 0.262 | Share of flat open ground under water at a full water level |
+| Size | 250 | Puddle pattern size, game units |
 | FillHours | 0.5 | Game hours of steady rain to fill the puddles |
-| DryHours | 3.0 | Game hours of daylight to dry them (night and overcast dry at NightDrying of that speed) |
+| DryHours | 3.0 | Game hours of daylight to dry them (at night at NightDrying of that speed; under cloud by day at NightDrying + (1 - NightDrying) x 0.4 of it, 0.61 at the defaults) |
 | NightDrying | 0.35 | Drying speed at night, share of the day's |
 | Roughness | 0.03 | Water surface roughness |
-| Darkening | 0.6 | How much deeper water darkens what is under it |
-| EdgeSoftness | 0.05 | Width of the shore, field units |
+| Darkening | 1.0 | How much deeper water darkens what is under it |
+| EdgeSoftness | 0.108 | Width of the shore, field units |
 | SlopeStart / SlopeFull | 0.92 / 0.97 | World up of a face where puddles start / reach full |
-| Cavity | 0.6 | Land only: how much the height maps' crevices pull water in |
+| Cavity | 1.993 | Land only: how much the height maps' crevices pull water in |
 | WetRing | 0.12 | Width of the soaked ring round each puddle, field units |
-| Flatten | 1.0 | How much the water hides the material's normal map |
-| Ripples | 1.0 | Rain ripple strength inside puddles |
+| Ripples | 2.0 | Rain ripple strength inside puddles |
+| Mirror | 0.0 | Reflection boost over physical water (0 = water's own Fresnel, F0 0.02) |
 | MapMode | true | Restart: the large-scale terms from the puddle map on the NVR DXVK extension (section 6b) |
 | ReflectionPuddles | true | The Vulkan reflection pass (SSR + RT) mirrors the puddles too |
 | `.Debug` LevelOverride | -1 | Force the water level 0-1 (-1 off), for testing in dry weather |
@@ -150,7 +150,7 @@ dry lamp record, and 7-layer land had no sampler for the cover map.
 - Stretched lamp highlights: done on the land (2026-11-12, above). Objects (roads and slabs that are objects) keep the round GGX of their lamp passes: their lamp loops are spread over many template paths and passes; not done.
 - (Fixed 2026-11-09) The outdoor RT lamp-shadow records had no water layer at all, so ground and objects near any light (towns, campfires) stayed dry. They have it now: objects with the puddles' two on c160/c161, the land (WETNESS_ALT_REGS) on c2, c4-c17, c98-c99. The first try (c192+ / c188-c189) sat on registers the DLL writes raw per draw (material rules c197-c199, lamp binding c174-c189) and drew nothing. A record that doesn't fit with the water layer is rebuilt with WETNESS_OFF and keeps its lamp shadows (SLS2027 in game).
 - Wall streaks show on open steep faces (NVRAutoTest2's sign post, the puddle2 metal building) and not on the puddle2 shack walls: confirmed 2026-11-11 with DebugView 4, their eave plus the cover lookup's spread (about +-37 units) reaches past the 40-unit look-out (open at 120). Kept on purpose (user: walls under an overhang stay dry). Slanted rain under short eaves (a dry band under the eave, wet below) is not modelled.
-- `[Shaders.WetnessEffects.Debug] ShowCover` blue ("no map") on the land = 7-layer land quads (2026-11-12, the puddle4 canopy): s13, the cover map's sampler, holds the seventh layer's normal map there, so that land has no cover test and gets puddles under roofs (the gas-station canopy). 6-layer land is fine (puddle2: green open, red under the car). Fix options: a vertex-shader lookup of the cover map passed down (coarse: one value per land vertex, ~128 units), dropping the 7th layer's normal map for the cover map, or the Vulkan side (a wetness pre-pass writing the cover into the material buffer). Not done.
+- `[Shaders.WetnessEffects.Debug] ShowCover` blue ("no map") on the land = 7-layer land quads (2026-11-12, the puddle4 canopy): s13, the cover map's sampler, holds the seventh layer's normal map there, so that land has no cover test and gets puddles under roofs (the gas-station canopy). 6-layer land is fine (puddle2: green open, red under the car). Since then: with DeferredWetness (on by default) the land's water layer is drawn by the deferred pass, which reads the cover map on its own sampler (s7), and on the forward path map mode puts the map on s15 for 7-layer land. Only forward land with no sampler left (Terrain Blending or the lamp-shadow record holding s15: PUDDLES_NOMAP) still has no cover test.
 - Object surfaces have no height map in the shader, so their puddles are noise-shaped only.
 - Splashes (WetWorld had them) are not in the forward path.
 

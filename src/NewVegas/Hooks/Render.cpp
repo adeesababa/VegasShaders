@@ -36,6 +36,7 @@
 #include "../../core/PlantWind.h"	// UNOFFICIAL 2026-10-20 plant wind ([Shaders.Plants.Wind])
 #include "../../core/EffectSelfTest.h"
 #include "../../core/MaterialRules.h"
+#include "../../core/EyeMesh.h"	// UNOFFICIAL 2026-12-09: eyes without the eye flag (Character Kit Remake)
 #include "../../core/MaterialEditor.h"
 #include "../../core/PbrPop.h"	// UNOFFICIAL 2026-10-18 PBR pop-in: SpecularFade, SpecularLODPasses (+ test diagnostic)
 #include "../../core/CasterView.h"	// UNOFFICIAL 2026-10-28, diagnostic: which objects cast into the sun cascade that covers them
@@ -1969,7 +1970,7 @@ namespace MaterialRulesDraw {
 			ByTexture[diffuse] = { std::string(diffuse->ddsPath1), pathMatch, frame };
 		}
 
-		const UInt32 flags = property->ulFlags[0];
+		const UInt32 flags = EyeMesh::Flags(property);	// (2026-12-09: + the eye bit for eyes without it)
 		// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the mesh-name probe string and the class-name flags (MeshKeywordRule,
 		// MaterialRules::Table::RefineWithMesh), the same answers; frame thread only (MeshNameProbe is one string).
 		const bool lean = LeanHooks::On && LeanHooks::OnFrameThread();
@@ -2889,7 +2890,7 @@ namespace RmaosDraw {
 				env[0] = 1.0f;
 				env[3] = EnvData::NoMask;
 				if ((vtable == 0x10AE0D0 || vtable == 0x10B9910) && !(property->ulFlags[0] & BSShaderProperty::Landscape)) {
-					const UInt32 flags = property->ulFlags[0];
+					const UInt32 flags = EyeMesh::Flags(property);	// (2026-12-09: + the eye bit for eyes without it)
 					// UNOFFICIAL 2026-11-09 (a tester's path-traced character: head and hair came out as polished gold with FromGameData on):
 					// hair and FaceGen heads are never made metal by the flag (hair meshes carry it for a faint sheen; with no mask the
 					// whole surface took the flag's full strength), and the flag's strength is scaled (FromGameDataAmount)
@@ -2917,9 +2918,15 @@ namespace RmaosDraw {
 					}
 				}
 			}
-			// every draw: the land shaders' bind and the effects drawn between scenes write c94 too, so a cached value could be stale
-			TheRenderManager->device->SetPixelShaderConstantF(94, env, 1);
-			EnvData::Dirty = env[1] > 0.0f;
+			// every non-land draw: the effects drawn between scenes write c94 too, so a cached value could be stale.
+			// UNOFFICIAL 2026-12-09 (audit): not on land draws. On the land shaders c94 is TESR_TerrainParallaxIso, uploaded by the
+			// record's SetCT only on a shader handle change, so a second land draw with the same shader read the env data instead
+			// (parallax self-shadows off, SkipEmptyLayers off). A land bind after a non-land draw is a handle change and restores it.
+			const bool land = property && (property->ulFlags[0] & BSShaderProperty::Landscape);
+			if (!land) {
+				TheRenderManager->device->SetPixelShaderConstantF(94, env, 1);
+				EnvData::Dirty = env[1] > 0.0f;
+			}
 		}
 		Send(values, on ? map->Texture : (IDirect3DTexture9*)envMask);
 	}
@@ -2931,7 +2938,7 @@ namespace RmaosDraw {
 		NiGeometry* geo = pass->geometry;
 		BSShaderProperty* prop = geo ? (BSShaderProperty*)geo->GetProperty(NiProperty::PropertyType::kType_Shade) : nullptr;
 		if (!prop) return false;
-		const UInt32 flags = prop->ulFlags[0];
+		const UInt32 flags = EyeMesh::Flags(prop);
 		return (flags & ((1u << BSSP_EYE_ENVIRONMENT_MAPPING) | (1u << BSSP_WINDOW_ENVIRONMENT_MAPPING))) == 0;
 	}
 
@@ -4148,7 +4155,7 @@ namespace GrassFirst {
 				}
 			}
 			~LinearSpan() { if (on) { ShaderSplit::MarkStage("LINEAR END"); LinearScene::EndSpan(TheRenderManager->device); LinearScene::SkipOpaqueConversion = false; } } } linearSpan;
-		// (UNOFFICIAL 2026-11-14 DeferredDepth, core/DeferredDepth.h: the world depth copied for the deferred passes first, off by default)
+		// (UNOFFICIAL 2026-11-14 DeferredDepth, core/DeferredDepth.h: the world depth copied for the deferred passes first; mode 2 always since 2026-11-27, no setting)
 		// UNOFFICIAL 2026-10-31 DeferredLamps (core/DeferredLamps.h): declared between LinearSpan and the CaptureSpans, so its end runs after
 		// CapturedNormals::EndSpan (the G-buffer resolved) and before LinearScene::EndSpan (the encode): the lamps of the deferred pixels.
 		struct DeferredSpan { bool on; DeferredSpan() : on(ShaderSplit::CurrentContext == ShaderSplit::World) {}
@@ -4163,7 +4170,6 @@ namespace GrassFirst {
 				if (prof) MainListProf::DefDepthSum += MainListProf::DiffMs(t0, t1);
 				ShaderSplit::MarkStage("DFR SKIN PRE"); DeferredSkin::BeforePasses(dev);
 				ShaderSplit::MarkStage("WORLD SURF"); WorldSurface::Apply(dev);
-				ShaderSplit::MarkStage("BLOOD FLUID"); BloodFluid::Apply(dev);
 				LARGE_INTEGER t2 = prof ? MainListProf::Now() : LARGE_INTEGER{};
 				if (prof) MainListProf::DefOtherSum += MainListProf::DiffMs(t1, t2);
 				ShaderSplit::MarkStage("DFR SUN"); DeferredSun::Apply(dev);
@@ -4171,6 +4177,11 @@ namespace GrassFirst {
 				ShaderSplit::MarkStage("DFR FLASH"); FlashlightDeferred::Apply(dev);
 				LARGE_INTEGER t3 = prof ? MainListProf::Now() : LARGE_INTEGER{};
 				if (prof) MainListProf::DefLightSum += MainListProf::DiffMs(t2, t3);
+				// (2026-12-09, owner: solid pools still pale mauve in the sun, darker in shadow) after the sun, the lamps and the flashlight: the
+				// blood re-tints the FINISHED lighting like a decal (scene x blood / ground). Before, the deferred sun lit the dark blood albedo
+				// afterwards with the land's own highlight, sheen and grading, which add grey the blood colour never scales. The frame's space
+				// here is LinearScene::Linear, kept by every Convert (DeferredSun's toLinear included) and read when BloodApply is dispatched.
+				ShaderSplit::MarkStage("BLOOD FLUID"); BloodFluid::Apply(dev);
 				ShaderSplit::MarkStage("DFR SKIN SSS"); DeferredSkin::AfterPasses(dev);
 				ShaderSplit::MarkStage("GUN FX"); GunFX::ApplyWorldSurface(dev);
 				if (DeferredDepth::SharedWithWorld && DeferredDepth::Ready() && CapturedNormals::Hooked) { SharedDrawState::DepthWrittenSinceCopy = false; SharedDrawState::WatchingDepth = true; }
@@ -4438,6 +4449,7 @@ namespace GrassFirst {
 		// UNOFFICIAL 2026-11-07 perf-mirrorfix: every world / first-person pass writes its own alpha (core/ReflMaterial.h; grass comes only through here)
 		ReflMaterial::NeutralScope neutral(pass, pass ? ((const PointShadowForward::RenderPassView*)pass)->geometry : nullptr, ShaderSplit::CurrentContext == ShaderSplit::World, ShaderSplit::CurrentContext == ShaderSplit::FirstPerson, TheRenderManager->device);
 		if (!Recording || !IsGrass(passId)) {
+			BloodFluid::DecalDrawProbe decalProbe(pass, DeferredDistant::InDecalGroup);	// UNOFFICIAL 2026-12-09: one log line per session, the first blood decal's blend states (read before and after its draw)
 			{ OwnPixelScope ownPixel(passId); RenderPassImmediately(pass, passId, a3, a4, a5); }	// (2026-11-12 PTGrassOwnPixel: the game's own grass call, GrassFirst off)
 			if (IsGrass(passId)) { NoteRtGrass(pass, passId); NoteGpuGrass(pass, passId); }	// UNOFFICIAL 2026-10-30 RT grass (GrassFirst off: the game's own grass call)
 			return;
@@ -4706,7 +4718,7 @@ namespace GameEyes {
 		ProbePass = nullptr;
 		if (!pass || !pass->geometry) return;
 		const BSShaderProperty* prop = static_cast<const BSShaderProperty*>(((NiGeometry*)pass->geometry)->GetProperty(NiProperty::kType_Shade));
-		const bool eye = prop && prop->GetFlag(BSSP_EYE_ENVIRONMENT_MAPPING);
+		const bool eye = EyeMesh::Is(prop);	// (2026-12-09: the flag, or a texture under characters\eyes\)
 		if (eye) ProbePass = pass;
 		// UNOFFICIAL 2026-11-09 EnvProbe: env-mapped objects (BSS1 Environment_Mapping 0x80), each texture set once (at most 60 a session):
 		// the flag words, the cube and mask slots, the property's floats past the textures (to find the env-map scale)

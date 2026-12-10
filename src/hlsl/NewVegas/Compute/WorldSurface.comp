@@ -16,6 +16,7 @@ layout(set = 1, binding = 3) uniform texture3D t_noise;      // Data\Textures\Ef
 layout(set = 1, binding = 4, rgba16f) uniform image2D i_scene;    // Scene HDR RT0 (unbound from RT0 during dispatch)
 layout(set = 1, binding = 5, rgba16f) uniform image2D i_albedo;   // TESR_AlbedoBuffer
 layout(set = 1, binding = 6, rgba16f) uniform image2D i_material; // TESR_MaterialBuffer (GBufferV2)
+layout(set = 1, binding = 7) uniform texture2D t_footShapes;      // UNOFFICIAL 2026-12-09 Footprints: the soles (core/FootPrints.h; a dummy when absent)
 
 layout(push_constant) uniform Push {
     uint pointSampler; // POINT, CLAMP (depth)
@@ -35,7 +36,63 @@ layout(set = 2, binding = 0, std140) uniform Constants {
     vec4  gamma;      // 12: x = gamma, y = 1/gamma, z = isLinear (1/0), w = depthMode
     vec4  ambient;    // 13: xyz = flat outdoor ambient, w = skyScale
     vec4  skySH[9];   // 14..22: TESR_SkyIrradianceObjects[0..8]
+    // UNOFFICIAL 2026-12-09 Footprints: the player's prints in outdoor land (WorldSurface.h)
+    vec4  sunDir;     // 23: toSun.xyz, w = sun weight
+    vec4  sandInfo;   // 24: x = prints, y = the sole image's span, w = 1: prints only
+    vec4  sandBound;  // 25: xy = a circle round the prints (relative to the camera), z = radius
+    vec4  sandPos[32];  // xyz = ankle (relative to the camera), w = heading
+    vec4  sandMeta[32]; // x = foot (0 left), y = strength, z = scale, w = 1: the sole read from the boot
 } cb;
+
+// UNOFFICIAL 2026-12-09 Footprints: the print's height (units of its depth: -1 pressed, + the pushed-up rim) at lp (units, the ankle's
+// frame: x along the foot, y to its left). The sole read from the worn boot, or a drawn one (an oval centred mid-foot).
+float SandHeight(vec2 lp, float slot, bool shaped, out float contact) {
+    contact = 0.0;
+    float d;
+    if (shaped) {
+        const vec2 uv = (lp - vec2(-14.0, -20.0)) / max(cb.sandInfo.y, 1.0);
+        if (uv.x <= 0.0 || uv.y <= 0.0 || uv.x >= 1.0 || uv.y >= 1.0) return 0.0;
+        const vec4 t = textureLod(sampler2D(t_footShapes, NVR_SAMPLER(pc.noiseSampler)), vec2((slot + uv.x) * 0.5, uv.y), 0.0);
+        contact = t.r;
+        d = (0.5 - t.g) * 16.0;
+    } else {
+        d = (length((lp - vec2(4.5, 0.0)) / vec2(12.5, 4.6)) - 1.0) * 4.6;
+        contact = 1.0 - smoothstep(-1.2, 0.2, d);
+    }
+    const float rim = smoothstep(0.0, 0.8, d) * (1.0 - smoothstep(0.8, 3.2, d));
+    return -contact + 0.35 * rim;
+}
+
+// The prints near W (P = relative to the camera): the ground's slope they add (world xy) and how pressed it is (0..1).
+bool SandPrints(vec3 P, out vec2 grad, out float pressed) {
+    grad = vec2(0.0); pressed = 0.0;
+    const vec2 fromAll = P.xy - cb.sandBound.xy;
+    if (dot(fromAll, fromAll) > cb.sandBound.z * cb.sandBound.z) return false;
+    bool any = false;
+    const int n = min(int(cb.sandInfo.x + 0.5), 32);
+    for (int i = 0; i < n; i++) {
+        const vec4 sp = cb.sandPos[i];
+        const vec4 sm = cb.sandMeta[i];
+        const vec2 d = P.xy - sp.xy;
+        const float sc = max(sm.z, 0.5);
+        if (dot(d, d) > 900.0 * sc * sc || abs(P.z - sp.z) > 24.0) continue;
+        const vec2 fwd = vec2(cos(sp.w), sin(sp.w));
+        const vec2 left = vec2(-fwd.y, fwd.x);
+        const vec2 lp = vec2(dot(d, fwd), dot(d, left)) / sc;
+        const bool shaped = sm.w > 0.5;
+        float c0, c1, c2;
+        const float e = 0.6;
+        const float h0 = SandHeight(lp, sm.x, shaped, c0);
+        const float hx = SandHeight(lp + vec2(e, 0.0), sm.x, shaped, c1);
+        const float hy = SandHeight(lp + vec2(0.0, e), sm.x, shaped, c2);
+        const float depth = 0.75 * sm.y;   // ~1 cm deep at strength 1
+        const vec2 gl = vec2(hx - h0, hy - h0) / (e * sc) * depth;
+        grad += fwd * gl.x + left * gl.y;
+        pressed = max(pressed, c0 * saturate(sm.y));
+        any = true;
+    }
+    return any && (dot(grad, grad) > 1.0e-8 || pressed > 1.0e-3);
+}
 
 vec3 WSDecode(vec2 e) {
     vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
@@ -86,7 +143,10 @@ void main() {
     const bool isStatic = abs(model - 1.0) < 0.5;
     const bool isLand = abs(model - 4.0) < 0.5;
     if (!isStatic && !isLand) return;
-    if (isLand && pc.landOut != 0u) return;   // the wet land's height code is not a metal value: land left out (DeferredSun reads it)
+    // (2026-12-09 Footprints: the prints still reach left-out land, and run alone when the rest of the pass is off)
+    const bool landLocked = isLand && pc.landOut != 0u;   // the wet land's height code is not a metal value: land left out (DeferredSun reads it)
+    const bool sandHere = isLand && cb.sandInfo.x > 0.5 && cb.world.w > 0.5;
+    if ((landLocked || cb.sandInfo.w > 0.5) && !sandHere) return;
 
     const vec4 normals = texelFetch(t_normals, px, 0);
     const vec2 vpos = vec2(px);
@@ -118,6 +178,35 @@ void main() {
     vec3 a = albedo.rgb;
     const vec3 kLumaW = vec3(0.2126, 0.7152, 0.0722);
     const float cLuma = dot(albedo.rgb, kLumaW);
+
+    // UNOFFICIAL 2026-12-09 Footprints: the player's prints pressed into bare outdoor land (not grass: greener than red, no print). The
+    // ground's normal takes the print's slopes (the deferred sun, after this pass, lights them); with no stored normal the sun's change
+    // is baked into the colour. Pressed sand is a little darker.
+    if (sandHere) {
+        vec2 grad; float pressed;
+        const float bare = 1.0 - smoothstep(0.0, 0.05, albedo.g - albedo.r);
+        bool touched = false;
+        if (bare > 0.01 && SandPrints(P, grad, pressed)) {
+            const vec3 Np = normalize(N - vec3(grad * bare, 0.0));
+            if (!hasN && cb.sunDir.w > 0.01) {
+                const vec3 L = normalize(cb.sunDir.xyz);
+                const float ratio = (0.35 + max(dot(Np, L), 0.0)) / (0.35 + max(dot(N, L), 0.0));
+                a *= mix(1.0, clamp(ratio, 0.5, 1.6), cb.sunDir.w);
+            }
+            N = Np;
+            a *= 1.0 - 0.10 * pressed * bare;
+            touched = true;
+        }
+        if (landLocked || cb.sandInfo.w > 0.5) {
+            if (!touched) return;
+            const vec4 sc0 = imageLoad(i_scene, px);
+            imageStore(i_scene, px, vec4(sc0.rgb * (dot(a, kLumaW) / max(cLuma, 1.0e-4)), sc0.a));
+            const vec2 e0 = hasN ? WSEncode(N) : m.ga;
+            imageStore(i_albedo, px, vec4(a, albedo.a));
+            imageStore(i_material, px, vec4(m.r, e0.x, m.b, e0.y));   // the land's code (r) and roughness (b) as they were
+            return;
+        }
+    }
 
     // Screen-space 4-tap depth-guarded edge, concavity, and texture relief analysis
     const ivec2 boxMin = cb.viewport.xy;
@@ -352,7 +441,7 @@ void main() {
 
     // Ambient re-lighting on i_scene + DebugView
     const float chg = dot(abs(a - albedo.rgb), vec3(1.0)) + abs(metal - origMetal) + abs(rough - origRough);
-    if (chg <= 1.0e-4 && cb.water.w <= 0.5 && !(hasN && detailVis > 1.0e-4)) return;
+    if (chg <= 1.0e-4 && cb.water.w <= 0.5 && !(hasN && detailVis > 1.0e-4) && !(hasN && sandHere)) return;
 
     vec4 scene = vec4(0.0);
     float outSceneChg = 0.0;

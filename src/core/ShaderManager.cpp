@@ -1,3 +1,4 @@
+#include "FootPrints.h"	// UNOFFICIAL 2026-12-09 Footprints
 #include "OrthoProbe.h"	// UNOFFICIAL 2026-10-17 test tools (AfterCombine)
 #include "FrameWorker.h"	// UNOFFICIAL 2026-11-03 SkyOnWorker
 #include "RegisterClash.h"	// UNOFFICIAL 2026-10-31
@@ -453,6 +454,7 @@ void ShaderManager::Initialize() {
 	for (const ConstantBinding& binding : secondBlock) sm->RegisterConstant(binding.Name, binding.Value);
 
 	sm->RegisterConstant("TESR_DeferredDepthFrame", DeferredDepth::Frame);	// UNOFFICIAL 2026-11-14 DeferredDepth (Includes/DeferredDepth.hlsl)
+	sm->RegisterConstant("TESR_FootShapeData", &FootPrints::ShapeData);	// UNOFFICIAL 2026-12-09 Footprints (core/FootPrints.h)
 	sm->InitializeConstants();
 	DeferredDepth::LoadShaders();	// UNOFFICIAL 2026-11-14 DeferredDepth: its linear pass and the probe, at startup (nothing when off)
 	if (Occlusion::GridSurface[0]) Occlusion::LoadShaders();	// UNOFFICIAL 2026-11-29 Occlusion: the grid pass
@@ -919,6 +921,15 @@ void ShaderManager::InitializeConstants() {
 	ShaderConst.pWeather = nullptr;	// no weather seen yet
 	ShaderConst.MoonDisc = D3DXVECTOR4(0.0f, 0.0f, 1.0f, 2.0f);
 	if (Effects.WaterLens) Effects.WaterLens->Reset();	// UNOFFICIAL 2026-11-20: clear WaterLens state on save load / init
+	// (2026-12-09 audit, question 3) a load: the weather the last place left on things does not carry into the loaded one
+	GearWeather::Now = GearWeather::Levels(); GearWeather::LastTime = -1.0; GearWeather::Moving = 0.0f; GearWeather::LastPlayerKnown = false;
+	WorldSurface::RainWetness = 0.0f; WorldSurface::LastTime = -1.0;
+	if (Effects.HudRaindrops) Effects.HudRaindrops->ResetState();
+	if (Effects.SnowAccumulation) {
+		Effects.SnowAccumulation->Constants.SnowAccumulationAnimator.Initialize(0.0f);
+		Effects.SnowAccumulation->Constants.SnowAccumulationAnimator.switched = false;
+		Effects.SnowAccumulation->Constants.Data.w = 0.0f;
+	}
 
 	// x, y: one pixel in uv; z: the aspect ratio; w: kept for the field of view (0 until set).
 	const float w = (float)TheRenderManager->width, h = (float)TheRenderManager->height;
@@ -2215,7 +2226,23 @@ void ShaderManager::GetNearbyLights(ShadowSceneLight* ShadowLightsList[], NiPoin
 	// it still lights something visible. Off: the ranking above, unchanged.
 	const int visibleRanking = indoorsForward && !LampVisibility::Failed ? LampVisibility::Setting() : 0;
 	LampVisibility::On = visibleRanking != 0;
+	// (2026-12-09 audit) the answers' clock runs on while the ranking is off (outdoors, or unticked), so the last interior's answers age
+	// out instead of looking fresh for 30 frames in the next one, where a new lamp at a freed lamp's address would take them over.
+	if (!LampVisibility::On) LampVisibility::Frame++;
 	ShadowHold::VisiblePixels = LampVisibility::On ? &LampVisibility::Pixels : nullptr;
+	// (2026-12-09 audit, question 4) a door between interiors: the last place's answers are not reused for lamps at the same addresses,
+	// and the queries still in flight are let go (their frame numbers no longer match).
+	if (GameState.isCameraCut) {
+		for (auto& e : LampVisibility::Lamps) { e.second.smooth = -1.0f; e.second.answerFrame = 0; e.second.lastInside = -1e9; }
+		LampVisibility::Frame += LampVisibility::Slots;
+		// UNOFFICIAL 2026-12-09 (audit): the lamp-shadow slot history too (and the slots' fade-out entries), so a new lamp at a freed
+		// lamp's address does not inherit the switch margin or a half-faded slot from the last place
+		for (int s = 0; s < ShadowCubeMapsMax; s++) {
+			previousSlots[s] = nullptr;
+			PointShadowForward::FadeOutLamp[s] = nullptr;
+			PointShadowForward::FadeOutLeft[s] = 1.0f;
+		}
+	}
 	if (LampVisibility::On) {
 		std::vector<LampVisibility::Want> wants;
 		wants.reserve(rankedLamps.size());

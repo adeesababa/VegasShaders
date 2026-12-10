@@ -29,6 +29,7 @@
 #include "RtShadowDenoise.h"	// UNOFFICIAL 2026-11-07 ShadowDenoiser (docs/next/RT-DENOISER.md)
 #include "ObjectMotion.h"	// UNOFFICIAL 2026-11-09 (sweep) Ready(): the motion buffer is THIS frame's
 #include "RtTessContact.h"	// UNOFFICIAL 2026-11-07 (rtgap-tess) the bumps' slack + ContactShadows (docs/next/RT-DETAIL-GAPS.md section 1)
+#include "TemporalBackbone.h"	// UNOFFICIAL 2026-12-09 (audit): CameraContinuous (Traced dropped on a camera cut, Submit)
 
 namespace RtLampShadows {
 
@@ -512,6 +513,11 @@ namespace RtLampShadows {
 				for (int i = 0; i < LampCount; i++)
 					if (Lamps[i].slot >= 64 && Lamps[i].light && NotedLights.count(Lamps[i].light)) Carried[CarriedCount++] = Lamps[i];
 			NotedLights.clear();
+			// UNOFFICIAL 2026-12-09 (audit): on a camera cut (load, teleport, door) the last result is dropped, as for the gate below: the
+			// first frame's draws reprojected into the old scene's result (capsules, and RT with SameFrame off). Here, at the frame's first
+			// Submit only, so a later Submit of the same frame never drops this frame's own (SameFrame) result.
+			if (TheShaderManager->GameState.isCameraCut || (TemporalBackbone::Shared() && !TemporalBackbone::CameraContinuous()))
+				Traced.valid = false;
 		}
 		Mode = 0.0f;
 		LampCount = 0;

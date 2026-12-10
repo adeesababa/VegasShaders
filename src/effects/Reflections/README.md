@@ -7,6 +7,8 @@ in docs/next/FORK-RT-REFLECTIONS.md).
 
 ## Frame (RenderBuffers)
 
+Not drawn while the camera is under water (`ShouldRender`; the Underwater effect draws that view).
+
 1. The surroundings cube, the light grid's constants, the sky panorama.
 2. **Trace** (technique 1, `Compute/ReflectionsTrace.frag` / the .fx) into Trace (Temporal on) or Temp. With RT
    (`[Shaders.Reflections.RT] Enabled`, the NVR DXVK fork, the RT core's helper): **RayGen** (`ReflectionsRayGen.frag`: the march,
@@ -28,7 +30,7 @@ in docs/next/FORK-RT-REFLECTIONS.md).
 
 ## Settings
 `[Shaders.Reflections.Main]` (the look and the SSR trace), `[Shaders.Reflections.RT]` (the RT trace, its fallbacks, and the denoiser:
-`Denoiser`, `DenoiserCore`, `DenoiserHistory`, `DenoiserMirrorHistory`, `DenoiserBlur`, `DenoiserAntiLag`, `DenoiserClip`,
+`Denoiser`, `DenoiserCore`, `DenoiserHistory`, `DenoiserMirrorHistory`, `DenoiserBlur`, `DenoiserAntiLag`,
 `DenoiserDebugView`; see defaults.toml for each).
 - (2026-11-07 perf-history, docs/next/RT-PATH-TRACING.md "perf-history") `DenoiserHistory` and `DenoiserMirrorHistory` are frames AT 60
   FPS: with `[Main.Main.RayTracing] DenoiseTimeBased` (default on) the denoiser keeps the same seconds at the game's frame rate (32 -> ~11
@@ -80,8 +82,9 @@ every frame ("Reflections RT (exchange)" 0.7-1.1 ms, beside the main "RT exchang
   `h2.visible` losslessly into `shadeImage.a` while preserving `OctEncode(d2)` in `hitImage.zw`, so `RtBounceColour` shades secondary hits
   with their true surface normal `h2Normal` and `-d2` view direction.
 - **True `AlbedoBuffer` metal `F0`, `GBufferV2` dielectric `F0`, roughness-damped `F90`, & additive composite**: `ReflectionsComposite`
-  and `Reflections.fx.hlsl` read linear metal `F0` from `TESR_AlbedoBuffer` (`albedo.a > 0.5`, fallback `ReflMetalF0`), decode dielectric
-  `F0` from `GBufferV2` (`FDSunVisDecode` / `CapturedNoHighlight`), damp grazing `F90` by `1 - roughness`, and replace `mix(lin, reflected,
+  and `Reflections.fx.hlsl` read linear metal `F0` from `TESR_AlbedoBuffer` (`albedo.a > 0.5`, fallback `ReflMetalF0`); only
+  `ReflectionsComposite` decodes dielectric `F0` from `GBufferV2` (`FDSunVisDecode` / `CapturedNoHighlight`; the D3D9 composite keeps
+  0.04), damp grazing `F90` by `1 - roughness`, and replace `mix(lin, reflected,
   share)` with energy-conserving additive reflection — keeping 100 % of `lin` on metals (preserving direct sun & lamp GGX highlights) and
   attenuating only the diffuse body on dielectrics. Dead `HiZ` and FFX denoiser paths were removed.
 
@@ -266,4 +269,4 @@ material, too rough, past DrawDistance; or nothing was found) the game's cube ma
   lamps and the flashlight unshadowed, the ambient from the light grid at the hit. `Rt/ReflectionsRTBody.glsl` ShadeHit.
 
 ## Idle targets (2026-11-12)
-With `[Main.Main.Performance] TargetReleaseSeconds` above 0 (default 20) the texture manager keeps 1 x 1 stand-ins in place of this effect's render targets while it is off (not made at start-up when it starts off; released that many seconds after it is switched off; made again, zero filled, before the frame draws when it is switched on). Which targets and why that is safe here: the four screen buffers. The water and env-map game shaders declare TESR_ReflectionsBuffer and read it only behind TESR_RTWaterData.x / TESR_ReflReplace.x (0 while off); their cached pointer is cleared at the swap. Not the cube maps, the RT images or the material buffer (made by hand). A new reader or writer of these targets outside the effect's own switch, or a copy of their pointers kept past a frame, breaks this: then answer false in `TargetParkable` (the header). See `core/TextureManager.h`.
+With `[Main.Main.Performance] TargetReleaseSeconds` above 0 (default 0 since 2026-11-27, so this is off unless set) the texture manager keeps 1 x 1 stand-ins in place of this effect's render targets while it is off (not made at start-up when it starts off; released that many seconds after it is switched off; made again, zero filled, before the frame draws when it is switched on). Which targets and why that is safe here: the four screen buffers. The water and env-map game shaders declare TESR_ReflectionsBuffer and read it only behind TESR_RTWaterData.x / TESR_ReflReplace.x (0 while off); their cached pointer is cleared at the swap. Not the cube maps, the RT images or the material buffer (made by hand). A new reader or writer of these targets outside the effect's own switch, or a copy of their pointers kept past a frame, breaks this: then answer false in `TargetParkable` (the header). See `core/TextureManager.h`.

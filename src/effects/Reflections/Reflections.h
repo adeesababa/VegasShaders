@@ -106,7 +106,7 @@ public:
 		// UNOFFICIAL 2026-11-07 the RT reflection denoiser (core/RtReflDenoise.h, docs/next/RT-REFLECTION-DENOISER.md): in place of Temporal +
 		// Blur X / Y on frames the RT trace runs (native frames, not under DLSS RR); false: the old path exactly as before
 		bool	RtDenoiser;
-		int		RtDenoiserCore;		// 0 ours (ReBLUR-style), 1 AMD FidelityFX Reflections (ported; A/B)
+		int		RtDenoiserCore;		// 0 ours (ReBLUR-style); the AMD FidelityFX core 1 was pruned 2026-11-19 (1 maps to 2, ours too); RtReflDenoise ignores it
 		float	RtDenoiserHistory;	// frames of history at most (rough surfaces)
 		float	RtDenoiserMirrorHistory;	// frames of history at the mirror limit (growing to History by roughness 0.25)
 		int		RtMirrorJitter;			// UNOFFICIAL 2026-11-08 (perf-reflfix4) 0 off, 1 with the denoiser, 2 also under DLSS RR

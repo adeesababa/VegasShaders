@@ -26,7 +26,7 @@ Enable and skip rules (all in the effect's own render entry):
   in interiors, underwater, or when the day light is 0.5 or less (night, and the dark part of dawn and dusk).
 - No weather or menu rule is in the GodRays code itself. The menu-open case was not traced beyond the frame call (see section 9).
 - Rect frames (RenderScale, TESR_RenderScale / RenderRect active): the dedicated D3D9 path still runs, with its passes limited to the
-  rect; the packed (legacy) path draws nothing in a rect frame; the Vulkan path is off in rect frames (section 7).
+  rect; the packed (legacy) path draws nothing in a rect frame; the Vulkan path runs in rect frames too since 2026-11-27 (section 7).
 - Once a skip decision is made the frame is left as it is (input = output), and no frame-chain commit happens for that frame.
 - SkipIdle (section 5 / 6): with the sun well outside the view and the sky known to be empty, the effect draws nothing for that frame.
 
@@ -99,7 +99,7 @@ in the headers; the code uses the name without it). Defaults are the toml values
 | Shaders.GodRays.Main | LightShaftPasses | float | 8 | DEAD: copied to TESR_GodRaysData.x, read by no shader ("Not used" in the defaults file) |
 | Shaders.GodRays.Main | Luminance | float | 0.8 | threshold for sky brightness that casts rays; lower = more sky casts rays. Sets the light-mask ramp width (about 15 times this value in luma). |
 | Shaders.GodRays.Main | SunGlareEnabled | bool | true | DEAD: read into a C++ member, used nowhere (the defaults file says it scales with the weather sun glare; no code does that) |
-| Shaders.GodRays.Main | TimeEnabled | bool | false | when on, ray attenuation grows with the sun's height (0.2 at the horizon to 4 high; blend by the sun's height to the power 4) instead of a constant 1 |
+| Shaders.GodRays.Main | TimeEnabled | bool | false | when on, ray attenuation is multiplied by lerp(0.2, 4, low^4), low = 0 with the sun overhead and 1 at the horizon: 4 at the horizon, 0.2 overhead, so the rays are strongest at sunrise and sunset (instead of a constant 1) |
 | Shaders.GodRays.Main | SunsetGlareFix | bool | true | when on, the sunset colour boost is applied to the glare near the horizon only (see 6). Off: the boost is applied with the sun high and not at sunset (red tint all day). A missing key counts as on. |
 | Shaders.GodRays.Main | SkipEmpty | bool | false | exact speed-up: the light mask's maximum is reduced to 1 x 1; if zero, the blur passes return black at once |
 | Shaders.GodRays.Main | SkipIdle | bool | true | speed-up that is not exact in one case, using a check that is one or more frames old: draw nothing while the sun is well out of view and the sky is dim (section 6). Its own comments say release default off; the toml value is true. |
@@ -185,8 +185,8 @@ Blur (each of the three passes):
 - Alpha (only Blur3 keeps it): the ray attenuation, otherwise 1.
 - Ray attenuation: the view-space sun direction dotted with the normalised view direction of the pixel, clamped at 0 from below,
   mapped to 0.5 to 1 (0.5 plus half of it), raised to the power 2.5. So it runs from about 0.18 (sun behind the camera) to 1 (sun
-  straight ahead). Times the time factor when TimeEnabled is on (0.2 at the horizon to 4 high, blend by the sun's height to the power
-  4). Forced to 0 when the sun is at or below the horizon (its height not less than 1 in the shader's units).
+  straight ahead). Times the time factor when TimeEnabled is on (lerp(0.2, 4, low^4), low = 0 overhead and 1 at the horizon: 4 at the
+  horizon, 0.2 overhead). Forced to 0 when the sun is at or below the horizon (its height not less than 1 in the shader's units).
 
 Combine:
 - Input = scene (linear light) plus rays (ray buffer 0 after Blur3). Where the rays are exactly zero and SkipIdle is on, the combine
@@ -216,11 +216,11 @@ SkipIdle (approximate, guarded):
 
 Frame-chain and buffers:
 - The combine writes through the frame chain when the target is owned by it (the chain's output is then committed); otherwise the
-  result is copied back into the scene copy. Full target size and format must match the scene copy (checked; mismatch = no rays).
+  result is copied back into the scene copy. Full target size and format must match the scene copy (checked; on a mismatch the dedicated and packed paths refuse and the generic technique-0 draw, EffectRecord::Render, runs instead; not checked in game).
 - The D3D9 path clears the depth-stencil binding while it draws (leaves the game's depth-stencil bound when the ReShade depth compatibility
   option asks) and restores it after.
 - Scissor: the dedicated D3D9 passes turn scissor off and set their own viewports. The combine restores the caller's scissor state.
-- MSAA targets: not supported (no rays).
+- MSAA targets: the dedicated and packed paths refuse them, and the generic technique-0 draw runs instead (what that looks like, or whether a multisampled frame target occurs at all, was not checked).
 
 Errors and fallbacks:
 - A failed dedicated pass sets dedicatedRenderFailed (the effect uses the legacy path for the session) and restores the scene copy.
@@ -235,8 +235,8 @@ combine's input and output texel by texel; 3 validates the SkipIdle query agains
 
 Selection (C++, effects/GodRays.cpp, the effect's render entry):
 - The Vulkan route is tried first when: the effect has not failed on Vulkan this session, the dedicated path has not failed, and
-  DxvkCompute::PassesOn() is true. PassesOn() = [Main.Main.Performance] NvrDxvkPasses (default true) AND no RenderRect active AND the
-  Vegas Shaders DXVK extension is present ("Available"). Test builds with ProbeLog above 0 skip it.
+  DxvkCompute::PassesOnRect() is true (since 2026-11-27; before, PassesOn()) = [Main.Main.Performance] NvrDxvkPasses (default true) AND the
+  Vegas Shaders DXVK extension is present ("Available"), with no rect test (GodRays.h ExtSupportsRenderRect). Test builds with ProbeLog above 0 skip it.
 - The Vulkan dedicated path (RenderDedicated with the Vulkan flag) also needs: no scissor on the device, the five pipelines made, the
   two samplers, the depth texture (CombineDepth's combined depth), the scene texture, the constants present, and the target sizes
   as the D3D9 path requires. If any fails the same frame goes to the D3D9 dedicated path, then to the legacy path.
@@ -368,8 +368,8 @@ Not done, or changed:
 - The horizon factor of the sky mask (open question 2) is not applied; the attenuation still removes the rays below the horizon.
 - The light mask threshold is 2 x (elevation to the power 8) and the output keeps the averaged colour, scaled by the ramp; the spec does not say whether
   the mask is colour or scalar, so colour was kept.
-- Vulkan frags (GodRaysSkyMask, GodRaysLightMask, GodRaysBlur, GodRaysCombine, GodRaysMaxReduce) are not written.
-- Rect frames: not handled here (the C++ does not draw the Vulkan path in rect frames anyway).
+- Vulkan frags (GodRaysSkyMask, GodRaysLightMask, GodRaysBlur, GodRaysCombine, GodRaysMaxReduce) were not written then; they exist now (Compute/GodRays*.frag).
+- Rect frames: not handled then; the Vulkan path runs in rect frames since 2026-11-27 (section 7).
 
 ## Idle targets (2026-11-12)
-With `[Main.Main.Performance] TargetReleaseSeconds` above 0 (default 20) the texture manager keeps 1 x 1 stand-ins in place of this effect's render targets while it is off (not made at start-up when it starts off; released that many seconds after it is switched off; made again, zero filled, before the frame draws when it is switched on). Which targets and why that is safe here: the ray buffers and the reduction chains are used only from Render, behind the switch. A new reader or writer of these targets outside the effect's own switch, or a copy of their pointers kept past a frame, breaks this: then answer false in `TargetParkable` (the header). See `core/TextureManager.h`.
+With `[Main.Main.Performance] TargetReleaseSeconds` above 0 (default 0 since 2026-11-27, so this is off unless set) the texture manager keeps 1 x 1 stand-ins in place of this effect's render targets while it is off (not made at start-up when it starts off; released that many seconds after it is switched off; made again, zero filled, before the frame draws when it is switched on). Which targets and why that is safe here: the ray buffers and the reduction chains are used only from Render, behind the switch. A new reader or writer of these targets outside the effect's own switch, or a copy of their pointers kept past a frame, breaks this: then answer false in `TargetParkable` (the header). See `core/TextureManager.h`.

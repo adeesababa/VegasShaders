@@ -234,6 +234,12 @@ shared uint s_tileMistMask;
 shared uint s_tileGibCount;
 shared uint s_tileGibIdx[48];
 
+// UNOFFICIAL 2026-12-09 (round 2, owner: geysers "like a game from 2002"): flying blood takes the pools' colour, the game decal's
+// linear albedo (BloodApply.comp DecalAlbedo: the hue over its brightest channel x the level in w), and is lit diffuse only.
+vec3 DecalAlbedo(vec4 c) {
+    return c.rgb / max(max(c.r, max(c.g, c.b)), 1.0e-4) * clamp(c.w, 0.0, 0.5);
+}
+
 void TraceArcFast(vec3 O_jet, vec3 V_jet, float grav, float baseR, float tAge, float phase, float press,
                   bool withDroplets, float minS, float hitS, float maxS, float hitFlag, vec3 hitWorldPos, vec3 arcCol,
                   vec3 rayDir, inout float bestRayT, inout float bestHitT, inout float bestAlpha, inout vec3 bestN, inout float bestThick,
@@ -363,15 +369,18 @@ float BloodGetHeightFog(float fogDist, float falloff, vec3 hitPos, float hitDist
     const float z0 = cb.world.z - (-10000.0 + heightOffset * 1000.0);
     const float x = falloff * stepV.z;
     float series;
+    float zRef = z0 + stepV.z;
     if (abs(x) < 0.01) {
         const float a = 32.0 * x;
         const float num = 1.0 - a / 2.0 + a * a / 6.0 - a * a * a / 24.0 + a * a * a * a / 120.0;
         const float den = 1.0 - x / 2.0 + x * x / 6.0 - x * x * x / 24.0 + x * x * x * x / 120.0;
         series = 32.0 * num / den;
     } else {
-        series = (1.0 - exp(-32.0 * x)) / (1.0 - exp(-x));
+        // UNOFFICIAL 2026-12-09 (audit): as VolumetricFog.glsl getHeightFog, a ray going down summed from its last step (exp(-32 x) overflowed to Inf / Inf)
+        series = (1.0 - exp(-32.0 * abs(x))) / (1.0 - exp(-abs(x)));
+        zRef += x < 0.0 ? eyeVector.z - stepV.z : 0.0;
     }
-    const float fog = stepDist * exp(-falloff * (z0 + stepV.z)) * series;
+    const float fog = stepDist * exp(-falloff * zRef) * series;
     return fog * saturate(fogDist / max(hitDist, 0.0001));
 }
 
@@ -491,7 +500,9 @@ void EvalPointLamps(vec3 hitPos, vec3 N, vec3 V, vec3 rayDir, out vec3 lampDiff,
     }
 }
 
-vec3 ShadeBloodLiquid(vec3 hitPos, vec3 N, vec3 rayDir, float thick, float edgeTrans, float dropVar, vec3 bloodCol, bool bMovie) {
+vec3 ShadeBloodLiquid(vec3 hitPos, vec3 N, vec3 rayDir, float thick, float edgeTrans, float dropVar, vec3 bloodAlb, bool bMovie) {
+    // UNOFFICIAL 2026-12-09 (round 2): the decal's own albedo (DecalAlbedo, the pools' colour), lit by diffuse light only. Removed: the
+    // made-up clotCore / rubyThin colours, the subsurface rim glow, the wet environment sheen and the sun / lamp specular highlights.
     const vec3 toSun = normalize(cb.sunDir.xyz + vec3(0.0, 0.0, 1.0e-5));
     const vec3 sunCol = cb.sunColor.rgb * cb.sunDir.w;
     const vec3 shE = cb.skySH[0].rgb + cb.skySH[1].rgb * N.y + cb.skySH[2].rgb * N.z + cb.skySH[3].rgb * N.x;
@@ -500,10 +511,7 @@ vec3 ShadeBloodLiquid(vec3 hitPos, vec3 N, vec3 rayDir, float thick, float edgeT
     const float sunVis = SampleSunShadow(hitPos, N);
 
     const vec3 V = -rayDir;
-    const float ndlRaw = dot(N, toSun);
-    const float sunLit = pow(saturate(ndlRaw), 1.35) * sunVis;
-    const float wrapSub = saturate(ndlRaw * 0.5 + 0.5);
-    const float backLit = pow(saturate(dot(rayDir, toSun)), 2.0);
+    const float sunLit = saturate(dot(N, toSun)) * sunVis;
     const float hemi = saturate(N.z * 0.5 + 0.5);
     const vec3 topAmb = ambSafe * mix(0.28, 1.15, hemi);
     const float groundLobe = clamp(0.45 - 0.55 * N.z, 0.0, 1.0);
@@ -512,31 +520,8 @@ vec3 ShadeBloodLiquid(vec3 hitPos, vec3 N, vec3 rayDir, float thick, float edgeT
     vec3 lampDiff, lampSss, lampSpec;
     EvalPointLamps(hitPos, N, V, rayDir, lampDiff, lampSss, lampSpec);
 
-    const vec3 bCol = clamp(bloodCol, vec3(0.005), vec3(1.0));
-    const vec3 bNorm = clamp(bCol / max(max(bCol.r, max(bCol.g, bCol.b)), 1.0e-4), vec3(0.005), vec3(1.0));
-    const vec3 bDeep = pow(bNorm, vec3(1.15));
-    const vec3 bCal  = mix(bDeep, bNorm, 0.35);
-
-    // Decal-calibrated crimson core + translucent ruby rim matching surface blood & impact particles
-    const vec3 clotCore = mix(mix(vec3(0.0008), vec3(0.042), bCal), mix(vec3(0.0012), vec3(0.068), bCal), dropVar);
-    const vec3 rubyThin = mix(mix(vec3(0.0018), vec3(0.095), bCal), mix(vec3(0.0028), vec3(0.155), bCal), dropVar);
-    const float ndv = saturate(dot(N, V));
-    const float thinFactor = saturate(edgeTrans * 0.72 + pow(1.0 - ndv, 2.2) * 0.45);
-    const vec3 diffuseLit = clotCore * (topAmb * 0.78 + groundBounce + sunCol * sunLit + lampDiff);
-    const vec3 sssLight = sunCol * (sunVis * (0.18 + 0.65 * wrapSub + 1.05 * backLit)) + lampSss + ambSafe * 0.24;
-    const vec3 sss = rubyThin * thinFactor * sssLight;
-
-    // Restrained dielectric wet sheen + tight sun/lamp specular pinpoint (no outdoor grey sky wash)
-    const vec3 R = reflect(rayDir, N);
-    const float skyRefl = smoothstep(-0.08, 0.34, R.z);
-    const vec3 envLight = ambSafe + lampDiff * 0.40;
-    const vec3 skyTint = envLight * mix(0.08, 0.36, skyRefl);
-    const float fres = 0.012 + 0.065 * pow(1.0 - ndv, 5.0);
-    const vec3 wetEnv = skyTint * fres * mix(0.35, 1.0, skyRefl);
-    const vec3 H = normalize(toSun + V);
-    const float specSun = pow(saturate(dot(N, H)), 240.0) * 0.24 * sunVis;
-    const vec3 specTint = mix(vec3(1.0), 0.72 + 0.28 * bNorm, 0.38);
-    return diffuseLit + sss + wetEnv * clamp(thick, 0.5, 1.0) + (sunCol * specSun + lampSpec * 0.65) * specTint;
+    const vec3 alb = max(bloodAlb, vec3(0.0));
+    return alb * (topAmb * 0.78 + groundBounce + sunCol * sunLit + lampDiff);
 }
 
 mat3 EulerMat(vec3 r) {
@@ -578,14 +563,8 @@ vec3 ShadeGibMeat(vec3 hitPos, vec3 N, vec3 rayDir, float boneMask, float varSee
     const vec3 boneAlb = vec3(0.24, 0.19, 0.14);
     const vec3 alb = mix(meatAlb, boneAlb, saturate(boneMask));
 
-    const vec3 R = reflect(rayDir, N);
-    const float skyRefl = smoothstep(-0.08, 0.34, R.z);
-    const vec3 envLight = ambSafe + lampDiff * 0.35;
-    const vec3 skyTint = envLight * mix(0.08, 0.45, skyRefl);
-    const vec3 H = normalize(toSun + V);
-    const float wetSpec = pow(saturate(dot(N, H)), 240.0) * mix(0.08, 0.05, saturate(boneMask)) * sunVis;
-    const float fres = 0.006 + 0.026 * pow(1.0 - saturate(dot(N, V)), 4.5);
-    return alb * (topAmb * 0.78 + groundBounce + sunCol * sunLit + lampDiff) + sunCol * wetSpec + lampSpec * mix(0.7, 0.45, saturate(boneMask)) + skyTint * fres * mix(0.35, 1.0, skyRefl);
+    // 2026-12-09 (owner: gib globs keep a sheen the geysers lost): diffuse light only, as ShadeBloodLiquid.
+    return alb * (topAmb * 0.78 + groundBounce + sunCol * sunLit + lampDiff);
 }
 
 vec3 FilmicCompress(vec3 c) {
@@ -911,7 +890,7 @@ void main() {
     float bestThick = 1.0;
     float bestEdgeTrans = 0.25;
     float bestVar = 0.5;
-    vec3 bestCol = vec3(0.68, 0.02, 0.015);
+    vec3 bestCol = vec3(0.0078, 0.0001, 0.0001);	// (2026-12-09: a decal albedo now, not a hue)
 
     // 1. Multi-Stream Pulsing 3D Arterial Geysers (pure ALU over tile-culled streams)
     for (uint s = 0u; s < hitStreamN; s++) {
@@ -924,7 +903,7 @@ void main() {
         const vec4 sVel = s_streamVel[s];
         const vec4 sHit = s_streamHitPos[s];
         TraceArcFast(g.originAge.xyz, sVel.xyz, g.meta.x, baseR, g.originAge.w, sVel.w, sHit.w,
-                     sub == 0, sMeta.x, sMeta.y, sMeta.w, sMeta.z, sHit.xyz, cb.geyserColor[gi].rgb,
+                     sub == 0, sMeta.x, sMeta.y, sMeta.w, sMeta.z, sHit.xyz, DecalAlbedo(cb.geyserColor[gi]),
                      rayDir, bestRayT, bestHitT, bestAlpha, bestN, bestThick, bestEdgeTrans, bestVar, bestCol);
     }
 
@@ -934,7 +913,7 @@ void main() {
         const vec4 stEnd = s_stEnd[s];
         const vec4 stVel = s_stVel[s];
         const vec4 stAttr = s_stAttr[s];
-        const vec3 stCol = s_stCol[s].rgb;
+        const vec3 stCol = DecalAlbedo(s_stCol[s]);
         const vec3 P_start = stStart.xyz;
         const float chunkR = stStart.w;
         const vec3 P_end = stEnd.xyz;
@@ -1018,7 +997,7 @@ void main() {
     // Brief chunkier dark impact puff (tested only for bursts touching this tile)
     float mistAlpha = 0.0;
     float mistDist = sceneDist;
-    vec3 mistSrcCol = vec3(0.68, 0.02, 0.015);
+    vec3 mistSrcCol = vec3(0.0078, 0.0001, 0.0001);	// decal albedo
     if (s_tileMistMask != 0u) {
         for (int i = 0; i < burstCount; i++) {
             if ((s_tileMistMask & (1u << uint(i))) == 0u) continue;
@@ -1039,7 +1018,7 @@ void main() {
                     if (mCov > mistAlpha) {
                         mistAlpha = mCov;
                         mistDist = tMid;
-                        mistSrcCol = b.color.rgb;
+                        mistSrcCol = DecalAlbedo(b.color);
                     }
                 }
             }
@@ -1096,7 +1075,7 @@ void main() {
                                     const float chordTr = sqrt(max(1.0 - td2 / max(trR * trR, 1.0e-4), 0.0));
                                     bestEdgeTrans = saturate(0.42 + (1.0 - chordTr) * 0.58);
                                     bestVar = Hash11(seedAbs + ftr * 19.3);
-                                    bestCol = gc.color.rgb;
+                                    bestCol = DecalAlbedo(gc.color);
                                 }
                             }
                         }
@@ -1148,11 +1127,7 @@ void main() {
     // Composite blood mist behind 3D gore streaks
     if (mistAlpha > 0.01) {
         const float mFade = (1.0 - smoothstep(fadeStart, fadeEnd, mistDist)) * saturate(cb.params.x);
-        const vec3 mCol = clamp(mistSrcCol, vec3(0.005), vec3(1.0));
-        const vec3 bNormM = clamp(mCol / max(max(mCol.r, max(mCol.g, mCol.b)), 1.0e-4), vec3(0.005), vec3(1.0));
-        const vec3 bDeepM = pow(bNormM, vec3(1.15));
-        const vec3 bCalM  = mix(bDeepM, bNormM, 0.35);
-        const vec3 mistCol = mix(vec3(0.0008), vec3(bMovie ? 0.065 : 0.050), bCalM);
+        const vec3 mistCol = mistSrcCol;	// (2026-12-09) the decal albedo, not the old 0.050 / 0.065 made-up colour
         const vec3 mistW = cb.world.xyz + rayDir * mistDist;
         const float mistVis = SampleSunShadow(mistW, vec3(0.0, 0.0, 1.0));
         vec3 mistLampDiff, mistLampSss, mistLampSpec;
@@ -1200,9 +1175,9 @@ void main() {
         float beadThick = 0.0;
         float beadAge = 0.0;
         vec2 beadGrad = vec2(0.0);
-        vec3 beadCol = vec3(0.68, 0.02, 0.015);
+        vec3 beadCol = vec3(0.0078, 0.0001, 0.0001);	// decal albedo
         float trailThick = 0.0;
-        vec3 trailCol = vec3(0.68, 0.02, 0.015);
+        vec3 trailCol = vec3(0.0078, 0.0001, 0.0001);	// decal albedo
 
         for (int i = 0; i < lensCount; i++) {
             const LensDrop d = cb.lensDrops[i];
@@ -1245,12 +1220,12 @@ void main() {
                             beadThick = core0;
                             beadAge = life;
                             beadGrad = -normalize(dv0 + vec2(1e-5)) * clamp(length(u0), 0.15, 1.0);
-                            beadCol = d.color.rgb;
+                            beadCol = DecalAlbedo(d.color);
                         }
                         const float t0 = tex0.g * 0.42 * fadeOut;
                         if (t0 > trailThick) {
                             trailThick = t0;
-                            trailCol = d.color.rgb;
+                            trailCol = DecalAlbedo(d.color);
                         }
                     }
                 }
@@ -1268,7 +1243,7 @@ void main() {
                             beadThick = beadTex;
                             beadAge = life;
                             beadGrad = -normalize(dv + vec2(1e-5)) * clamp(length(u1), 0.15, 1.0);
-                            beadCol = d.color.rgb;
+                            beadCol = DecalAlbedo(d.color);
                         }
                     }
                 }
@@ -1284,7 +1259,7 @@ void main() {
                         beadThick = thick;
                         beadAge = life;
                         beadGrad = -normalize(dv + vec2(1e-5)) * normR;
-                        beadCol = d.color.rgb;
+                        beadCol = DecalAlbedo(d.color);
                     }
                 }
 
@@ -1304,7 +1279,7 @@ void main() {
                             beadThick = sThick;
                             beadAge = life;
                             beadGrad = -normalize(sdv + vec2(1e-5)) * normS;
-                            beadCol = d.color.rgb;
+                            beadCol = DecalAlbedo(d.color);
                         }
                     }
                 }
@@ -1321,7 +1296,7 @@ void main() {
                     const float film = sqrt(max(0.0, 1.0 - normT * normT)) * 0.34 * topSoft * (1.0 - 0.30 * tY) * fadeOut;
                     if (film > trailThick) {
                         trailThick = film;
-                        trailCol = d.color.rgb;
+                        trailCol = DecalAlbedo(d.color);
                     }
                 }
             }
@@ -1329,7 +1304,7 @@ void main() {
 
         if (trailThick > 0.01) {
             const float opFilm = smoothstep(0.01, 0.20, trailThick) * saturate(cb.params.x);
-            const vec3 tCol = clamp(trailCol, vec3(0.005), vec3(1.0));
+            const vec3 tCol = max(trailCol, vec3(1.0e-7));
             const vec3 tNorm = clamp(tCol / max(max(tCol.r, max(tCol.g, tCol.b)), 1.0e-4), vec3(0.02), vec3(1.0));
             const vec3 filmSigma = mix(vec3(9.5), vec3(1.2), pow(tNorm, vec3(0.65)));
             const vec3 filmCol = sLin * exp(-filmSigma * (trailThick * 2.0));
@@ -1338,17 +1313,14 @@ void main() {
 
         if (beadThick > 0.02) {
             const float op = smoothstep(0.04, 0.22, beadThick) * smoothstep(0.0, 0.25, cb.params.x);
-            const vec3 bCol = clamp(beadCol, vec3(0.005), vec3(1.0));
-            const vec3 bNorm = clamp(bCol / max(max(bCol.r, max(bCol.g, bCol.b)), 1.0e-4), vec3(0.005), vec3(1.0));
-            const vec3 bDeepL = pow(bNorm, vec3(1.15));
+            const vec3 bCol = max(beadCol, vec3(1.0e-7));
+            const vec3 bNorm = clamp(bCol / max(max(bCol.r, max(bCol.g, bCol.b)), 1.0e-7), vec3(0.005), vec3(1.0));
             const vec3 beadSigma = mix(vec3(42.0), vec3(5.5), pow(bNorm, vec3(0.65)));
             const vec3 beer = exp(-beadSigma * (beadThick * 2.5));
             const vec3 lensLight = clamp(cb.ambient.rgb + cb.sunColor.rgb * cb.sunDir.w * 0.45, vec3(0.045), vec3(1.15));
-            const vec3 deepLens = mix(vec3(0.0008), vec3(bMovie ? 0.068 : 0.052), mix(bDeepL, bNorm, 0.35)) * lensLight;
-            const float lightLum = max(lensLight.r, max(lensLight.g, lensLight.b));
-            const float rimSpec = pow(saturate(dot(normalize(vec3(beadGrad, 0.65)), normalize(vec3(-0.4, -0.6, 0.7)))), 110.0) * 0.28 * lightLum * (1.0 - beadAge * 0.7);
-            const vec3 rimTint = mix(vec3(1.0), 0.75 + 0.25 * bNorm, 0.35);
-            const vec3 dropCol = sLin * beer * 0.20 + deepLens * (1.0 - beer) + rimTint * rimSpec;
+            // (2026-12-09) the decal albedo, diffuse light only: the made-up 0.052 / 0.068 colour and the rim highlight are gone
+            const vec3 deepLens = beadCol * lensLight;
+            const vec3 dropCol = sLin * beer * 0.20 + deepLens * (1.0 - beer);
             sLin = mix(sLin, dropCol, op * 0.98);
         }
     }

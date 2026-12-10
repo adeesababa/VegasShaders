@@ -169,16 +169,17 @@ void TerrainShaders::UpdateSettings() {
 	// [Main.Main.ReducedQuality] ParallaxLite suggests a shorter terrain parallax reach: 1024 units at 1440p, where the user
 	// saw no difference from 2048 in a rocky desert view and it saved 0.8 ms on top of the lite search. Scaled with the
 	// screen height, since a bump's size on screen is (screen height / distance): 768 at 1080p, 1536 at 4K. It is written
-	// into Shaders.Terrain.Parallax MaxDistance ONCE, when ParallaxLite is switched on (menu, preset, or a config that turns
-	// it on), and only if MaxDistance is longer; after that MaxDistance is the player's to change and stays as set. (Until
+	// into Shaders.Terrain.Parallax MaxDistance ONCE, by the SettingsVersion 65 migration of an old config that had ParallaxLite on
+	// (since 2026-12-09 no longer on a menu or preset switch-on: the shipped pair is ParallaxLite on with 9392), and only if MaxDistance is longer; after that MaxDistance is the player's to change and stays as set. (Until
 	// 2026-10-12 it was a cap applied every frame, so MaxDistance could not be raised while ParallaxLite was on.)
 	// SettingsVersion 65 does the same once for configs that already had ParallaxLite on (SettingManager.cpp).
 	{
-		static bool seen = false, wasLite = false;
+		static bool seen = false;
 		const bool lite = TheSettingManager->SettingsMain.Main.ParallaxLite;
-		const bool switchedOn = lite && (seen ? !wasLite : ParallaxLiteDistanceMigrationPending);
+		// (2026-12-09 audit) only the one-time migration of an old config writes the suggestion now. A later off/on in the menu
+		// rewrote the shipped 9392 to 1024 (768 at 1080p) and saved it, though the text above says MaxDistance is then the player's.
+		const bool switchedOn = lite && !seen && ParallaxLiteDistanceMigrationPending;
 		seen = true;
-		wasLite = lite;
 		ParallaxLiteDistanceMigrationPending = false;
 		if (switchedOn && TheRenderManager && TheRenderManager->height) {
 			const int suggested = (int)(1024.0f * TheRenderManager->height / 1440.0f + 0.5f);

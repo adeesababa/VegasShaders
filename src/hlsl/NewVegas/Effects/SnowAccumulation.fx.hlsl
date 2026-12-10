@@ -55,6 +55,11 @@ uniform sampler2D TESR_CapturedNormalsBuffer : register(s11) = sampler_state {
 uniform sampler2D TESR_MaterialBuffer : register(s12) = sampler_state {
     ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = POINT; MINFILTER = POINT; MIPFILTER = NONE; };
 uniform float4 TESR_MaterialBufferData;
+// UNOFFICIAL 2026-12-09 Footprints (core/FootPrints.h): the worn soles, read from the meshes. Left foot u 0..0.5, right 0.5..1; R = how
+// much it presses, G = 0.5 - distance to the outline / 16 (units). Declared last (samplers bind by declaration order).
+uniform sampler2D TESR_FootShapes : register(s13) = sampler_state {
+    ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = LINEAR; MINFILTER = LINEAR; MIPFILTER = NONE; };
+uniform float4 TESR_FootShapeData;	// x: left sole ready, y: right, z: the image's span (units), w: Footprints on (the prints are at the ankle)
 #include "includes/CoverMap.hlsl"
 
 static const int KernelSize = 24;
@@ -262,6 +267,26 @@ static const float2 SnowSmoothTaps[12] = {
 uniform float4 TESR_CoverMapFeet[24];	// xyz: centre (relative to the camera), w: side (+ left foot) x (heading in whole degrees + 0.99 x depth); 0: none
 uniform float4 TESR_CoverMapFeetData;	// xy, z: a circle round all of them (relative to the camera; z <= 0: none), w: a print's half length
 
+// UNOFFICIAL 2026-12-09 Footprints: a print from the feet sits at the ankle. Its sole read from the worn boot: true and
+// contact_v (0..1) / dist_v (units to the outline, negative inside). Otherwise d moves to the mid-foot (the drawn soles' centre).
+bool FootShapeAt(inout float2 d, float2 ahead_v, float packed_w, out float contact_v, out float dist_v)
+{
+	contact_v = 0.0f; dist_v = 16.0f;
+	[branch] if (TESR_FootShapeData.w < 0.5f) return false;
+	float slot_v = packed_w > 0.0f ? 0.0f : 1.0f;	// + = the left foot
+	[branch] if ((slot_v < 0.5f ? TESR_FootShapeData.x : TESR_FootShapeData.y) < 0.5f) {
+		d -= ahead_v * 4.5f;
+		return false;
+	}
+	float2 local_v = float2(dot(d, ahead_v), dot(d, float2(-ahead_v.y, ahead_v.x)));
+	float2 uv = (local_v - float2(-14.0f, -20.0f)) / max(TESR_FootShapeData.z, 1.0f);
+	[branch] if (any(uv <= 0.0f) || any(uv >= 1.0f)) return true;
+	float4 t_v = tex2Dlod(TESR_FootShapes, float4((slot_v + uv.x) * 0.5f, uv.y, 0.0f, 0.0f));
+	contact_v = t_v.r;
+	dist_v = (0.5f - t_v.g) * 16.0f;
+	return true;
+}
+
 float SnowFootprint(float3 rel_v)
 {
 	// UNOFFICIAL 2026-10-28 (macintroll: "footsteps are a nice addition but shape is weird, should be a single blob"): one soft oval per
@@ -275,16 +300,20 @@ float SnowFootprint(float3 rel_v)
 	[loop] for (int i = 0; i < 24; i++) {
 		float4 foot_v = TESR_CoverMapFeet[i];
 		float2 d = rel_v.xy - foot_v.xy;
-		[branch] if (foot_v.w != 0.0f && dot(d, d) < 4.0f * half * half && abs(rel_v.z - foot_v.z) < 40.0f) {
+		float reach_v = TESR_FootShapeData.w > 0.5f ? max(2.0f * half + 4.5f, 30.0f) : 2.0f * half;
+		[branch] if (foot_v.w != 0.0f && dot(d, d) < reach_v * reach_v && abs(rel_v.z - foot_v.z) < 40.0f) {
 			float packed_v = abs(foot_v.w);
 			float heading_v = floor(packed_v) * (3.14159265f / 180.0f);
 			float sn_depth = frac(packed_v) / 0.99f;
 			float2 ahead_v;
 			sincos(heading_v, ahead_v.y, ahead_v.x);
+			float contact_v, dist_v;
+			bool shaped_v = FootShapeAt(d, ahead_v, foot_v.w, contact_v, dist_v);
 			// along the heading, and sideways away from the path (mirrored for the right foot)
 			float2 qq = float2(dot(d, ahead_v), dot(d, float2(-ahead_v.y, ahead_v.x)) * sign(foot_v.w));
 			float shape_v;
-			[branch] if (boot_v) {
+			[branch] if (shaped_v) shape_v = contact_v;
+			else [branch] if (boot_v) {
 				float toes_v = length((qq - float2(0.26f * half, -0.05f * half)) / float2(0.66f * half, 0.40f * half));
 				float heel_v = length((qq - float2(-0.58f * half, 0.0f)) / float2(0.36f * half, 0.31f * half));
 				shape_v = 1.0f - smoothstep(0.8f, 1.05f, min(toes_v, heel_v));
@@ -779,15 +808,19 @@ float SA5_SnowFootprint(float3 rel_v, out float2 relief_v)
 	[branch] if (TESR_CoverMapFeetData.z <= 0.0f || dot(from_all, from_all) > TESR_CoverMapFeetData.z * TESR_CoverMapFeetData.z) return -1.0f;
 	float best_v = 0.0f;
 	float near_any = 0.0f;
+	float reach_v = TESR_FootShapeData.w > 0.5f ? max(2.0f * abs(foot_half_size) + 4.5f, 30.0f) : 2.0f * abs(foot_half_size);
 	[loop] for (int i = 0; i < 24; i++) {
 		float4 foot_v = TESR_CoverMapFeet[i];
 		float2 d = rel_v.xy - foot_v.xy;
-		[branch] if (foot_v.w != 0.0f && dot(d, d) < 4.0f * foot_half_size * foot_half_size && abs(rel_v.z - foot_v.z) < 40.0f) {
+		[branch] if (foot_v.w != 0.0f && dot(d, d) < reach_v * reach_v && abs(rel_v.z - foot_v.z) < 40.0f) {
 			float packed_v = abs(foot_v.w);
 			float heading_v = floor(packed_v) * (3.14159265f / 180.0f);
 			float sn_depth = frac(packed_v) / 0.99f;
 			float2 ahead_v;
 			sincos(heading_v, ahead_v.y, ahead_v.x);
+			// UNOFFICIAL 2026-12-09 Footprints: the worn sole's own outline (its distance in half lengths, as the drawn sole's)
+			float contact_v, dist_v;
+			bool shaped_v = FootShapeAt(d, ahead_v, foot_v.w, contact_v, dist_v);
 			float2 qq = float2(dot(d, ahead_v), dot(d, float2(-ahead_v.y, ahead_v.x)) * sign(foot_v.w));
             // Connected sole: rounded forefoot, narrower arch, rounded heel.
             // q.y is already mirrored for left/right by the original foot data.
@@ -796,7 +829,8 @@ float SA5_SnowFootprint(float3 rel_v, out float2 relief_v)
             float heel_v = length((sole_v - float2(-0.59f, 0.0f)) / float2(0.34f, 0.30f)) - 1.0f;
             float arch_v = length((sole_v - float2(-0.16f, 0.045f)) / float2(0.47f, 0.255f)) - 1.0f;
             float sole_distance = SA_SmoothMin(SA_SmoothMin(toes_v, arch_v, 0.20f), heel_v, 0.20f);
-            best_v = max(best_v, sn_depth * (1.0f - smoothstep(-0.12f, 0.10f, sole_distance)));
+            if (shaped_v) sole_distance = dist_v / max(abs(foot_half_size), 1.0f);
+            best_v = max(best_v, sn_depth * (shaped_v ? contact_v : (1.0f - smoothstep(-0.12f, 0.10f, sole_distance))));
             // Bell-shaped bands on opposite sides of the sole contour.
             float inner_width = max(SA_FootInnerWidth, 0.001f);
             float outer_width = max(SA_FootOuterWidth, 0.001f);

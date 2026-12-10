@@ -9,17 +9,17 @@
 // | layout | forward record | LAMPS_DEFERRED 1 / 3 record (sun kept) | lighting-free, sun, PBRSun | lighting-free, sun, PBRDiffuse | lighting-free, no sun |
 // |---|---|---|---|---|---|
 // | without GBufferV2 (CAPTURED_NORMALS_ON 3) | 1 | keep (+ the old mark: COLOR2.a 1.01..1.99) | 3 + keep | 5 + keep | 7 + keep |
-// | GBufferV2 (CAPTURED_NORMALS_ON 4) | 1 | 5 + keep (FD_LAMPS_CODE) | 1 + keep (model: COLOR2.r's specular bit) | 1 + keep | 3 + keep |
+// | GBufferV2 (CAPTURED_NORMALS_ON 4) | 1 | 5 + keep (FD_LAMPS_CODE: planned, no shader writes it) | 1 + keep (model: COLOR2.r's specular bit) | 1 + keep | 3 + keep |
 //
 // UNOFFICIAL 2026-11-14 (claude/fd-interiors, DeferredRenderer 1: core/DeferredRenderer.h) the "sun kept" records: LAMPS_DEFERRED 1 (the
 // DeferredLamps many-lamp records) and 3 (every lit family's lamps-deferred record). Their lamps are the lamp pass's, their sun stays in the
-// colour. Under GBufferV2 they write FD_LAMPS_V2_BASE + keep (5..6), so the lamp pass lights them (a > 1) and DeferredSun does not (its test
-// is a in (1, 2]): every deferred pixel is lit by each pass exactly once, a LAMPS_DEFERRED 1 / 3 pixel and a lighting-free one now told apart.
+// colour. Under GBufferV2 they were to write FD_LAMPS_V2_BASE + keep (5..6), so the lamp pass lights them (a > 1) and DeferredSun does not (its
+// test is a in (1, 2]). No shader writes 5..6 now (2026-12-09 audit: the v2 writers use FD_LF_CODE, 1..2 or 3..4; the renderer is fixed at mode 2).
 // Without v2 they keep the older code (keep alone + COLOR2.a's mark), which the passes already tell apart.
 //
 // Unwritten: 0 (CapturedCoverage's x 0 too). "No sun" = light 0 was a lamp (POINT, the table family's OPT, e.g. SLS2035) or the eye's EyeLight.
 // GBufferV2 (its rules, Includes/CapturedNormals.hlsl): COLOR2.r = model + 16 x specular bit + 0.49 x metal; models 8 hair, 9 eye, 10 unlit
-// get no sun from the pass either. (DeferredSun.h's old refusal of spans with both kinds is gone, 2026-11-14 fd-fixes: FD_LAMPS_CODE tells
+// get no sun from the pass either. (DeferredSun.h's old refusal of spans with both kinds is gone, 2026-11-14 fd-fixes: the alpha codes tell
 // them apart on both layouts.) fp16 keeps keep to 1/1024 (v2 1..2) .. 1/256 (bases 5, 7).
 // Readers: FDSunDeferredPixel / FDSunSpecular / FDLightFreeKeep (DeferredSun.hlsl), FDLightFreePixel / FDAddedLightKeep (DeferredLamps.hlsl,
 // FlashlightDeferred.hlsl), and the path tracer's gFlashOwn (Compute/Rt/RtPathTrace.comp: COLOR1.a < 0.5 = unwritten, unchanged by this).

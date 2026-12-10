@@ -827,7 +827,8 @@ bool TAAEffect::UpscaleRun(IDirect3DDevice9* Device, bool resolveDepth, bool has
 	// Fold smooth puddle / wet-mirror film into ReactiveMask so TSR / FSR 3.1 under RenderScale < 1
 	// do not smear mirror reflections using the flat ground's motion vectors.
 	if (DeferredWetness::FilmReady()) {
-		ReactiveMask::AddWetFilm(Device, DeferredWetness::FilmTexture, renderWidth, renderHeight);
+		ReactiveMask::AddWetFilm(Device, DeferredWetness::FilmTexture, renderWidth, renderHeight,
+			CapturedNormals::MaterialData.x > 0.5f ? CapturedNormals::MaterialTexture : nullptr);	// 2026-12-08: + grass (ReactiveMask.h)
 	}
 
 	// Fast Compute TSR path when Upscaler == 0 (FSR) and DebugView == 0

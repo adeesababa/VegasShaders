@@ -64,6 +64,19 @@ SimpleFogSkyColor = 20.0            # LEGACY FOG: strong fogs use the weather fo
 SimpleFogHeight = 0.2               # LEGACY FOG: how fast the simple fog thins out with height.
 SimpleFogBlend = 0.5                # LEGACY FOG: overall strength of the simple fog.
 
+[_Shaders.VolumetricFog.NearFog]
+Enabled = true                      # UNOFFICIAL (2026-11-28), live, outdoors: dedicated energy-conserving near atmospheric haze layer (RDR2 / UE5 style) with bounded opacity so foreground/midground geometry gains atmospheric depth separation without turning mid-distance into a wall or touching the sky.
+Opacity = 0.18                      # [0.0-0.85] UNOFFICIAL (2026-11-28), live: maximum opacity cap of the near fog layer (0.12-0.25 = subtle crisp modern atmospheric haze; 0.35-0.60 = misty valley fog). Never darkens shadows or clips to white.
+StartDistance = 250.0               # [0.0-10000.0] UNOFFICIAL (2026-11-28), live: distance from camera (game units, 70 = 1 m; 250 ~ 3.5 m) where near fog starts, keeping weapon, hands, and immediate ground crystal clear.
+Range = 4500.0                      # [200.0-40000.0] UNOFFICIAL (2026-11-28), live: distance span (game units; 4500 ~ 64 m) over which near fog builds up smoothly via exponential transmittance to reach Opacity.
+HeightFalloff = 0.45                # [0.0-1.0] UNOFFICIAL (2026-11-28), live: how strongly near fog thins out above eye level (0 = uniform distance haze; 0.45 = softly hugs roads, canyons, and valleys; 1.0 = tight low ground mist).
+SunScatter = 0.45                   # [0.0-2.0] UNOFFICIAL (2026-11-28), live: shadow-gated warm Henyey-Greenstein sun forward-scattering in the near fog when looking toward the sun.
+NoiseStrength = 0.35                # [0.0-1.0] UNOFFICIAL (2026-11-28), live: subtle animated 3D noise wisps through the near fog layer so the air feels organic rather than a flat depth gradient.
+NightScale = 0.65                   # [0.0-2.0] UNOFFICIAL (2026-11-28), live: multiplier on near fog opacity at night, fading smoothly through dusk.
+ClearWeatherScale = 0.15            # [0.0-1.0] UNOFFICIAL (2026-11-29), live: NearFog opacity multiplier in clear weather (0 = off in clear weather, 1 = constant regardless of weather).
+FoggyWeatherScale = 1.6             # [0.0-3.0] UNOFFICIAL (2026-11-29), live: NearFog opacity multiplier in heavy fog or rainy weather (effective opacity capped at 0.85).
+Saturation = 0.85                   # [0.0-2.0] UNOFFICIAL (2026-11-28), live: colour saturation of the near fog haze (automatically follows sky ambient, weather fog colour, and time of day).
+
 [_Shaders.VolumetricFog.Night]
 GameFogFloorScale = 1.0             # UNOFFICIAL (2026-10-30), [0-2], with [Shaders.VolumetricFog.Main] GameFogFloor: its share by night, fading in through dusk as the other Night settings do. 1 = the game's fog by night too (the game's night fog is heavy: about 32 % at 20000 units in clear weather); 0 = the mod's own night fog only.
 DensityScale = 1.0                  # [0.0-4.0] Multiplier on the mod-authored density (BaseDensity and its noise/wind animation) specifically at night, fading in smoothly through dusk the same way NightAmbientStrength does. 1.0 = no change from daytime. Raise for moodier, thicker night fog; lower for clearer nights. Has no effect on the vanilla-weather-anchored portion of density (WeatherImpact) or in interiors.

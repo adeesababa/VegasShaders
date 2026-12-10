@@ -227,6 +227,8 @@ namespace PbrPop {
 				}
 				return;
 			}
+			// (2026-12-09 audit) the game wrote its own values since our last write (its slider moved): those are the ones a 0 gives back
+			if (Target > 0.0f && (end != Target || start != (std::max)(Target - (OrigEnd - OrigStart), 1.0f))) { OrigStart = start; OrigEnd = end; }
 			const float wantStart = (std::max)(want - (OrigEnd - OrigStart), 1.0f);
 			if (start == wantStart && end == want) return;
 			const bool announce = want != Target;

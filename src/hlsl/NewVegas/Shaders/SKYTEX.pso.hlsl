@@ -200,7 +200,11 @@ VtxVaryings main(VtxAttrs pa) {
         sun.f_influence = 0.0f;
         sun.f_towards = 0.0f;
         sun.f_day = 0.0f;
-        pr.f_color_0 = ShadeSun(sun, loc_picked, loc_vcol);
+        // UNOFFICIAL 2026-12-09 (owner: a dark disc around the moon hides the stars, gone with the Sky shader off): the sun, moon
+        // and glare quads have one texture; the weather blend above (meant for the two cloud layers) took TexMapBlend's colour and
+        // alpha wherever the moon texture is black, so the quad's empty corona drew as a dark veil over the stars. As the game's
+        // own shader: this texture only.
+        pr.f_color_0 = ShadeSun(sun, layer_a, loc_vcol);
         return pr;
     }
 

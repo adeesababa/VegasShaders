@@ -35,7 +35,7 @@ and saturation of the surface rather than turning it grey. Outdoors this effect 
 - Menus: the effect has no menu rule of its own. The game-menu cost overlay counts it for interior cells. Whether it runs
   while a menu is open was not traced (see section 9).
 - Render-scale rect frames: the D3D9 path restricts its drawing to the drawn part of the frame (see section 6). The Vulkan path
-  is switched off whenever a render-scale rect is active.
+  runs in render-scale rect frames too since 2026-11-27 and scales its viewport and reads to the drawn part.
 
 ## 3. Inputs
 
@@ -166,8 +166,8 @@ HDR target.
   - If every tap equals the centre (the largest difference in red or green is below 0.0001), the blur returns the centre
     value without reading depth again. The result is the same as the full blur would give.
 - Blur edges with render-scale rects: the D3D9 blur clamps every tap to the drawn part of the frame when a render-scale rect
-  is active, so the widest taps at the right and bottom edges stay inside the drawn part. The Vulkan blur does not clamp.
-  It is safe only because the Vulkan path is switched off while a rect is active.
+  is active, so the widest taps at the right and bottom edges stay inside the drawn part. The Vulkan blur clamps
+  every tap to the drawn part in the same way.
 - Apply, step by step (the look must match this):
   1. Convert the scene colour from gamma 2.2 to linear.
   2. Compute the world-space view direction for the pixel, and the uniform distance = depth (game units) times the
@@ -178,8 +178,8 @@ HDR target.
      With shadows disabled (ShadowFade.y = 0), darkness = 1 and the result is unchanged.
   5. Shadow = clamp(lerp(darkness, 1, faded sample), 0, 1). 0 is full shadow, 1 is full light.
   6. shadowPower = 1 - Shadow.
-  7. Colour: Shadow times the colour raised to the power (1 - shadowPower * 0.2), clamped to 0..1. This boosts the gamma of
-     the darker parts.
+  7. Colour: Shadow times the linear colour (clamped to 0..1), clamped to 0..1, with no gamma boost (both paths dropped the old
+     power (1 - shadowPower * 0.2) on purpose in 1.1.7-test1: it lifted dark detail into flat grey).
   8. Saturation: mix the colour with its luma by the factor (1 + shadowPower * 0.3). Darker parts keep some colour. (Wave 3 reading: the mix is lerp(luma, colour, 1 + shadowPower * 0.3), which raises saturation in the shadow. The other order would give a factor above 1 that over-desaturates and can go negative, which is the grey look the spec warns about.)
   9. Add back any part of the original colour above 1 (max(original - 1, 0)), so highlights above 1 are not lost.
   10. Convert back to gamma 2.2 encoding. Output alpha 1.
@@ -207,7 +207,7 @@ Selection (in the C++):
 - The dedicated path is used when its technique and textures are available and the blur and apply targets match the frame
   size and the render target.
 - The Vulkan path is tried first only when the Vulkan passes are on: `[Main.Main.Performance] NvrDxvkPasses` is on, the
-  game runs on Vegas Shaders DXVK (the extension is available), and no render-scale rect is active. In that case the C++ runs the
+  game runs on Vegas Shaders DXVK (the extension is available), in render-scale rect frames too (PassesOnRect). In that case the C++ runs the
   two blur passes into the two scratch targets and the apply into the frame.
 - If any Vulkan pass cannot be created or fails before the apply is committed, the effect falls back to the D3D9 dedicated
   path for that frame. If it fails in the middle of the D3D9 path, that path falls back to the generic technique. A failure
@@ -277,8 +277,8 @@ Descriptor binding: textures are bound in set 1, binding i, in the order listed 
 - Non-forward indoor branch: when forward lamp shadows are off, the pass runs as the normal blurred path; the frame branch
   that handles it (the separate pass and the interior branch of the apply stage) was read but not every call site
   (src/core/ShaderManager.cpp around the interior apply and the shadow-apply branch) was traced to its end.
-- Vulkan blur clamping: the Vulkan blur does not clamp taps to a render-scale rect. Safe only while the Vulkan path is gated
-  off during rects (as the C++ does now); a change to that gate would need the clamp added.
+- Vulkan blur clamping: RESOLVED. The Vulkan blur clamps every tap to the drawn part, and the Vulkan path runs in rect frames
+  since 2026-11-27.
 - Generic path binding: RESOLVED in wave 3 by the shader's design. The chain binds the current image to s0 for each pass
   (EffectRecord::RebindSlotTextures), and the scene copy into s1 happens once at the start of the effect (EffectRecord::Render,
   usesSourceBuffer). So pass 2 reads the blurred term from s0 and the scene from s1.

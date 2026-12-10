@@ -47,7 +47,9 @@ void main() {
 
     // near and far plane from the hyperfocal distance (http://www.waloszek.de/gen_dof_e.php)
     float nearPlane = focalDistance * (HyperFocalDistance - focalLength) / (HyperFocalDistance + focalDistance - 2.0 * focalLength);
-    float farPlane = focalDistance * (HyperFocalDistance - focalLength) / (HyperFocalDistance - focalDistance);
+    // UNOFFICIAL 2026-12-09 (audit): divisor kept off 0. Focus at the hyperfocal distance (sky, far land: AvgLuma stores exactly 1) gave
+    // farPlane = Inf and invlerps(Inf, Inf) = NaN; now a huge farPlane, so no far blur (sharp to infinity), as intended
+    float farPlane = focalDistance * (HyperFocalDistance - focalLength) / max(HyperFocalDistance - focalDistance, 1.0e-3);
 
     float nearblur = invlerps(nearPlane, 0.0, depth);
     float farBlur = invlerps(farPlane, farPlane * 2.0, depth) * 0.8;

@@ -17,7 +17,8 @@
 #define NVR_ASSET_BULK_CTRL_OFFSET NVR_ASSET_BULK_CELL_BYTES
 #define NVR_ASSET_BULK_CTRL_BYTES  (2u * 1024u * 1024u)
 #define NVR_ASSET_BULK_BYTES       (NVR_ASSET_BULK_CELL_BYTES + NVR_ASSET_BULK_CTRL_BYTES)
-#define NVR_OUTER_TERRAIN_SLOTS    1408u
+#define NVR_OUTER_TERRAIN_SLOTS    1408u   // the pool when the client asks for no more (37x37 + headroom)
+#define NVR_OUTER_TERRAIN_SLOTS_MAX 17728u // 133x133 + headroom: the largest ground ring (OuterRingLod's ReadOuterTerrainGridSetting)
 #define NVR_OUTER_GRASS_SLOTS      480u
 #define NVR_OUTER_SLOT_NONE        0xFFFFFFFFu
 
@@ -60,7 +61,8 @@ enum NvrAssetTexFlags : uint32_t {
 struct NvrAssetRequest {
 	uint64_t reqId;
 	uint32_t op;
-	uint32_t flags;       // NvrAssetTexFlags for LOAD_TEXTURE; VkBufferUsageFlags for UPLOAD_BUFFER; client-owned GPU slot for LOAD_OUTER_TERRAIN / LOAD_OUTER_GRASS
+	uint32_t flags;       // NvrAssetTexFlags for LOAD_TEXTURE; VkBufferUsageFlags for UPLOAD_BUFFER; client-owned GPU slot for LOAD_OUTER_TERRAIN / LOAD_OUTER_GRASS;
+	                      // INIT_OUTER_BUFFERS (extra 0): terrain slots wanted (0 = NVR_OUTER_TERRAIN_SLOTS); the completion's width = slots granted
 	uint32_t minMip;      // LOAD_TEXTURE: first mip level to keep (0 = full); LOAD_OUTER_*: cellX
 	uint32_t maxDim;      // LOAD_TEXTURE: drop top mips larger than maxDim (0 = unlimited); LOAD_OUTER_*: cellY
 	uint64_t resourceId;  // RELEASE: resourceId to free; UPLOAD_BUFFER / LOAD_OUTER_*: bulkOffset

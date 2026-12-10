@@ -15,7 +15,7 @@ layout(set = 1, binding = 2) uniform texture2D t_rtvis;      // TESR_RtFogVisibi
 
 float FogHeightWeight(float height, float nightFactor) {
     float fogPower = mix(1.0, cb.fogData.w, saturate(cb.fogDensity.y));
-    float heightFalloff = max(0.0001, cb.fogShape.x) * mix(1.0, max(0.0, cb.fogNight.z), nightFactor);
+    float heightFalloff = max(0.0001, cb.fogShape.x) * mix(1.0, max(0.01, cb.fogNight.z), nightFactor);	// UNOFFICIAL 2026-12-09 (audit): night scale floored at 0.01 as VolumetricFog.glsl (0 divided by zero below)
     float falloff = 1.5e-4 / (fogPower * heightFalloff);
     // UNOFFICIAL 2026-11-01 HeightLayer (the .fx line for line)
     if (cb.fogShape.x < 0.0)

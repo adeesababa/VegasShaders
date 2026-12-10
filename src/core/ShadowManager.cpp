@@ -2562,6 +2562,15 @@ void ShadowManager::RenderShadowMaps() {
 	dev->GetRenderState(D3DRS_ALPHAREF, &savedAlphaRef);
 	dev->GetRenderState(D3DRS_NORMALIZENORMALS, &savedNormalize);
 	dev->GetRenderState(D3DRS_POINTSIZE, &savedPointSize);
+	// UNOFFICIAL 2026-12-09 (audit): the game cache's own values too, put back through the cache at the end as ZFUNC is (6f46d7269):
+	// the pass sets these six through the cache, so restoring the device only left the cache holding the pass's values, and a later
+	// game draw asking the cache for the earlier value would be skipped as redundant while the device holds something else.
+	const DWORD savedRsStencilEnable = rs->GetRenderState(D3DRS_STENCILENABLE);
+	const DWORD savedRsStencilRef = rs->GetRenderState(D3DRS_STENCILREF);
+	const DWORD savedRsStencilFunc = rs->GetRenderState(D3DRS_STENCILFUNC);
+	const DWORD savedRsAlphaRef = rs->GetRenderState(D3DRS_ALPHAREF);
+	const DWORD savedRsNormalize = rs->GetRenderState(D3DRS_NORMALIZENORMALS);
+	const DWORD savedRsPointSize = rs->GetRenderState(D3DRS_POINTSIZE);
 
 	if (1.0 - NiDX9Renderer::GetSingleton()->m_fZClear) // inverted depth
 		rs->SetRenderState(D3DRS_ZFUNC, D3DCMP_GREATEREQUAL, RenderStateArgs);
@@ -3808,11 +3817,18 @@ void ShadowManager::RenderShadowMaps() {
 	dev->SetViewport(&savedViewport);
 	rs->SetRenderState(D3DRS_ZFUNC, savedRsZFunc, RenderStateArgs);
 	dev->SetRenderState(D3DRS_ZFUNC, savedZFunc);
+	// UNOFFICIAL 2026-12-09 (audit): the cache first (its own saved values), then the device, as ZFUNC above
+	rs->SetRenderState(D3DRS_STENCILENABLE, savedRsStencilEnable, RenderStateArgs);
 	dev->SetRenderState(D3DRS_STENCILENABLE, savedStencilEnable);
+	rs->SetRenderState(D3DRS_STENCILREF, savedRsStencilRef, RenderStateArgs);
 	dev->SetRenderState(D3DRS_STENCILREF, savedStencilRef);
+	rs->SetRenderState(D3DRS_STENCILFUNC, savedRsStencilFunc, RenderStateArgs);
 	dev->SetRenderState(D3DRS_STENCILFUNC, savedStencilFunc);
+	rs->SetRenderState(D3DRS_ALPHAREF, savedRsAlphaRef, RenderStateArgs);
 	dev->SetRenderState(D3DRS_ALPHAREF, savedAlphaRef);
+	rs->SetRenderState(D3DRS_NORMALIZENORMALS, savedRsNormalize, RenderStateArgs);
 	dev->SetRenderState(D3DRS_NORMALIZENORMALS, savedNormalize);
+	rs->SetRenderState(D3DRS_POINTSIZE, savedRsPointSize, RenderStateArgs);
 	dev->SetRenderState(D3DRS_POINTSIZE, savedPointSize);
 
 	//release smart pointers to prevent memory leak

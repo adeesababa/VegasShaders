@@ -183,7 +183,7 @@ float hlslAsin(float x) {
 #define MinDensityFloor saturate(cb.fogGlobal.w)
 #define NightDensityScale max(0.0, cb.fogNight.x)
 #define NightAmountScale max(0.0, cb.fogNight.y)
-#define NightHeightFalloffScale max(0.0, cb.fogNight.z)
+#define NightHeightFalloffScale max(0.01, cb.fogNight.z)	// UNOFFICIAL 2026-12-09 (audit): was max(0.0, ...); 0 (the slider's minimum) made 1.5 / (fogPower * 0) = Inf, then NaN night height fog
 #define NightMaxHeightOffset (cb.fogNight.w)
 #define NightNoiseStrengthScale max(0.0, cb.fogNightScatter.x)
 #define NightWindSpeedScale max(0.0, cb.fogNightScatter.y)
@@ -238,7 +238,7 @@ float hlslAsin(float x) {
 #define LegacyDistantFogRange saturate(cb.fogLow.z)
 #define LegacySunPower max(0.0, cb.fogLow.w)
 #define LegacyHeightFogDensity max(0.0, cb.fogHigh.x)
-#define LegacyHeightFogFalloff max(0.0, cb.fogHigh.y)
+#define LegacyHeightFogFalloff max(0.001, cb.fogHigh.y)	// UNOFFICIAL 2026-12-09 (audit): was max(0.0, ...); 0 or less divided by zero (1.5 / (fogPower * falloff))
 #define LegacyHeightFogDist (cb.fogHigh.z)
 #define LegacyHeightFogSkyColor (2.0 * cb.fogHigh.w)
 #define LegacyDistantFogHeight (cb.fogHeight.x)
@@ -247,7 +247,7 @@ float hlslAsin(float x) {
 #define LegacyIsExterior (cb.fogHeight.w)
 #define LegacyExtinction (max(0.0, cb.fogSimple.x) * 0.1)
 #define LegacyInscattering (max(0.0, cb.fogSimple.y) * 0.1)
-#define LegacyFogNight max(0.0, cb.fogSimple.z)
+#define LegacyFogNight max(0.001, cb.fogSimple.z)	// UNOFFICIAL 2026-12-09 (audit): was max(0.0, ...); 0 or less gave 1 / 0 = Inf, NaN fogPower by day (mix(r, Inf, 0))
 #define LegacySimpleFogSkyColor max(0.0, cb.fogSimple.w)
 #define LegacyDistantFogBlend (cb.fogBlend.x)
 #define LegacyHeightFogBlend (cb.fogBlend.y)
@@ -470,6 +470,7 @@ float getHeightFog(float dist, float falloff, vec3 worldPos, float heightOffset)
     float x = falloff * stepV.z;
     const float n = float(stepnum);
     float series;
+    float zRef = z0 + stepV.z;
     if (abs(x) < 0.01) {
         float a = n * x;
         float numerator = 1.0 - a / 2.0 + a * a / 6.0 - a * a * a / 24.0 + a * a * a * a / 120.0;
@@ -477,9 +478,13 @@ float getHeightFog(float dist, float falloff, vec3 worldPos, float heightOffset)
         series = n * numerator / denominator;
     }
     else {
-        series = (1.0 - exp(-n * x)) / (1.0 - exp(-x));
+        // UNOFFICIAL 2026-12-09 (audit): a ray going down (x < 0) is summed from its last (largest) step, z0 + N dz, so no exp() grows:
+        // the same sum, but exp(-32 x) overflowed (Inf / Inf = NaN) for a steep falloff (x below about -2.8, e.g. HeightFalloff near
+        // its 0.0001 floor). The .fx line for line (abs: no new literal in its composite pass at ps_3_0's 224 constants).
+        series = (1.0 - exp(-n * abs(x))) / (1.0 - exp(-abs(x)));
+        zRef += x < 0.0 ? eyeVector.z - stepV.z : 0.0;
     }
-    float fog = stepDist * exp(-falloff * (z0 + stepV.z)) * series;
+    float fog = stepDist * exp(-falloff * zRef) * series;
     float distanceModifier = saturate(dist / max(length(eyeVector), 0.0001));
     return fog * distanceModifier;
 }
@@ -672,6 +677,7 @@ float getLegacyHeightFog(float dist, float falloff, vec3 worldPos, float heightO
     float x = falloff * stepV.z;
     const float n = float(stepnum);
     float series;
+    float zRef = z0 + stepV.z;
     if (abs(x) < 0.01) {
         float a = n * x;
         float numerator = 1.0 - a / 2.0 + a * a / 6.0 - a * a * a / 24.0 + a * a * a * a / 120.0;
@@ -679,9 +685,11 @@ float getLegacyHeightFog(float dist, float falloff, vec3 worldPos, float heightO
         series = n * numerator / denominator;
     }
     else {
-        series = (1.0 - exp(-n * x)) / (1.0 - exp(-x));
+        // UNOFFICIAL 2026-12-09 (audit): as getHeightFog, a ray going down summed from its last step (no Inf / Inf for a steep falloff)
+        series = (1.0 - exp(-n * abs(x))) / (1.0 - exp(-abs(x)));
+        zRef += x < 0.0 ? eyeVector.z - stepV.z : 0.0;
     }
-    float fog = stepDist * exp(-falloff * (z0 + stepV.z)) * series;
+    float fog = stepDist * exp(-falloff * zRef) * series;
     return fog * (length(eyeVector) / max(dist, 0.0001));
 }
 

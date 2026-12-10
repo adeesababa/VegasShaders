@@ -170,9 +170,9 @@ read by UpdateSettings, live; a missing key takes the default):
 
 | Key | Range | Default | What it does in this shader |
 |---|---|---|---|
-| LampHaze | 0-4 | 0.5 | Strength of the lamps' light in the fog's air (6, LampHaze). 0 = the term is skipped by a uniform branch: the fog exactly as before. |
+| LampHaze | 0-4 | 0.02 | Strength of the lamps' light in the fog's air (6, LampHaze). 0 = the term is skipped by a uniform branch: the fog exactly as before. |
 | LampHazeAnisotropy | 0-0.9 | 0.3 | Henyey-Greenstein g of the lamps' light in the haze (x 4 pi, capped at 8): brighter looking toward a lamp. |
-| LampHazeCore | 0.05-1 | 0.25 | The glow's bright core e as a share of the lamp's reach (as [Shaders.PBR.LampFalloff] Falloff). |
+| LampHazeCore | 0.05-1 | 0.1 | The glow's bright core e as a share of the lamp's reach (as [Shaders.PBR.LampFalloff] Falloff). |
 | LampHazeMaxLamps | 0-16 | 8 | At most this many lamps, nearest sphere first. 0 = off. |
 | LampHazeShadows | bool | false | UNOFFICIAL 2026-11-12: each lamp's light in the air times its traced visibility along the view (6, LampHazeShadows). Needs the ray tracing core running for another RT effect; otherwise, and off, the haze is unshadowed as before. |
 | LampHazeShadowCell | 4-32 | 8 | One traced cell per this many screen pixels each way. Read at the RT helper's start. |
@@ -203,7 +203,7 @@ MaxQuality` (the fog targets at full size: NVR_FogLayout = 1, handled).
 
 Not in the file: FogReference (diagnostic of the upstream shader), PackedFogClassic (the C++ does not ask for it).
 
-Targets: NVR_FogBuffer0 / 1 (C++, half size rounded up, or full with MaxQuality, A16B16G16R16F): the Estimate writes (mul.rgb,
+Targets: NVR_FogBuffer0 / 1 (C++, half size, or a quarter with [Main.Main.ReducedQuality] AOLowRes, or full with MaxQuality, A16B16G16R16F): the Estimate writes (mul.rgb,
 normalised depth) to COLOR0 and (add.rgb, 1) to COLOR1. Reconstruct, full, packed apply and ShadowAO write the frame's next image
 (rgb; alpha see 6). PackedFog pass 1 writes float4(add.rgb, luma(mul)) into the top-left quarter of the target, which the C++ copies
 to TESR_RenderedBuffer. HalfStoreProbe writes 64 x 16 texels of (value, value rounded to nearest even, value rounded toward zero, 1).
@@ -357,7 +357,8 @@ Files: `Compute/VolumetricFog.glsl` (bindings, uniform block, push block, the wh
 `VolumetricFogEstimate.spv`, `VolumetricFogApply.spv` and the variants of `Compute/variants.txt` (Estimate l c i p, Apply m l c p, the
 test suffixes n / s / k / f).
 
-- Selected by `NvrDxvkPasses` on Vegas Shaders DXVK (not in rect frames, not for the diagnostic overrides or SM6); ExtDedicated (both passes),
+- Selected by `NvrDxvkPasses` on Vegas Shaders DXVK (also in RenderScale rect frames, PassesOnRect; not for the diagnostic overrides, not
+  with LampHaze on, and not when the SM6 build is used); ExtDedicated (both passes),
   ExtShadowAO (mode 3), ExtRender (mode 4, full-resolution techniques). PackedFog and HalfStoreProbe stay D3D9.
 - Set 1 bindings: 0 scene, 1 depth, 2 atlas, 3 normals, 4 point shadow, 5 noise (3D), 6 sky table, 7 grid; Apply also 8 fog multiply, 9
   fog add, 10 AO, 11 sky visibility, 12 SunFar, 13 the sky shares (TESR_SkyCoverage, UNOFFICIAL 2026-11-05 MsaaEdgeFix: read while
@@ -388,7 +389,9 @@ toward a low sun (bright at SunGlow 1), fog darker in sun shadow (and shaded thr
 with the wind and sit in the height layer, the sky untouched unless the weather or the night lets the fog in, dark-but-not-black fog at
 night. Cost: the half-size estimate (four depth reads, up to four noise reads or two grid reads, one cascade lookup, the closed-form
 height terms; branches skip what is off) and the full-size reconstruct (four half texels x 2, the composites when folded, the own-fog
-fallback only on edge pixels, two grid reads for the folded volumetric light).
+fallback only on edge pixels, two grid reads for the folded volumetric light). On the Vulkan passes, while the camera is still (moved
+under 2 units, turned under about 0.8 degrees, same mode, field of view and render rect), the half-size estimate is redrawn only on
+even frames; odd frames reuse it.
 
 LampHaze (indoors, lamps listed): estimate +165-175 static slots (DedicatedFog estimate 1132 -> 1301, CompositeFogInterior estimate 1254 ->
 1423, full 1124 -> 1293, with the physical sky; highest constant c184 -> c195), DedicatedFog reconstruct 1309 -> 1478 (fallback only). Per
@@ -421,7 +424,7 @@ about 120 and two reads for one it passes through (two atan, two sincos, two exp
 - The loader for `[_Shaders.VolumetricFog.Status] Enabled` was not traced (unchanged).
 
 ## Idle targets (2026-11-12)
-With `[Main.Main.Performance] TargetReleaseSeconds` above 0 (default 20) the texture manager keeps 1 x 1 stand-ins in place of this effect's render targets while it is off (not made at start-up when it starts off; released that many seconds after it is switched off; made again, zero filled, before the frame draws when it is switched on). Which targets and why that is safe here: the two fog buffers are used only from Render (RenderDedicated), behind the switch. A new reader or writer of these targets outside the effect's own switch, or a copy of their pointers kept past a frame, breaks this: then answer false in `TargetParkable` (the header). See `core/TextureManager.h`.
+With `[Main.Main.Performance] TargetReleaseSeconds` above 0 (default 0 since 2026-11-27, so this is off unless set) the texture manager keeps 1 x 1 stand-ins in place of this effect's render targets while it is off (not made at start-up when it starts off; released that many seconds after it is switched off; made again, zero filled, before the frame draws when it is switched on). Which targets and why that is safe here: the two fog buffers are used only from Render (RenderDedicated), behind the switch. A new reader or writer of these targets outside the effect's own switch, or a copy of their pointers kept past a frame, breaks this: then answer false in `TargetParkable` (the header). See `core/TextureManager.h`.
 
 ## FoggyWeatherImpact (UNOFFICIAL 2026-11-13, modern lighting)
 

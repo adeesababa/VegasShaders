@@ -93,8 +93,10 @@ void main() {
         noiseSurfacePosition += vec2(wind * noiseSurfacePosition.y * (fmodHlsl(fi * 107.238917, 1.0) - 0.5), speed * timetick);
 
         // creating the noise with magic
-        vec3 m = vec3(floor(noiseSurfacePosition), fi);
-        vec3 mp = m / fract(p * m);
+        // UNOFFICIAL 2026-12-09 (audit): the cell index wrapped at 1024 and the divisor kept off 0. The clock term grows the index all
+        // session, so fract(p * m) landed on exactly 0 ever more often (about 10 % of pixels after an hour): m / 0, then NaN flakes
+        vec3 m = vec3(mod(floor(noiseSurfacePosition), 1024.0), fi);
+        vec3 mp = m / max(fract(p * m), vec3(1.0 / 4096.0));
         vec3 snowNoise = fract(mp); // r.x is a random generated grid of different darknesses
 
         // determin flake shape

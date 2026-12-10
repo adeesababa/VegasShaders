@@ -67,7 +67,7 @@ layout(set = 2, binding = 0, std140) uniform Constants {
     vec4  rtReproject[4];     // 32..35: NVR_RtLampReproject rows (row_major)
     vec4  rtParams;           // 36: NVR_PointShadowRT (x mode, y tol, z depthUnit, w actors+edgeTexel)
     vec4  rtSlot[2];          // 37..38: NVR_PointShadowRTSlot[0..1] ([1].w = PackingInverse)
-    vec4  spare;              // 39: x clearcoat, y pearlescence, z indoor BumpedSkylight, w indoor MicroCavity
+    vec4  spare;              // 39: x clearcoat, y pearlescence, z indoor BumpedSkylight, w indoor MicroCavity (unread since 1.1.7-test3: pixelCav = 1.0)
     vec4  intDirSun;          // 40: interior directional toSun.xyz, has
     vec4  intDirColor;        // 41: interior directional sunColor.rgb, 0
     vec4  intDirVis;          // 42: LandCrackShadow, AuthoredHighlight, specFadeStart, specFadeInvRange

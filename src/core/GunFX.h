@@ -14,7 +14,9 @@
 #include <unordered_map>
 #include <vector>
 #include "GpuProfiler.h"
+#include "FailOnce.h"
 #include "CapturedNormals.h"
+#include "LinearScene.h"
 #include "DeferredDepth.h"
 #include "DeferredFirstPerson.h"
 #include "DeferredRenderer.h"
@@ -178,6 +180,7 @@ namespace GunFX {
 	inline IDirect3DSurface9* DummyRtSurf = nullptr;
 	inline bool InitTried = false;
 	inline bool InitFailed = false;
+	inline FailOnce::Latch AllocFail{"GunFX"};	// (2026-12-09 audit) an allocation failure is tried again after a cell change (RetryFailedEffects)
 
 	// Clock, per-weapon heat & active world simulation state
 	inline double SimClock = 0.0;
@@ -1115,7 +1118,7 @@ namespace GunFX {
 	}
 
 	inline bool EnsureResources(IDirect3DDevice9* d) {
-		if (InitFailed) return false;
+		if (InitFailed || AllocFail.Blocked()) return false;
 		if (CreatedDevice && CreatedDevice != d) {
 			ReleaseResources();
 			InitTried = false;
@@ -1183,8 +1186,8 @@ namespace GunFX {
 			}
 			if (!SurfacePipe || !SmokeHalfPipe || !VolumePipe || !SurfaceUbo || !VolumeUbo || !DummyRtSurf) {
 				ReleaseResources();
-				InitFailed = true;
-				Logger::Log("[WARNING] UNOFFICIAL GunFX: Vulkan compute resources could not be allocated; disabled");
+				AllocFail.Set("Vulkan compute resources could not be allocated");
+				InitTried = false;
 				return false;
 			}
 			CreatedDevice = d;
@@ -1934,7 +1937,10 @@ namespace GunFX {
 
 	inline void ApplyWorldSurface(IDirect3DDevice9* d) {
 		HaveFpHazeLine = false;
-		if (!IsEnabled() || !d || !TheShaderManager || !TheRenderManager || !TheFrameRateManager) return;
+		// (2026-12-09 audit) switched off: forget the heat, haze and smoke. The clock below stops while off, so they came back with no
+		// shot when the effect was ticked again; ResetState hands the clearing to the main thread (PerformReset).
+		if (!IsEnabled()) { if (LastRealClock >= 0.0) { ResetState(); LastRealClock = -1.0; } return; }
+		if (!d || !TheShaderManager || !TheRenderManager || !TheFrameRateManager) return;
 
 		const double realNow = TheFrameRateManager->Time;
 		float dt = 0.0f;
@@ -2288,7 +2294,14 @@ namespace GunFX {
 		volCb.params[2] = timeSec;
 		volCb.params[3] = 0.0f;
 		FillLighting(volCb, !TheShaderManager || TheShaderManager->GameState.isExterior);
-		volCb.gamma[0] = 2.2f; volCb.gamma[1] = 1.0f / 2.2f; volCb.gamma[2] = 1.0f; volCb.gamma[3] = 0.65f;
+		// UNOFFICIAL 2026-12-09 (audit, owner approved the fix): the pre-tonemap frame here is display-encoded (LinearScene leaves it
+		// encoded after the main list; the flashlight beam drawn one call earlier decodes it the same way), so the smoke, sparks and
+		// haze are composited in linear light after decoding, not on the encoded values (which drew them darker and greyer). Only
+		// if the frame is still linear (inside LinearScene's span) is it taken as is.
+		{
+			const float sceneGamma = LinearScene::Gamma > 1.0f ? LinearScene::Gamma : 2.2f;
+			volCb.gamma[0] = sceneGamma; volCb.gamma[1] = 1.0f / sceneGamma; volCb.gamma[2] = LinearScene::Linear ? 1.0f : 0.0f; volCb.gamma[3] = 0.65f;
+		}
 		volCb.flashPosInt[0] = LastFlashPos[0]; volCb.flashPosInt[1] = LastFlashPos[1]; volCb.flashPosInt[2] = LastFlashPos[2];
 		volCb.flashPosInt[3] = flashInt;
 		volCb.flashColRad[0] = LastFlashCol[0]; volCb.flashColRad[1] = LastFlashCol[1]; volCb.flashColRad[2] = LastFlashCol[2];

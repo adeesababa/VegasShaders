@@ -93,8 +93,10 @@ float4 Snow( VSOUT IN ) : COLOR0
 		noiseSurfacePosition += float2( wind * noiseSurfacePosition.y * (fmod(i * 107.238917f, 1.0f) - 0.5f), SPEED * timetick); // animate y offset, not sure what x does?
 
 		// creating the noise with magic
-		float3 m = float3(floor(noiseSurfacePosition), i); // places the drops at the same distance from the camera?
-		float3 mp = m/frac(mul(p, m)); // bayer matrix? grid of grey values stretch depending on the world positions
+		// UNOFFICIAL 2026-12-09 (audit): the cell index wrapped at 1024 (as floor-mod: never negative) and the divisor kept off 0, as Compute/Snow.frag
+		float2 cell = floor(noiseSurfacePosition);
+		float3 m = float3(cell - 1024.0f * floor(cell / 1024.0f), i); // places the drops at the same distance from the camera?
+		float3 mp = m / max(frac(mul(p, m)), 1.0f / 4096.0f); // bayer matrix? grid of grey values stretch depending on the world positions
 		float3 snowNoise = frac(mp); //r.x is a random generated grid of different darknesses
 
         // determin flake shape

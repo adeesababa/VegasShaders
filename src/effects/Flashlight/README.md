@@ -6,14 +6,16 @@ VegasShaders-backups/before_flashlight_restructure_20261104.
 
 What it is now:
 - `Flashlight.cpp` (FlashlightEffect) draws nothing. Each frame, while the Pip-Boy light's magic effect is on, it places the light (camera,
-  head in third person, or the weapon: `AttachToWeapon`, always while aiming), colours it with the game's "Pipboy" system colour (the
+  head in third person, or the weapon: `AttachToWeapon`, always while aiming; firearms only, melee weapons, grenades, mines and thrown
+  weapons keep it on the camera or head), colours it with the game's "Pipboy" system colour (the
   Pip-Boy HUD colour of the display settings) and publishes it as the spot list ShadowManager draws the shadow map for. Its
   `Flashlight.fx` is a stub so the effect loads and keeps its menu switch.
 - `core/FlashlightDeferred.h` + `Shaders/FlashlightDeferred.hlsl`: the spot light on the G-buffer (cone, `Falloff`, PCF shadow map,
   cookie), `Dimmer` its brightness and `Distance` its reach.
 - `effects/Grass`: the grass's own beam (card and GPU grass) with its shadow; grass also casts into the flashlight's shadow map.
-- `core/FlashlightLamp.h` (`GameLight`): the Pip-Boy light moved onto the beam, so the game lights what the G-buffer does not hold, with a
-  per-pixel cone in the object shaders; `core/EnvLightFade.h` shapes the env-map shine of light-fade assets per pixel.
+- `GameLight` (`core/FlashlightLamp.h`) is retired since 1.1.6-test6: the key is still read but does nothing (`Flashlight.cpp`,
+  `drive = false`). The game's Pip-Boy light is always culled and darkened while the flashlight is on, so only the light pass, the grass
+  beam and the hair and eye beam light things. `core/EnvLightFade.h` shapes the env-map shine of light-fade assets per pixel.
 
 - Hair and eyes (`HairAndEyes`, 2026-11-12): `Shaders/Includes/FlashBeam.hlsl` gives the hair shaders (`SM3002.pso`, `SM3003.pso`, their
   vertex shader `SM3003.vso`) and the eye variant (`ObjectTemplate.hlsl` NVR_EYE) the same beam; see the section below.

@@ -41,11 +41,11 @@ It is the only texture. No depth is read.
 
 Units: all dimensionless. Values are colours in 0..1 display space.
 
-The C++ computes each of the eleven values with the day / night / interior rule in section 2. Its `UpdateConstants` writes the three constants.
+The C++ computes each of the ten values (Brightness, Contrast, Saturation, Strength and the six tint channels) with the day / night / interior rule in section 2. Its `UpdateConstants` writes the three constants.
 
 ## 4. Settings
 
-All read in `ImageAdjust.cpp` (`UpdateSettings`). The same set of keys exists for each of the three sets (`Main` = day, `Night`, `Interiors`). The toml gives no range for any of them, so ranges are "not stated" (section 9). Each default is 1.0.
+All read in `ImageAdjust.cpp` (`UpdateSettings`). The same set of keys exists for each of the three sets (`Main` = day, `Night`, `Interiors`). Only the Main section's toml comments give ranges (Brightness 0-3, Saturation 0-2, Contrast 0-2, Strength 0-1), and the menu holds those four to them; the tint channels and the Night and Interiors sets have none. The C++ clamps none of the settings. Each default is 1.0.
 
 | Key | Default | What it changes |
 |---|---|---|
@@ -129,7 +129,7 @@ The shader works in this order on each pixel. (Written in words; the formulas ar
 
 ## 9. Open questions
 
-1. **Ranges not stated.** The toml has no range comment for any of the eleven values. The ImGui menu may impose ranges; not checked. Decide the valid ranges for brightness (at least 0 is enforced only for brightness), saturation (negative values are not guarded) and contrast.
+1. **Ranges.** Only Main's Brightness, Saturation, Contrast and Strength have range comments (the menu holds them there); the tint channels and the Night and Interiors sets have none, and the C++ clamps nothing. Decide the valid ranges for brightness (at least 0 is enforced only for brightness), saturation (negative values are not guarded) and contrast.
 2. **Saturation below 0 or above 1.** Not guarded. Negative saturation inverts the colour; large saturation overshoots and clips. Decide whether to clamp.
 3. **Stale header comment (FIXED 2026-11-02).** The new shader's header describes New Vegas and its order of operations.
 4. **Output not clamped.** Values above 1 or below 0 are only clipped on write. Confirm that is acceptable.

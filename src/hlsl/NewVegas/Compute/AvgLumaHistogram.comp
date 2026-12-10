@@ -186,6 +186,8 @@ void main() {
             vec2 oldLuma = prev.rg;
             // 2026-11-04: a NaN state starts over (AvgLuma.fx.hlsl, the same guard); a NaN pixel falls in a bin, it cannot reach the sum
             if (any(isnan(oldLuma)) || any(isinf(oldLuma))) oldLuma = vec2(0.0);
+            // UNOFFICIAL 2026-12-09 (audit): first run (cleared state, a = 0) starts from this frame's average, as AvgLuma.comp
+            if (!(prev.a > 0.5)) oldLuma = vec2(average_);
             float newLuma = (average_ + (7.0 * oldLuma.r)) / 8.0;  // average over 8 frames
 
             float decreaseRate = -pc.exposureData.z;

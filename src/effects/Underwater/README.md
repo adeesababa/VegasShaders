@@ -50,7 +50,7 @@ Units: game units for distances and heights. Colours are the game's own values; 
 - TESR_WaterSettings: x = water surface height (from the water height at the player); y = depth darkness (from `depthDarkness`); z = the underwater flag (0 or 1), read as the height the caustic projection is taken to (see section 9); w = refraction power (not read here).
 - TESR_WaterShallowColor, TESR_WaterDeepColor: rgb = the water form's shallow and deep tints.
 - TESR_HorizonColor, TESR_SkyColor: rgb = the game's horizon and zenith sky colours.
-- TESR_FogColor: no longer declared in the new shader (it had no effect on the picture).
+- TESR_FogColor: declared in the new shader but not read (it had no effect on the picture).
 - TESR_CameraPosition: xyz = camera world position.
 - TESR_CameraData: x = near distance (not read here); y = far distance (the depth scale).
 - TESR_ProjectionTransform, TESR_ViewTransform: 4x4 matrices as the engine stores them.
@@ -119,7 +119,7 @@ The source frame copy: the render path copies the current frame into the source 
 - God-ray add: the ray value (red channel of the ray image) times the sun colour times the god-ray strength multiplies the colour. It is applied after scattering and before the encode step.
 - Encode and dither: the colour is linearised at the start and encoded back at the end. A fixed 4x4 ordered-dither threshold pattern (values about 1/17 to 16/17) is added as a fraction of one 8-bit step, to hide banding. The pattern index follows the pixel position modulo 4.
 - Wobble (pass 5): inside the water, the source sample is shifted by a small sine offset in x and a cosine offset in y, amplitude 0.001 of the frame. The phase is the wobble value times 3, plus the screen position on the other axis times 60, so the ripple pattern moves across the picture. In a rect frame the amplitude is multiplied by RenderScale's x and y (D3D9 only), so its on-screen size stays the same.
-- Rect frames (RenderScale below 1): the depth and view-ray helpers map texture coordinates to the drawn part before reading. The god-ray pass and the blur are clipped to the drawn part. The Vulkan port is not used in rect frames (its pass check needs RenderScale at 1), so this is D3D9 only.
+- Rect frames (RenderScale below 1): the depth and view-ray helpers map texture coordinates to the drawn part before reading. The god-ray pass and the blur are clipped to the drawn part. The Vulkan port runs in rect frames too (`Underwater.h` ExtSupportsRenderRect, since 1.1.6-test2) and scales its reads to the drawn part the same way.
 - Jitter (TAA, FSR, DLSS): the effect does no jitter correction. It reads depth and the current frame at the uv it is given. Not verified visually.
 - Reversed depth: none. The depth input is CombineDepth's linear value; the effect never reads raw projected depth.
 - HDR vs LDR: the effect works on sRGB-encoded values with linearisation at the boundaries. There is no HDR path. Values above 1 are not clamped after the god-ray add or caustic add, so bright results may clip at the encode step.
@@ -137,7 +137,7 @@ Files (`src/hlsl/NewVegas/Compute/`):
 - `UnderwaterDistortion.frag`: pass 5.
 - Compiled `.spv` files exist next to the four `.frag` passes. The shared `.glsl` is not compiled on its own.
 
-Selection (the frame-chain effect draw path in `src/core/EffectRecord.cpp`): the Vulkan port runs only when all of these hold: `[Main.Main.Performance] NvrDxvkPasses` is on; the Vegas Shaders DXVK extension is available; no rect frame is active (RenderScale at 1); the effect is not named in `NvrDxvkKeepD3D9`; the technique is not covered by the SM6 switch; the effect has not failed earlier in the session; the target belongs to the frame chain; and the technique index is 0 with no target clear. If any check fails, the effect's Vulkan routine returns false and the D3D9 technique runs. Pipelines are created once, on first use, with the pass names above. If a pipeline, sampler or required texture is missing, the frame is left as it was and the D3D9 technique runs. Required textures for the port: the depth, normals and point-shadow textures, and the caustic and blue-noise file textures (the caustic texture is sampled with mips; the blue noise at level 0).
+Selection (the frame-chain effect draw path in `src/core/EffectRecord.cpp`): the Vulkan port runs only when all of these hold: `[Main.Main.Performance] NvrDxvkPasses` is on; the Vegas Shaders DXVK extension is available; the effect is not named in `NvrDxvkKeepD3D9`; the technique is not covered by the SM6 switch; the effect has not failed earlier in the session; the target belongs to the frame chain; and the technique index is 0 with no target clear. If any check fails, the effect's Vulkan routine returns false and the D3D9 technique runs. Pipelines are created once, on first use, with the pass names above. If a pipeline, sampler or required texture is missing, the frame is left as it was and the D3D9 technique runs. Required textures for the port: the depth, normals and point-shadow textures, and the caustic and blue-noise file textures (the caustic texture is sampled with mips; the blue noise at level 0).
 
 Constants: one uniform buffer (set 2, binding 0, std140), filled every frame from the same registered constants the D3D9 technique uploads, in this order: reciprocal resolution, sun direction, game time, water coefficients, sun colour, water fog, water volume, wave params, water settings, shallow colour, deep colour, horizon colour, sky colour, camera position, camera data (15 vec4s, 240 bytes), then projection (4x4, 64 bytes at offset 240) and view (4x4, 64 bytes at offset 304). Total 368 bytes. The matrices are copied as the engine stores them.
 
@@ -147,7 +147,7 @@ Bindings per pass:
 - Water: set 1 bindings 0 to 5 = current image, source frame, depth, normals, caustics, point shadows. Set 2 binding 0 = constants. Samplers: offset 0 = linear clamp, offset 4 = point clamp, offset 8 = anisotropic wrap. Push block 16 bytes: linearIndex (0), pointIndex (4), anisoIndex (8), pad (12).
 - Distortion: set 1 bindings 0 to 2 = current image, source frame, depth. Set 2 binding 0 = constants. Sampler: offset 0 = linear clamp. Push block 16 bytes: linearIndex (0), pad (4 to 15).
 
-Differences from D3D9 that the port makes: the ray pass copies the current image outside the quarter with a direct read instead of the D3D9 pre-fill; the wobble is not scaled by RenderScale (the port is not used in rect frames); the ray region test is done directly, not with a clip.
+Differences from D3D9 that the port makes: the ray pass copies the current image outside the quarter with a direct read instead of the D3D9 pre-fill; the wobble is scaled by RenderScale, as in the D3D9 pass; the ray region test is done directly, not with a clip.
 
 ## 8. Look and cost
 
@@ -156,7 +156,7 @@ Correct result:
 - Sunlit floor shows soft, moving caustic net where the light reaches. In shade it is absent.
 - Faint, moving light shafts over the whole picture, not confined to a corner.
 - Subtle ripple wobble, no tearing or streaks.
-- Above the surface: identical to the frame without the effect. Near the surface there is a short transition band (about 4 units either side of the water height), not a hard seam.
+- Above the surface: identical to the frame without the effect. With the camera within 4 units of the water height each pixel is tested against the water plane, giving a sharp line at the waterline, as at a real surface.
 - No visible banding in the murk gradients.
 
 Typical wrong results:

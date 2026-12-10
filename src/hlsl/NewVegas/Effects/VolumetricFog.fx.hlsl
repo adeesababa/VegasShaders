@@ -119,7 +119,7 @@ static const float vfMinDensityFloor = saturate(TESR_VolumetricFogGlobal.w);
 // none of this changes anything until a setting is actually moved off its default.
 static const float vfNightDensityScale = max(0, TESR_VolumetricFogNight.x);
 static const float vfNightAmountScale = max(0, TESR_VolumetricFogNight.y);
-static const float vfNightHeightFalloffScale = max(0, TESR_VolumetricFogNight.z);
+static const float vfNightHeightFalloffScale = max(0.01, TESR_VolumetricFogNight.z);	// UNOFFICIAL 2026-12-09 (audit): was max(0, ...); 0 (the slider's minimum) divided by zero in falArg
 static const float vfNightMaxHeightOffset = TESR_VolumetricFogNight.w;
 static const float vfNightNoiseStrengthScale = max(0, TESR_VolumetricFogNightScatter.x);
 static const float vfNightWindSpeedScale = max(0, TESR_VolumetricFogNightScatter.y);
@@ -389,6 +389,7 @@ float getHeightFog(float dstV, float falV, float3 worldP, float heightOffset){
 	float x = falV * stepV.z;
 	const float nV = stepnum;
 	float series;
+	float zRef = z0 + stepV.z;
 	[branch] if (abs(x) < 0.01) {
 		float a = nV * x;
 		float numerator = 1 - a / 2 + a * a / 6 - a * a * a / 24 + a * a * a * a / 120;
@@ -396,9 +397,13 @@ float getHeightFog(float dstV, float falV, float3 worldP, float heightOffset){
 		series = nV * numerator / denominator;
 	}
 	else {
-		series = (1 - exp(-nV * x)) / (1 - exp(-x));
+		// UNOFFICIAL 2026-12-09 (audit): a ray going down (x < 0) is summed from its last (largest) step, z0 + N dz, so no exp() grows:
+		// the same sum, but exp(-32 x) overflowed (Inf / Inf) for a steep falloff (x below about -2.8, e.g. HeightFalloff near its
+		// 0.0001 floor). Written with abs so the composite pass at ps_3_0's 224 constants needs no new literal.
+		series = (1 - exp(-nV * abs(x))) / (1 - exp(-abs(x)));
+		zRef += x < 0 ? eyeVec.z - stepV.z : 0;
 	}
-	float fogAcc = stepLen * exp(-falV * (z0 + stepV.z)) * series;
+	float fogAcc = stepLen * exp(-falV * zRef) * series;
 
 	// distance here is fogDepth, the caller's vanilla-weather-warped pseudo-distance (raised to
 	// FogPower, not the real one) -- everywhere else in this shader (getFogFlat, vanillaStrength)
@@ -699,7 +704,7 @@ static const float LegacyDistantFogRange = saturate(TESR_VolumetricFogLow.z);
 static const float LegacySunPower = max(0, TESR_VolumetricFogLow.w);
 
 static const float LegacyHeightFogDensity = max(0, TESR_VolumetricFogHigh.x);
-static const float LegacyHeightFogFalloff = max(0, TESR_VolumetricFogHigh.y);
+static const float LegacyHeightFogFalloff = max(0.001, TESR_VolumetricFogHigh.y);	// UNOFFICIAL 2026-12-09 (audit): was max(0, ...); 0 or less divided by zero
 static const float LegacyHeightFogDist = TESR_VolumetricFogHigh.z;
 static const float LegacyHeightFogSkyColor = 2 * TESR_VolumetricFogHigh.w;
 
@@ -710,7 +715,7 @@ static const float LegacyIsExterior = TESR_VolumetricFogHeight.w;
 
 static const float LegacyExtinction = max(0.0, TESR_VolumetricFogSimple.x) * 0.1;
 static const float LegacyInscattering = max(0.0, TESR_VolumetricFogSimple.y) * 0.1;
-static const float LegacyFogNight = max(0.0, TESR_VolumetricFogSimple.z);
+static const float LegacyFogNight = max(0.001, TESR_VolumetricFogSimple.z);	// UNOFFICIAL 2026-12-09 (audit): was max(0.0, ...); 0 or less gave 1 / 0 in fogPw
 static const float LegacySimpleFogSkyColor = max(0, TESR_VolumetricFogSimple.w);
 
 static const float LegacyDistantFogBlend = TESR_VolumetricFogBlend.x;
@@ -729,6 +734,7 @@ float getLegacyHeightFog(float dstV, float falV, float3 worldP, float heightOffs
 	float x = falV * stepV.z;
 	const float nV = stepnum;
 	float series;
+	float zRef = z0 + stepV.z;
 	[branch] if (abs(x) < 0.01) {
 		float a = nV * x;
 		float numerator = 1 - a / 2 + a * a / 6 - a * a * a / 24 + a * a * a * a / 120;
@@ -736,9 +742,11 @@ float getLegacyHeightFog(float dstV, float falV, float3 worldP, float heightOffs
 		series = nV * numerator / denominator;
 	}
 	else {
-		series = (1 - exp(-nV * x)) / (1 - exp(-x));
+		// UNOFFICIAL 2026-12-09 (audit): as getHeightFog, a ray going down summed from its last step (no Inf / Inf for a steep falloff)
+		series = (1 - exp(-nV * abs(x))) / (1 - exp(-abs(x)));
+		zRef += x < 0 ? eyeVec.z - stepV.z : 0;
 	}
-	float fogAcc = stepLen * exp(-falV * (z0 + stepV.z)) * series;
+	float fogAcc = stepLen * exp(-falV * zRef) * series;
 	return fogAcc * (length(eyeVec) / max(dstV, 0.0001));
 }
 

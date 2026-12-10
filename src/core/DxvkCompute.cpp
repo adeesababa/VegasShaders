@@ -1206,12 +1206,12 @@ void DxvkCompute::DisplaceTick() {
 		// 2026-10-27 (user: the bumps only moved the ground up and down): Contrast shares [1] with Center, 16 x Contrast in the whole
 		// part. A missing key (an older defaults toml) reads as the shipped default, not 0 (flat).
 		// 2026-10-28 (Conor, untouched settings: a field of spikes; measured on the landscape textures): Contrast 4 by default (was 10).
-		state.EvalParams[1] = floorf(std::clamp(DisplaceFloatOr("Contrast", 4.0f), 0.0f, 32.0f) * 16.0f + 0.5f)
+		state.EvalParams[1] = floorf(std::clamp(DisplaceFloatOr("Contrast", 6.0f), 0.0f, 32.0f) * 16.0f + 0.5f)
 			+ 0.99f * std::clamp(DisplaceFloatOr("Center", 0.5f), 0.0f, 1.0f);
 		viewParams = 16.0f * (float)debugView + std::clamp(TheSettingManager->GetSettingF(s, "LodBias"), -2.0f, 4.0f) + 4.0f;
 		// 2026-10-28 BumpSize: the finest bump in whole game units (+ 512 each): the height lookup never sharper than that, whatever
 		// the point spacing, so the bumps follow the textures' broad shapes instead of their grain
-		viewParams += 512.0f * floorf(std::clamp(DisplaceFloatOr("BumpSize", 48.0f), 0.0f, 255.0f) + 0.5f);
+		viewParams += 512.0f * floorf(std::clamp(DisplaceFloatOr("BumpSize", 24.0f), 0.0f, 255.0f) + 0.5f);
 		// 2026-10-28 BendNormals (plan step 3): the lighting frame tilted by the bumps' slope, on by default; off = + 128 (FlatNormals),
 		// so shaders from before it (which never bend) are unchanged unless it is switched off
 		if (!DisplaceSettingOr("BendNormals", true)) viewParams += 128.0f;

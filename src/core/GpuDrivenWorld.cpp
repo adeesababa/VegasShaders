@@ -57,6 +57,8 @@ namespace {
 	constexpr UInt32 kMaxIndices          = 16777216u; // 64 MiB index mega-buffer
 	constexpr UInt32 kMaxInstances        = 65536u;
 	constexpr UInt32 kMaxOuterInstances   = 131072u;   // 18 MiB persistent outer instance buffer
+	constexpr UInt32 kMaxOuterInstancesBig = 262144u;  // UNOFFICIAL 2026-12-08: 36 MiB on cards over 16.5 GB (large outer rings)
+	UInt32           sMaxOuterInstances   = kMaxOuterInstances; // set when the buffers are made
 	constexpr UInt32 kMaxBones            = 16384u;   // 768 KiB bone matrix buffer (3x4 camera-relative per bone)
 	constexpr UInt32 kMaxShadowInstances  = 98304u;   // 6 MiB shadow instance buffer across cube faces + sun cascades + outer ring per frame
 	constexpr UInt32 kMaxShadowBones      = 65536u;   // 3 MiB shadow bone matrix buffer across cube faces + sun cascades per frame
@@ -660,7 +662,19 @@ namespace {
 	FlatPtrSet                   sClaimedGrassPasses;
 	std::unordered_map<const NiGeometry*, CachedGrassPatch> sGrassPatchCache;
 	std::unordered_map<const IDirect3DBaseTexture9*, UINT>  sGrassNormalTexSlots;
-	std::unordered_map<IDirect3DBaseTexture9*, UINT>        sSourceTexSlots;
+	// UNOFFICIAL 2026-12-08: each source texture's slot and when GpuDrivenWorld last asked for it. The fork's slot keeps the
+	// texture's Vulkan image alive, and nothing returned a slot short of a full ResetPools (a worldspace change or 6000+
+	// slots), so every texture of every cell crossed stayed in VRAM (owner's log 12-08: texSlots 2150 -> 5428, VRAM 5.9 ->
+	// 12.9 GB on a 6 GB card). SweepIdleSourceSlots gives back slots unused for kSlotIdleMs.
+	struct SourceSlotEntry { UINT slot; UInt32 lastUseMs; };
+	std::unordered_map<IDirect3DBaseTexture9*, SourceSlotEntry> sSourceTexSlots;
+	std::vector<UINT>            sOrphanSlots;          // slots whose map entry was overwritten (a freed texture's address reused)
+	UInt32                       sNowMs = 0u;            // GetTickCount64 at this BeginFrame
+	UInt32                       sLastSlotSweepMs = 0u;
+	UInt32                       sSlotsReturned = 0u;    // for the log
+	constexpr UInt32             kSlotIdleMs = 10000u;
+	constexpr UInt32             kSlotSweepEveryMs = 1000u;
+	constexpr size_t             kSlotSweepMax = 256u;   // the fork's unregister walks its whole map: bound the work per sweep
 	std::vector<GpuGrassBatch>   sGrassBatches;
 	std::vector<float>           sGrassBatchDistSq;
 	std::vector<DrawIndexedIndirectCmd> sGrassInitCmds;
@@ -796,6 +810,7 @@ namespace {
 		sGrassPatchCache.clear();
 		sGrassNormalTexSlots.clear();
 		sSourceTexSlots.clear();
+		sOrphanSlots.clear(); // the reset returned every slot: none of these is ours any more
 		sFrameTexCache.Clear();
 		sGeoClaimCache.clear();
 		sVertAlloc.Reset(kMaxVertices);
@@ -906,7 +921,13 @@ namespace {
 		ok = ok && createBuf(kMaxVertices * sizeof(GpuWorldVertex), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld VertexBuf", &sVertexBuf);
 		ok = ok && createBuf(kMaxIndices * sizeof(UInt32), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_INDEX | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld IndexBuf", &sIndexBuf);
 		ok = ok && createBuf(kMaxInstances * sizeof(GpuWorldInstance), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld InstanceBuf", &sInstanceBuf);
-		ok = ok && createBuf(kMaxOuterInstances * sizeof(GpuWorldInstance), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld OuterInstBuf", &sOuterInstBuf);
+		{
+			const uint32_t vramMB = AssetBank::GetDeviceLocalVramMB(); // 0 until AssetBank is up: the old cap
+			sMaxOuterInstances = (vramMB > 16896u) ? kMaxOuterInstancesBig : kMaxOuterInstances;
+			if (sMaxOuterInstances != kMaxOuterInstances)
+				Logger::Log("UNOFFICIAL GpuDrivenWorld: %u MB VRAM: outer instance buffer for %u objects", vramMB, sMaxOuterInstances);
+		}
+		ok = ok && createBuf(sMaxOuterInstances * sizeof(GpuWorldInstance), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld OuterInstBuf", &sOuterInstBuf);
 		ok = ok && createBuf(kMaxBones * 12u * sizeof(float), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld BoneBuf", &sBoneBuf);
 		ok = ok && createBuf(sizeof(GpuWorldFrame), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld FrameBuf", &sFrameBuf);
 		ok = ok && createBuf(8u * kMaxInstances * sizeof(DrawIndexedIndirectCmd), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_INDIRECT | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld IndirectBuf", &sIndirectBuf);
@@ -1702,7 +1723,15 @@ namespace {
 			return false;
 		}
 		sFrameTexCache.Insert(tex, outSlot);
-		sSourceTexSlots[rd->dTexture] = outSlot;
+		{
+			auto ins = sSourceTexSlots.try_emplace(rd->dTexture, SourceSlotEntry{ outSlot, sNowMs });
+			if (!ins.second) {
+				SourceSlotEntry& e = ins.first->second;
+				if (e.slot != outSlot && e.slot != 0u) sOrphanSlots.push_back(e.slot); // a reused address: the old slot has no other owner
+				e.slot = outSlot;
+				e.lastUseMs = sNowMs;
+			}
+		}
 		if (outSlot > sTextureSlots) {
 			sTextureSlots = outSlot;
 			Stats.textureSlots = sTextureSlots;
@@ -2555,6 +2584,13 @@ namespace {
 			Stats.pass2TwoSided = counts[4] + counts[11];
 			Stats.frustumCulled = counts[5];
 			Stats.hizOccluded   = counts[6];
+			// UNOFFICIAL 2026-12-09: counts[7] = draws the cull dropped because a bucket was full (kMaxInstances each). The outer
+			// ring now holds up to 262144 objects on big cards, so say once if a frame ever hits that cap.
+			static bool loggedDrawCap = false;
+			if (counts[7] && !loggedDrawCap) {
+				loggedDrawCap = true;
+				Logger::Log("UNOFFICIAL GpuDrivenWorld: a draw bucket was full: %u visible objects not drawn in one frame (cap %u per bucket; logged once)", counts[7], kMaxInstances);
+			}
 		}
 	}
 
@@ -2760,6 +2796,48 @@ namespace {
 
 } // namespace
 
+// UNOFFICIAL 2026-12-08: return the slots of source textures GpuDrivenWorld has not drawn for kSlotIdleMs, and orphaned
+// slots. Runs at the start of a BeginFrame, after the frame cache is cleared and before any slot is looked up, so no slot
+// number freed here is held anywhere (instances are rebuilt every frame; the claim cache holds no slots). A slot shared with
+// the grass normal-map table (the fork gives one image one slot) or with another live entry is kept.
+static void SweepIdleSourceSlots() {
+	if (!sAssetExt || (UInt32)(sNowMs - sLastSlotSweepMs) < kSlotSweepEveryMs) return;
+	sLastSlotSweepMs = sNowMs;
+	if (sOrphanSlots.empty() && sSourceTexSlots.empty()) return;
+	std::unordered_map<UINT, UInt32> inUse; // slot -> live owners
+	inUse.reserve(sSourceTexSlots.size() + sGrassNormalTexSlots.size());
+	for (const auto& kv : sSourceTexSlots) if (kv.second.slot) inUse[kv.second.slot]++;
+	for (const auto& kv : sGrassNormalTexSlots) if (kv.second) inUse[kv.second] += 1000u; // never returned from here
+	size_t done = 0u;
+	while (!sOrphanSlots.empty() && done < kSlotSweepMax) {
+		const UINT slot = sOrphanSlots.back();
+		sOrphanSlots.pop_back();
+		if (inUse.count(slot)) continue; // re-issued to a live texture since: not ours to free
+		sAssetExt->UnregisterBindlessSlot(slot);
+		done++;
+	}
+	for (auto it = sSourceTexSlots.begin(); it != sSourceTexSlots.end() && done < kSlotSweepMax; ) {
+		const SourceSlotEntry e = it->second;
+		if ((UInt32)(sNowMs - e.lastUseMs) < kSlotIdleMs) { ++it; continue; }
+		auto u = inUse.find(e.slot);
+		const bool shared = e.slot && u != inUse.end() && u->second > 1u;
+		it = sSourceTexSlots.erase(it);
+		if (e.slot && u != inUse.end()) u->second--;
+		if (!e.slot || shared) continue;
+		sAssetExt->UnregisterBindlessSlot(e.slot);
+		done++;
+	}
+	if (done) {
+		sSlotsReturned += (UInt32)done;
+		sFrameTexCache.Clear();
+		static UInt32 sLoggedSweeps = 0u;
+		if (sLoggedSweeps < 4u || (sLoggedSweeps % 100u) == 0u)
+			Logger::Log("UNOFFICIAL GpuDrivenWorld: returned %u idle texture slots (%u in all; %u still held)",
+				(unsigned)done, sSlotsReturned, (unsigned)sSourceTexSlots.size());
+		sLoggedSweeps++;
+	}
+}
+
 void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 last, SInt32 group, bool world) {
 	Active = false;
 	sInstances.clear();
@@ -2767,6 +2845,8 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 	sBones.clear();
 	sClaimedPasses.Clear();
 	sFrameTexCache.Clear();
+	sNowMs = (UInt32)GetTickCount64();
+	SweepIdleSourceSlots();	// UNOFFICIAL 2026-12-08: idle texture slots back to the fork
 	sClaimedCount = 0;
 	sHasSunClaimed = false;
 	sSkinnedClaimed = 0;
@@ -2842,6 +2922,7 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 
 	sInnerFrameSeq++;
 	DrainRetiredInnerSpans();
+	const bool poolWasFull = sPoolHitFull;	// UNOFFICIAL 2026-12-08: the block below clears it; the reset check further down needs it
 	{
 		const UInt32 activeVerts = (sVertAlloc.used > sRetiredVerts) ? (sVertAlloc.used - sRetiredVerts) : 0u;
 		const UInt32 activeIdx   = (sIdxAlloc.used > sRetiredIndices) ? (sIdxAlloc.used - sRetiredIndices) : 0u;
@@ -2891,7 +2972,7 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 	}
 	sFramesSinceReset++;
 	if ((sTextureSlots > 7000u ||
-	    (sPoolHitFull && ((kMaxVertices - sVertAlloc.used) < kMaxVertices / 20u || (kMaxIndices - sIdxAlloc.used) < kMaxIndices / 20u))) &&
+	    (poolWasFull && ((kMaxVertices - sVertAlloc.used) < kMaxVertices / 20u || (kMaxIndices - sIdxAlloc.used) < kMaxIndices / 20u))) &&
 	    sFramesSinceReset >= 240u) {
 		ResetPools();
 	}
@@ -3573,7 +3654,7 @@ void RenderWorld(IDirect3DDevice9* dev) {
 				return UploadBufferChunked(ext, sOuterInstBuf,
 					firstInst * (UINT)sizeof(GpuWorldInstance), src, cnt * (UINT)sizeof(GpuWorldInstance));
 			};
-			if (OuterRingLod::SyncPersistentInstances<GpuWorldInstance>(sCamOrigin, kMaxOuterInstances, outerAnchor, outerTotal, uploadOuterSpan) && outerTotal > 0u) {
+			if (OuterRingLod::SyncPersistentInstances<GpuWorldInstance>(sCamOrigin, sMaxOuterInstances, outerAnchor, outerTotal, uploadOuterSpan) && outerTotal > 0u) {
 				frame.hizOrigin[3]   = 0.0f;
 				frame.misc2[2]       = 0.0f;
 				frame.camWorldPos[3] = 1.0f;
@@ -5181,6 +5262,7 @@ void ReleaseResources() {
 	sGrassPatchCache.clear();
 	sGrassNormalTexSlots.clear();
 	sSourceTexSlots.clear();
+	sOrphanSlots.clear();
 	sGrassBatches.clear();
 	sGrassInitCmds.clear();
 	sGrassBackBatches = 0;
@@ -5292,7 +5374,7 @@ void ForgetRawTexture(IDirect3DTexture9* tex) {
 	}
 	auto sit = sSourceTexSlots.find(tex);
 	if (sit != sSourceTexSlots.end()) {
-		const UINT slot = sit->second;
+		const UINT slot = sit->second.slot;
 		sSourceTexSlots.erase(sit);
 		if (slot != 0u && sAssetExt)
 			sAssetExt->UnregisterBindlessSlot(slot);
@@ -5306,7 +5388,7 @@ void ForgetSourceTexture(IDirect3DBaseTexture9* dTex) {
 	// Note: dTex may point to an already-destroyed texture queued by DrainPendingForgets; use as an opaque map key only.
 	auto it = sSourceTexSlots.find(dTex);
 	if (it != sSourceTexSlots.end()) {
-		const UINT slot = it->second;
+		const UINT slot = it->second.slot;
 		sSourceTexSlots.erase(it);
 		if (slot != 0u && sAssetExt)
 			sAssetExt->UnregisterBindlessSlot(slot);

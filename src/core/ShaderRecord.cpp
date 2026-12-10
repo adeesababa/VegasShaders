@@ -1341,7 +1341,7 @@ void ShaderTextureValue::GetSamplerStateString(ID3DXBuffer* Source, UINT32 Sampl
 
 	// The sampler's declaration: "register ( s<SamplerIndex> )" and the rest of its line.
 	const size_t declAt = source.find("register ( s" + std::to_string(SamplerIndex) + " )");
-	if (declAt == std::string::npos) return (void)Logger::Log("[ERROR] %s  cannot be binded: sampler index not found", Name);
+	if (declAt == std::string::npos) return (void)Logger::Log("[ERROR] %s  cannot be binded: sampler index not found", Name.c_str());
 
 	const size_t lineEnd = source.find("\n", declAt + 1);
 	const std::string declLine = source.substr(declAt, lineEnd - declAt);

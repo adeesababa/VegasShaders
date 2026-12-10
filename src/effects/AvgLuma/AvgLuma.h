@@ -57,5 +57,6 @@ private:
 	bool					computeTried = false;
 	bool					computeOk = false;
 	UINT					computeFrames = 0;
+	bool					computeRanLast = false;	// the compute path ran the last time RenderCompute was asked (else its state is older than the texture)
 	UINT					checkFrames = 0;
 };

@@ -858,8 +858,10 @@ bool VolumetricFogEffect::RenderDedicated(IDirect3DDevice9* Device, IDirect3DSur
 		original.X || original.Y ||
 		((original.Width != target.Width || original.Height != target.Height) && !RenderRect::Active()) ||
 		scratch.Width != target.Width || scratch.Height != target.Height ||
-		fog.Width != MaxQuality::Reduced(target.Width, TheSettingManager->SettingsMain.Main.AOLowRes ? 4 : 2) ||
-		fog.Height != MaxQuality::Reduced(target.Height, TheSettingManager->SettingsMain.Main.AOLowRes ? 4 : 2) ||
+		// (2026-12-09 audit) the pair's own size, half or quarter: made once at start-up with that session's AOLowRes, so a live
+		// AOLowRes toggle no longer turns the fog to its plain full-resolution fallback until restart
+		!((fog.Width == MaxQuality::Reduced(target.Width, 2) && fog.Height == MaxQuality::Reduced(target.Height, 2)) ||
+		  (fog.Width == MaxQuality::Reduced(target.Width, 4) && fog.Height == MaxQuality::Reduced(target.Height, 4))) ||
 		fogAdd.Width != fog.Width || fogAdd.Height != fog.Height || fogAdd.Format != fog.Format ||
 		target.MultiSampleType != D3DMULTISAMPLE_NONE)
 		return false;
@@ -1402,6 +1404,11 @@ bool VolumetricFogEffect::ExtDedicated(IDirect3DDevice9* Device, IDirect3DSurfac
 	static UInt32 fogEstFrame = 0xFFFFFFFF;
 	static D3DXVECTOR3 fogEstCamPos = { 0.0f, 0.0f, 0.0f }, fogEstCamFwd = { 0.0f, 0.0f, 0.0f };
 	static UInt32 fogEstModeKey = 0;
+	static float fogEstProj11 = 0.0f, fogEstProj22 = 0.0f;	// (2026-12-09 audit) the field of view the estimate was made for
+	// UNOFFICIAL 2026-12-09 (audit): and the render rect it was drawn in (0 = full size). HistoryValid compares the RenderScale setting,
+	// not the rect in use, so a guard switching the rect off (or back on) at the same setting reused an estimate laid out for the other.
+	static UInt32 fogEstRect = 0;
+	const UInt32 fogRect = pFogVp ? ((UInt32)fogVp.right | ((UInt32)fogVp.bottom << 16)) : 0u;
 	static IDirect3DTexture9* fogEstTex0 = nullptr;
 	static IDirect3DTexture9* fogEstTex1 = nullptr;
 	const UInt32 frame = TheFrameRateManager->FrameNumber;
@@ -1411,7 +1418,7 @@ bool VolumetricFogEffect::ExtDedicated(IDirect3DDevice9* Device, IDirect3DSurfac
 	const D3DXVECTOR3 dPos = camPos - fogEstCamPos;
 	const bool steadyCam = (D3DXVec3LengthSq(&dPos) < 4.0f) && (D3DXVec3Dot(&camFwd, &fogEstCamFwd) > 0.9999f);
 	const bool reuseFogEst = TemporalBackbone::HistoryValid() && fogEstFrame != 0xFFFFFFFF && fogEstFrame + 1 == frame &&
-		modeKey == fogEstModeKey && steadyCam && fogTexture[0] && fogTexture[1] &&
+		modeKey == fogEstModeKey && fogRect == fogEstRect && steadyCam && TheRenderManager->InvProjMatrix._11 == fogEstProj11 && TheRenderManager->InvProjMatrix._22 == fogEstProj22 && fogTexture[0] && fogTexture[1] &&
 		fogTexture[0] == fogEstTex0 && fogTexture[1] == fogEstTex1 && ((frame & 1u) == 1u);
 
 	GpuTimer* passTimers = FogPassTimers();
@@ -1422,6 +1429,9 @@ bool VolumetricFogEffect::ExtDedicated(IDirect3DDevice9* Device, IDirect3DSurfac
 		fogEstCamPos = camPos;
 		fogEstCamFwd = camFwd;
 		fogEstModeKey = modeKey;
+		fogEstRect = fogRect;
+		fogEstProj11 = TheRenderManager->InvProjMatrix._11;
+		fogEstProj22 = TheRenderManager->InvProjMatrix._22;
 		fogEstTex0 = fogTexture[0];
 		fogEstTex1 = fogTexture[1];
 	}

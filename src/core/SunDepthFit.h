@@ -409,7 +409,10 @@ namespace SunDepthFit {
 		ResourcesFailed = true;
 		HRESULT hr = device->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A32B32G32R32F, D3DPOOL_DEFAULT, &BlockTexture, NULL);
 		if (SUCCEEDED(hr)) hr = BlockTexture->GetSurfaceLevel(0, &BlockSurface);
-		if (SUCCEEDED(hr) && EnsureCompute()) {
+		// UNOFFICIAL 2026-12-09 (audit): only when the compute path will be used (canCompute: passes on, not kept on D3D9). EnsureCompute
+		// alone checked only that the extension is there, so with NvrDxvkPasses off the D3D9 scratch target was never made, Measure did
+		// nothing, and every frame released and rebuilt all of it. (EnsureCompute again after canCompute: ReleaseResources above freed it.)
+		if (SUCCEEDED(hr) && canCompute && EnsureCompute()) {
 			ResourcesFailed = false;
 			return true;
 		}

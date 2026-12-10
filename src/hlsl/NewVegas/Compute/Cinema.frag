@@ -105,7 +105,9 @@ void main() {
             return;
         }
         vec2 pixel = floor(gl_FragCoord.xy) + pc.skyDitherData.z * vec2(5.588238, 3.235);
-        float noise = gradientNoise(pixel) + gradientNoise(pixel + vec2(47.0, 17.0)) - 1.0;
+        // UNOFFICIAL 2026-12-09 (audit): the second read at the SWAPPED coordinates, as Effects/Cinema.fx.hlsl and SkyDither.frag since
+        // 2026-11-09 (review 6.6.1); this copy was missed, so the Vulkan sky dither was still one noise counted twice (uneven grain)
+        float noise = gradientNoise(pixel) + gradientNoise(pixel.yx + vec2(47.0, 17.0)) - 1.0;
         color.rgb += noise * pc.skyDitherData.x;
     }
     o_color = color;

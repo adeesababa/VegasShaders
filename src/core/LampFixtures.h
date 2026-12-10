@@ -32,6 +32,7 @@ namespace LampFixtures {
 
 	inline std::vector<Glow> Glows;							// the cell's glowing meshes (world bound centre and radius)
 	inline const void* GlowCell = nullptr;					// the cell they were listed for
+	inline bool ResetAsked = false;							// (2026-12-09 audit, question 3) a save was loaded: list again (a load into the same cell keeps the pointer)
 	inline double GlowListed = -1.0e9, CellEntered = 0.0;	// when (seconds, QueryPerformanceCounter)
 	inline unsigned Generation = 0;							// bumped whenever the list changes
 	inline bool Ready = false;								// the last listing saw placed objects with 3D (else: no answer yet)
@@ -434,7 +435,8 @@ namespace LampFixtures {
 		if (!cell) return;
 		const double now = Now();
 		const bool isExt = exteriorScan || !cell->IsInterior();
-		bool reset = (WasExterior != isExt);
+		bool reset = ResetAsked || (WasExterior != isExt);
+		ResetAsked = false;
 		if (!isExt) {
 			if (cell != GlowCell) reset = true;
 		} else if (Tes && Tes->gridCellArray) {

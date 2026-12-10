@@ -635,6 +635,7 @@ void VolumetricCloudsEffect::RenderMarchAndBuffers(IDirect3DDevice9* Device) {
 	const bool sharedNoise = TemporalBackbone::Shared();
 	const bool continuous = lastRenderTime >= 0.0 && now - lastRenderTime < 0.25 && !TheShaderManager->GameState.isCameraCut &&
 		(!sharedNoise || TemporalBackbone::CameraContinuous());
+	if (!continuous) skyProbeBands = 0;	// (2026-12-09 audit, question 3) the sky probe is drawn again before reflections read it
 	EffectStatus::History(StatusSlot, Name, continuous ? "kept" : lastRenderTime < 0.0 ? "reset: first render" : now - lastRenderTime >= 0.25 ?
 		"reset: not rendered for 0.25 s (indoors, a menu)" : TheShaderManager->GameState.isCameraCut ? "reset: camera cut" : "reset: shared rule (jump / gap)");
 	const UInt32 noiseFrame = sharedNoise ? TemporalBackbone::EffectIndex(TemporalBackbone::OffsetClouds) : frame;

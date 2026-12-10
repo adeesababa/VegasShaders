@@ -1,5 +1,5 @@
-// Reflections technique 5 (Capture, one cube face per draw) as a Vulkan pass: Effects/Reflections.fx.hlsl CapturePS line for line,
-// except that the sky here is SkyGradientAlong's (the sky panorama and the CloudSky clouds are Vulkan-only, as everywhere else).
+// Reflections technique 5 (Capture, one cube face per draw) as a Vulkan pass: Effects/Reflections.fx.hlsl CapturePS, except that
+// the screen patch is read with a 2 x 2 grid, not 4 x 4 (2026-12-06, for speed), and the sky here is SkyGradientAlong's (the sky panorama and the CloudSky clouds are Vulkan-only, as everywhere else).
 #version 450
 #extension GL_GOOGLE_include_directive : enable
 #include "Reflections.glsl"

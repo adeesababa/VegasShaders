@@ -1,5 +1,5 @@
-// VolumetricLight technique March (1) as a Vulkan pass (needs NVR DXVK): Effects/VolumetricLight.fx.hlsl MarchPS line for line,
-// half resolution, into the effect's own buffer. effects/VolumetricLight.cpp ExtRender.
+// VolumetricLight technique March (1) as a Vulkan pass (needs NVR DXVK): Effects/VolumetricLight.fx.hlsl MarchPS, except that it takes
+// half the Steps, at least 8 (perf c2fddb362, kept on purpose); half resolution (a quarter with GodRaysLowRes), into the effect's own buffer. effects/VolumetricLight.cpp ExtRender.
 #version 450
 #extension GL_GOOGLE_include_directive : enable
 #include "Common.glsl"

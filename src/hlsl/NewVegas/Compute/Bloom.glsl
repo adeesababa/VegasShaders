@@ -1,4 +1,4 @@
-// Bloom passes as Vulkan passes (needs NVR DXVK; core/DxvkCompute.h): Effects/Bloom.fx.hlsl line for line. Included by
+// Bloom passes as Vulkan passes (needs NVR DXVK; core/DxvkCompute.h): Effects/Bloom.fx.hlsl, but with faster kernels after the first downsample (5-tap cross down, 4-tap bilinear up; perf 9c926f2ac, kept on purpose). Included by
 // BloomDownFirst.frag, BloomDown.frag, BloomUp.frag and BloomUpLast.frag (one technique each); effects/Bloom.cpp RenderBloomExt
 // fills the push block. The textures are set 1 bindings 0 and 1 (LINEAR, CLAMP through the sampler heap index in the push block).
 // The UNOFFICIAL [Shaders.Bloom.*] additions (Spread, GlowBoost, LinearLight, AntiFlicker) are the same code as the .fx.hlsl's.

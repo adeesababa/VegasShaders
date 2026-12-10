@@ -15,6 +15,7 @@ class HudRaindropsEffect : public EffectRecord
 {
 public:
 	HudRaindropsEffect() : EffectRecord("HudRaindrops") {};
+	void	ResetState() { Cleared = false; DryingLeft = 0.0f; WorldWet = 0.0f; }	// (2026-12-09 audit) a load: start dry, as a switch-on
 
 	struct HudRaindropsStruct {
 		D3DXVECTOR4		Data;    // x rain (0-1)

@@ -1025,8 +1025,8 @@ namespace DeferredSun {
 		struct WetGuard { IDirect3DDevice9* d; bool on; ~WetGuard() { if (on) DeferredWetness::EnsureRestored(d); } } wetGuard{ d, !Vm.on && binds != 0 };
 		if (!Live || !binds) return;
 		// 2026-11-14 fd-fixes: no mixed-span refusal any more. A span with both a "sun kept" record (LAMPS_DEFERRED 1 / 3) and a lighting-free
-		// one is lit: the pixels are told apart on both layouts (Includes/DeferredPixel.hlsl). Under GBufferV2 the sun-kept records write
-		// FD_LAMPS_V2_BASE + keep (5..6) and FDSunDeferredPixel takes only a in (1, 2]; without it they write keep (<= 1, the old mark in COLOR2.a)
+		// one is lit: the pixels are told apart on both layouts (Includes/DeferredPixel.hlsl). Under GBufferV2 the sun-kept records were to write
+		// FD_LAMPS_V2_BASE + keep (5..6; no shader writes it now, 2026-12-09 audit) and FDSunDeferredPixel takes only a in (1, 2]; without it they write keep (<= 1, the old mark in COLOR2.a)
 		// and FDSunDeferredPixel takes only a in (2.5, 6.5). The old guard (older && GBufferV2) predates FD_LAMPS_CODE and dropped correct sun
 		// light. Such spans are counted (StatRefusedMixed: now "mixed spans lit").
 		if (older) StatRefusedMixed++;

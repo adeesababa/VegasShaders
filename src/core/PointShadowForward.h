@@ -428,7 +428,8 @@ namespace PointShadowForward {
 		const bool hold = ShadowHold::Seconds() > 0.0f;	// UNOFFICIAL 2026-10-30 ShadowHold
 		double start[ShadowCubeMapsMax] = {};
 		// (UNOFFICIAL 2026-11-01 NearCubeSize: the near slots' size, so MagnifiedSoftness does not blur their sharper maps back to the base size)
-		const float face = (float)(std::max)((std::max)(TheShaderManager->Effects.ShadowsExteriors->Settings.Interiors.ShadowCubeMapSize,
+		// (2026-12-09 audit) the size the cube maps were made at; the setting can change live but the maps keep their start-up size
+		const float face = (float)(std::max)((std::max)((int)TheShaderManager->Effects.ShadowsExteriors->CubeMapSizeCreated,
 			(int)TheShaderManager->Effects.ShadowsExteriors->NearCubeSize), 1);
 		Params[0] = (std::min)(strength, 1.0f);
 		Params[1] = forward.Bias;

@@ -262,8 +262,10 @@ void DreamEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarg
 	bool ClearRenderTarget, IDirect3DSurface9* SourceBuffer) {
 	if (!Enabled || !Effect || !ShouldRender()) { EffectRecord::Render(Device, RenderTarget, RenderedSurface, techniqueIndex, ClearRenderTarget, SourceBuffer); return; }
 	// The history lingers only across consecutive drawn frames in the same place (not after a pause, a menu or a door).
-	const bool continuous = LastRender >= 0.0 && Clock - LastRender < 0.25 && !TheShaderManager->GameState.isCameraCut;
-	LastRender = Clock;
+	// (2026-12-09 audit) the wall clock: the effect's own clock stops while it is off, so an off-and-on looked continuous
+	const double wall = TheFrameRateManager->Time;
+	const bool continuous = LastRender >= 0.0 && wall - LastRender < 0.25 && !TheShaderManager->GameState.isCameraCut;
+	LastRender = wall;
 	const D3DXVECTOR4 trails = Constants.Trails;
 	const bool mix = trails.x > 0.0f || trails.y > 0.0f || trails.z > 0.0f;
 	if (mix && EnsureHistory(Device)) {

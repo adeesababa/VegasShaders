@@ -172,7 +172,7 @@ PS_OUT main(PS_IN IN) {
     float detailVis = 0.0f;
     [branch] if (WS_Weights.x > 0.001f && detailFade > 0.01f) {
         const float detailAmt = saturate(WS_Weights.x) * detailFade * boundaryFeather;
-        const float normalAmp = detailAmt * (isLand ? 0.26f : lerp(0.20f, 0.045f, metal));
+        const float normalAmp = detailAmt * (isLand ? 0.08f : lerp(0.20f, 0.045f, metal));	// UNOFFICIAL 2026-12-09 (audit): land 0.08 (was 0.26), the 2026-11-29 retune of Compute/WorldSurface.comp
         N = normalize(N + float3(g0 - 0.5f, g1 - 0.5f, (nFine - 0.5f) * 0.6f) * normalAmp);
         rough = saturate(rough + (g0 - 0.5f) * 0.11f * detailAmt + (nMidFbm - 0.5f) * 0.06f * detailAmt - geoEdge * metal * 0.12f * detailAmt);
         a *= 1.0f + (g1 - 0.5f) * lerp(0.08f, 0.025f, metal) * detailAmt;
@@ -201,7 +201,7 @@ PS_OUT main(PS_IN IN) {
     float dustW = 0.0f;
     [branch] if (WS_Weights.y > 0.001f) {
         const float dustEnv = WS_World.w > 0.5f ? (lerp(1.0f, 0.35f, WS_Fade.w) * (isLand ? 0.65f : 0.90f)) : 0.45f;
-        const float dustSeat = WS_World.w > 0.5f ? max(allCrevice * 1.15f, up * 0.70f) : (allCrevice * 1.30f + up * 0.25f);
+        const float dustSeat = isLand ? (allCrevice * 0.95f) : (WS_World.w > 0.5f ? max(allCrevice * 1.15f, up * 0.70f) : (allCrevice * 1.30f + up * 0.25f));	// UNOFFICIAL 2026-12-09 (audit): land's own seat, as WorldSurface.comp
         const float dustBreak = nCoarse * 0.38f + nMidFbm * 0.30f + nFine * 0.20f + g0 * 0.12f;
         const float dustMask = smoothstep(0.46f, 0.78f, dustBreak + dustSeat * 0.34f - 0.16f) * (1.0f - exposedEdge * 0.65f);
         const float metalDustGate = lerp(1.0f, saturate(0.20f + 0.80f * max(allCrevice, up)), metal);
@@ -226,7 +226,7 @@ PS_OUT main(PS_IN IN) {
 
     // 5. Patchy moss & lichen on shaded/upward rocks, ruins, and crevices (outdoors)
     float mossW = 0.0f;
-    [branch] if (WS_Weights.w > 0.001f && WS_World.w > 0.5f) {
+    [branch] if (WS_Weights.w > 0.001f && WS_World.w > 0.5f && isStatic) {	// UNOFFICIAL 2026-12-09 (audit): no moss on land, as WorldSurface.comp
         const float mossSeat = saturate(up * 0.60f + allCrevice * 0.90f) * saturate(0.55f - 0.35f * N.y) * (1.0f - metal * 0.90f) * (1.0f - exposedEdge * 0.70f);
         const float mossBreak = smoothstep(0.48f, 0.78f, nBillow * 0.38f + nCoarse * 0.28f + nMidFbm * 0.22f + g0 * 0.12f + mossSeat * 0.25f - 0.22f);
         const float rainBoost = 1.0f + 0.35f * WS_Water.z + 0.30f * wetBand;
@@ -269,7 +269,7 @@ PS_OUT main(PS_IN IN) {
         a = lerp(a, dustCol, dustW * 0.42f);
         rough = lerp(rough, 0.90f, dustW * 0.72f);
         metal *= 1.0f - dustW * 0.65f;
-        N = normalize(lerp(N, Ns, dustW * 0.25f));
+        if (isStatic) N = normalize(lerp(N, Ns, dustW * 0.25f));	// UNOFFICIAL 2026-12-09 (audit): land keeps its normal under dust, as WorldSurface.comp
     }
 
     [branch] if (rustW > 1.0e-3f) {

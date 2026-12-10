@@ -9,7 +9,7 @@ FIXED). Everything else is as described below.
 
 ## 1. Purpose
 
-Cinema gives the picture a film look. It adds black letterbox bars at the top and bottom of the screen for a wide aspect ratio, a faint lens colour split (red and blue pulled slightly apart towards the edges), animated film grain at 24 frames a second, a slight overlay boost of colour and contrast, and a darkening vignette round the edges. The letterbox bars are optional by context: they can show only during conversations or persuasion, or always. With the default settings the player sees the grain, colour split, contrast and vignette all the time, and the bars only during persuasion.
+Cinema gives the picture a film look. It adds black letterbox bars at the top and bottom of the screen for a wide aspect ratio, a faint lens colour split (red and blue pulled slightly apart towards the edges), animated film grain that changes about 25 times a second, a slight overlay boost of colour and contrast, and a darkening vignette round the edges. The letterbox bars are optional by context: they can show only during conversations or persuasion, or always. With the default settings the player sees the grain, colour split, contrast and vignette all the time, and the bars only during persuasion.
 
 ## 2. When it runs
 
@@ -51,7 +51,7 @@ All keys are read in `Cinema.cpp` (`UpdateSettings`).
 
 | Section | Key | Type | Default | What it changes |
 |---|---|---|---|---|
-| `[_Shaders.Cinema.Main]` | `AspectRatio` | float | 2.35 | Width/height of the visible picture. The bars are sized so the picture has this ratio. 1 = no bars. Only applies when the context (Mode) allows bars. |
+| `[_Shaders.Cinema.Main]` | `AspectRatio` | float | 2.35 | Width/height of the visible picture. Only top and bottom bars exist, so the bars are sized so the picture has this ratio when it is wider than the screen; a value at or below the screen's own width/height (1.78 on 16:9) shows no bars. 1 = no bars. Only applies when the context (Mode) allows bars. |
 | `[_Shaders.Cinema.Main]` | `Mode` | int | 3 | When bars show. See the table below. |
 | `[_Shaders.Cinema.Main]` | `VignetteRadius` | float | 0.6 | Sent as `TESR_CinemaData.y`. Darkening starts at distance (1 minus this value) from the centre (section 6). Larger = darkening starts nearer the centre. This is the reverse of how the toml comment reads (section 9). |
 | `[_Shaders.Cinema.Main]` | `VignetteDarkness` | float | 1.2 | Strength of the edge darkening. Sent as `.z`. 0 = none. Above 1 darkens the edges beyond black at the corners. |
@@ -87,7 +87,7 @@ The toml comment lists only 0, 1 and 2. Modes 3 and 4 exist in the code (see sec
 
 **Colour split (chromatic aberration).** The picture is sampled three times. Red is taken from a position moved slightly towards the screen centre, blue from a position moved slightly away from it; green is not moved. The offset grows with distance from the centre and is `ChromaticAberration` pixels at the edge (the offset is the reciprocal resolution times the strength, scaled by the distance from centre). Nothing happens at the exact centre.
 
-**Film grain.** Two samples of the blue-noise texture are taken at positions moved by the animated time (game time x 25, so the grain moves at 24 frames a second when the game time runs in seconds), and the product of their two channels is turned into a value near 0.5. That value (scaled by grain amount) drives a standard overlay blend of the grain onto the picture, so the grain brightens and darkens without changing the average brightness much. The grain is stronger where the picture is dark (the overlay blend does this). Point filtering and wrap addressing on the noise texture keep the grain sharp and repeating.
+**Film grain.** Two samples of the blue-noise texture are taken at positions moved by the animated time (the plugin's real-time clock TESR_GameTime.z x 25, one step every 1/25 s, so the grain changes about 25 times a second), and the product of their two channels is turned into a value near 0.5. That value (scaled by grain amount) drives a standard overlay blend of the grain onto the picture, so the grain brightens and darkens without changing the average brightness much. The grain is stronger where the picture is dark (the overlay blend does this). Point filtering and wrap addressing on the noise texture keep the grain sharp and repeating.
 
 **Overlay.** The picture is blended with itself by an overlay blend and mixed back in by the overlay strength. This raises contrast and colour saturation a little.
 

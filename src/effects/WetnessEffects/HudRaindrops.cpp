@@ -41,6 +41,9 @@ void HudRaindropsEffect::UpdateSettings() {
 
 	if (IsLoaded() || Enabled) {
 		const bool want = TheSettingManager->GetSettingI(Section, "Enabled") != 0;
+		// (2026-12-09 audit) switched back on: start dry. The wetness clocks stop while the effect is off, so the drops of the
+		// last rain came back for up to WetTime even after a long dry spell.
+		if (want && !Enabled) { Cleared = false; DryingLeft = 0.0f; WorldWet = 0.0f; }
 		if (want != Enabled) SwitchEffect();
 	}
 }

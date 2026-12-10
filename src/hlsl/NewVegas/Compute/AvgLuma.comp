@@ -171,6 +171,9 @@ void main() {
 
             vec2 oldLuma = prev.rg;
             if (any(isnan(oldLuma)) || any(isinf(oldLuma))) oldLuma = vec2(0.0);
+            // UNOFFICIAL 2026-12-09 (audit): the first run (the state buffer starts cleared, a = 0; every result writes a = 1) starts from
+            // this frame's average, not from 0: the exposure no longer ramps up from black on the first frames
+            if (!(prev.a > 0.5)) oldLuma = vec2(average_);
             float newLuma = (average_ + (7.0 * oldLuma.r)) / 8.0;  // average over 8 frames
 
             float decreaseRate = -pc.exposureData.z;

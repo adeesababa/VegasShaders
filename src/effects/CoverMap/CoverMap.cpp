@@ -2,6 +2,7 @@
 #include "CoverMap.h"
 #include "../../core/RenderRect.h"	// UNOFFICIAL 2026-10-27 RenderScale v2
 #include "../../core/FrameClock.h"	// UNOFFICIAL 2026-10-28 footprints: the walking speed
+#include "../../core/FootPrints.h"	// UNOFFICIAL 2026-12-09 Footprints: the prints where the feet land, heading the way the foot points
 
 // UNOFFICIAL 2026-10-27 Persistent wetness and snow cover: see CoverMap.h (design) and Effects\CoverMap.fx.hlsl (the update pass).
 
@@ -273,7 +274,8 @@ void CoverMapEffect::SetFeetConstants() {
 	const float half = Settings.footShape == 1 ? -Settings.footSize : Settings.footSize;
 	if (any) {
 		const double cx = 0.5 * (minX + maxX), cy = 0.5 * (minY + maxY);
-		const double r = 0.5 * sqrt((maxX - minX) * (maxX - minX) + (maxY - minY) * (maxY - minY)) + 2.0 * half;
+		const double r = 0.5 * sqrt((maxX - minX) * (maxX - minX) + (maxY - minY) * (maxY - minY)) + 2.0 * fabs(half) +
+			(FootPrints::ShapeData.w > 0.5f ? 32.0 : 0.0);	// 2026-12-09 Footprints: a print at the ankle reaches ~26 units ahead
 		Constants.FeetData = D3DXVECTOR4((float)(cx - camera.x), (float)(cy - camera.y), (float)r, half);
 	}
 	else Constants.FeetData = D3DXVECTOR4(0.0f, 0.0f, -1.0f, half);
@@ -332,11 +334,34 @@ void CoverMapEffect::RenderUpdate(IDirect3DDevice9* Device, IDirect3DSurface9* R
 		const double moved = feetSet ? sqrt((fx - feetX) * (fx - feetX) + (fy - feetY) * (fy - feetY)) : 0.0;
 		const bool teleported = !feetSet || moved > MaxTrail;
 		if (teleported) ClearPrints();
-		const bool footStep = Settings.snow && Settings.footprints > 0.0f && snowBound > 0.0f && !teleported && moved >= stride;
+		// UNOFFICIAL 2026-12-09 Footprints (core/FootPrints.h): with it on, a print falls where a foot lands (its ankle), heading the way
+		// that foot points (walking backwards no longer leaves forward-walking prints); one per map update, the rest wait a frame.
+		FootPrints::Update(Device);
+		const bool feetPrints = FootPrints::Enabled();
+		FootPrints::Event footEvent;
+		bool haveFootEvent = false;
+		if (feetPrints) {
+			FootPrints::Event waiting[16];
+			int got = 0;
+			const uint32_t newest = FootPrints::Collect(footSeq, waiting, 16, got);
+			footSeq = newest;
+			for (int i = 0; i < got; i++) {
+				if (TheFrameRateManager->Time - waiting[i].time > 1.0) continue;	// left while the snow was not being drawn
+				footEvent = waiting[i]; footSeq = waiting[i].seq; haveFootEvent = true;
+				break;
+			}
+		}
+		const bool footStep = Settings.snow && Settings.footprints > 0.0f && snowBound > 0.0f && !teleported &&
+			(feetPrints ? haveFootEvent : moved >= stride);
 		// The print: beside the path, on this foot's side (half a print's length out: the feet's gait), heading along the last step
 		double printX = fx, printY = fy;
 		float dirX = 1.0f, dirY = 0.0f;
-		if (footStep) {
+		if (footStep && feetPrints) {
+			dirX = cosf(footEvent.yaw); dirY = sinf(footEvent.yaw);
+			printX = footEvent.x; printY = footEvent.y;
+			printSide = footEvent.foot == 0 ? 1.0f : -1.0f;
+		}
+		else if (footStep) {
 			dirX = (float)((fx - feetX) / moved); dirY = (float)((fy - feetY) / moved);
 			const double out = 0.5 * Settings.footSize * printSide;
 			printX = fx - dirY * out;	// left of the heading is (-dirY, dirX)
@@ -365,8 +390,10 @@ void CoverMapEffect::RenderUpdate(IDirect3DDevice9* Device, IDirect3DSurface9* R
 			Constants.Shade = D3DXVECTOR4(Settings.wetShade, Settings.snowShade, (float)(camera.z - referenceZ), orthoFresh && inverted ? 1.0f : 0.0f);
 			Constants.Start = D3DXVECTOR4(startGlobal.x, startGlobal.y, startGlobal.z, 0.0f);
 			// 2026-10-28: the step's print as a dot (a stroke of no length; was the path since the last update: the bicycle line)
-			Constants.FootA = D3DXVECTOR4((float)(printX - camera.x), (float)(printY - camera.y), (float)(fz - camera.z), Settings.footSize);
-			Constants.FootB = D3DXVECTOR4((float)(printX - camera.x), (float)(printY - camera.y), (float)(fz - camera.z), TrailRange(texelSize));
+			// (2026-12-09 Footprints: the print is at the ankle; the map's dot goes mid-foot)
+			const double dotX = printX + (feetPrints ? dirX * 4.5 : 0.0), dotY = printY + (feetPrints ? dirY * 4.5 : 0.0);
+			Constants.FootA = D3DXVECTOR4((float)(dotX - camera.x), (float)(dotY - camera.y), (float)(fz - camera.z), Settings.footSize);
+			Constants.FootB = D3DXVECTOR4((float)(dotX - camera.x), (float)(dotY - camera.y), (float)(fz - camera.z), TrailRange(texelSize));
 
 			// One pass into the other pair of maps (it reads the current pair), then they swap.
 			bool drawn = false;

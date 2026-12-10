@@ -1643,7 +1643,10 @@ void ReflectionsEffect::CubeStep(IDirect3DDevice9* Device) {
 	// relative; logged on the bench), so the jump test never fired and the distance moved was always 0.
 	const D3DXVECTOR4& camPos = TheRenderManager->CameraPosition;
 	const double dx = (double)camPos.x - cubeCamPos.x, dy = (double)camPos.y - cubeCamPos.y, dz = (double)camPos.z - cubeCamPos.z;
-	void* cell = Player ? Player->parentCell : nullptr;
+	// (2026-12-09 audit, question 3) outdoors the worldspace, as the world cube: walking over a cell edge no longer restarts the cube
+	// (a teleport inside the worldspace is caught by 'jumped').
+	TESObjectCELL* parentCell = Player ? Player->parentCell : nullptr;
+	void* cell = !parentCell ? nullptr : parentCell->IsInterior() ? (void*)parentCell : (void*)Player->GetWorldSpace();
 	const bool jumped = dx * dx + dy * dy + dz * dz > 1000.0 * 1000.0;
 	// UNOFFICIAL 2026-10-18: FrameNumber, not UpdateConstants calls: with those (two a frame) 'cubeFrame + 1 != frame' was true every
 	// frame, so the cube was emptied every frame and never built up what was seen around.

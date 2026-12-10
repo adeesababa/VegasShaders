@@ -195,8 +195,14 @@ namespace BlendedLayerFix {
 			const bool noAlphaTest = (alpha->flags & NiAlphaProperty::TEST_ENABLE_MASK) == 0;
 			const float radius = const_cast<NiGeometry*>(geometry)->GetWorldBoundRadius();
 			const bool glassNamed = IsGlassNamedGeometry(geometry, shade);
+			// UNOFFICIAL 2026-12-09 (owner, Interiors Improved - Vault 21 and other mods: a vault gear door's face drew holes showing the void):
+			// an implicit overlay must also carry the shader's Alpha_Texture flag (bit 8), as the vanilla overlays this rule was made for do
+			// (ApartmentPre01a:0, 0x82000101). Mods often leave a blend on a solid surface without it (vgeardoorr03b:17, 0x82000000, a DXT5
+			// with alpha 255 everywhere); taken for an overlay it was drawn first with a borrowed decal flag. Those keep the game's order now.
+			const bool alphaTextured = (shade->ulFlags[0] & (1u << 8)) != 0;
 			const bool implicitArchOverlay =
 				!glassNamed &&
+				alphaTextured &&
 				(shade->ulFlags[0] & kNonOverlayLitFlags) == 0 &&
 				(shade->ulFlags[1] & (1u << 15)) == 0 &&	// exclude SF2_EnvMap_Light_Fade windows/glass
 				noAlphaTest &&

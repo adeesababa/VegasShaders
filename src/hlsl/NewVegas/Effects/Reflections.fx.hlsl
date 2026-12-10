@@ -1049,7 +1049,11 @@ float4 CompositePS(VSOUT IN) : COLOR0 {
 			float2 tapPixelUV = at - 0.5 * (LowTexel - TESR_ReciprocalResolution.xy);
 			float tapDepth = readDepthLod(tapPixelUV);
 			float weight = (x ? fraction.x : 1 - fraction.x) * (y ? fraction.y : 1 - fraction.y);
-			weight /= 1.0 + abs(tapDepth - depth) / tolerance;
+			// UNOFFICIAL 2026-12-09 (audit): the Vulkan composite's depth weight (ReflectionsComposite.frag, since 1.1.4): exp(-zDiff / tolerance),
+			// almost nothing past 4 tolerances (was 1 / (1 + zDiff / tolerance): a wider halo across silhouettes when this pass draws)
+			float zDiff = abs(tapDepth - depth);
+			weight *= exp(-zDiff / tolerance);
+			if (zDiff > tolerance * 4.0) weight *= 1.0e-4;
 			if (IsWeapon(tapPixelUV) != pixelWeapon) weight *= 1.0e-4;
 			reflection += tex2Dlod(TESR_ReflectionsBuffer, float4(at, 0, 0)) * weight;
 			weights += weight;

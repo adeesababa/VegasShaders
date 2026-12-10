@@ -289,7 +289,7 @@ struct AssetServerCtx {
 	std::vector<TextureSlab> slabs;
 
 	// Outer-ring LOD 64-bit compact 32B mega-buffers & ESM/NIF state
-	static constexpr uint32_t kTerrainSlots      = NVR_OUTER_TERRAIN_SLOTS; // covers 37x37 (1369) + headroom
+	uint32_t                  terrainSlots       = NVR_OUTER_TERRAIN_SLOTS; // set by INIT_OUTER_BUFFERS from the client's ring and this card's VRAM
 	static constexpr uint32_t kTerrainSlotVerts  = 1248u;     // 4 * 289 land + 81 water
 	static constexpr uint32_t kTerrainSlotIdx    = 6528u;     // 4 * 1536 land + 384 water
 	static constexpr uint32_t kGrassSlots        = NVR_OUTER_GRASS_SLOTS;   // covers 21x21 (441) + headroom
@@ -1318,15 +1318,39 @@ inline void HandleInitOuterBuffers(AssetServerCtx& ctx, const NvrAssetRequest& r
 	c.reqId = req.reqId;
 	c.op    = req.op;
 
-	const bool is8GbGpu = (ctx.shared->deviceLocalVramMB > 0u && ctx.shared->deviceLocalVramMB <= 8704u);
-	ctx.outerMaxAllVerts   = is8GbGpu ? 8388608u  : 16777216u; // 256 MiB or 512 MiB @ 32B NvrOuterVertex
-	ctx.outerMaxAllIndices = is8GbGpu ? 33554432u : 50331648u; // 128 MiB or 192 MiB @ 4B uint32 index
-	ctx.outerStaticMaxVerts   = ctx.outerMaxAllVerts   - AssetServerCtx::kTerrainSlots * AssetServerCtx::kTerrainSlotVerts - AssetServerCtx::kGrassSlots * AssetServerCtx::kGrassSlotVerts;
-	ctx.outerStaticMaxIndices = ctx.outerMaxAllIndices - AssetServerCtx::kTerrainSlots * AssetServerCtx::kTerrainSlotIdx   - AssetServerCtx::kGrassSlots * AssetServerCtx::kGrassSlotIdx;
+	if (req.extra == 0u) {
+		// UNOFFICIAL 2026-12-08 (owner: VRAM, not a fixed cell count, limits the outer ring): the ground pool holds the ring the
+		// client starts with, up to this card's tier. The base sizes are those of 1408 slots, as before, so a ring up to 37x37
+		// gets exactly the old buffers; each slot past that adds its own 1248 vertices and 6528 indices (66 KB) on top.
+		const uint32_t vramMB  = ctx.shared->deviceLocalVramMB;
+		const bool is8GbGpu    = (vramMB > 0u && vramMB <= 8704u);
+		const bool bigGpu      = (vramMB > 16896u);                 // more than 16.5 GB (24 / 32 GB cards)
+		const uint32_t baseVerts   = is8GbGpu ? 8388608u  : bigGpu ? 33554432u  : 16777216u; // 256 / 512 MiB / 1 GiB @ 32B NvrOuterVertex
+		const uint32_t baseIndices = is8GbGpu ? 33554432u : bigGpu ? 100663296u : 50331648u; // 128 / 192 / 384 MiB @ 4B uint32 index
+		const uint32_t tierMax = is8GbGpu ? 2048u : (vramMB <= 12800u) ? 4096u : bigGpu ? NVR_OUTER_TERRAIN_SLOTS_MAX : 8192u;
+		uint32_t want = req.flags ? req.flags : NVR_OUTER_TERRAIN_SLOTS;
+		want = (std::max)(want, NVR_OUTER_TERRAIN_SLOTS);
+		want = (std::min)(want, (std::min)(tierMax, NVR_OUTER_TERRAIN_SLOTS_MAX));
+		// The growth stays inside what one storage-buffer binding can address on this device (1 GiB on some cards); the
+		// base sizes are left as they always were.
+		const uint64_t rangeBytes = (std::min)((uint64_t)ctx.vk.properties.limits.maxStorageBufferRange, (uint64_t)0x7FFFFFFFu);
+		const uint64_t maxVerts   = (std::max)(rangeBytes / sizeof(NvrOuterVertex), (uint64_t)baseVerts);
+		const uint64_t maxIdx     = (std::max)(rangeBytes / sizeof(uint32_t), (uint64_t)baseIndices);
+		while (want > NVR_OUTER_TERRAIN_SLOTS &&
+		       ((uint64_t)baseVerts   + (uint64_t)(want - NVR_OUTER_TERRAIN_SLOTS) * AssetServerCtx::kTerrainSlotVerts > maxVerts ||
+		        (uint64_t)baseIndices + (uint64_t)(want - NVR_OUTER_TERRAIN_SLOTS) * AssetServerCtx::kTerrainSlotIdx   > maxIdx))
+			want -= 64u;
+		want = (std::max)(want, NVR_OUTER_TERRAIN_SLOTS);
+		ctx.terrainSlots       = want;
+		ctx.outerMaxAllVerts   = baseVerts   + (want - NVR_OUTER_TERRAIN_SLOTS) * AssetServerCtx::kTerrainSlotVerts;
+		ctx.outerMaxAllIndices = baseIndices + (want - NVR_OUTER_TERRAIN_SLOTS) * AssetServerCtx::kTerrainSlotIdx;
+	}
+	ctx.outerStaticMaxVerts   = ctx.outerMaxAllVerts   - ctx.terrainSlots * AssetServerCtx::kTerrainSlotVerts - AssetServerCtx::kGrassSlots * AssetServerCtx::kGrassSlotVerts;
+	ctx.outerStaticMaxIndices = ctx.outerMaxAllIndices - ctx.terrainSlots * AssetServerCtx::kTerrainSlotIdx   - AssetServerCtx::kGrassSlots * AssetServerCtx::kGrassSlotIdx;
 	ctx.outerTerrainVertBase  = ctx.outerStaticMaxVerts;
 	ctx.outerTerrainIdxBase   = ctx.outerStaticMaxIndices;
-	ctx.outerGrassVertBase    = ctx.outerTerrainVertBase + AssetServerCtx::kTerrainSlots * AssetServerCtx::kTerrainSlotVerts;
-	ctx.outerGrassIdxBase     = ctx.outerTerrainIdxBase  + AssetServerCtx::kTerrainSlots * AssetServerCtx::kTerrainSlotIdx;
+	ctx.outerGrassVertBase    = ctx.outerTerrainVertBase + ctx.terrainSlots * AssetServerCtx::kTerrainSlotVerts;
+	ctx.outerGrassIdxBase     = ctx.outerTerrainIdxBase  + ctx.terrainSlots * AssetServerCtx::kTerrainSlotIdx;
 
 	const uint64_t kVertBytes = (uint64_t)ctx.outerMaxAllVerts * sizeof(NvrOuterVertex);
 	const uint64_t kIdxBytes  = (uint64_t)ctx.outerMaxAllIndices * sizeof(uint32_t);
@@ -1347,6 +1371,7 @@ inline void HandleInitOuterBuffers(AssetServerCtx& ctx, const NvrAssetRequest& r
 		ctx.outerVertBuf.size  = kVertBytes;
 
 		c.status          = 0;
+		c.width           = ctx.terrainSlots; // slots granted (an older helper leaves 0: the client keeps NVR_OUTER_TERRAIN_SLOTS)
 		c.handleToParent  = (uint64_t)(uintptr_t)vh;
 		c.usage           = ctx.outerVertBuf.usage;
 		c.memoryTypeIndex = ctx.outerVertBuf.memTypeIndex;
@@ -1515,7 +1540,7 @@ inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req,
 		PushCompletion(ctx, c);
 		return;
 	}
-	if (mode == 1 && req.flags >= AssetServerCtx::kTerrainSlots) {
+	if (mode == 1 && req.flags >= ctx.terrainSlots) {
 		c.status = -5;
 		strncpy_s(c.detail, sizeof(c.detail), "invalid terrain slot", _TRUNCATE);
 		PushCompletion(ctx, c);

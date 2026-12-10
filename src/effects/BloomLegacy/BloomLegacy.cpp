@@ -79,12 +79,15 @@ bool BloomLegacyEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 	for (UINT i = 0; i < 2; i++) {
 		blur.offsetMask = offsetMasks[i];
 		image = TheTextureManager->RenderedTexture;
-		if (!draw(extBlur, &image, 1, nullptr, &blur, sizeof(blur), false)) return false;
+		// UNOFFICIAL 2026-12-09 (audit): true, as MotionBlur: the Bloom pass drew and committed; the D3D9 technique would start from the
+		// bloom extract (its SourceBuffer copy) and mix bloom with bloom. Keep what is there (one frame; ExtFailed is set, D3D9 from the next).
+		if (!draw(extBlur, &image, 1, nullptr, &blur, sizeof(blur), false)) return true;
 	}
 
 	// CombinePass: the blurred bloom and the image before the effect
 	IDirect3DBaseTexture9* combineTextures[2] = { TheTextureManager->RenderedTexture, TheTextureManager->SourceTexture };
-	return draw(extCombine, combineTextures, 2, nullptr, &combine, sizeof(combine), true);
+	draw(extCombine, combineTextures, 2, nullptr, &combine, sizeof(combine), true);
+	return true;	// UNOFFICIAL 2026-12-09 (audit): also on a failed combine, for the same reason
 }
 
 void BloomLegacyEffect::RegisterConstants() {

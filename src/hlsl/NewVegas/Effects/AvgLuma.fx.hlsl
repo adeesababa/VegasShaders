@@ -119,7 +119,8 @@ float4 finiteSample(float4 c) { return lumaFinite(c.r + c.g + c.b) ? c : float4(
 
 float4 AvgLuma(VSOUT IN) : COLOR0
 {
-	float2 oldLuma = tex2D(TESR_AvgLumaBuffer, center).rg;
+	float4 oldState = tex2D(TESR_AvgLumaBuffer, center);
+	float2 oldLuma = oldState.rg;
 	if (!(lumaFinite(oldLuma.r) && lumaFinite(oldLuma.g))) oldLuma = float2(0.0, 0.0);	// 2026-11-04: a NaN state starts over
 
 	// samples 100 different locations around the screen to calculate an average
@@ -138,6 +139,9 @@ float4 AvgLuma(VSOUT IN) : COLOR0
 		total++;
 	}
 	color /= total;
+	// UNOFFICIAL 2026-12-09 (audit): the first run (the texture starts cleared, a = 0; this pass writes a = 1) starts from this frame's
+	// average, not from 0, as Compute/AvgLuma.comp: the exposure no longer ramps up from black on the first frames
+	if (!(oldState.a > 0.5)) oldLuma = luma(color).xx;
 	float newLuma = (luma(color) + (7 * oldLuma.r)) / 8; // average over 8 frames
 
 	// gradually change average luma
