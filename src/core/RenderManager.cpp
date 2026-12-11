@@ -380,8 +380,8 @@ void RenderManager::Initialize() {
 	}
 	else Logger::Log("ERROR: Cannot initialize the render manager. Graphics device not supported.");
 	Logger::Log("D3D9 runtime: %s", D3D9RuntimeDescription());
-	const UInt8 anisotropy = TheSettingManager->SettingsMain.Main.AnisotropicFilter;
-	if (anisotropy >= 2) device->SetSamplerState(0, D3DSAMP_MAXANISOTROPY, anisotropy);
+	// (2026-12-11: the old [Main.Main.Misc] AnisotropicFilter is gone: never in the defaults, so never read, and it set sampler 0 once, which
+	// the game resets per draw; the game's own iMaxAnisotropy and the DXVK fork decide the filtering)
 	BackBuffer = this->CreateHDRRenderTarget();	// the HDR back buffer NVR renders into
 #if NVR_TEST_TOOLS
 	FrameRecorder::EarlyStart(device, SettingShots::RequestFile);	// UNOFFICIAL, test only: 'record' in the shot list (upload journal)

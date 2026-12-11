@@ -328,7 +328,7 @@ public:
 		static void		StorageKeys(const char* section, StringList* steps);
 		void			UpdateOldDefaults();	// one-time moves of saved old defaults ([_Unofficial] SettingsVersion)
 		void			ApplyRainWetnessSwitch();	// UNOFFICIAL 2026-11-20 deferred wetness step 3: one Rain wetness switch (Wetness Effects' drives Puddles')
-		static constexpr int UnofficialSettingsVersion = 109;	// user config [_Unofficial] SettingsVersion this build brings it up to
+		static constexpr int UnofficialSettingsVersion = 110;	// user config [_Unofficial] SettingsVersion this build brings it up to
 
 		tomlValue		TomlConfig;		// the user's settings
 		tomlValue		DefaultConfig;	// the defaults (with their comments)

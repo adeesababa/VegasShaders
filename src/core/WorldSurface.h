@@ -356,6 +356,40 @@ namespace WorldSurface {
 			(std::min)((LONG)t.Width, (LONG)(vp.X + vp.Width)),
 			(std::min)((LONG)t.Height, (LONG)(vp.Y + vp.Height))
 		};
+		// UNOFFICIAL 2026-12-11 (12-10 off-work audit): with the pass otherwise off, copy and dispatch only the prints' screen rectangle,
+		// and nothing when they are behind the camera or off screen (it was the whole screen for SandFadeSeconds after any sand walk).
+		if (sandOnly && sandN > 0) {
+			float lo[3] = { 1e9f, 1e9f, 1e9f }, hi[3] = { -1e9f, -1e9f, -1e9f };
+			for (int i = 0; i < sandN; i++)
+				for (int a = 0; a < 3; a++) { lo[a] = (std::min)(lo[a], sandPos[i][a]); hi[a] = (std::max)(hi[a], sandPos[i][a]); }
+			const float pad = 64.0f + FootPrints::Span;	// a sole, its slope and the normal's neighbour taps
+			const D3DXMATRIX& m = TheRenderManager->ViewProjMatrix;
+			const D3DXVECTOR4& eye = TheRenderManager->CameraPosition;	// the prints are camera-relative; the matrix takes world
+			float sx0 = 1e9f, sy0 = 1e9f, sx1 = -1e9f, sy1 = -1e9f;
+			int front = 0;
+			bool straddles = false;
+			for (int c = 0; c < 8; c++) {
+				const float x = eye.x + (c & 1 ? hi[0] + pad : lo[0] - pad), y = eye.y + (c & 2 ? hi[1] + pad : lo[1] - pad), z = eye.z + (c & 4 ? hi[2] + pad : lo[2] - pad);
+				const float cx = x * m._11 + y * m._21 + z * m._31 + m._41;
+				const float cy = x * m._12 + y * m._22 + z * m._32 + m._42;
+				const float cw = x * m._14 + y * m._24 + z * m._34 + m._44;
+				if (cw <= 1.0f) { straddles = true; continue; }
+				front++;
+				const float u = cx / cw * 0.5f + 0.5f, v = 0.5f - cy / cw * 0.5f;
+				sx0 = (std::min)(sx0, u); sx1 = (std::max)(sx1, u); sy0 = (std::min)(sy0, v); sy1 = (std::max)(sy1, v);
+			}
+			if (front == 0) { target->Release(); return; }	// all behind the camera
+			if (!straddles) {
+				const float vx = (float)vp.X, vy = (float)vp.Y, vw = (float)vp.Width, vh = (float)vp.Height;
+				RECT r = {
+					(LONG)floorf(vx + sx0 * vw) - 8, (LONG)floorf(vy + sy0 * vh) - 8,
+					(LONG)ceilf(vx + sx1 * vw) + 8, (LONG)ceilf(vy + sy1 * vh) + 8
+				};
+				box.left = (std::max)(box.left, r.left); box.top = (std::max)(box.top, r.top);
+				box.right = (std::min)(box.right, r.right); box.bottom = (std::min)(box.bottom, r.bottom);
+				if (box.right <= box.left || box.bottom <= box.top) { target->Release(); return; }	// off screen
+			}
+		}
 		if (box.right <= box.left || box.bottom <= box.top) { target->Release(); return; }
 
 		const double now = TheFrameRateManager ? TheFrameRateManager->Time : 0.0;

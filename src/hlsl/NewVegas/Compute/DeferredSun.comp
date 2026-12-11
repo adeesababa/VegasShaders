@@ -1181,6 +1181,13 @@ void main() {
     if (localPx.x >= cb.viewport.z || localPx.y >= cb.viewport.w) return;
     const ivec2 px = cb.viewport.xy + localPx;
 
+    // UNOFFICIAL 2026-12-11 (12-10 off-work audit): the view-model pass covers the whole screen; leave the world pixels (clear view-model
+    // depth) before the G-buffer reads (the same test as below, which stays)
+    if (HasFlag(kFlagViewModel)) {
+        const float vmDepth = texelFetch(t_depth, px, 0).x;
+        if (HasFlag(kFlagReversedZ) ? (vmDepth <= 1.0e-5) : (vmDepth >= 1.0 - 1.0e-5)) return;
+    }
+
     const vec4 albedo = texelFetch(t_albedo, px, 0);
     if (albedo.a <= 0.5) return;
     if (HasFlag(kFlagGBufferV2) && !HasFlag(kFlagFoliageEnabled) && albedo.a <= 1.0001) return;

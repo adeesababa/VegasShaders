@@ -193,6 +193,12 @@ void main() {
                 atomicAdd(counts[5], 1u);
                 return;
             }
+            // UNOFFICIAL 2026-12-11 (12-10 off-work audit): a grass batch wholly inside the inner fade start is discarded pixel by
+            // pixel (GpuWorld.frag gIn = 0); skip it here instead. (Bushes have no inner fade.)
+            if (isOuterGrass && f.outerGrassFade.y > f.outerGrassFade.x && maxDistXY < f.outerGrassFade.x - 64.0) {
+                atomicAdd(counts[5], 1u);
+                return;
+            }
             clipRad  = f.outerGrassFade.w;
             invFeath = 1.0 / max(f.outerGrassFade.w - f.outerGrassFade.z, 1.0);
         } else {

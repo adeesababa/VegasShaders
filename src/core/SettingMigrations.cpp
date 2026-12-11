@@ -873,6 +873,8 @@ void SettingManager::Configuration::UpdateOldDefaults() {
 		replace("Shaders.Terrain.Displacement", "Contrast", 4.0, 6.0, false);
 		replace("Shaders.Terrain.Displacement", "BumpSize", 48.0, 24.0, false);
 	}
+	// 110 (2026-12-11, owner: the day light shafts at their own setting): thinner day air for the light shafts.
+	if (version < 110) replace("Shaders.VolumetricLight.Main", "Density", 0.02, 0.000963391, false);
 	if (!changed.empty())
 		Logger::Log("UNOFFICIAL settings: old defaults saved by an earlier build moved to the new defaults: %s. "
 			"Change them in the menu and press Save if you want the old values back.", changed.c_str());

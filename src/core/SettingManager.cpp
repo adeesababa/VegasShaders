@@ -1168,7 +1168,6 @@ void SettingManager::LoadSettings() {
 	}
 	{
 		const char* sec = "Main.Main.Misc";
-		SettingsMain.Main.AnisotropicFilter = GetSettingI(sec, "AnisotropicFilter");
 		SettingsMain.Main.FarPlaneDistance = GetSettingF(sec, "FarPlaneDistance");
 		SettingsMain.Main.ScreenshotKey = GetSettingI(sec, "ScreenshotKey");
 		SettingsMain.Main.HDRScreenshot = GetSettingI(sec, "HDRScreenshot");

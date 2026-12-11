@@ -6239,7 +6239,7 @@ void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32
 				TheRenderManager->device->SetPixelShaderConstantF(95, kZeroClip, 1);
 				sOuterLodClipSet = false;
 			}
-			if (bss && !rpv->geometry->skinInstance && !HangsOnSkeleton(rpv->geometry)) {
+			if (bss && TextureOffload::Observing() && !rpv->geometry->skinInstance && !HangsOnSkeleton(rpv->geometry)) {	// (2026-12-11: off, no walk)
 				const UInt32 propVtbl = *(const UInt32*)bss;
 				if ((propVtbl == 0x10AE0D0u || propVtbl == 0x10B9910u) &&
 					!(bss->ulFlags[0] & (BSShaderProperty::Landscape | BSShaderProperty::FaceGen | BSShaderProperty::Hair | BSShaderProperty::Model_Space_Normals | BSShaderProperty::Tree_Billboard))) {

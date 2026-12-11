@@ -3,7 +3,15 @@
 #include "../../core/RenderRect.h"	// UNOFFICIAL 2026-11-27 RenderScale v2
 
 bool UnderwaterEffect::ShouldRender() {
-	return TheShaderManager->GameState.isUnderwater || Player->inWater;
+	if (TheShaderManager->GameState.isUnderwater) return true;
+	if (!Player->inWater) return false;
+	// UNOFFICIAL 2026-12-11 (12-10 off-work audit): wading with the eye above the water, every pass gave back the frame unchanged
+	// (Underwater.glsl aboveWater: eye more than 4 units over the water); skip them then. No water height known: as before.
+	auto found = TheShaderManager->FindConstant("TESR_WaterSettings");
+	if (found == TheShaderManager->ConstantsTable.end() || !found->second) return true;
+	const float waterHeight = found->second->x, eye = TheRenderManager->CameraPosition.z;
+	if (!_finite(waterHeight) || !_finite(eye)) return true;
+	return eye <= waterHeight + 4.0f;
 };
 
 namespace {

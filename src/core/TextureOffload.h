@@ -379,6 +379,9 @@ namespace detail {
 		detail::DrainCompletions();
 	}
 
+	// UNOFFICIAL 2026-12-11 (12-10 off-work audit): for the draw hook, so it skips its skeleton walk while the offload is off
+	inline bool Observing() { return detail::Enabled && detail::AssetExt != nullptr; }
+
 	inline void ObserveWorldTexture(IDirect3DDevice9* dev, NiSourceTexture* tex) {
 		if (!detail::Enabled || !AssetBank::IsReady() || !detail::AssetExt || !dev || !tex) return;
 		NiDX9TextureData* rd = tex->GetDX9RendererData();
