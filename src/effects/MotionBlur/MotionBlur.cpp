@@ -8,8 +8,10 @@ void MotionBlurEffect::UpdateConstants() {
 	// the second call keeps the constants the first made. The blur of a steady turn is therefore about 3 times stronger than
 	// before at the same settings (BlurScale defaults left as they are).
 	static unsigned lastFrame = ~0u;
-	if (TheFrameRateManager->FrameNumber == lastFrame) return;
-	lastFrame = TheFrameRateManager->FrameNumber;
+	const unsigned curFrame = TheFrameRateManager->FrameNumber;
+	if (curFrame == lastFrame) return;
+	const bool resetHistory = (lastFrame == ~0u) || TheShaderManager->GameState.isCameraCut || (curFrame - lastFrame > 4u);
+	lastFrame = curFrame;
 
 	const ValuesStruct& view = TheCameraManager->IsFirstPerson() ? Settings.FirstPerson : Settings.ThirdPerson;
 	MotionBlurStruct& c = Constants;
@@ -17,6 +19,17 @@ void MotionBlurEffect::UpdateConstants() {
 	// how far the player turned since the previous frame, in degrees
 	const float yaw = D3DXToDegree(Player->rot.z);
 	const float pitch = D3DXToDegree(Player->rot.x);
+	if (resetHistory) {
+		c.oldAngleZ = yaw;
+		c.oldAngleX = pitch;
+		c.oldoldAmountX = c.oldoldAmountY = 0.0f;
+		c.oldAmountX = c.oldAmountY = 0.0f;
+		c.Data.x = c.Data.y = 0.0f;
+		c.BlurParams.x = view.GaussianWeight;
+		c.BlurParams.y = view.BlurScale;
+		c.BlurParams.z = view.BlurOffsetMax;
+		return;
+	}
 	float turnX = c.oldAngleZ - yaw;
 	const float turnY = c.oldAngleX - pitch;
 

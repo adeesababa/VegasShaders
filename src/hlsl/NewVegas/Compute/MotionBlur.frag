@@ -26,7 +26,7 @@ void main() {
     float wsum = 0.0;
     for (int i = 0; i < 12; i++) {
         float fi = float(i);
-        float w = exp((fi * fi - 121.0) / (5.0 * g * g));
+        float w = exp(-(fi * fi) / (5.0 * g * g));
         vec2 stp = offset * (fi / 24.0);
         vec4 a = textureLod(sampler2D(t_rendered, NVR_SAMPLER(pc.samplerIndex)), uv + stp, 0.0);
         vec4 b = textureLod(sampler2D(t_rendered, NVR_SAMPLER(pc.samplerIndex)), uv - stp, 0.0);

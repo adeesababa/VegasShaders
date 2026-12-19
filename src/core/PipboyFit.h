@@ -11,13 +11,13 @@
 // one set of values serves both.
 // Power armor (PowerArmor; user: 'add a toggle to PA armor'): while the player wears a power armor torso (the game's own flag,
 // MiddleHighProcess::IsWearingPowerArmorTorso 0x8D8290) nothing is fitted unless PowerArmor is on: the bulky gauntlets would be crushed.
-// Per skinned partition draw (ClothWind::DrawPartition calls ForPartition), c182-c187:
+// Per skinned partition draw (PipboyFit::DrawPartition calls ForPartition), c182-c187:
 //   c182 xyz: palette row offsets (slot * 3) of L ForeTwist, L Forearm, L Hand in this partition (-1: not in it); only vertices weighted
 //             to them move; w: the radius scale at the wrist end (the casing narrows over its last 4 units)
 //   c183-c185: the shader's skinned space -> the capsule frame (rows of s R | t; x along the forearm, the ellipse centred on y = z = 0)
 //   c186: x on, y strength, z knee (fraction of the radius where the soft clamp starts), w end falloff (units)
 //   c187: x start, y end (along the forearm), z radius y, w radius z
-// The shader's space is found as ClothWind::WalkConstants does: the palette's first bone as the game just uploaded it, against the same
+// The shader's space is found by matching the palette's first bone as the game just uploaded it against the same
 // bone worked out here, so it does not matter which space the game skins into.
 #include <string>
 #include <vector>
@@ -41,7 +41,7 @@ namespace PipboyFit {
 	};
 	inline Settings S;
 	inline bool CompiledInRead = false;
-	inline bool HookOn = false;				// Hooks.cpp patched the game's partition draws (shared with the cloth)
+	inline bool HookOn = false;				// Hooks.cpp patched the game's partition draws
 	inline NiGeometry* Active = nullptr;	// the skinned object being drawn, when it is squeezed
 	inline int ActiveBone[3] = { -1, -1, -1 };	// its skin bone indices of L ForeTwist, L Forearm, L Hand
 	inline UInt32 StatDraws = 0;
@@ -277,5 +277,17 @@ namespace PipboyFit {
 					ActiveFirst ? "first person" : "third person", Active->m_pcName ? Active->m_pcName : "?", (unsigned)part->Bones, (int)(slots[0] / 3.0f), worst, G[3], G[7], G[11], s > 1e-9 ? 1.0 / s : 0.0);
 			}
 		}
+	}
+
+	// Per-partition skinned draw trampoline (NiDX9Renderer::Do_DrawPartition 0x00E6D310): uploads PipboyFit constants before the draw.
+	typedef void(__thiscall* DrawPartitionFn)(void*, NiGeometryBufferData*, NiSkinPartition::Partition*, void*);
+	inline const DrawPartitionFn DrawPartitionOriginal = (DrawPartitionFn)0x00E6D310;
+	inline void DrawPartition(void* renderer, NiGeometryBufferData* buffer, NiSkinPartition::Partition* partition, void* unused) {
+		IDirect3DDevice9* device = TheRenderManager ? TheRenderManager->device : nullptr;
+		ForPartition(device, partition);
+		DrawPartitionOriginal(renderer, buffer, partition, unused);
+	}
+	inline void __fastcall DrawPartitionHook(void* renderer, void* edx, NiGeometryBufferData* buffer, NiSkinPartition::Partition* partition, void* unused) {
+		DrawPartition(renderer, buffer, partition, unused);
 	}
 }

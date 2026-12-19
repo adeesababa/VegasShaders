@@ -37,6 +37,7 @@ static bool ShouldHideKey(const char* key) {
 // for an effect with no switch.
 static std::string EffectSwitchSection(const std::string& effect) {
 	if (effect == "HudRaindrops") return "Shaders.WetnessEffects.HudRaindrops";
+	if (effect == "Plants") return "Shaders.Plants.Wind";
 	const SettingManager::MenuSwitch kind = TheSettingManager->GetMenuShaderSwitch(effect.c_str());
 	if (kind == SettingManager::MenuSwitch::None) return std::string();
 	return "Shaders." + effect + (kind == SettingManager::MenuSwitch::MainEnabled ? ".Main" : ".Status");
@@ -156,7 +157,7 @@ static const char* const kScopeAoMode = "@AmbientLight, @AmbientOcclusion, Shade
 static const char* const kScopeSkyMode = "Shaders.AmbientOcclusion.Skylighting:Enabled, Shaders.AmbientOcclusion.RT:Sky";
 static const char* const kScopeGiMode = "@AmbientLight, @BounceLight, Shaders.AmbientLight.Main:ComputeGI, Shaders.AmbientOcclusion.RT:GI, "
 	"Shaders.AmbientLight.Main:GridBounce, Shaders.AmbientLight.Main:GridLamps";
-static const char* const kScopeAaMode = "Main.Main.ReducedQuality:FXAA, @SMAA, @TAA, Shaders.TAA.FSR:Enabled, Shaders.TAA.DLSS:Enabled";
+static const char* const kScopeAaMode = "Main.Main.ReducedQuality:FXAA, @SMAA, @TAA, Shaders.TAA.Upscale:Upscaler, Shaders.TAA.FSR:Enabled, Shaders.TAA.DLSS:Enabled";
 
 // Kept in the file for old setups but read by nothing (the code that read them is commented out): drawn greyed, not hidden.
 static bool IsInertSetting(const char* section, const char* key) {
@@ -226,12 +227,21 @@ static const RestartSetting kRestartSettings[] = {
 	{ "Shaders.Terrain.Variation",            "Enabled",            RestartRule::Changed },	// TERRAIN_VARIATION (deep/csports)
 	{ "Shaders.Terrain.Variation",            "Layers",             RestartRule::Changed },	// TERRAIN_VARIATION_LAYERS
 	{ "Shaders.Terrain.Macro",                "Enabled",            RestartRule::Changed },	// TERRAIN_MACRO (2026-11-04)
-	{ "Shaders.PBR.Dust",                     "Enabled",            RestartRule::Changed },	// DUST_ON (2026-11-04)
 	{ "Shaders.PBR.MicroShadow",              "Enabled",            RestartRule::Changed },	// MICRO_SHADOW_ON (2026-11-04)
 	{ "Shaders.PBR.Main",                     "VanillaBridge",      RestartRule::Changed },	// VANILLA_BRIDGE_ON (2026-11-05)
 	{ "Shaders.PBR.Main",                     "VanillaBridgeDielectricMax", RestartRule::Changed },	// VANILLA_BRIDGE_DIELECTRIC_MAX (2026-11-06)
 	{ "Shaders.HandBlood.Status",             "Enabled",            RestartRule::Changed },
-	{ "Shaders.Cloth.Main",                   "Enabled",            RestartRule::TurnOn },
+	{ "Shaders.Plants.Wind",                  "Enabled",            RestartRule::TurnOn },
+	{ "Shaders.PBR.LampFalloff",              "Exterior",           RestartRule::Changed },
+	{ "Shaders.PBR.LampFalloff",              "Interior",           RestartRule::Changed },
+	{ "Shaders.PBR.LampFalloff",              "MatchEverywhere",    RestartRule::Changed },
+	{ "Shaders.ShadowsInteriors.Forward",     "ShadowContrast",     RestartRule::TurnOn },
+	{ "Shaders.Particles.Status",             "Enabled",            RestartRule::TurnOn },
+	{ "Shaders.Reflections.Status",           "Enabled",            RestartRule::TurnOn },
+	{ "Shaders.PBR.Main",                     "SmoothObjectNormals", RestartRule::Changed },
+	{ "Shaders.PBR.Main",                     "LampDistanceFix",    RestartRule::Changed },
+	{ "Shaders.PBR.Main",                     "DxvkLampBranches",   RestartRule::Changed },
+	{ "Shaders.ShadowsExteriors.Main",        "CasterReachEverywhere", RestartRule::Changed },
 	{ "Shaders.Puddles.Status",               "Enabled",            RestartRule::Changed },	// WETNESS_EFFECTS 2 (2026-11-08)
 	{ "Shaders.Puddles.Main",                 "MapMode",            RestartRule::Changed },	// WETNESS_EFFECTS 3 (2026-11-12)
 	{ "Shaders.WetnessEffects.HudRaindrops",  "Enabled",            RestartRule::TurnOn },	// HUD_RAIN_ON: on at start
@@ -521,17 +531,6 @@ static const char* InactiveReason(const char* section, const char* key) {
 	if (sec == "Shaders.Reflections.RT" && is({ "WaterRoughness" }) &&
 		NumericSetting("Shaders.Reflections.Main", "WaterReflect") == 0.0f && NumericSetting(section, "Water") == 0.0f)
 		return "Only used with Unified water reflections on.";
-	// UNOFFICIAL 2026-10-21 cloth indoors (core/ClothWind.h BeginFrame): the indoor set is read only while its switch is on; indoors
-	// there is no weather, so the weather's wind is never used there.
-	if (sec == "Shaders.Cloth.Interiors" && !is({ "Enabled" }) && NumericSetting(section, "Enabled") == 0.0f)
-		return "Only used with Enabled on (the first switch in this section). With it off cloth stays still indoors "
-			"(worn coats still follow you there: Cloth > Main MotionIndoors).";
-	if (sec == "Shaders.Cloth.Main" && is({ "CalmFactor" }) && NumericSetting(section, "UseGameWind") == 0.0f)
-		return "Only used with UseGameWind on.";
-	if (sec == "Shaders.Cloth.Main" && is({ "WindDirX", "WindDirY", "WindDirZ" }) && NumericSetting(section, "UseGameWind") != 0.0f &&
-		NumericSetting("Shaders.Cloth.Interiors", "Enabled") == 0.0f)
-		return "Not used now: UseGameWind takes the direction from the weather. Used with UseGameWind off, and indoors "
-			"with Cloth > Interiors on (no weather there).";
 
 	// DXVK fork required (native D3D9 / stock DXVK ignores these)
 	if (!DxvkCompute::Available()) {
@@ -635,7 +634,7 @@ static const char* InactiveReason(const char* section, const char* key) {
 		if (sec == "Shaders.PBR.LampFalloff" && is({ "Falloff", "Brightness" }) &&
 			NumericSetting(section, "Exterior") == 0.0f && NumericSetting(section, "Interior") == 0.0f)
 			return "Only used when Exterior or Interior lamp falloff is enabled.";
-		if ((sec == "Shaders.PBR.Dust" || sec == "Shaders.PBR.MicroShadow" || sec == "Shaders.PBR.MaterialRules") &&
+		if ((sec == "Shaders.PBR.MicroShadow" || sec == "Shaders.PBR.MaterialRules") &&
 			!is({ "Enabled" }) && NumericSetting(section, "Enabled") == 0.0f)
 			return "Only used while this feature is enabled.";
 		if (sec == "Shaders.PBR.Rmaos" && !is({ "Enabled", "On" }) && !rmaosLive)
@@ -674,6 +673,18 @@ static const char* InactiveReason(const char* section, const char* key) {
 	// VolumetricClouds PhysicalShadows overrides Shadows darkness/strength (thick clouds block all direct sunlight)
 	if (sec == "Shaders.VolumetricClouds.Main" && is({ "Shadows" }) && NumericSetting(section, "PhysicalShadows") != 0.0f)
 		return "Not used while PhysicalShadows is on: thick clouds block all direct sunlight physically instead of using a fixed shadow darkness.";
+
+	// TAA.Upscale:Upscaler selects Fast TSR (0), NVIDIA DLSS (1), or AMD FSR 3.1 (2)
+	{
+		SettingManager::Configuration::ConfigNode upNode;
+		if (TheSettingManager->Config.FillNode(&upNode, "Shaders.TAA.Upscale", "Upscaler")) {
+			const int up = (int)NumericSetting("Shaders.TAA.Upscale", "Upscaler");
+			if (sec == "Shaders.TAA.FSR" && up != 2 && !is({ "EffectsAfterUpscale", "SmoothEffects", "PreTonemapHDR" }))
+				return "Only used when Upscaler is set to AMD FSR 3.1.";
+			if (sec == "Shaders.TAA.DLSS" && up != 1)
+				return "Only used when Upscaler is set to NVIDIA DLSS.";
+		}
+	}
 
 	return nullptr;
 }
@@ -729,6 +740,11 @@ static bool InternalHidden(const std::string& section, const std::string& key) {
 	if (RainWetnessDeadKey(section, key)) return true;	// (2026-11-20)
 	// (2026-11-20, owner: "what can we remove from the menu") Reflections' Hi-Z walk: measured slower, its other keys test only (defaults.toml)
 	if (section == "Shaders.Reflections.Main" && (key.compare(0, 3, "HiZ") == 0 || key == "DampTrace" || key == "ForwardWetFilm")) return !gMenu.showInternal;	// (2026-11-21: DampTrace, an A/B test key)
+	if ((section == "Shaders.TAA.FSR" || section == "Shaders.TAA.DLSS") && key == "Enabled") {
+		SettingManager::Configuration::ConfigNode upNode;
+		if (TheSettingManager->Config.FillNode(&upNode, "Shaders.TAA.Upscale", "Upscaler"))
+			return !gMenu.showInternal;
+	}
 	return !gMenu.showInternal && IsInternalSetting(section, key);
 }
 
@@ -1075,9 +1091,8 @@ static const char* const kCharMapFits[] = { "0 - Head & upper body", "1 - Whole 
 static const char* const kSkyDitherPatterns[] = { "0 - Dynamic per-frame noise", "1 - Fixed screen pattern" };
 static const char* const kFootprintShapes[] = { "0 - Oval", "1 - Boot" };
 static const char* const kPtLampFalloffs[] = { "0 - Game", "1 - Inverse-square" };
-static const char* const kSmokeTests[] = {
-	"0 - Normal", "1 - Smoke in green", "2 - No muzzle flash light", "3 - Smoke not drawn", "4 - Nothing drawn at all",
-};
+static const char* const kUpscalerModes[] = { "0 - Fast TSR", "1 - NVIDIA DLSS", "2 - AMD FSR 3.1" };
+static const char* const kDofModernQualities[] = { "0 - Performance", "1 - High", "2 - Cinematic" };
 
 struct Choices { const char* const* names; int count; };
 
@@ -1096,7 +1111,6 @@ static const Choices* ChoicesFor(const char* section, const char* key) {
 		{ "Shaders.ShadowsExteriors.ShadowMaps.CascadeResolution", NAMES(kCascadeSizes) },
 		{ "Shaders.ShadowsExteriors.Ortho.Resolution", NAMES(kOrthoSizes) },
 		{ "Shaders.SMAA.Main.EdgeDetection", NAMES(kSmaaEdges) },
-		{ "Main.GunFX.Main.VolumetricSmokeTest", NAMES(kSmokeTests) },
 		{ "Shaders.PBR.Main.SmithCorrelated", NAMES(kOffOnRestart) },
 		{ "Main.Main.RayTracing.PTRealtimeLevel", NAMES(kPtLevels) },	// UNOFFICIAL 2026-11-11 (the Advanced view's row; the simple view: "Path tracing preset")
 		{ "Main.Main.Quality.DeferredSkinSSS", NAMES(kDeferredSkinSSSModes) },
@@ -1109,6 +1123,8 @@ static const Choices* ChoicesFor(const char* section, const char* key) {
 		{ "Shaders.SkyDither.Main.Pattern", NAMES(kSkyDitherPatterns) },
 		{ "Shaders.SnowAccumulation.Main.PersistentFootprintShape", NAMES(kFootprintShapes) },
 		{ "Main.Main.RayTracing.PTLampFalloff", NAMES(kPtLampFalloffs) },
+		{ "Shaders.TAA.Upscale.Upscaler", NAMES(kUpscalerModes) },
+		{ "Shaders.DepthOfField.Modern.Quality", NAMES(kDofModernQualities) },
 	};
 	#undef NAMES
 	const auto found = kBySetting.find(std::string(section) + "." + key);
@@ -1232,8 +1248,15 @@ static bool ConfirmChanges(const std::vector<std::array<std::string, 3>>& sets) 
 }
 static bool ConfirmChange(const char* section, const char* key, const std::string& value) { return ConfirmChanges({ { section, key, value } }); }
 
-// An effect's own switch being turned on ("Shaders.<Name>.Status" Enabled, or its Main page's Enabled).
+// An effect's own switch being turned on ("Shaders.<Name>.Status" Enabled, or its Main / Wind page's Enabled).
 static bool ConfirmEffectOn(const std::string& shader) {
+	const std::string sec = EffectSwitchSection(shader);
+	if (!sec.empty()) {
+		if (const ConflictRule* rule = FindConflict(sec.c_str(), "Enabled", "true")) {
+			s_pending = { true, rule->Text, {}, shader };
+			return false;
+		}
+	}
 	for (const char* page : { ".Status", ".Main" })
 		if (const ConflictRule* rule = FindConflict(("Shaders." + shader + page).c_str(), "Enabled", "true")) {
 			s_pending = { true, rule->Text, {}, shader };
@@ -1252,7 +1275,8 @@ static void DrawConflictPopup() {
 	ImGui::TextUnformatted(s_pending.Text.c_str());
 	ImGui::PopTextWrapPos();
 	ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.5f));
-	if (ImGui::Button("Turn it on anyway")) {
+	const bool turningOff = s_pending.Shader.empty() && s_pending.Sets.size() == 1 && s_pending.Sets[0][2] == "false";
+	if (ImGui::Button(turningOff ? "Turn it off anyway" : "Turn it on anyway")) {
 		for (const auto& s : s_pending.Sets) TheSettingManager->SetSettingS(s[0].c_str(), s[1].c_str(), s[2].c_str());
 		if (!s_pending.Shader.empty()) TheShaderManager->SwitchShaderStatus(s_pending.Shader.c_str());
 		TheSettingManager->LoadSettings();
@@ -1377,56 +1401,6 @@ static const SimpleRow kSimpleRows[] = {
 		"For much more speed, use FSR or DLSS at Quality (67%) on the anti-aliasing page: path tracing follows the render scale, and that "
 		"roughly doubles the frame rate. A preset does not change your anti-aliasing or any other setting. "
 		"Custom means your settings match none of the three (for example path tracing switched on by its own switch above)." },
-	// GunFX (2026-11-16, gunfx-builtin: built into Vegas Shaders; its settings moved from GunFX.ini into [Main.GunFX.*]). The Gun effects
-	// page draws one drop-down per effect (RenderGunPage): its switch and these few keys; the rest with Advanced on.
-	{ "Main.GunFX.Main", "Puff", "Smoke puff at the muzzle", nullptr, "A small puff of smoke from the barrel on every shot." },
-	{ "Main.GunFX.Main", "HeatSmoke", "Smoke from a hot barrel", nullptr, "A thin strand of smoke rises from the barrel after sustained fire." },
-	{ "Main.GunFX.Main", "AfterFireTrail", "Smoke trail after firing", nullptr, "A wispy trail rises from the barrel once you stop shooting." },
-	{ "Main.GunFX.Main", "EjectionSmoke", "Smoke from the ejection port", nullptr, "A burst of smoke with every spent casing, bigger when the gun is hot." },
-	{ "Main.GunFX.Main", "BarrelGlow", "Glowing hot barrel", nullptr, "The barrel glows after sustained fire and cools down slowly." },
-	{ "Main.GunFX.Main", "HeatHaze", "Heat shimmer over a hot barrel", nullptr, "The air shimmers around a hot barrel." },
-	{ "Main.GunFX.Main", "MuzzleBlast", "Heat ripple on every shot", nullptr, "A quick ripple of hot air at the muzzle each time you fire." },
-	{ "Main.GunFX.Main", "VolumetricSmoke", "Real 3D smoke (experimental)", nullptr, "Gun smoke drawn as real 3D smoke that lamps and the sun light. Costs frame rate." },
-	{ "Main.GunFX.Main", "VolumetricSmokeHalfRes", "Draw the 3D smoke at half resolution", nullptr, "Much cheaper, and the smoke is soft anyway. Off = full resolution." },
-	{ "Main.GunFX.Main", "VolumetricSmokeLowRes", "Big close smoke at low resolution", nullptr, "When you walk into thick smoke, it is drawn at an eighth of the resolution. Much cheaper; looks the same." },
-	{ "Main.GunFX.Main", "BulletTunnels", "Bullets cut through the smoke", nullptr, "Bullets punch tunnels through the 3D smoke and the haze, which then fill back in." },
-	{ "Main.GunFX.Main", "SmokeHaze", "Smoke haze fills the room", nullptr, "Firing for a while fills the room with haze. Needs Real 3D smoke; the most expensive part." },
-	{ "Main.GunFX.Main", "EnergyWeapons", "Also on energy weapons", nullptr, "Lasers, plasma and other energy weapons get the effects too." },
-	{ "Main.GunFX.Puff", "Scale", "Puff size", nullptr, "How big each puff is." },
-	{ "Main.GunFX.Puff", "Opacity", "Puff thickness", nullptr, "How thick the smoke is (0 = invisible). Small numbers: the pieces of smoke overlap and add up." },
-	{ "Main.GunFX.Puff", "SmokeLife", "How long a puff lasts", nullptr, "Seconds each bit of smoke stays before it fades." },
-	{ "Main.GunFX.Puff", "MinInterval", "Gap between puffs (automatic guns)", nullptr, "Seconds between two puffs on automatic guns. Higher = a lighter haze of puffs." },
-	{ "Main.GunFX.Puff", "PlayerOnly", "Only your own shots", nullptr, "Off: everyone's guns puff smoke." },
-	{ "Main.GunFX.Wisp", "Scale", "Strand size", nullptr, "How big the heat smoke strand is." },
-	{ "Main.GunFX.Wisp", "Opacity", "Strand thickness", nullptr, "How thick the heat smoke is (0 = invisible)." },
-	{ "Main.GunFX.Wisp", "SmokeLife", "How long the smoke lasts", nullptr, "Seconds each bit of the strand stays before it fades." },
-	{ "Main.GunFX.Wisp", "HeatPerShot", "Heat per shot", nullptr, "How much each shot heats the barrel. Also how fast the glow and the shimmer build up." },
-	{ "Main.GunFX.Wisp", "CoolPerSecond", "Cooling speed", nullptr, "How fast the barrel cools once you stop firing." },
-	{ "Main.GunFX.Trail", "Scale", "Trail size", nullptr, "How big the after-fire trail is." },
-	{ "Main.GunFX.Trail", "Opacity", "Trail thickness", nullptr, "How thick the trail is (0 = invisible)." },
-	{ "Main.GunFX.Trail", "SmokeLife", "How long the trail lingers", nullptr, "Seconds each bit of the trail stays before it fades." },
-	{ "Main.GunFX.Trail", "StartDelay", "Starts after you stop firing", nullptr, "Seconds after your last shot before the trail starts." },
-	{ "Main.GunFX.Ejection", "Scale", "Burst size", nullptr, "How big the burst from the ejection port is." },
-	{ "Main.GunFX.Ejection", "HotScale", "Bigger when hot", nullptr, "How much bigger the burst gets on a hot gun (1 = the same)." },
-	{ "Main.GunFX.Ejection", "Opacity", "Burst thickness", nullptr, "How thick the smoke is (0 = invisible)." },
-	{ "Main.GunFX.Ejection", "SmokeLife", "How long it lasts", nullptr, "Seconds each bit of smoke stays before it fades." },
-	{ "Main.GunFX.Glow", "Radius", "Glow thickness", nullptr, "How far round the barrel the glow reaches." },
-	{ "Main.GunFX.Glow", "Length", "Glow length", nullptr, "How far back along the barrel it glows when fully hot." },
-	{ "Main.GunFX.Glow", "StartHeat", "Heat before it glows", nullptr, "How hot the barrel must be before it starts to glow (a few shots' worth)." },
-	{ "Main.GunFX.Glow", "RiseSeconds", "Time to full glow", nullptr, "Seconds the glow takes to come up." },
-	{ "Main.GunFX.Haze", "StrengthPixels", "Shimmer strength", nullptr, "How much the air above the barrel ripples." },
-	{ "Main.GunFX.Haze", "HeightPixels", "Shimmer height", nullptr, "How tall the shimmer is on screen." },
-	{ "Main.GunFX.Haze", "StartHeat", "Heat before it shimmers", nullptr, "How hot the barrel must be before the air shimmers." },
-	{ "Main.GunFX.Blast", "StrengthPixels", "Ripple strength", nullptr, "How strong the ripple at the muzzle is on each shot." },
-	{ "Main.GunFX.Blast", "RadiusPixels", "Ripple size", nullptr, "How wide the ripple is on screen." },
-	{ "Main.GunFX.Blast", "Seconds", "Ripple length", nullptr, "How long each ripple lasts." },
-	{ "Main.GunFX.Volume", "DensityScale", "3D smoke thickness", nullptr, "How thick the 3D smoke is." },
-	{ "Main.GunFX.Volume", "SizeScale", "3D smoke size", nullptr, "How big the 3D smoke is." },
-	{ "Main.GunFX.Volume", "Brightness", "3D smoke brightness", nullptr, "How bright the light makes the 3D smoke." },
-	{ "Main.GunFX.Volume", "Wind", "Drift with the wind", nullptr, "How far the weather's wind carries the smoke outdoors." },
-	{ "Main.GunFX.Volume", "Haze", "Haze per shot", nullptr, "How much haze each shot adds to the room." },
-	{ "Main.GunFX.Volume", "HazeLife", "How long the haze lingers", nullptr, "Seconds the haze takes to clear." },
-	{ "Main.GunFX.Volume", "HazeSize", "Haze size", nullptr, "How big each cloud of haze is." },
 	// AmbientLight (Main)
 	{ "Shaders.AmbientLight.Main", "OcclusionStrength", "Corner shading strength", nullptr, "How dark creases, corners and the ground under things get." },
 	{ "Shaders.AmbientLight.Main", "Radius", "Corner shading reach", nullptr, "How far the corner shading and bounce light reach." },
@@ -1549,13 +1523,6 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.PBR.ShadowDetail", "WarmBounce", "Warm indirect bounce", nullptr, "Adds warm bounce light from sunlit ground and opposing surfaces." },
 	{ "Shaders.PBR.ShadowDetail", "MicroCavity", "Micro-cavity depth", nullptr, "Darkens recessed cracks and lifts ridges using normal-map convergence." },
 	{ "Shaders.PBR.ShadowDetail", "SkySheen", "Legacy dielectric sky sheen", nullptr, "Pre-PBR-v2 sky sheen on non-metals in shadow (replaced by PBR v2 IBL)." },
-	// PBR (Dust)
-	{ "Shaders.PBR.Dust", "Enabled", "Dust on top surfaces", nullptr, "A thin sandy coat on upward-facing surfaces such as rock tops, car roofs and ledges." },
-	{ "Shaders.PBR.Dust", "Amount", "Dust amount", nullptr, "How thick the dust coat is." },
-	{ "Shaders.PBR.Dust", "ColorR", "Dust colour", nullptr, "The colour of the dust. Sand by default." },
-	{ "Shaders.PBR.Dust", "Patchiness", "Patchiness", nullptr, "0 gives an even coat; higher gives patches with bare spots." },
-	{ "Shaders.PBR.Dust", "Size", "Patch size", nullptr, "How big each patch of dust is." },
-	{ "Shaders.PBR.Dust", "Interiors", "Also indoors", nullptr, "Also adds dust indoors, in ruins and dusty rooms." },
 	// PBR (MicroShadow)
 	{ "Shaders.PBR.MicroShadow", "Enabled", "Deeper cracks and crevices", nullptr, "Bumps in surfaces shadow themselves, so cracks look deep instead of painted on. Needs material maps." },
 	{ "Shaders.PBR.MicroShadow", "Strength", "Strength", nullptr, "How deep cracks and crevices look." },
@@ -1612,14 +1579,21 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.ShadowsExteriors.Main", "UsePointShadowsNight", "Lamp shadows outdoors at night", nullptr, "Lamps and fires outdoors cast shadows at night. Darkens the whole picture slightly." },
 	// Physical Sun, Moon & Twilight (Deferred)
 	{ "Shaders.ShadowsExteriors.Deferred", "PhysicalSun", "Physical sun lighting", nullptr, "Shapes sunlight colour and strength by solar elevation through atmospheric scattering." },
+	{ "Shaders.ShadowsExteriors.Deferred", "PhysicalSunArc", "Physical solar arc", nullptr, "Natural tilted solar arc when Physical sun lighting is enabled and Sun path override is 0." },
 	{ "Shaders.ShadowsExteriors.Deferred", "PhysicalSunStrength", "Physical sun irradiance", nullptr, "Multiplier for physical direct sunlight strength." },
 	{ "Shaders.ShadowsExteriors.Deferred", "PhysicalSunAmbientBalance", "Daytime ambient balance", nullptr, "Balances flat sky ambient against direct sunlight so shadows read with crisp contrast." },
 	{ "Shaders.ShadowsExteriors.Deferred", "PhysicalSunWeatherCoupling", "Weather & dust coupling", nullptr, "Ties physical sunlight haze, strength, and ambient balance to overcast clouds, rain, and sandstorms." },
 	{ "Shaders.ShadowsExteriors.Deferred", "PhysicalTwilight", "Physical dawn/dusk twilight", nullptr, "Extends physical sky and sun arc down below the horizon through civil twilight." },
+	{ "Shaders.ShadowsExteriors.Deferred", "RealSunPath", "Sun path override", nullptr, "0 = vanilla overhead path, 1 = physical tilted arc, 2 = seasonal calendar tilt." },
+	{ "Shaders.ShadowsExteriors.Deferred", "SunNoonElevation", "Solar noon elevation (deg)", nullptr, "Solar noon elevation angle in degrees (20..75) when Sun path override is active." },
+	{ "Shaders.ShadowsExteriors.Deferred", "SunAzimuthOffset", "Compass azimuth offset (deg)", nullptr, "Optional compass rotation offset in degrees (-180..180) for the physical sun path." },
+	{ "Shaders.ShadowsExteriors.Deferred", "SunSheen", "Rough diffuse & surface sheen", nullptr, "Energy-conserving EON rough diffuse and grazing Charlie sheen on dry matte surfaces outdoors." },
+	{ "Shaders.ShadowsExteriors.Deferred", "SunSheenRoughness", "Surface sheen width", nullptr, "Micro-fiber / mineral dust roughness for grazing sheen (0.45..0.95)." },
 	{ "Shaders.ShadowsExteriors.Deferred", "PhysicalMoon", "Physical moon lighting", nullptr, "Phase-driven lunar irradiance, harvest-moon horizon reddening, and moon-to-ambient contrast at night." },
 	{ "Shaders.ShadowsExteriors.Deferred", "PhysicalMoonStrength", "Physical moon irradiance", nullptr, "Multiplier for physical directional moonlight strength." },
 	{ "Shaders.ShadowsExteriors.Deferred", "PhysicalMoonAmbientBalance", "Night ambient balance", nullptr, "Balances flat night ambient against bright moonlight while keeping starlight floor on new-moon nights." },
 	{ "Shaders.ShadowsExteriors.Deferred", "PhysicalMoonSkyGlow", "Lunar sky aureole glow", nullptr, "Soft physical Rayleigh and Mie scattering glow around the moon in the night sky." },
+	{ "Main.Main.Quality", "MaterialSSS", "Material subsurface scattering", nullptr, "Subsurface light transmission and Burley screen-space scatter on organic and translucent PBR materials." },
 	// Sun shadows (Sun movement)
 	{ "Shaders.ShadowsExteriors.SunSmoothing", "SmoothSun", "Smooth shadow movement", nullptr, "Shadows glide as the sun moves instead of jumping a step at a time." },
 	{ "Shaders.ShadowsExteriors.SunSmoothing", "GlideSeconds", "Shadow glide time (seconds)", nullptr, "How many real seconds each small shadow move takes. Longer is smoother but lags behind the sun." },
@@ -1721,18 +1695,6 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.Skin.Scattering", "ScreenSpace", "Soft skin glow (outdoors)", nullptr, "Spreads light across skin on screen for a softer look outdoors." },
 	{ "Shaders.Skin.Scattering", "Width", "Skin glow spread (outdoors)", nullptr, "Outdoors: how far the soft skin glow spreads. Higher is softer and waxier." },
 	{ "Shaders.Skin.Scattering", "AlbedoDetail", "Skin texture detail kept (outdoors)", nullptr, "Outdoors: keeps freckles, pores and stubble sharp. Lower blurs them into a waxy look." },
-	// Cloth (Main)
-	{ "Shaders.Cloth.Main", "Enabled", "Moving cloth", nullptr, "Capes, coats, flags, banners and curtains sway. Needs a restart." },
-	{ "Shaders.Cloth.Main", "UseGameWind", "Follow the wind of the weather", nullptr, "Cloth moves with the weather's wind direction and strength outdoors." },
-	{ "Shaders.Cloth.Main", "WindIntensity", "Cloth movement amount", nullptr, "How far loose cloth moves. Higher looks windier." },
-	{ "Shaders.Cloth.Main", "FlutterAmount", "Flutter", nullptr, "How much cloth quivers with small fast movements." },
-	{ "Shaders.Cloth.Main", "RippleAmount", "Billowing", nullptr, "How much cloth billows in and out like a sail." },
-	{ "Shaders.Cloth.Main", "WalkSim", "Coats swing as you walk", nullptr, "Worn coats hang from the hips and the hem trails behind you as you move." },
-	{ "Shaders.Cloth.Main", "AutoDetect", "Move all loose clothing", nullptr, "Clothing not on the cloth list also moves if it hangs free of the legs, such as long coats and robes." },
-	{ "Shaders.Cloth.Main", "MotionIndoors", "Coats swing indoors too", nullptr, "Worn coats follow your movement indoors as well." },
-	// Cloth (Interiors)
-	{ "Shaders.Cloth.Interiors", "Enabled", "Cloth moves indoors", nullptr, "Curtains, banners and flags sway gently indoors, in a draught." },
-	{ "Shaders.Cloth.Interiors", "Strength", "Indoor cloth movement", nullptr, "How much indoor cloth moves. Zero is still, higher moves more." },
 	// Pip-Boy sleeves (Main)
 	{ "Shaders.PipboyFit.Main", "Enabled", "Sleeves fit under the Pip-Boy", nullptr, "In first person, armour sleeves are pulled in so they do not poke through the Pip-Boy. Needs a restart." },
 	{ "Shaders.PipboyFit.Main", "Strength", "Fit strength", nullptr, "How much the sleeves are pulled in. Zero leaves them as they were." },
@@ -2230,6 +2192,26 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.DepthOfField.VanityView", nullptr, "When it applies",
 		"Always: Mode=0 | Not in dialogue: Mode=1 | Only in dialogue: Mode=2",
 		"Whether the blur also applies while you talk to someone." },
+	// DepthOfField (Modern PBR)
+	{ "Shaders.DepthOfField.Modern", "Enabled", "Modern PBR depth of field (Vulkan)", nullptr, "Physically based thin-lens depth of field with GPU bokeh scatter, Pip-Boy focus, and ADS weapon focus." },
+	{ "Shaders.DepthOfField.Modern", "Quality", "Quality preset", nullptr, "Performance (fast gather), High (gather + HDR scatter + temporal), or Cinematic (highest tap count and full optics)." },
+	{ "Shaders.DepthOfField.Modern", "Aperture", "Lens aperture (f-stop)", nullptr, "Lower f-stop (f/1.4-2.0) gives shallower cinematic bokeh; higher (f/5.6-8.0) keeps more of the world sharp." },
+	{ "Shaders.DepthOfField.Modern", "FocalLength", "Focal length (mm)", nullptr, "Virtual lens focal length in mm (35mm wide, 50mm standard prime, 85mm portrait)." },
+	{ "Shaders.DepthOfField.Modern", "MaxBlur", "Max blur radius (px)", nullptr, "Maximum bokeh disc radius in pixels at 1080p (scales with resolution)." },
+	{ "Shaders.DepthOfField.Modern", "NearBlur", "Foreground blur", nullptr, "Multiplier for out-of-focus foreground blur." },
+	{ "Shaders.DepthOfField.Modern", "FarBlur", "Background blur", nullptr, "Multiplier for out-of-focus background blur." },
+	{ "Shaders.DepthOfField.Modern", "ManualFocus", "Manual focus distance (0 = auto)", nullptr, "0 uses automatic depth autofocus; values above 0 lock focus at that distance in metres." },
+	{ "Shaders.DepthOfField.Modern", "FocusSpeed", "Autofocus pull speed", nullptr, "Smooth autofocus rack time in seconds (lower is snappier, higher is a slower cinematic pull)." },
+	{ "Shaders.DepthOfField.Modern", "PipBoyBlur", "Pip-Boy background blur", nullptr, "Blurs the world behind the Pip-Boy while keeping the Pip-Boy and arm razor-sharp." },
+	{ "Shaders.DepthOfField.Modern", "WeaponBlur", "Weapon blur (hip-fire)", nullptr, "Near-field blur on the close weapon while hip-firing (0 keeps the weapon completely sharp)." },
+	{ "Shaders.DepthOfField.Modern", "AdsApertureScale", "Aim-down-sights f-stop scale", nullptr, "Aperture multiplier while aiming down sights (<1 gives shallower focus on your target)." },
+	{ "Shaders.DepthOfField.Modern", "DialogueAperture", "Dialogue aperture (f-stop)", nullptr, "Lens f-stop used during NPC dialogue." },
+	{ "Shaders.DepthOfField.Modern", "BokehBlades", "Aperture blades (0 = round)", nullptr, "0 = circular bokeh; 5-9 = polygonal diaphragm blades." },
+	{ "Shaders.DepthOfField.Modern", "CatEye", "Optical cat's-eye", nullptr, "Optical cat's-eye compression on off-axis bokeh near screen corners." },
+	{ "Shaders.DepthOfField.Modern", "ChromaticAberration", "Lens chromatic aberration", nullptr, "Axial colour fringing between near and far bokeh rims." },
+	{ "Shaders.DepthOfField.Modern", "Diffraction", "Aperture diffraction spikes", nullptr, "Subtle starburst spikes on bright HDR highlights." },
+	{ "Shaders.DepthOfField.Modern", "ScatterEnabled", "HDR bokeh highlight scatter", nullptr, "Scatters isolated bright highlights into crisp polygonal bokeh discs." },
+	{ "Shaders.DepthOfField.Modern", "TemporalStability", "Temporal stability", nullptr, "Motion-reprojected accumulation weight for steady, flicker-free bokeh." },
 	// DepthOfField (Bokeh)
 	{ "Shaders.DepthOfField.Bokeh", "Bokeh", "Bokeh (bright lights blur into shapes)", nullptr, "Bright out-of-focus lights become soft shapes. Needs depth of field on and the DXVK fork." },
 	{ "Shaders.DepthOfField.Bokeh", nullptr, "Bokeh shape",
@@ -2248,6 +2230,10 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.LowHF.Main", "DarknessMultiplier", "Darkening when hurt", nullptr, "How dark the picture gets when you are badly hurt." },
 	{ "Shaders.LowHF.Main", "VignetteMultiplier", "Dark edges when hurt", nullptr, "How dark the screen edges get when you are badly hurt." },
 	{ "Shaders.LowHF.Main", "HealthLimit", "Health level where it starts", nullptr, "The health level below which the hurt effect begins." },
+	// TAA (Upscale)
+	{ "Shaders.TAA.Upscale", "Upscaler", "Upscaler", nullptr, "Temporal anti-aliasing and upscaling method: Fast TSR (built-in), NVIDIA DLSS (RTX cards), or AMD FSR 3.1." },
+	{ "Shaders.TAA.Upscale", "RenderScale", "Upscaling quality", nullptr, "Draws the game at a lower resolution and scales it up. Lower runs faster but looks softer." },
+	{ "Shaders.TAA.Upscale", "Sharpness", "Sharpening", nullptr, "Sharpens the upscaled output. Zero is off." },
 	// TAA (Main)
 	{ "Shaders.TAA.Main", "Sharpness", "Sharpness", nullptr, "Sharpens the picture to counter the softness anti-aliasing adds." },
 	{ "Shaders.TAA.Main", "HistoryWeight", "Smoothness over time", nullptr, "Higher is smoother with less shimmer, but can leave slight ghosting on moving things." },
@@ -2352,25 +2338,24 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.WetnessEffects.Reflections", "MaxCameraDistance", "Reflection range", nullptr, "Wet surfaces farther away than this show no scene reflections." },
 	// First-person gear weather (Main.Main.Quality)
 	{ "Main.Main.Quality", "DeferredFirstPerson", "Deferred 1st-person viewmodel", nullptr, "Routes 1st-person hands and weapons through the deferred renderer (required for First-person gear weather; restart)." },
-	{ "Main.Main.Quality", "GearWeather", "Gear weather enabled", nullptr, "Accumulates snow/frost, animated melting snowflakes, sandstorm dust/grit, rain wetness, and mud on your 1st-person weapon, hands, and arms." },
+	{ "Main.Main.Quality", "GearWeather", "Gear weather enabled", nullptr, "Accumulates snow/frost, animated melting snowflakes, sandstorm dust/grit, and rain wetness on your 1st-person weapon, hands, and arms." },
 	{ "Main.Main.Quality", "GearWeatherStrength", "Strength", nullptr, "Overall strength of all first-person gear weather effects." },
 	{ "Main.Main.Quality", "GearWeatherFrost", "Frost & snowflakes", nullptr, "Strength of cold metal frost rime and animated melting snowflakes in snow." },
 	{ "Main.Main.Quality", "GearWeatherSand", "Sandstorm dust & grit", nullptr, "Strength of sandstorm dust and fine sand particles across weapon, hands, and sleeves." },
 	{ "Main.Main.Quality", "GearWeatherWet", "Rain wetness", nullptr, "Strength of the rain wetness film on arms and weapons." },
-	{ "Main.Main.Quality", "GearWeatherMud", "Mud splash", nullptr, "Strength of mud splashed while moving over wet ground." },
 	{ "Main.Main.Quality", "GearWeatherSpeed", "Buildup / fade speed", nullptr, "How fast weather effects build up outdoors and melt, dry, or wear off." },
-	{ "Main.Main.Quality", "GearWeatherSkin", "Bare skin share", nullptr, "How strongly frost, snowflakes, sand dust, and mud cling to bare skin." },
-	{ "Main.Main.Quality", "GearWeatherScale", "Pattern scale", nullptr, "Blotch size in game units for broad frost, sand, and mud layers." },
+	{ "Main.Main.Quality", "GearWeatherSkin", "Bare skin share", nullptr, "How strongly frost, snowflakes, and sand dust cling to bare skin." },
+	{ "Main.Main.Quality", "GearWeatherScale", "Pattern scale", nullptr, "Blotch size in game units for broad frost and sand layers." },
 	// World surface detail & weathering (Shaders.WorldSurface.*)
 	{ "Shaders.WorldSurface.Main", "Strength", "Overall strength", nullptr, "Overall multiplier for all World surface detail & weathering layers." },
 	{ "Shaders.WorldSurface.Main", "Interiors", "Enabled in interiors", nullptr, "Also apply World surface detail and weathering inside interior cells (off by default to save cost indoors)." },
 	{ "Shaders.WorldSurface.Main", "Detail", "Micro-detail grain", nullptr, "High-frequency surface bump and roughness variation on close-up concrete, stone, metal, and terrain." },
 	{ "Shaders.WorldSurface.Main", "Distance", "Fade distance", nullptr, "Distance from the camera (game units) at which world surface overlays fade out." },
-	{ "Shaders.WorldSurface.Dust", "Enabled", "Enabled", nullptr, "Enables settled Mojave silt outdoors and aged crevice dust indoors." },
-	{ "Shaders.WorldSurface.Dust", "Strength", "Dust strength", nullptr, "Settled Mojave silt outdoors and aged crevice dust indoors in seams and on upward ledges." },
+	{ "Shaders.WorldSurface.Dust", "Enabled", "Enabled", nullptr, "Enables patchy drifts of dust and sand on ground, ledges and roofs (never on walls)." },
+	{ "Shaders.WorldSurface.Dust", "Strength", "Dust strength", nullptr, "Strength and height of the dust and sand drifts on faces turned to the sky." },
 	{ "Shaders.WorldSurface.Rust", "Enabled", "Enabled", nullptr, "Enables exposed metal tarnish patina and patchy iron-oxide rust." },
 	{ "Shaders.WorldSurface.Rust", "Strength", "Rust strength", nullptr, "Patchy oxidation and matte iron-oxide rust along crevices and exposed faces of metallic objects." },
-	{ "Shaders.WorldSurface.Waterline", "Enabled", "Enabled", nullptr, "Enables capillary water darkening, shoreline mud, and damp algae just above water level." },
+	{ "Shaders.WorldSurface.Waterline", "Enabled", "Enabled", nullptr, "Enables capillary water darkening, shoreline mud, and damp algae just above water level, near the water itself." },
 	{ "Shaders.WorldSurface.Waterline", "Strength", "Waterline strength", nullptr, "Dark capillary water wicking, glossy wet rims, mud, and algae just above water level." },
 	{ "Shaders.WorldSurface.Moss", "Enabled", "Enabled", nullptr, "Enables patchy green moss and lichen on shaded rocks, ruins, and damp stone outdoors." },
 	{ "Shaders.WorldSurface.Moss", "Strength", "Moss strength", nullptr, "Patchy green moss and lichen on shaded/upward rocks, ruins, and damp stone outdoors." },
@@ -2524,11 +2509,12 @@ static const char* MenuKeyLabel(const char* section, const char* key) {
 // [Shaders.TAA.FSR] / [Shaders.TAA.DLSS] RenderScale as the usual quality modes (AMD's and NVIDIA's ratios: 1.5x, 1.7x, 2x, 3x per
 // axis). The file keeps the number: any other value shows as Custom and stays until a mode is picked.
 static bool IsRenderScaleSetting(const char* section, const char* key) {
-	return !strcmp(key, "RenderScale") && (!strcmp(section, "Shaders.TAA.FSR") || !strcmp(section, "Shaders.TAA.DLSS"));
+	return !strcmp(key, "RenderScale") && (!strcmp(section, "Shaders.TAA.FSR") || !strcmp(section, "Shaders.TAA.DLSS") || !strcmp(section, "Shaders.TAA.Upscale"));
 }
+static int CurrentTaaUpscaler();
 static bool RenderScaleCombo(const char* section, float& val) {
 	static const float scales[] = { 1.0f, 0.667f, 0.588f, 0.5f, 0.333f };
-	const bool dlss = !strcmp(section, "Shaders.TAA.DLSS");
+	const bool dlss = !strcmp(section, "Shaders.TAA.DLSS") || (!strcmp(section, "Shaders.TAA.Upscale") && CurrentTaaUpscaler() == 1);
 	const char* const names[] = { dlss ? "Native (DLAA)" : "Native (anti-aliasing only)", "Quality (67%)", "Balanced (59%)",
 		"Performance (50%)", "Ultra Performance (33%)" };
 	int current = -1;
@@ -2578,17 +2564,9 @@ static const std::unordered_map<std::string, FloatRange> kFloatSliders = {
 	{ "Shaders.PBR.Metal.FadeDistance", { 0.0f, 4000.0f, "%.0f" } },
 	{ "Shaders.ShadowsInteriors.Main.NearFade", { 0.0f, 128.0f, "%.0f" } },
 	{ "Shaders.ShadowsInteriors.Main.PlayerLampMargin", { 0.0f, 64.0f, "%.0f" } },
-	// UNOFFICIAL 2026-10-21 cloth indoors (core/ClothWind.h BeginFrame)
 	{ "Shaders.GunFX.Main.HeatPerShot", { 0.0f, 3.0f, "%.2f" } }, { "Shaders.GunFX.Main.CoolRate", { 0.1f, 4.0f, "%.2f" } },
 	{ "Shaders.GunFX.Main.GlowStrength", { 0.0f, 3.0f, "%.2f" } }, { "Shaders.GunFX.Main.SmokeDensity", { 0.0f, 3.0f, "%.2f" } },
 	{ "Shaders.GunFX.Main.HazeStrength", { 0.0f, 3.0f, "%.2f" } }, { "Shaders.GunFX.Main.FlashStrength", { 0.0f, 3.0f, "%.2f" } },
-	{ "Shaders.Cloth.Interiors.Strength", { 0.0f, 2.0f, "%.2f" } },
-	{ "Shaders.Cloth.Interiors.WindIntensity", { 0.0f, 12.0f, "%.2f" } },
-	{ "Shaders.Cloth.Interiors.WindSpeed", { 0.0f, 400.0f, "%.0f" } },
-	{ "Shaders.Cloth.Interiors.Wavelength", { 16.0f, 1000.0f, "%.0f" } },
-	{ "Shaders.Cloth.Interiors.FlutterSpeed", { 0.0f, 6.0f, "%.2f" } },
-	{ "Shaders.Cloth.Interiors.FlutterAmount", { 0.0f, 1.0f, "%.2f" } },
-	{ "Shaders.Cloth.Interiors.RippleAmount", { 0.0f, 1.0f, "%.2f" } },
 	// UNOFFICIAL 2026-11-26 Bottled Shaders / Bend Screen-Space Shadows sliders
 	{ "Shaders.ShadowsExteriors.SSShadows.SurfaceThickness", { 0.005f, 0.05f, "%.3f" } },
 	{ "Shaders.ShadowsExteriors.SSShadows.BilinearThreshold", { 0.02f, 1.0f, "%.2f" } },
@@ -2702,6 +2680,12 @@ static const char* LinearGammaNote(bool night) {
 
 static void Store(const SettingManager::Configuration::ConfigNode& node, float value) {
 	TheSettingManager->SetSetting(node.Section, node.Key, value);
+	if (!strcmp(node.Key, "RenderScale") &&
+		(!strcmp(node.Section, "Shaders.TAA.Upscale") || !strcmp(node.Section, "Shaders.TAA.DLSS") || !strcmp(node.Section, "Shaders.TAA.FSR"))) {
+		for (const char* sec : { "Shaders.TAA.Upscale", "Shaders.TAA.DLSS", "Shaders.TAA.FSR" }) {
+			if (strcmp(node.Section, sec)) TheSettingManager->SetSetting(sec, "RenderScale", value);
+		}
+	}
 	TheSettingManager->LoadSettings();
 }
 
@@ -2734,7 +2718,7 @@ static void SwitchOffOtherUpscaler(const SettingManager::Configuration::ConfigNo
 static bool DrawBoolSetting(SettingRow& row) {
 	SettingManager::Configuration::ConfigNode& node = row.node;
 	bool on = !strcmp(node.Value, "1") || !_stricmp(node.Value, "true");
-	if (MenuWidgets::Toggle("##v", &on) && (!on || ConfirmChange(node.Section, node.Key, "true"))) {	// (2026-11-05: conflicts ask first)
+	if (MenuWidgets::Toggle("##v", &on) && ConfirmChange(node.Section, node.Key, on ? "true" : "false")) {	// (2026-11-05: conflicts ask first)
 		const std::string section = node.Section, key = node.Key;	// 2026-11-26 (unsaved marks): it may write other settings too
 		PickerWrites writes("row " + section + ":" + key, [section, key]() { return TheSettingManager->GetSettingI(section.c_str(), key.c_str()); });
 		TheSettingManager->SetSetting(node.Section, node.Key, on);
@@ -2910,7 +2894,21 @@ static bool DrawIntSetting(SettingRow& row) {
 		}
 	}
 	if (wanted != stored && ConfirmChange(node.Section, node.Key, std::to_string(wanted))) {	// (2026-11-05: conflicts ask first)
+		const std::string section = node.Section, key = node.Key;
+		PickerWrites writes("row " + section + ":" + key, [section, key]() { return TheSettingManager->GetSettingI(section.c_str(), key.c_str()); });
 		TheSettingManager->SetSetting(node.Section, node.Key, wanted);
+		if (!strcmp(node.Section, "Shaders.TAA.Upscale") && !strcmp(node.Key, "Upscaler")) {
+			TheSettingManager->SetSetting("Shaders.TAA.DLSS", "Enabled", wanted == 1);
+			TheSettingManager->SetSetting("Shaders.TAA.FSR", "Enabled", wanted == 2);
+			SettingManager::Configuration::ConfigNode scaleNode;
+			if (TheSettingManager->Config.FillNode(&scaleNode, "Shaders.TAA.Upscale", "RenderScale")) {
+				const float sharedScale = TheSettingManager->GetSettingF("Shaders.TAA.Upscale", "RenderScale");
+				if (sharedScale > 0.0f) {
+					TheSettingManager->SetSetting("Shaders.TAA.DLSS", "RenderScale", sharedScale);
+					TheSettingManager->SetSetting("Shaders.TAA.FSR", "RenderScale", sharedScale);
+				}
+			}
+		}
 		TheSettingManager->LoadSettings();
 	}
 	return hovered;
@@ -3014,8 +3012,28 @@ static void RenderSetting(SettingManager::Configuration::ConfigNode& stored, boo
 		DrawRestartNote(row.restart);
 	}
 	if (MenuWidgets::ResetButton("~", row.changed, "Revert to value at session start")) {
-		TheSettingManager->SetSettingS(node.Section, node.Key, row.atOpen.c_str());
-		TheSettingManager->LoadSettings();
+		if (IsRenderScaleSetting(node.Section, node.Key)) {
+			Store(node, (float)atof(row.atOpen.c_str()));
+		} else {
+			TheSettingManager->SetSettingS(node.Section, node.Key, row.atOpen.c_str());
+			if (!strcmp(node.Section, "Shaders.TAA.Upscale") && !strcmp(node.Key, "Upscaler")) {
+				const int restored = atoi(row.atOpen.c_str());
+				TheSettingManager->SetSetting("Shaders.TAA.DLSS", "Enabled", restored == 1);
+				TheSettingManager->SetSetting("Shaders.TAA.FSR", "Enabled", restored == 2);
+				SettingManager::Configuration::ConfigNode scaleNode;
+				if (TheSettingManager->Config.FillNode(&scaleNode, "Shaders.TAA.Upscale", "RenderScale")) {
+					const float sharedScale = TheSettingManager->GetSettingF("Shaders.TAA.Upscale", "RenderScale");
+					if (sharedScale > 0.0f) {
+						TheSettingManager->SetSetting("Shaders.TAA.DLSS", "RenderScale", sharedScale);
+						TheSettingManager->SetSetting("Shaders.TAA.FSR", "RenderScale", sharedScale);
+					}
+				}
+			} else if (node.Type == NodeType::Boolean && !strcmp(node.Key, "Enabled") &&
+				(!strcmp(row.atOpen.c_str(), "1") || !_stricmp(row.atOpen.c_str(), "true"))) {
+				SwitchOffOtherUpscaler(node);
+			}
+			TheSettingManager->LoadSettings();
+		}
 	}
 	if (controlDisabled) ImGui::EndDisabled();
 	if (row.inert) ImGui::EndDisabled();
@@ -3288,19 +3306,35 @@ static void NewRefreshNodes(std::vector<NewEntry>& entries) {
 // A shader's own on/off switch, as a row ("<Name> (shader on / off)"): the same switch as the one beside it in the sidebar.
 static void NewShaderSwitchRow(const NewEntry& e) {
 	const char* shader = e.ShaderName.c_str();
+	const bool noSwitch = TheSettingManager->GetMenuShaderSwitch(shader) == SettingManager::MenuSwitch::None;
+	const bool forced = TheSettingManager->IsShaderForced(shader);
+	const bool linked = RainWetnessLinked(e.ShaderName);
 	bool on = TheSettingManager->GetMenuShaderEnabled(shader);
+	const std::string switchSec = EffectSwitchSection(e.ShaderName);
+	RestartNote restart;
+	if (!switchSec.empty()) FindRestartNote(switchSec.c_str(), "Enabled", restart);
 	ImGui::PushID(e.Key.c_str());
-	ImGui::BeginDisabled(TheSettingManager->IsShaderForced(shader));
-	MenuWidgets::RowBegin((e.ShaderName + " (shader on / off)").c_str(), MenuWidgets::ResetSlotWidth(),
+	ImGui::BeginDisabled(noSwitch || forced || linked);
+	MenuWidgets::RowBegin((e.ShaderName + " (shader on / off)").c_str(),
+		MenuWidgets::ResetSlotWidth() + RestartNoteWidth(restart),
 		UnsavedSettings::Key(e.Section.c_str(), e.Key.c_str()));	// 2026-11-25 (unsaved marks)
 	const bool flipped = MenuWidgets::Toggle("##v", &on);
+	const bool toggleHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
 	ImGui::EndDisabled();
-	if (flipped) {
+	if (flipped && !noSwitch && !forced && !linked && (!on || ConfirmEffectOn(e.ShaderName))) {
 		TheShaderManager->SwitchShaderStatus(shader);
 		TheSettingManager->LoadSettings();
 	}
-	if (ImGui::IsItemHovered() || MenuWidgets::RowLabelHovered()) {
+	if (restart.text) {
+		ImGui::SameLine();
+		DrawRestartNote(restart);
+	}
+	if (toggleHovered || MenuWidgets::RowLabelHovered()) {
 		std::string note = ShownDescription(e.Node.Description);
+		if (linked) {
+			if (!note.empty()) note += "\n\n";
+			note += "Controlled by Rain wetness (Wetness Effects).";
+		}
 		if (!note.empty()) note += "\n\n";
 		note += "The same switch as the one next to " + e.ShaderName + " in the sidebar.";
 		WrappedTooltip(note.c_str());

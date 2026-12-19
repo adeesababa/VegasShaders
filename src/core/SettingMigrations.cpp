@@ -767,11 +767,21 @@ void SettingManager::Configuration::UpdateOldDefaults() {
 				}
 			}
 		};
+		auto moveInt104 = [&](const char* section, const char* key, int oldVal, int newVal) {
+			tomlValue* saved = UserSection(section);
+			if (!saved || !saved->contains(key)) return;
+			const tomlValue& cur = saved->at(key);
+			const double v = cur.is_integer() ? (double)cur.as_integer() : cur.is_floating() ? cur.as_floating() : -1.0e9;
+			if (fabs(v - (double)oldVal) < 1e-4) {
+				(*saved)[key] = newVal;
+				changed += std::string(changed.empty() ? "" : ", ") + section + "." + key;
+			}
+		};
 		moveBoolTrue104("Main.Main.ReducedQuality", "ParallaxLite");
 		moveBoolTrue104("Main.Main.ReducedQuality", "CachedDistantShadows");
 		moveBoolTrue104("Main.Main.Performance", "CubeFaceCopySkip");
 		moveFloat104("Main.Main.ReducedQuality", "LampShadowMoveTolerance", 0.0, 6.0);
-		moveFloat104("Shaders.Terrain.Parallax", "MaxDistance", 2048.0, 1280.0);
+		moveInt104("Shaders.Terrain.Parallax", "MaxDistance", 2048, 1280);
 		moveFloat104("Shaders.Grass.LOD", "MinPixels", 3.0, 4.5);
 	}
 	// 105 (2026-11-30, indoor shadow flicker fix): restore LightPoints 24, DrawDistance 4000, and PointShadowInterval 1
@@ -875,6 +885,133 @@ void SettingManager::Configuration::UpdateOldDefaults() {
 	}
 	// 110 (2026-12-11, owner: the day light shafts at their own setting): thinner day air for the light shafts.
 	if (version < 110) replace("Shaders.VolumetricLight.Main", "Density", 0.02, 0.000963391, false);
+	// 111 (2026-12-18, final mainline update): GT7 tonemapping, linear anti-flicker bloom, histogram exposure, subtle local exposure,
+	// unified upscaler selector (un-hijacking FSR 3.1 from Fast TSR at native 1.0), terrain/cloud shadows, grass/plant wind, and lamp NearFade.
+	if (version < 111) {
+		replace("Shaders.ShadowsInteriors.Main", "NearFade", 0.0, 12.0, false);
+		replace("Shaders.Terrain.Parallax", "MaxDistance", 9392.0, 2048.0, true);
+		replace("Shaders.TAA.FSR", "ReactiveMask", 0.0, 0.65, false);
+
+		struct LookEntry { const char* section; const char* key; double from; double to; bool integer; };
+		static const LookEntry kLook111[] = {
+			{ "Shaders.Tonemapping.Main", "TonemappingMode", 10.0, 11.0, true },
+			{ "Shaders.Tonemapping.Interiors", "TonemappingMode", 10.0, 11.0, true },
+			{ "Shaders.LocalExposure.Main", "Shadows", 0.4, 0.25, false },
+			{ "Shaders.LocalExposure.Main", "Highlights", 0.3, 0.2, false },
+			{ "Shaders.AmbientLight.Main", "GridBounce", 0.0, 0.35, false },
+			{ "Shaders.ShadowsExteriors.ShadowMaps", "CharacterShadowMapNpcs", 0.0, 2.0, true },
+		};
+		for (const auto& k : kLook111) replace(k.section, k.key, k.from, k.to, k.integer);
+
+		auto moveBool = [&](const char* section, const char* key, bool from, bool to) {
+			tomlValue* saved = UserSection(section);
+			if (!saved || !saved->is_table() || !saved->contains(key) || !saved->at(key).is_boolean() || saved->at(key).as_boolean() != from) return;
+			(*saved)[key] = to;
+			changed += std::string(changed.empty() ? "" : ", ") + section + "." + key + (to ? " false -> true" : " true -> false");
+		};
+		moveBool("Shaders.Bloom.Main", "LinearLight", false, true);
+		moveBool("Shaders.Bloom.Main", "AntiFlicker", false, true);
+		moveBool("Shaders.Exposure.Main", "Histogram", false, true);
+		moveBool("Shaders.LocalExposure.Status", "Enabled", false, true);
+		moveBool("Shaders.GodRays.Status", "Enabled", true, false);
+		moveBool("Shaders.Particles.Status", "Enabled", false, true);
+		moveBool("Shaders.Terrain.Variation", "Enabled", false, true);
+		moveBool("Shaders.Terrain.Macro", "Enabled", false, true);
+		moveBool("Shaders.ShadowsExteriors.TerrainShadows", "Enabled", false, true);
+		moveBool("Shaders.CloudShadows.Main", "Enabled", false, true);
+		moveBool("Shaders.CloudShadows.Main", "WaterShadows", false, true);
+		moveBool("Shaders.Grass.LOD", "Enabled", false, true);
+		moveBool("Shaders.Grass.Wind", "Enabled", false, true);
+		moveBool("Shaders.Plants.Wind", "Enabled", false, true);
+
+		// Migrate legacy DLSS/FSR toggles into unified [Shaders.TAA.Upscale] Upscaler (0 = Fast TSR, 1 = DLSS, 2 = FSR 3.1).
+		tomlValue* taaTable = UserSection("Shaders.TAA");
+		if (taaTable && taaTable->is_table() && !taaTable->contains("Upscale")) {
+			const tomlValue* dlssSec = UserSection("Shaders.TAA.DLSS");
+			const tomlValue* fsrSec  = UserSection("Shaders.TAA.FSR");
+			const bool dlssOn = dlssSec && dlssSec->is_table() && dlssSec->contains("Enabled") && dlssSec->at("Enabled").is_boolean() && dlssSec->at("Enabled").as_boolean();
+			const bool fsrOn  = fsrSec  && fsrSec->is_table()  && fsrSec->contains("Enabled")  && fsrSec->at("Enabled").is_boolean()  && fsrSec->at("Enabled").as_boolean();
+			double fsrScale = 1.0;
+			if (fsrSec && fsrSec->is_table() && fsrSec->contains("RenderScale")) {
+				const auto& rs = fsrSec->at("RenderScale");
+				fsrScale = rs.is_floating() ? rs.as_floating() : (rs.is_integer() ? (double)rs.as_integer() : 1.0);
+			}
+			double dlssScale = 1.0;
+			if (dlssSec && dlssSec->is_table() && dlssSec->contains("RenderScale")) {
+				const auto& rs = dlssSec->at("RenderScale");
+				dlssScale = rs.is_floating() ? rs.as_floating() : (rs.is_integer() ? (double)rs.as_integer() : 1.0);
+			}
+			tomlValue::table_type up;
+			if (dlssOn) {
+				up["Upscaler"] = 1;
+				up["RenderScale"] = dlssScale;
+				(*taaTable)["Upscale"] = up;
+			} else if (fsrOn && fsrScale < 0.99) {
+				up["Upscaler"] = 2;
+				up["RenderScale"] = fsrScale;
+				(*taaTable)["Upscale"] = up;
+			} else {
+				moveBool("Shaders.TAA.FSR", "Enabled", true, false);
+			}
+		}
+	}
+	// 112: remove retired [Shaders.PBR.Dust] section and unify RenderScale across Fast TSR / DLSS / FSR 3.1.
+	if (version < 112) {
+		tomlValue* pbrSec = UserSection("Shaders.PBR");
+		if (pbrSec && pbrSec->is_table() && pbrSec->contains("Dust")) {
+			pbrSec->as_table().erase("Dust");
+			changed += std::string(changed.empty() ? "" : ", ") + "the [Shaders.PBR.Dust] settings removed (Dust feature retired)";
+		}
+		auto readNum = [](const tomlValue* sec, const char* key, double fb) -> double {
+			if (!sec || !sec->is_table() || !sec->contains(key)) return fb;
+			const auto& v = sec->at(key);
+			return v.is_floating() ? v.as_floating() : (v.is_integer() ? (double)v.as_integer() : fb);
+		};
+		const tomlValue* upSec   = UserSection("Shaders.TAA.Upscale");
+		const tomlValue* dlssSec = UserSection("Shaders.TAA.DLSS");
+		const tomlValue* fsrSec  = UserSection("Shaders.TAA.FSR");
+		const int upMode = (int)readNum(upSec, "Upscaler", 0.0);
+		const bool hasUpScale  = upSec && upSec->is_table() && upSec->contains("RenderScale");
+		const double upScale   = readNum(upSec,   "RenderScale", 1.0);
+		const double dlssScale = readNum(dlssSec, "RenderScale", 1.0);
+		const double fsrScale  = readNum(fsrSec,  "RenderScale", 1.0);
+		const double chosen = hasUpScale ? upScale : ((upMode == 2) ? fsrScale : (upMode == 1) ? dlssScale : upScale);
+		const bool needsSync = (upScale != chosen) || (dlssScale != chosen) || (fsrScale != chosen);
+		if (needsSync) {
+			for (const char* sec : { "Shaders.TAA.Upscale", "Shaders.TAA.DLSS", "Shaders.TAA.FSR" }) {
+				StringList steps;
+				StorageKeys(sec, &steps);
+				tomlValue* table = &TomlConfig;
+				for (const std::string& step : steps) {
+					if (!table->contains(step) || !table->at(step).is_table()) (*table)[step] = toml::table();
+					table = &table->at(step);
+				}
+				(*table)["RenderScale"] = chosen;
+			}
+			char buf[128];
+			sprintf_s(buf, "%sShaders.TAA.{Upscale,DLSS,FSR}.RenderScale -> %.3f", changed.empty() ? "" : ", ", chosen);
+			changed += buf;
+		}
+	}
+	// 113: retire [Shaders.Cloth] (ClothWind feature removed) and repair any floating-point Terrain Parallax MaxDistance to an integer.
+	if (version < 113) {
+		if (tomlValue* shadersSec = UserSection("Shaders")) {
+			if (shadersSec->is_table() && shadersSec->contains("Cloth")) {
+				shadersSec->as_table().erase("Cloth");
+				changed += std::string(changed.empty() ? "" : ", ") + "the [Shaders.Cloth] settings removed (ClothWind retired)";
+			}
+		}
+		if (tomlValue* terrainParallax = UserSection("Shaders.Terrain.Parallax")) {
+			if (terrainParallax->is_table() && terrainParallax->contains("MaxDistance") && terrainParallax->at("MaxDistance").is_floating()) {
+				const double raw = terrainParallax->at("MaxDistance").as_floating();
+				const int fixed = std::isfinite(raw) ? (int)std::lround(raw) : 2048;
+				(*terrainParallax)["MaxDistance"] = fixed;
+				char buf[128];
+				sprintf_s(buf, "%sShaders.Terrain.Parallax.MaxDistance -> %d (int)", changed.empty() ? "" : ", ", fixed);
+				changed += buf;
+			}
+		}
+	}
 	if (!changed.empty())
 		Logger::Log("UNOFFICIAL settings: old defaults saved by an earlier build moved to the new defaults: %s. "
 			"Change them in the menu and press Save if you want the old values back.", changed.c_str());

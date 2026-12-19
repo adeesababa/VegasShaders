@@ -5,6 +5,7 @@
 #include "../../core/CapturedNormals.h"	// UNOFFICIAL 2026-10-29 ShadowContrast (the game's lamp passes)
 #include "../../core/LinearPreDecode.h"
 #include "../../core/RainState.h"	// UNOFFICIAL 2026-11-12 RainStateGuard
+#include "../../core/MaterialRules.h"
 
 void PBRShaders::RegisterConstants() {
 	ShaderManager* sm = TheShaderManager;
@@ -27,9 +28,6 @@ void PBRShaders::RegisterConstants() {
 	sm->RegisterConstant("TESR_MaterialRule", &MaterialRule);
 	sm->RegisterConstant("TESR_MaterialRough", &MaterialRough);
 	sm->RegisterConstant("TESR_MaterialTint", &MaterialTint);
-	sm->RegisterConstant("TESR_DustData", &DustData);	// 2026-11-04 dust on top surfaces
-	sm->RegisterConstant("TESR_DustColor", &DustColor);
-	sm->RegisterConstant("TESR_DustOrigin", &DustOrigin);
 	sm->RegisterConstant("TESR_MicroShadow", &MicroShadow);	// 2026-11-04 micro-shadowing
 }
 
@@ -97,20 +95,9 @@ static float RmaosScaleOr1(const char* Section, const char* Key) {
 }
 
 void PBRShaders::UpdateSettings() {
-	// 2026-11-04 dust on top surfaces and micro-shadowing (Enabled is compile time: DUST_ON, MICRO_SHADOW_ON; these are live)
+	// 2026-11-04 micro-shadowing (Enabled is compile time: MICRO_SHADOW_ON; these are live)
 	{
 		SettingManager* cfg = TheSettingManager;
-		const char* dust = "Shaders.PBR.Dust";
-		DustSettings.Amount = std::clamp(cfg->GetSettingF(dust, "Amount"), 0.0f, 1.0f);
-		DustSettings.Size = (std::max)(cfg->GetSettingF(dust, "Size"), 32.0f);
-		DustSettings.UpFrom = std::clamp(cfg->GetSettingF(dust, "UpFrom"), -1.0f, 0.99f);
-		DustSettings.UpFull = std::clamp(cfg->GetSettingF(dust, "UpFull"), DustSettings.UpFrom + 0.01f, 1.0f);
-		DustSettings.Patchiness = std::clamp(cfg->GetSettingF(dust, "Patchiness"), 0.0f, 1.0f);
-		// the colour as typed (gamma, like a picker) to linear
-		DustSettings.Color = D3DXVECTOR3(powf(std::clamp(cfg->GetSettingF(dust, "ColorR"), 0.0f, 1.0f), 2.2f),
-			powf(std::clamp(cfg->GetSettingF(dust, "ColorG"), 0.0f, 1.0f), 2.2f), powf(std::clamp(cfg->GetSettingF(dust, "ColorB"), 0.0f, 1.0f), 2.2f));
-		DustSettings.Exteriors = cfg->GetSettingI(dust, "Exteriors") != 0;
-		DustSettings.Interiors = cfg->GetSettingI(dust, "Interiors") != 0;
 		MicroShadowStrength = std::clamp(cfg->GetSettingF("Shaders.PBR.MicroShadow", "Strength"), 0.0f, 3.0f);	// above 1: the occlusion deepened
 	}
 	// UNOFFICIAL metal (Object.hlsl): strengths per pass, the guess and the finish.
@@ -226,7 +213,9 @@ void PBRShaders::UpdateSettings() {
 	MaterialRulesSettings.DebugView = TheSettingManager->GetSettingI("Shaders.PBR.MaterialRules", "DebugView") != 0;
 	MaterialRulesSettings.LogMatches = TheSettingManager->GetSettingI("Shaders.PBR.MaterialRules", "LogMatches") != 0;
 	MaterialRulesSettings.MetalOn = metalOn;
-	MaterialRough.z = MaterialRulesSettings.Enabled && MaterialRulesSettings.DebugView ? 1.0f : 0.0f;
+	const bool materialDebugView = MaterialRulesSettings.Enabled && MaterialRulesSettings.DebugView;
+	MaterialRough.z = materialDebugView ? 1.0f : 0.0f;
+	MaterialRules::gDebugViewActive.store(materialDebugView, std::memory_order_relaxed);
 
 	// UNOFFICIAL _rmaos maps (Render.cpp RmaosDraw), live; Enabled itself is read at startup (ShaderRecord compiles it in).
 	RmaosSettings.On = TheSettingManager->GetSettingI("Shaders.PBR.Rmaos", "On") != 0;
@@ -264,6 +253,26 @@ void PBRShaders::UpdateSettings() {
 		out.RmaosAOScale = std::clamp(RmaosScaleOr1(g.section, "AOScale"), 0.0f, 2.0f);
 		out.RmaosRoughnessScale = std::clamp(RmaosScaleOr1(g.section, "RoughnessScale"), 0.25f, 2.0f);
 	}
+	{
+		static float sLastMatSig[11] = { -1.0f };
+		const float curSig[11] = {
+			MaterialRulesSettings.Enabled ? 1.0f : 0.0f,
+			MaterialRulesSettings.MetalOn ? 1.0f : 0.0f,
+			MaterialRulesSettings.DebugView ? 1.0f : 0.0f,
+			RmaosSettings.On ? 1.0f : 0.0f,
+			RmaosSettings.Occlusion,
+			RmaosSettings.MetalFromMap ? 1.0f : 0.0f,
+			Settings.Default.RmaosAOScale,
+			Settings.Rain.RmaosAOScale,
+			Settings.Night.RmaosAOScale,
+			Settings.NightRain.RmaosAOScale,
+			Settings.Interiors.RmaosAOScale,
+		};
+		if (memcmp(sLastMatSig, curSig, sizeof(curSig)) != 0) {
+			if (sLastMatSig[0] >= 0.0f) MaterialRules::BumpMaterialRevision();
+			memcpy(sLastMatSig, curSig, sizeof(curSig));
+		}
+	}
 }
 
 // UNOFFICIAL linear lighting's gamma for this frame (see UpdateSettings). With NightGamma set, exteriors blend from Gamma (day) to
@@ -273,8 +282,12 @@ void PBRShaders::UpdateSettings() {
 void PBRShaders::ApplyLinearGamma() {
 	float gamma = 1.0f;
 	if (LinearSettings.Enabled) {
-		gamma = LinearSettings.NightGamma > 0.0f ?
-			TheShaderManager->GetTransitionValue(LinearSettings.Gamma, LinearSettings.NightGamma, LinearSettings.Gamma) : LinearSettings.Gamma;
+		if (TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0) {
+			gamma = 2.2f;	// PBR v2 Phase 1: lock physical linear sRGB decode/encode to 2.2 when PbrV2 is on
+		} else {
+			gamma = LinearSettings.NightGamma > 0.0f ?
+				TheShaderManager->GetTransitionValue(LinearSettings.Gamma, LinearSettings.NightGamma, LinearSettings.Gamma) : LinearSettings.Gamma;
+		}
 	}
 	Constants.Linear.x = gamma;
 	Constants.Linear.y = 1.0f / gamma;
@@ -304,13 +317,8 @@ float PBRShaders::LampFalloffNorm(float Falloff) {
 void PBRShaders::UpdateConstants() {
 	ApplyLinearGamma();	// first: the LinearScales below decode with it
 
-	// 2026-11-04 dust on top surfaces: outdoors and/or indoors; the camera's world position for the world-space pattern
+	// 2026-11-04 micro-shadowing & deferred sun visibility switches
 	{
-		const bool here = TheShaderManager->GameState.isExterior ? DustSettings.Exteriors : DustSettings.Interiors;
-		DustData = D3DXVECTOR4(here ? DustSettings.Amount : 0.0f, 1.0f / DustSettings.Size, DustSettings.UpFrom, DustSettings.UpFull);
-		DustColor = D3DXVECTOR4(DustSettings.Color.x, DustSettings.Color.y, DustSettings.Color.z, DustSettings.Patchiness);
-		DustOrigin = TheRenderManager->CameraPosition;
-		DustOrigin.w = std::clamp(TheSettingManager->GetSettingF("Shaders.PBR.Dust", "Variation"), 0.0f, 1.0f);	// UNOFFICIAL 2026-11-12 (ObjectDust.hlsl)
 		MicroShadow.x = MicroShadowStrength;
 		MicroShadow.y = std::clamp(TheSettingManager->GetSettingF("Shaders.PBR.MicroShadow", "Bounce"), 0.0f, 1.0f);	// UNOFFICIAL 2026-11-12
 		// UNOFFICIAL 2026-11-16 fd-sunvis (Includes/Object.hlsl FDSunVis*): the deferred renderer's lighting-free records read here their switches
@@ -362,7 +370,7 @@ void PBRShaders::UpdateConstants() {
 	IblEnvCube = (cube && reflections->Cubes.Env) ? static_cast<IDirect3DBaseTexture9*>(reflections->Cubes.Env) : nullptr;
 	const bool pbrV2Live = TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0;
 	Constants.SharpSky.w = pbrV2Live ? 1.0f : 0.0f;
-	LinearPreDecode::SoftenAmbientChroma = pbrV2Live && !TheShaderManager->GameState.isExterior;
+	LinearPreDecode::SoftenAmbientChroma = false;
 
 	// UNOFFICIAL foliage translucency (see UpdateSettings), live.
 	Constants.Translucency.x = FoliageSettings.Translucency;
@@ -408,24 +416,28 @@ void PBRShaders::UpdateConstants() {
 	Constants.Data.y = weather(&PBRSettings::Roughness);
 	Constants.Data.z = weather(&PBRSettings::LightScale);
 	// AmbientScale keeps its original lookup: the wet side falls back to the Default group's AmbientScale indoors (not Interiors')
-	Constants.Data.w = std::lerp(
+	const float rawAmbientScale = std::lerp(
 		TheShaderManager->GetTransitionValue(Settings.Default.AmbientScale, Settings.Night.AmbientScale, Settings.Interiors.AmbientScale),
 		TheShaderManager->GetTransitionValue(Settings.Rain.AmbientScale, Settings.NightRain.AmbientScale, Settings.Default.AmbientScale), rainFactor);
+	float physAmbLinearMul = 1.0f;
+	float intAmbScale = rawAmbientScale;
 	if (TheShaderManager->GameState.isExterior && TheShaderManager->Shaders.Sky) {
-		Constants.Data.w *= TheShaderManager->Shaders.Sky->physicalSunAmbientMul;
+		physAmbLinearMul = (std::max)(TheShaderManager->Shaders.Sky->physicalSunAmbientMul, 0.0f);
 	} else if (!TheShaderManager->GameState.isExterior && TheSettingManager &&
 		TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Deferred", "PhysicalLights") != 0) {
 		const float bal = std::clamp(TheSettingManager->GetSettingF("Shaders.ShadowsInteriors.Deferred", "PhysicalLightsAmbientBalance"), 0.25f, 1.0f);
 		float lampT = std::clamp((float)ManyLamps::LastActiveInteriorLamps / 3.0f, 0.0f, 1.0f);
 		lampT = lampT * lampT * (3.0f - 2.0f * lampT);
-		Constants.Data.w *= 1.0f + (bal - 1.0f) * lampT;
+		intAmbScale *= 1.0f + (bal - 1.0f) * lampT;
 	}
 
 	// UNOFFICIAL 2026-10-17 LinearPreDecode (Object.hlsl TESR_LinearScales): the strengths LinScale decoded per pixel, decoded here once
-	// (LinScale: pow(max(s, 0), gamma) when gamma > 1).
+	// (LinScale: pow(max(s, 0), gamma) when gamma > 1). Apply physicalSunAmbientMul linearly after linScale() so a 0.60 linear
+	// balance produces a 40% ambient reduction instead of 0.60^2.2 = 67.5% crush.
 	const float gamma = Constants.Linear.x;
 	auto linScale = [gamma](float s) { return gamma > 1.0f ? powf(s > 0.0f ? s : 0.0f, gamma) : s; };
-	Constants.LinearScales = D3DXVECTOR4(linScale(Constants.Data.z), linScale(Constants.Data.w), linScale(Constants.ExtraData.y),
+	Constants.Data.w = intAmbScale * (gamma > 1.0f ? powf(physAmbLinearMul, 1.0f / gamma) : physAmbLinearMul);
+	Constants.LinearScales = D3DXVECTOR4(linScale(Constants.Data.z), linScale(intAmbScale) * physAmbLinearMul, linScale(Constants.ExtraData.y),
 		DecoupleGlowMaps ? (linScale(GlowScale) + 1e-4f) : 0.0f);
 
 	// UNOFFICIAL 2026-10-18 per-weather scales (updated 2026-12-01 for universal deferred + forward wiring):
@@ -469,9 +481,6 @@ void PBRShaders::UpdateConstants() {
 		powf((std::max)(cellAmb.y, 0.0f), ambG),
 		powf((std::max)(cellAmb.z, 0.0f), ambG)
 	};
-	if (pbrV2Live && !TheShaderManager->GameState.isExterior) {
-		LinearPreDecode::SoftenChromaPreserveLuma(ambLin, 0.56f);
-	}
 	IblAmbient = D3DXVECTOR4(
 		ambLin[0] * ambScale,
 		ambLin[1] * ambScale,

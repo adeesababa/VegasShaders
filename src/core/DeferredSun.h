@@ -12,6 +12,7 @@
 // that DeferredLamps' "deferred record still bound" restore and its F10 lines stay the span's last, as before.
 #include "PbrDfgLut.h"
 #include "CapturedNormals.h"
+#include "MaterialPayload.h"
 #include "DeferredDepth.h"
 #include "DeferredLamps.h"
 #include "LightFreeRecords.h"
@@ -217,7 +218,7 @@ namespace DeferredSun {
 		UInt32 revision = 0;
 		bool enabled = false, shadows = true, landCrackShadow = true, authoredHighlight = true;
 		bool matchSunDisc = false, highlightFade = true, specFadeLive = true, grassShadowFix = false;
-		bool physicalSun = true, physicalSunArc = true;
+		bool physicalSun = true, physicalSunArc = true, sssEnabled = true;
 		int debugView = 0, nvrDxvkDeferred = 1, smithMode = 0, realSunPath = 0;
 		float sunSheen = 0.0f, sunSheenRoughness = 0.78f;
 		bool shadowDetailEnabled = true;
@@ -252,12 +253,16 @@ namespace DeferredSun {
 			gSettings.grassShadowFix = TheSettingManager->GetSettingI("Shaders.Grass.Main", "ShadowFix") != 0;
 			gSettings.nvrDxvkDeferred = TheSettingManager->GetSettingI("Main.Main.Performance", "NvrDxvkDeferred");
 			gSettings.smithMode = TheSettingManager->GetSettingI("Shaders.PBR.Main", "SmithCorrelated");
+			gSettings.sssEnabled = TheSettingManager->GetSettingI("Shaders.ShadowsExteriors.ScreenSpace", "Enabled") != 0;
 			const char* kShadowDetailSection = "Shaders.PBR.ShadowDetail";
-			gSettings.shadowDetailEnabled = TheSettingManager->GetSettingI(kShadowDetailSection, "Enabled") != 0;
-			gSettings.shadowDetailBumpedSky = TheSettingManager->GetSettingF(kShadowDetailSection, "BumpedSkylight");
-			gSettings.shadowDetailWarmBounce = TheSettingManager->GetSettingF(kShadowDetailSection, "WarmBounce");
-			gSettings.shadowDetailSkySheen = TheSettingManager->GetSettingF(kShadowDetailSection, "SkySheen");
-			gSettings.shadowDetailMicroCavity = TheSettingManager->GetSettingF(kShadowDetailSection, "MicroCavity");
+			{
+				SettingManager::Configuration::ConfigNode sdNode;
+				gSettings.shadowDetailEnabled = TheSettingManager->Config.FillNode(&sdNode, kShadowDetailSection, "Enabled") ? sdNode.BoolValue : true;
+				gSettings.shadowDetailBumpedSky = TheSettingManager->Config.FillNode(&sdNode, kShadowDetailSection, "BumpedSkylight") ? sdNode.FloatValue : 1.0f;
+				gSettings.shadowDetailWarmBounce = TheSettingManager->Config.FillNode(&sdNode, kShadowDetailSection, "WarmBounce") ? sdNode.FloatValue : 0.65f;
+				gSettings.shadowDetailSkySheen = TheSettingManager->Config.FillNode(&sdNode, kShadowDetailSection, "SkySheen") ? sdNode.FloatValue : 0.45f;
+				gSettings.shadowDetailMicroCavity = TheSettingManager->Config.FillNode(&sdNode, kShadowDetailSection, "MicroCavity") ? sdNode.FloatValue : 0.65f;
+			}
 		}
 		return gSettings;
 	}
@@ -639,6 +644,7 @@ namespace DeferredSun {
 				{ 1, 17, NVR_EXT_BIND_SAMPLED_IMAGE,  17, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_wetFilm
 				{ 1, 18, NVR_EXT_BIND_SAMPLED_IMAGE,  18, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_vmCoat
 				{ 1, 19, NVR_EXT_BIND_SAMPLED_IMAGE,  19, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_vmFlake
+				{ 1, 20, NVR_EXT_BIND_SAMPLED_IMAGE,  20, NVR_EXT_VIEW_2D,   FALSE, 0 }, // t_matPayload
 				{ 2, 0,  NVR_EXT_BIND_UNIFORM_BUFFER, 0,  NVR_EXT_VIEW_2D,   FALSE, 0 }, // Constants
 				{ 0, 0,  NVR_EXT_BIND_SAMPLER,        0,  NVR_EXT_VIEW_2D,   FALSE, 0 }, // linearSampler
 				{ 0, 0,  NVR_EXT_BIND_SAMPLER,        1,  NVR_EXT_VIEW_2D,   FALSE, 4 }, // pointSampler
@@ -665,14 +671,20 @@ namespace DeferredSun {
 		}
 		if (!ComputeRt0DummySurf) {
 			if (FAILED(d->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &ComputeRt0DummyTex, NULL)) ||
+				!ComputeRt0DummyTex ||
 				FAILED(ComputeRt0DummyTex->GetSurfaceLevel(0, &ComputeRt0DummySurf))) {
+				if (ComputeRt0DummySurf) { ComputeRt0DummySurf->Release(); ComputeRt0DummySurf = nullptr; }
+				if (ComputeRt0DummyTex)  { ComputeRt0DummyTex->Release();  ComputeRt0DummyTex  = nullptr; }
 				ComputeFailed = true;
 				return false;
 			}
 		}
 		if (!ComputeSpecDummySurf) {
 			if (FAILED(d->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &ComputeSpecDummyTex, NULL)) ||
+				!ComputeSpecDummyTex ||
 				FAILED(ComputeSpecDummyTex->GetSurfaceLevel(0, &ComputeSpecDummySurf))) {
+				if (ComputeSpecDummySurf) { ComputeSpecDummySurf->Release(); ComputeSpecDummySurf = nullptr; }
+				if (ComputeSpecDummyTex)  { ComputeSpecDummyTex->Release();  ComputeSpecDummyTex  = nullptr; }
 				ComputeFailed = true;
 				return false;
 			}
@@ -781,8 +793,8 @@ namespace DeferredSun {
 		cb.dsCtrl[3] = FoliageCompiled && cfg.grassShadowFix ? 2.0f : 1.0f;
 		cb.dsDepth[0] = Vm.on ? Vm.depth[0] : proj._33;
 		cb.dsDepth[1] = Vm.on ? Vm.depth[1] : proj._43;
-		cb.dsDepth[2] = 0.01f;
-		cb.dsDepth[3] = 2.0f;
+		cb.dsDepth[2] = 0.004f;
+		cb.dsDepth[3] = 0.25f;
 
 		const UInt32 frameNow = (UInt32)TheFrameRateManager->FrameNumber;
 		const bool landFresh = LandLight::ReadFrame && frameNow - LandLight::ReadFrame <= 4;
@@ -841,7 +853,7 @@ namespace DeferredSun {
 		if (ForwardShadowsCompiled && cloudTex) flags |= 1u << 17u;
 		if (SlackCapAllCompiled) flags |= 1u << 18u;
 		if (LinearScene::Linear || Vm.on) flags |= 1u << 19u;
-		const bool sssOn = !Vm.on && ScreenSpaceShadows::MadeThisSpan();
+		const bool sssOn = !Vm.on && cfg.sssEnabled && ScreenSpaceShadows::MadeThisSpan();
 		{
 			const int sssMode = MaterialSSSProto::EffectiveMode();
 			if (sssMode >= 1 && sssMode <= 3) flags |= 1u << 20u; // UNOFFICIAL 2026-11-25 MaterialSSS Phase 2
@@ -856,6 +868,8 @@ namespace DeferredSun {
 		if (sheenPuddleGate) flags |= 1u << 28u;	// kFlagSheenPuddleGate
 		const bool vmCoatLive = Vm.on ? VmCoat::HasVmData(t.Width, t.Height) : VmCoat::HasWorldData(t.Width, t.Height);
 		if (vmCoatLive) flags |= 1u << 29u;	// kFlagVmCoat
+		const bool matPayloadLive = CapturedNormals::PayloadDrawn && CapturedNormals::MaterialPayloadTexture != nullptr;
+		if (matPayloadLive) flags |= 1u << 30u;	// kFlagMatPayload
 		// UNOFFICIAL 2026-11-28 mountain shadows on the sunlight (core/TerrainShadowBridge.h): outdoors, the map live and published this frame,
 		// and SunFar's Vulkan pass running (only it can leave the land's part out on the pixels lit here). The first person too: its
 		// position is near the camera, and SunFar leaves out the pixels the world's G-buffer marks deferred under it.
@@ -946,6 +960,7 @@ namespace DeferredSun {
 			{ 17, NVR_EXT_BIND_SAMPLED_IMAGE, filmTex ? filmTex : depthTex,   0, 0, 0, FALSE },
 			{ 18, NVR_EXT_BIND_SAMPLED_IMAGE, vmCoatLive ? static_cast<IDirect3DBaseTexture9*>(VmCoat::CoatTex) : depthTex,  0, 0, 0, FALSE },
 			{ 19, NVR_EXT_BIND_SAMPLED_IMAGE, vmCoatLive ? static_cast<IDirect3DBaseTexture9*>(VmCoat::FlakeTex) : depthTex, 0, 0, 0, FALSE },
+			{ 20, NVR_EXT_BIND_SAMPLED_IMAGE, matPayloadLive ? static_cast<IDirect3DBaseTexture9*>(CapturedNormals::MaterialPayloadTexture) : depthTex, 0, 0, 0, FALSE },
 			{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, ComputeUbo,                       0, 0, sizeof(cb), FALSE },
 			{ 0, NVR_EXT_BIND_SAMPLER,        DxvkCompute::LinearClamp(),       0, 0, 0, FALSE },
 			{ 1, NVR_EXT_BIND_SAMPLER,        DxvkCompute::PointClamp(),        0, 0, 0, FALSE },
@@ -960,7 +975,6 @@ namespace DeferredSun {
 			(1u << 21u) | // kFlagIsExterior
 			(1u << 25u);  // kFlagPbrV2
 		constexpr UINT kFastMustOff =
-			(1u << 10u) | // kFlagContactHardening
 			(1u << 12u) | // kFlagRtSunLookup
 			(1u << 13u) | // kFlagRtSunFirst
 			(1u << 24u) | // kFlagViewModel
@@ -1024,6 +1038,7 @@ namespace DeferredSun {
 		// UNOFFICIAL 2026-11-19 DeferredWetness: on every return below, the land's COLOR2.r code put back if its pass did not run
 		struct WetGuard { IDirect3DDevice9* d; bool on; ~WetGuard() { if (on) DeferredWetness::EnsureRestored(d); } } wetGuard{ d, !Vm.on && binds != 0 };
 		if (!Live || !binds) return;
+		if (MaterialRules::gDebugViewActive.load(std::memory_order_relaxed)) { StatSkipped++; return; }
 		// 2026-11-14 fd-fixes: no mixed-span refusal any more. A span with both a "sun kept" record (LAMPS_DEFERRED 1 / 3) and a lighting-free
 		// one is lit: the pixels are told apart on both layouts (Includes/DeferredPixel.hlsl). Under GBufferV2 the sun-kept records were to write
 		// FD_LAMPS_V2_BASE + keep (5..6; no shader writes it now, 2026-12-09 audit) and FDSunDeferredPixel takes only a in (1, 2]; without it they write keep (<= 1, the old mark in COLOR2.a)
@@ -1068,6 +1083,8 @@ namespace DeferredSun {
 		if (!Vm.on) {
 			if (DeferredWetness::CompiledIn() && linearDepth && DeferredWetness::WetNow() && !toLinear()) return;
 			DeferredWetness::Apply(d, target, linearDepth);
+			if (DeferredWetness::FilmLive && DeferredWetness::FilmTexture)
+				MaterialPayload::SyncWetness(d, DeferredWetness::FilmTexture);
 		}
 		if (!DeferredDepth::Ready() && !linearDepth && !Vm.on) DeferredDepth::FillFrame(d);	// the ray mapping (TESR_DeferredDepthFrame) without the copy
 		if (!Vm.on) LogSources(linearDepth);
@@ -1076,8 +1093,8 @@ namespace DeferredSun {
 		// UNOFFICIAL 2026-11-23 Interior DeferredSun fold: indoors on Vulkan compute, pass directional fill params to
 		// DeferredLamps so both interior directional lighting and froxel lamps run in a single compute dispatch.
 		if (TheShaderManager && !TheShaderManager->GameState.isExterior && !Vm.on && DebugView == 0 &&
-			!SunFadeDeferred::Fading && !SkylightingMode1 && !ComputeFailed && !(WetFilmCompiled && DeferredWetness::FilmLive) &&
-			!DxvkCompute::KeptOnD3D9("DeferredSun") && DeferredLamps::CanFoldInteriorDir(d, t)) {
+			!SunFadeDeferred::Fading && ComputeEligible(false) && !(WetFilmCompiled && DeferredWetness::FilmLive) &&
+			DeferredLamps::CanFoldInteriorDir(d, t)) {
 			const NiPoint3& dir = sun->direction;
 			D3DXVECTOR3 toSun(-dir.x, -dir.y, -dir.z);
 			bool has = false;
@@ -1326,5 +1343,21 @@ namespace DeferredSun {
 		d->SetVertexShader(vs); if (vs) vs->Release();
 		d->SetPixelShader(ps); if (ps) ps->Release();
 		target->Release();
+	}
+
+	inline void ReleaseResources() {
+		if (TerrainMarkSurf) { TerrainMarkSurf->Release(); TerrainMarkSurf = nullptr; }
+		if (TerrainMarkTex) { TerrainMarkTex->Release(); TerrainMarkTex = nullptr; }
+		TerrainShadowBridge::Mark = nullptr;
+		TerrainMarkW = TerrainMarkH = 0;
+		TerrainMarkClearedFrame = ~0u;
+		if (ComputeRt0DummySurf) { ComputeRt0DummySurf->Release(); ComputeRt0DummySurf = nullptr; }
+		if (ComputeRt0DummyTex) { ComputeRt0DummyTex->Release(); ComputeRt0DummyTex = nullptr; }
+		if (ComputeSpecDummySurf) { ComputeSpecDummySurf->Release(); ComputeSpecDummySurf = nullptr; }
+		if (ComputeSpecDummyTex) { ComputeSpecDummyTex->Release(); ComputeSpecDummyTex = nullptr; }
+		DxvkCompute::Drop(ComputeUbo);
+		DxvkCompute::Drop(ComputePipeline);
+		DxvkCompute::Drop(ComputeFastPipeline);
+		ComputeTried = ComputeFailed = false;
 	}
 }

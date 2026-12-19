@@ -3,7 +3,9 @@
 // D3D9 pass reads an empty stage as 0 for DebugView 8 and 12). Into the frame. effects/AmbientLight.cpp ExtDraw.
 #version 450
 #extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : require
 #include "AmbientLight.glsl"
+#include "MaterialPayload.glsl"
 
 layout(set = 1, binding = 0)  uniform texture2D t_source;            // TESR_SourceBuffer (LINEAR)
 layout(set = 1, binding = 1)  uniform texture2D t_sunFar;            // NVR_SunFarAL (POINT)
@@ -22,8 +24,10 @@ layout(set = 1, binding = 13) uniform texture2D t_albedo;            // NVR_ALAl
 #ifdef NVR_GI_APPLY
 layout(set = 1, binding = 14) uniform texture2D t_gi;                // NVR_AmbientLightHistory (this frame's)
 layout(set = 1, binding = 15) uniform texture2D t_shadingNormals;    // NVR_ALShadingNormals (DeferredBumpedNormals; cb.alBump.x)
+layout(set = 1, binding = 16) uniform texture2D t_matPayload;        // MaterialPayloadTexture (variant bit 3)
 #else
 layout(set = 1, binding = 14) uniform texture2D t_shadingNormals;    // NVR_ALShadingNormals (DeferredBumpedNormals; cb.alBump.x)
+layout(set = 1, binding = 15) uniform texture2D t_matPayload;        // MaterialPayloadTexture (variant bit 3)
 #endif
 
 layout(location = 0) out vec4 o_color;
@@ -80,15 +84,18 @@ vec2 SkyFactorAt(vec2 ruv, vec2 scale, float depth) {
 }
 
 // Preserve normal-map relief and dark-crevice micro-AO when indirect bounce light (ComputeGI / RoomGI / GridBounce) arrives.
-float ComputeGiBumpRelief(vec2 uv, vec2 ruv, vec2 px, vec2 minFullUV, vec2 maxFullUV, float depth, out float cavityOnly) {
+float ComputeGiBumpRelief(vec2 uv, vec2 ruv, vec2 px, vec2 minFullUV, vec2 maxFullUV, float depth,
+                          bool hasCrossDepths, float dLeft, float dRight, float dUp, float dDown,
+                          bool hasCenterN, vec3 centerSmooth, vec3 centerRawBumped, float centerBLen2,
+                          out float cavityOnly) {
     cavityOnly = 1.0;
     if (cb.alBump.x <= 0.5) return 1.0;
     const float distFade = 1.0 - smoothstep(1800.0, 2800.0, depth);
     if (distFade <= 0.001) return 1.0;
-    vec3 rawBumped = GetWorldNormalLod(t_shadingNormals, ruv);
-    float bLen2 = dot(rawBumped, rawBumped);
+    vec3 rawBumped = hasCenterN ? centerRawBumped : GetWorldNormalLod(t_shadingNormals, ruv);
+    float bLen2 = hasCenterN ? centerBLen2 : dot(rawBumped, rawBumped);
     if (bLen2 <= 0.25) return 1.0;
-    vec3 Nw = normalize(GetWorldNormalLod(t_normals, ruv));
+    vec3 Nw = hasCenterN ? centerSmooth : normalize(GetWorldNormalLod(t_normals, ruv));
     vec3 N = rawBumped * inversesqrt(bLen2);
     vec3 P0 = N - Nw;
     float tol = max(depth * 0.02, 2.0);
@@ -99,7 +106,8 @@ float ComputeGiBumpRelief(vec2 uv, vec2 ruv, vec2 px, vec2 minFullUV, vec2 maxFu
     float wx = 0.0, wy = 0.0;
 
     vec2 pR = clamp(ruv + vec2(px.x, 0.0), minFullUV, maxFullUV);
-    if (abs(readDepthLod(t_depth, pR) - depth) <= tol) {
+    float zR = hasCrossDepths ? dRight : readDepthLod(t_depth, pR);
+    if (abs(zR - depth) <= tol) {
         vec3 rB = GetWorldNormalLod(t_shadingNormals, pR);
         float rl2 = dot(rB, rB);
         if (rl2 > 0.25) {
@@ -112,7 +120,8 @@ float ComputeGiBumpRelief(vec2 uv, vec2 ruv, vec2 px, vec2 minFullUV, vec2 maxFu
     }
 
     vec2 pL = clamp(ruv - vec2(px.x, 0.0), minFullUV, maxFullUV);
-    if (abs(readDepthLod(t_depth, pL) - depth) <= tol) {
+    float zL = hasCrossDepths ? dLeft : readDepthLod(t_depth, pL);
+    if (abs(zL - depth) <= tol) {
         vec3 rB = GetWorldNormalLod(t_shadingNormals, pL);
         float rl2 = dot(rB, rB);
         if (rl2 > 0.25) {
@@ -125,7 +134,8 @@ float ComputeGiBumpRelief(vec2 uv, vec2 ruv, vec2 px, vec2 minFullUV, vec2 maxFu
     }
 
     vec2 pU = clamp(ruv - vec2(0.0, px.y), minFullUV, maxFullUV);
-    if (abs(readDepthLod(t_depth, pU) - depth) <= tol) {
+    float zU = hasCrossDepths ? dUp : readDepthLod(t_depth, pU);
+    if (abs(zU - depth) <= tol) {
         vec3 rB = GetWorldNormalLod(t_shadingNormals, pU);
         float rl2 = dot(rB, rB);
         if (rl2 > 0.25) {
@@ -138,7 +148,8 @@ float ComputeGiBumpRelief(vec2 uv, vec2 ruv, vec2 px, vec2 minFullUV, vec2 maxFu
     }
 
     vec2 pD = clamp(ruv + vec2(0.0, px.y), minFullUV, maxFullUV);
-    if (abs(readDepthLod(t_depth, pD) - depth) <= tol) {
+    float zD = hasCrossDepths ? dDown : readDepthLod(t_depth, pD);
+    if (abs(zD - depth) <= tol) {
         vec3 rB = GetWorldNormalLod(t_shadingNormals, pD);
         float rl2 = dot(rB, rB);
         if (rl2 > 0.25) {
@@ -160,6 +171,28 @@ float ComputeGiBumpRelief(vec2 uv, vec2 ruv, vec2 px, vec2 minFullUV, vec2 maxFu
     cavityOnly = mix(1.0, giCav, distFade);
     float upDelta = clamp(N.z - Nw.z, -1.0, 1.0);
     return mix(1.0, clamp(giCav * (1.0 + 0.42 * upDelta), 0.14, 1.50), distFade);
+}
+
+// Fast 4-tap depth-aware GTAO visibility gradient bent-normal tilt to steer directional 3D light-grid lookups away from occluders.
+vec3 ComputeBentNormal(vec2 ruv, vec2 minHalfUV, vec2 maxHalfUV, float depth, float tolerance, float ao, vec3 normal) {
+    if (ao >= 0.99) return normal;
+    vec2 stepUV = cb.alLayout.zw;
+    vec2 tL = pointLod(t_occlusionHistory, vec2(max(ruv.x - stepUV.x, minHalfUV.x), ruv.y)).rg;
+    vec2 tR = pointLod(t_occlusionHistory, vec2(min(ruv.x + stepUV.x, maxHalfUV.x), ruv.y)).rg;
+    vec2 tU = pointLod(t_occlusionHistory, vec2(ruv.x, max(ruv.y - stepUV.y, minHalfUV.y))).rg;
+    vec2 tD = pointLod(t_occlusionHistory, vec2(ruv.x, min(ruv.y + stepUV.y, maxHalfUV.y))).rg;
+    float wL = 1.0 / (1.0 + abs(tL.g - depth) / tolerance);
+    float wR = 1.0 / (1.0 + abs(tR.g - depth) / tolerance);
+    float wU = 1.0 / (1.0 + abs(tU.g - depth) / tolerance);
+    float wD = 1.0 / (1.0 + abs(tD.g - depth) / tolerance);
+    float gX = (tR.r - ao) * wR - (tL.r - ao) * wL;
+    float gY = (tU.r - ao) * wU - (tD.r - ao) * wD;
+    vec3 camRight = normalize(vec3(cb.viewTransform[0][0], cb.viewTransform[1][0], cb.viewTransform[2][0]));
+    vec3 camUp    = normalize(vec3(cb.viewTransform[0][1], cb.viewTransform[1][1], cb.viewTransform[2][1]));
+    vec3 tilt = camRight * gX + camUp * gY;
+    tilt -= normal * dot(tilt, normal);
+    float tiltAmt = saturate((1.0 - ao) * 1.5);
+    return safeNormalize(normal + tilt * (2.5 * tiltAmt), normal);
 }
 
 vec4 Apply(vec2 uv, bool sky) {
@@ -240,13 +273,15 @@ vec4 Apply(vec2 uv, bool sky) {
     vec2 px = cb.reciprocalResolution.xy;
     vec2 minFullUV = 0.5 * px, maxFullUV = max(scale - 0.5 * px, minFullUV);
     float busy = 0.0;
-    if ((!fastBilinear && ao < 0.99) || AL_DEBUG_VIEW > 10.5) {
-        float left = readDepthLod(t_depth, clamp(ruv - vec2(px.x, 0.0), minFullUV, maxFullUV));
-        float right = readDepthLod(t_depth, clamp(ruv + vec2(px.x, 0.0), minFullUV, maxFullUV));
-        float up = readDepthLod(t_depth, clamp(ruv - vec2(0.0, px.y), minFullUV, maxFullUV));
-        float down = readDepthLod(t_depth, clamp(ruv + vec2(0.0, px.y), minFullUV, maxFullUV));
-        float bendX = 2.0 * min(abs(left - depth), abs(right - depth));
-        float bendY = 2.0 * min(abs(up - depth), abs(down - depth));
+    const bool hasCrossDepths = (!fastBilinear && ao < 0.99) || AL_DEBUG_VIEW > 10.5;
+    float dLeft = 0.0, dRight = 0.0, dUp = 0.0, dDown = 0.0;
+    if (hasCrossDepths) {
+        dLeft = readDepthLod(t_depth, clamp(ruv - vec2(px.x, 0.0), minFullUV, maxFullUV));
+        dRight = readDepthLod(t_depth, clamp(ruv + vec2(px.x, 0.0), minFullUV, maxFullUV));
+        dUp = readDepthLod(t_depth, clamp(ruv - vec2(0.0, px.y), minFullUV, maxFullUV));
+        dDown = readDepthLod(t_depth, clamp(ruv + vec2(0.0, px.y), minFullUV, maxFullUV));
+        float bendX = 2.0 * min(abs(dLeft - depth), abs(dRight - depth));
+        float bendY = 2.0 * min(abs(dUp - depth), abs(dDown - depth));
         busy = saturate((bendX + bendY) / depth * 20.0 - 0.1);
     }
 #ifdef NVR_GI_APPLY
@@ -261,11 +296,28 @@ vec4 Apply(vec2 uv, bool sky) {
     if (AL_DEBUG_VIEW > 10.5) return vec4(vec3(busy), 1.0);
     ao = viewModel ? 1.0 : mix(ao, mix(1.0, ao, 0.25), busy);
     const bool needAlbedo = (cb.gridData.x > 0.0) || (AL_INTERIOR_X > 0.5) || (cb.alInterior.w > 0.0) || (AL_DEBUG_VIEW > 0.5);
-    vec3 albedo = needAlbedo ? SurfaceAlbedo(t_albedo, ruv, lin) : vec3(0.0);
+    const bool needRawAlbedo = cb.alFlags.z > 0.5 && (needAlbedo || (!viewModel && (pc.variant & 8u) != 0u)
+#ifdef NVR_GI_APPLY
+        || !viewModel
+#endif
+    );
+    const vec4 rawAlbedo = needRawAlbedo ? pointLod(t_albedo, ruv) : vec4(0.0);
+    vec3 albedo = needAlbedo ? mix(SurfaceColourCap(lin, FallbackCap()), clamp(rawAlbedo.rgb, vec3(0.0), vec3(0.85)), step(0.5, cb.alFlags.z) * step(0.5, rawAlbedo.a)) : vec3(0.0);
+    float payloadRmaosAo = 1.0;
+    if (!viewModel && (pc.variant & 8u) != 0u && cb.alFlags.z > 0.5 && rawAlbedo.a > 0.5) {
+        const vec4 mp = texelFetch(t_matPayload, ivec2(gl_FragCoord.xy), 0);
+        if (HasMaterialPayload(mp)) {
+            float mpMetal, mpRough, mpF0;
+            DecodeMaterialPayload(mp, mpMetal, mpRough, payloadRmaosAo, mpF0);
+        }
+    }
     vec3 gridBounce = vec3(0.0);
     bool giReliefComputed = false;
     float giReliefCached = 1.0;
     float giCavCached = 1.0;
+    bool hasCenterN = false;
+    vec3 centerSmooth = vec3(0.0), centerRawBumped = vec3(0.0);
+    float centerBLen2 = 0.0;
     if (cb.gridData.x > 0.0) {
         vec3 cameraRelative = viewModel ? vec3(0.0) : toWorld(uv) * depth;
         vec3 smoothNormal = normalize(GetWorldNormalLod(t_normals, ruv));
@@ -273,17 +325,25 @@ vec4 Apply(vec2 uv, bool sky) {
         if (cb.alBump.x > 0.5) {
             vec3 rawBumped = GetWorldNormalLod(t_shadingNormals, ruv);
             float bLen2 = dot(rawBumped, rawBumped);
+            hasCenterN = true;
+            centerSmooth = smoothNormal;
+            centerRawBumped = rawBumped;
+            centerBLen2 = bLen2;
             if (bLen2 > 0.25) {
                 vec3 bumpedNormal = rawBumped * inversesqrt(bLen2);
                 normal = normalize(mix(smoothNormal, bumpedNormal, 0.70));
             }
         }
-        gridBounce = GridBounce(t_gridAccum, t_gridAccumColor, cameraRelative, normal) * (cb.gridData.x * ao);
+        vec3 bentNormal = viewModel ? normal : ComputeBentNormal(ruv, 0.5 * cb.alLayout.zw, maxHalfUV, depth, tolerance, ao, normal);
+        gridBounce = GridBounce(t_gridAccum, t_gridAccumColor, cameraRelative, bentNormal) * (cb.gridData.x * ao);
         if (cb.alBump.x > 0.5 && !viewModel) {
-            giReliefCached = ComputeGiBumpRelief(uv, ruv, px, minFullUV, maxFullUV, depth, giCavCached);
+            giReliefCached = ComputeGiBumpRelief(uv, ruv, px, minFullUV, maxFullUV, depth,
+                hasCrossDepths, dLeft, dRight, dUp, dDown,
+                hasCenterN, centerSmooth, centerRawBumped, centerBLen2, giCavCached);
             giReliefComputed = true;
             gridBounce *= giCavCached;
         }
+        gridBounce *= payloadRmaosAo;
     }
     if (AL_DEBUG_VIEW > 8.5) return delinearize(vec4(AL_DEBUG_VIEW < 9.5 ? gridBounce : albedo, 1.0));
     if (AL_INTERIOR_X > 0.5 && cb.gridData.x > 0.0) gridBounce *= pointLod(t_balance, vec2(0.5, 0.5)).x;
@@ -320,10 +380,9 @@ vec4 Apply(vec2 uv, bool sky) {
     }
 #ifdef NVR_GI_APPLY
     if (!viewModel) {
-        vec4 a = cb.alFlags.z > 0.5 ? pointLod(t_albedo, ruv) : vec4(0.0);
         vec3 bounceAlbedo;
-        if (a.a > 0.5) {
-            bounceAlbedo = clamp(a.rgb, vec3(0.0), vec3(0.85));
+        if (rawAlbedo.a > 0.5) {
+            bounceAlbedo = clamp(rawAlbedo.rgb, vec3(0.0), vec3(0.85));
         } else {
             vec3 c0 = linearize(pointLod(t_source, ruv).rgb);
             vec3 localSum = c0;
@@ -343,12 +402,14 @@ vec4 Apply(vec2 uv, bool sky) {
         float giRelief = 1.0;
         if (cb.alBump.x > 0.5 && dot(giLight, vec3(1.0)) > 0.002) {
             if (!giReliefComputed) {
-                giReliefCached = ComputeGiBumpRelief(uv, ruv, px, minFullUV, maxFullUV, depth, giCavCached);
+                giReliefCached = ComputeGiBumpRelief(uv, ruv, px, minFullUV, maxFullUV, depth,
+                    hasCrossDepths, dLeft, dRight, dUp, dDown,
+                    hasCenterN, centerSmooth, centerRawBumped, centerBLen2, giCavCached);
                 giReliefComputed = true;
             }
             giRelief = giReliefCached;
         }
-        lin += giLight * bounceAlbedo * giRelief;
+        lin += giLight * bounceAlbedo * (giRelief * payloadRmaosAo);
     }
 #endif
     return delinearize(vec4(lin, color.a));

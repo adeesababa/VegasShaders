@@ -158,6 +158,9 @@ public:
 	struct CubesStruct {
 		IDirect3DCubeTexture9*	Capture[2] = { nullptr, nullptr };
 		IDirect3DSurface9*		CaptureFace[2][6] = {};
+		IDirect3DSurface9*		CaptureMipFace[2][MaxCubeLevels][6] = {};
+		IDirect3DCubeTexture9*	CaptureDepth[2] = { nullptr, nullptr };
+		IDirect3DSurface9*		CaptureDepthFace[2][6] = {};
 		IDirect3DCubeTexture9*	Env = nullptr;
 		IDirect3DSurface9*		EnvFace[MaxCubeLevels][6] = {};
 		IDirect3DCubeTexture9*	World = nullptr;
@@ -172,6 +175,8 @@ public:
 	struct TexturesStruct {
 		IDirect3DTexture9* TraceTexture = nullptr;
 		IDirect3DSurface9* TraceSurface = nullptr;
+		IDirect3DTexture9* TraceDistTexture = nullptr;
+		IDirect3DSurface9* TraceDistSurface = nullptr;
 		IDirect3DTexture9* BufferTexture = nullptr;
 		IDirect3DSurface9* BufferSurface = nullptr;
 		IDirect3DTexture9* TempTexture = nullptr;
@@ -188,6 +193,8 @@ public:
 	void	UpdateConstants();
 	void	RegisterConstants();
 	void	RegisterTextures();
+	bool	EnsureDeviceResources(IDirect3DDevice9* device);
+	void	OnDeviceLost(bool shutdown = false);
 	void	UpdateSettings();
 	bool	ShouldRender();
 	void	RenderBuffers(IDirect3DDevice9* Device);	// trace, history, blur: everything before the composite
@@ -213,6 +220,7 @@ public:
 	// MaterialAware's copy is skipped whenever UnifiedReflections reads the G-buffer (and when DeferredFirstPerson captures the viewmodel into
 	// the G-buffer, even with Weapon reflections active).
 	bool	MaterialCopySkipped();
+	bool	MaterialCopyLikelySkipped() const;
 	// UNOFFICIAL 2026-11-20/30 unified reflections: distance out to which Unified Reflections owns wet surfaces (WetReach) and world G-buffer
 	// indirect IBL (UnifiedIblReach, replacing forward getSurfaceIBL inside DrawDistance without doubling).
 	float	WetReach();
@@ -235,8 +243,11 @@ private:
 	bool				extBlurCompTried = false, extBlurCompFailed = false;
 	ID3D9NvrExtPipeline* extCompCompositePipe = nullptr;
 	bool				extCompCompositeTried = false, extCompCompositeFailed = false;
+	ID3D9NvrExtBuffer*	extPbrDfgBuf = nullptr;
 	IDirect3DTexture9*	extDummyTex = nullptr;
 	IDirect3DSurface9*	extDummySurf = nullptr;
+	bool				EnsureExtDummy(IDirect3DDevice9* Device);
+	bool				cubeInitFailed = false;
 	bool				metaValidThisFrame = false;
 public:	// (the RT core user in Reflections.cpp reads the images)
 	// UNOFFICIAL 2026-11-02 (the reference path tracer, core/RtPathTrace.cpp): the sky panorama written last (SkyPanorama), null when it
@@ -338,6 +349,8 @@ private:
 	bool		cubeFilterPending = false;	// true while faces cubeFilterFace..5 still need filtering from Cubes.Capture[captureIndex]
 	D3DXVECTOR3	cubeCamPos = D3DXVECTOR3(0.0f, 0.0f, 0.0f);	// the camera's world position at the last cube update (jump test, distance moved)
 	D3DXVECTOR3	cubeCamFwd = D3DXVECTOR3(0.0f, 1.0f, 0.0f);
+	D3DXVECTOR3	cubeCaptureFacePos[6] = {};				// camera world position each capture face was last drawn from (parallax reprojection)
+	bool		cubeCaptureFaceValid[6] = {};
 	int			cubeLastSkyFallback = -1;	// (2026-12-03) flush the capture cube immediately when SkyFallback is toggled live
 	bool		cubeWorldPending = false;	// (2026-11-28) the capture restarted before the world cube was complete: it fills the unseen directions once it is
 	UINT		cubeWorldPendingFrame = 0;	// the frame of that restart (given up after 120 frames: a world cube that comes much later does not wipe the capture)
@@ -361,6 +374,7 @@ private:
 	void	GridStep();							// the light grid's constants and textures for this frame's trace
 	void	CubeStep(IDirect3DDevice9* Device);
 	void	RenderCube(IDirect3DDevice9* Device, bool reset, float movedDecay, bool filterAll = true);
+	void	DownsampleCaptureFace(IDirect3DDevice9* Device, int c, int face);
 	void	RenderCubeFilterFace(IDirect3DDevice9* Device, int face);
 	void	RenderCubeCaptureAndFilterFace(IDirect3DDevice9* Device, int face, float movedDecay);
 };

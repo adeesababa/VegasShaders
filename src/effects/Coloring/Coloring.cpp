@@ -32,8 +32,8 @@ void ColoringEffect::RegisterConstants() {
 // without a texture is bound to the current image, which the shader passes through as the D3D9 pass does for an unusable LUT.
 bool ColoringEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* RenderedSurface, UINT techniqueIndex, bool ClearRenderTarget, IDirect3DSurface9* SourceBuffer) {
 	if (techniqueIndex > 1) return false;
-	const bool withLUT = techniqueIndex == 1;
 	LUTEffect* lut = TheShaderManager->Effects.LUT;
+	const bool withLUT = (techniqueIndex == 1) && (lut != nullptr);
 	struct Push { D3DXVECTOR4 colorCurve, effectGamma, data, values, lutData, lutBlend; UInt32 samplerIndex; UInt32 lutPass; } push = {};
 	push.colorCurve = Constants.ColorCurve;
 	push.effectGamma = Constants.EffectGamma;

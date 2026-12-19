@@ -67,7 +67,7 @@ void TonemappingShaders::UpdateConstants() {
 void TonemappingShaders::ScaleLotte(D3DXVECTOR4& LotteData, float whitePoint) {
 	const float hdrMax = max(1.0, whitePoint * 100.0);
 	const float contrast = max(0.01, LotteData.x * 1.35);
-	const float shoulder = max(0.0, (min(1.0, LotteData.w * 0.993)));	// never above 1
+	const float shoulder = max(0.01, (min(1.0, LotteData.w * 0.993)));	// never above 1; never 0 (UNOFFICIAL 2026-12-12 visual audit: midOut divides by it, a 0 shoulder blacked the screen)
 	const float midIn = max(0.01, LotteData.z * 0.18);
 	const float midOut = max(0.01, (LotteData.y * 0.18) / shoulder);
 

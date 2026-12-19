@@ -137,8 +137,9 @@ float GlowAmount(float3 c, float threshold)
 // glow does not need the exact curve (the fits stay within about 1% up to 1, and are about 12% too bright at 3).
 float3 GlowLinear(float3 c) { return c * (c * (c * 0.305306011f + 0.682171111f) + 0.012522878f); }
 float3 GlowEncode(float3 c) {
-    float3 s1 = sqrt(c), s2 = sqrt(s1), s3 = sqrt(s2);
-    return max(0.662002687f * s1 + 0.684122060f * s2 - 0.323583601f * s3 - 0.0225411470f * c, 0.0f);
+    float3 c0 = max(c, 0.0f);
+    float3 s1 = sqrt(c0), s2 = sqrt(s1), s3 = sqrt(s2);
+    return max(0.662002687f * s1 + 0.684122060f * s2 - 0.323583601f * s3 - 0.0225411470f * min(c0, 1.0f), 0.0f);
 }
 float3 BloomSafeHdr3(float3 c) {
     return (c >= 0.0f) ? min(c, 65000.0f) : 0.0f;

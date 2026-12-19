@@ -34,7 +34,9 @@ public:
 class ShaderTextureValue : public ShaderValue {
 public:
 	ShaderTextureValue() : Texture(nullptr) {}
-	~ShaderTextureValue() override {}
+	~ShaderTextureValue() override { delete Texture; Texture = nullptr; }
+	ShaderTextureValue(const ShaderTextureValue&) = delete;
+	ShaderTextureValue& operator=(const ShaderTextureValue&) = delete;
 
 	void				GetSamplerStateString(ID3DXBuffer* Source, UINT32 SamplerIndex);	void GetTextureRecord();
 

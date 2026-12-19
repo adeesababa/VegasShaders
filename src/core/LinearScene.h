@@ -57,22 +57,46 @@ namespace LinearScene {
 	// native D3D9, or a draw outside its span) the device is asked as before. Off: as before.
 	inline bool SharedWanted = false;
 	inline UInt32 SharedDraws = 0;
+	inline LONG SharedEpoch = 0;
+	inline bool SharedEpochArmed = false;
 
 	typedef HRESULT(STDMETHODCALLTYPE* DIPFn)(IDirect3DDevice9*, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
 	typedef HRESULT(STDMETHODCALLTYPE* DPFn)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT);
 	inline DIPFn NextDIP = nullptr;
 	inline DPFn NextDP = nullptr;
 
-	inline bool MakeResources(IDirect3DDevice9* d, const D3DSURFACE_DESC& t) {
-		if (CopyTex && Made.Width == t.Width && Made.Height == t.Height && Made.Format == t.Format) return true;
+	inline void ReleaseResources() {
 		if (Copy) { Copy->Release(); Copy = nullptr; }
 		if (CopyTex) { CopyTex->Release(); CopyTex = nullptr; }
-		if (FAILED(d->CreateTexture(t.Width, t.Height, 1, D3DUSAGE_RENDERTARGET, t.Format, D3DPOOL_DEFAULT, &CopyTex, NULL)) || FAILED(CopyTex->GetSurfaceLevel(0, &Copy))) {
-			Logger::Log("UNOFFICIAL LinearScene: could not make the frame's copy (%ux%u format %u)", t.Width, t.Height, (unsigned)t.Format);
-			Fail.Set("could not make the frame's copy");
-			return false;
+		Made = {};
+		if (ConvertDummySurf) { ConvertDummySurf->Release(); ConvertDummySurf = nullptr; }
+		if (ConvertDummyTex) { ConvertDummyTex->Release(); ConvertDummyTex = nullptr; }
+		if (ConvertPS) { ConvertPS->Release(); ConvertPS = nullptr; }
+		if (SpanTarget) { SpanTarget->Release(); SpanTarget = nullptr; }
+		DxvkCompute::Drop(ConvertComputePipe);
+		ConvertComputeTried = false;
+		ConvertComputeFailed = false;
+		InSpan = false;
+		Linear = false;
+		LastPS = nullptr;
+		LastCapable = false;
+		SharedEpochArmed = false;
+	}
+
+	inline bool MakeResources(IDirect3DDevice9* d, const D3DSURFACE_DESC& t) {
+		if (CopyTex && Copy && ConvertPS && Made.Width == t.Width && Made.Height == t.Height && Made.Format == t.Format) return true;
+		if (!CopyTex || !Copy || Made.Width != t.Width || Made.Height != t.Height || Made.Format != t.Format) {
+			if (Copy) { Copy->Release(); Copy = nullptr; }
+			if (CopyTex) { CopyTex->Release(); CopyTex = nullptr; }
+			if (FAILED(d->CreateTexture(t.Width, t.Height, 1, D3DUSAGE_RENDERTARGET, t.Format, D3DPOOL_DEFAULT, &CopyTex, NULL)) || FAILED(CopyTex->GetSurfaceLevel(0, &Copy))) {
+				if (Copy) { Copy->Release(); Copy = nullptr; }
+				if (CopyTex) { CopyTex->Release(); CopyTex = nullptr; }
+				Logger::Log("UNOFFICIAL LinearScene: could not make the frame's copy (%ux%u format %u)", t.Width, t.Height, (unsigned)t.Format);
+				Fail.Set("could not make the frame's copy");
+				return false;
+			}
+			Made = t;
 		}
-		Made = t;
 		if (!ConvertPS) {
 			// c0.x: gamma exponent
 			static const char* kPS =
@@ -114,7 +138,8 @@ namespace LinearScene {
 			}
 		}
 		if (vp.Width == 0 || vp.Height == 0) return false;
-		const bool shared = SharedWanted && SharedDrawState::Valid;
+		const bool shared = SharedWanted && SharedDrawState::Valid && SharedDrawState::StateEpochHooked &&
+			!SharedDrawState::StateRecording && (!SharedEpochArmed || SharedEpoch == SharedDrawState::StateEpoch);
 		IDirect3DSurface9* rt[4] = {};
 		for (DWORD i = 1; i < 4; i++) {
 			IDirect3DSurface9* s = shared ? SharedDrawState::T.rt[i] : nullptr;
@@ -217,9 +242,13 @@ namespace LinearScene {
 	inline void (*DrawWatch)(IDirect3DDevice9*) = nullptr;
 
 	inline void BeforeDraw(IDirect3DDevice9* d) {
+		if (SharedDrawState::FlushDeferredResyncFn) SharedDrawState::FlushDeferredResyncFn(d);
 		if (DrawWatch) DrawWatch(d);
 		if (!Live || !InSpan) return;
-		const bool shared = SharedWanted && SharedDrawState::Valid;
+		const bool epochOk = SharedDrawState::StateEpochHooked && !SharedDrawState::StateRecording;
+		if (!SharedDrawState::Valid || !epochOk) SharedEpochArmed = false;
+		else if (!SharedEpochArmed) { SharedEpoch = SharedDrawState::StateEpoch; SharedEpochArmed = true; }
+		const bool shared = SharedWanted && SharedDrawState::Valid && epochOk && SharedEpoch == SharedDrawState::StateEpoch;
 		if (shared) SharedDraws++;
 		IDirect3DPixelShader9* ps = nullptr;
 		if (shared) ps = SharedDrawState::T.ps;
@@ -325,6 +354,7 @@ namespace LinearScene {
 		InSpan = true;
 		Linear = false;
 		LastPS = nullptr;
+		SharedEpochArmed = false;
 		EnsureHooked(d);	// (native D3D9 puts its own table entries back)
 		if (SpanTarget) { SpanTarget->Release(); SpanTarget = nullptr; }
 		d->GetRenderTarget(0, &SpanTarget);
@@ -334,6 +364,7 @@ namespace LinearScene {
 		if (Linear && SpanTarget) Convert(d, SpanTarget, false);
 		Linear = false;
 		InSpan = false;
+		SharedEpochArmed = false;
 		if (SpanTarget) { SpanTarget->Release(); SpanTarget = nullptr; }
 		IDirect3DPixelShader9* ps = nullptr;
 		d->GetPixelShader(&ps);

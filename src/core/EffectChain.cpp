@@ -179,6 +179,7 @@
 #include "DistantLandProto.h"
 #include "BloodFluid.h"
 #include "GunFX.h"
+#include "EffectPrecompile.h"
 #include "EffectChain.h"
 
 // Defined in effects\ShadowsExterior.cpp (declared in ShaderManager.cpp as well).
@@ -200,10 +201,11 @@ void InteriorFoldSelfCheck(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTa
 ChainContext::ChainGuard::~ChainGuard() { if (armed) TheShaderManager->Chain.End(); }
 ChainContext::EnabledGuard::~EnabledGuard() { if (effect) effect->Enabled = was; }
 
-// Was the lambda wouldRender in RenderEffectsPreTonemapping (same body).
-static bool wouldRender(EffectRecord* effect) { return effect && effect->Enabled && effect->Effect && effect->ShouldRender(); }
-// Was the lambda renders in RenderEffects (same body).
-static bool renders(EffectRecord* effect) { return effect && effect->Enabled && effect->Effect && effect->ShouldRender(); }
+// Was the lambda wouldRender in RenderEffectsPreTonemapping (same body, plus pure-Vulkan D3DX startup bypass).
+static bool hasChainRenderer(EffectRecord* effect) { return effect && (effect->Effect || (!effect->PendingLazyLoad && EffectPrecompile::IsPureVulkanBypassName(effect->Name))); }
+static bool wouldRender(EffectRecord* effect) { return effect && effect->Enabled && hasChainRenderer(effect) && effect->ShouldRender(); }
+// Was the lambda renders in RenderEffects (same body, plus pure-Vulkan D3DX startup bypass).
+static bool renders(EffectRecord* effect) { return effect && effect->Enabled && hasChainRenderer(effect) && effect->ShouldRender(); }
 
 // The interior darkening pass on its own (was the lambda interiorApply in RenderEffectsPreTonemapping; body unchanged): the
 // separate pass, as it ran before (and still runs when the fold cannot).
@@ -224,6 +226,8 @@ static void InteriorApplyPass(ChainContext& ctx) {
 
 void ShaderManager::PreStep_FrameQuad(ChainContext& ctx) {
 	IDirect3DDevice9* Device = ctx.Device;
+	if (!FrameVertex && TheRenderManager && TheRenderManager->device)
+		CreateFrameVertex(TheRenderManager->width, TheRenderManager->height, &FrameVertex);
 	// prepare device for effects
 	Device->SetStreamSource(0, FrameVertex, 0, sizeof(FrameVS));
 	Device->SetFVF(FrameFVF);
@@ -380,7 +384,7 @@ void ShaderManager::PreStep_ShadowPasses(ChainContext& ctx) {
 			// UNOFFICIAL 2026-10-16 MaskHalfRes: with forward lamp shadows the mask is only the lamps' reach (smooth): drawn at half
 			// resolution (PointShadows.fx technique 3, mask + depth) and upsampled depth-aware into the buffer (technique 4).
 			static EffectRecord::CachedHandle halfCache, upCache;
-			const bool halfMask = forwardInterior && LampMaskHalfRes() &&
+			const bool halfMask = forwardInterior && LampMaskHalfRes() && Effects.PointShadows->Effect &&
 				Effects.PointShadows->TechniqueHandle(halfCache, "LampMaskHalf") == Effects.PointShadows->Effect->GetTechnique(3) &&
 				Effects.PointShadows->TechniqueHandle(upCache, "LampMaskUpsample") == Effects.PointShadows->Effect->GetTechnique(4) &&
 				Effects.PointShadows->Effect->GetTechnique(4) != NULL;
@@ -1267,6 +1271,8 @@ void ShaderManager::PreStep_LensAndPreTonemapLUT(ChainContext& ctx) {
 void ShaderManager::PostStep_FrameQuad(ChainContext& ctx) {
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
+	if (!FrameVertex && TheRenderManager && TheRenderManager->device)
+		CreateFrameVertex(TheRenderManager->width, TheRenderManager->height, &FrameVertex);
 	Device->SetStreamSource(0, FrameVertex, 0, sizeof(FrameVS));
 	Device->SetFVF(FrameFVF);
 
@@ -1324,7 +1330,7 @@ void ShaderManager::PostStep_FinalEffect(ChainContext& ctx) {
 			TheCoverMap };	// UNOFFICIAL 2026-10-27: the cover map's debug view (PersistentDebugView), last
 		EffectRecord* last = nullptr;
 		for (EffectRecord* effect : order)
-			if (effect && effect->Enabled && effect->Effect && effect->ShouldRender() &&
+			if (effect && effect->Enabled && hasChainRenderer(effect) && effect->ShouldRender() &&
 				!(colorLUT && effect == Effects.LUT) && !(cinemaDither && effect == Effects.SkyDither)) last = effect;
 		if (Effects.Debug->ClipViewActive()) last = Effects.Debug; // UNOFFICIAL: the clipping view draws after everything
 		Chain.SetFinalEffect(last);
@@ -1400,8 +1406,8 @@ void ShaderManager::PostStep_DepthOfField(ChainContext& ctx) {
 	IDirect3DSurface9* SourceSurface = ctx.SourceSurface;
 	{
 		GpuProfileScope gpu(dofTimer, Device);
-		// Distant blur does not need the six-pass autofocus/bokeh pipeline.
-		const UINT technique = !Effects.DepthOfField->Constants.Enabled && Effects.DepthOfField->Constants.Blur.x ? 1 : 0;
+		// Distant blur does not need the six-pass autofocus/bokeh pipeline; Pip-Boy Modern PBR DOF uses technique 0.
+		const UINT technique = !Effects.DepthOfField->Constants.Enabled && !Effects.DepthOfField->PipBoyDofActive() && Effects.DepthOfField->Constants.Blur.x ? 1 : 0;
 		// The distant-only technique reads TESR_RenderedBuffer and never TESR_SourceBuffer, so it
 		// skips the full-resolution copy the full pipeline needs.
 		{ Effects.DepthOfField->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, technique, false, technique == 1 ? nullptr : SourceSurface); PixelInspector::AfterFrame(Effects.DepthOfField); }

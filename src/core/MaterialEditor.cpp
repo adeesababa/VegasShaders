@@ -1369,7 +1369,15 @@ void SyncStateForSelectedPart() {
 		ResetParamsToMap(S.rmaosParams);	// 2026-12-09: from the map's own range, not the last part's settings
 		S.rmaosPreviewActive = S.livePreviewPaths.count(part.normDiffuse) != 0;
 		S.ruleDirty = false;
-		MaterialEditorBridge::QueryRule(part.normDiffuse, part.meshName.c_str(), S.editRule, S.ruleIsFile, S.ruleHasOverride);
+		MaterialRules::MeshSignals sig = {};
+		sig.HasEnvMap = part.hasEnvMap;
+		sig.HasEnvMask = !part.normEnvMask.empty() || part.envMaskD3D != nullptr;
+		sig.EnvMapScale = part.envMapScale;
+		sig.HasSpecular = part.hasSpecular;
+		sig.HasMaterial = true;
+		sig.Glossiness = part.glossiness;
+		sig.SpecularLuma = part.hasSpecular ? 0.5f : 0.0f;
+		MaterialEditorBridge::QueryRule(part.normDiffuse, part.meshName.c_str(), S.editRule, S.ruleIsFile, S.ruleHasOverride, &sig);
 		if (S.editRule.RoughMin < 0.0f || S.editRule.RoughMax < 0.0f) {
 			// Give sensible starting roughness sliders if the matched rule leaves rough unspecified.
 		}
@@ -1393,8 +1401,11 @@ void RefreshEquippedWeapon(bool force) {
 			weaponRoot = Player->firstPersonSkinInfo->WeaponNode;
 		if (!weaponRoot && Player->firstPersonNiNode)
 			weaponRoot = Player->firstPersonNiNode->GetObjectByName("Weapon");
-	} else if (Player->GetNode()) {
-		weaponRoot = Player->GetNode()->GetObjectByName("Weapon");
+	} else {
+		if (Player->ActorSkinInfo && Player->ActorSkinInfo->WeaponNode)
+			weaponRoot = Player->ActorSkinInfo->WeaponNode;
+		if (!weaponRoot && Player->GetNode())
+			weaponRoot = Player->GetNode()->GetObjectByName("Weapon");
 	}
 
 	std::vector<TargetPart> nextParts;
@@ -1735,7 +1746,15 @@ void DrawMaterialRulesTab(const TargetPart& part) {
 	if (ImGui::Button("Revert Live Rule##mr_rev")) {
 		for (const std::string& p : S.liveRulePaths) MaterialEditorBridge::ClearLiveRuleOverride(p);
 		S.liveRulePaths.clear();
-		MaterialEditorBridge::QueryRule(part.normDiffuse, part.meshName.c_str(), S.editRule, S.ruleIsFile, S.ruleHasOverride);
+		MaterialRules::MeshSignals sig = {};
+		sig.HasEnvMap = part.hasEnvMap;
+		sig.HasEnvMask = !part.normEnvMask.empty() || part.envMaskD3D != nullptr;
+		sig.EnvMapScale = part.envMapScale;
+		sig.HasSpecular = part.hasSpecular;
+		sig.HasMaterial = true;
+		sig.Glossiness = part.glossiness;
+		sig.SpecularLuma = part.hasSpecular ? 0.5f : 0.0f;
+		MaterialEditorBridge::QueryRule(part.normDiffuse, part.meshName.c_str(), S.editRule, S.ruleIsFile, S.ruleHasOverride, &sig);
 		S.ruleDirty = false;
 		SetStatus("Reverted live material rule.");
 	}
@@ -1873,6 +1892,58 @@ void DrawPanel() {
 		DrawEditorBody(false);
 	}
 	ImGui::PopID();
+}
+
+void DrawDebugLegend() {
+	if (!TheShaderManager || !TheShaderManager->Shaders.PBR) return;
+	const auto& mr = TheShaderManager->Shaders.PBR->MaterialRulesSettings;
+	if (!mr.Enabled || !mr.DebugView) return;
+	ImDrawList* dl = ImGui::GetForegroundDrawList();
+	if (!dl) return;
+
+	struct LegendItem { const char* label; ImU32 color; };
+	static const LegendItem kItems[] = {
+		{ "building",     IM_COL32(153, 153, 153, 255) },
+		{ "wood",         IM_COL32(153,  89,  26, 255) },
+		{ "masonry",      IM_COL32(191, 179, 166, 255) },
+		{ "rock",         IM_COL32(115, 115, 102, 255) },
+		{ "ground",       IM_COL32(140, 102,  51, 255) },
+		{ "plant",        IM_COL32( 26, 204,  26, 255) },
+		{ "furniture",    IM_COL32(179, 128,  77, 255) },
+		{ "clutter",      IM_COL32(255, 255,  77, 255) },
+		{ "clothing",     IM_COL32(204,  51, 204, 255) },
+		{ "leather",      IM_COL32(128,  64,  26, 255) },
+		{ "soft",         IM_COL32(255, 153, 204, 255) },
+		{ "creature",     IM_COL32(230, 153, 128, 255) },
+		{ "metal",        IM_COL32(102, 179, 255, 255) },
+		{ "envmetal",     IM_COL32( 26, 230, 230, 255) },
+		{ "paintedmetal", IM_COL32( 51, 217, 179, 255) },
+		{ "corrugated",   IM_COL32(128, 166, 204, 255) },
+		{ "rustymetal",   IM_COL32(179,  89,  26, 255) },
+		{ "chrome",       IM_COL32(255, 255, 255, 255) },
+		{ "gun",          IM_COL32(255,  26,  26, 255) },
+		{ "glass",        IM_COL32(153, 255, 255, 255) },
+		{ "sign",         IM_COL32(255,   0, 255, 255) },
+	};
+	constexpr int kCols = 3;
+	constexpr int kRows = 7;
+	constexpr float kPadX = 10.0f, kPadY = 8.0f, kHeaderH = 20.0f;
+	constexpr float kColW = 112.0f, kRowH = 16.0f;
+	const float x0 = 14.0f, y0 = 14.0f;
+	const float w = kPadX * 2.0f + kColW * kCols;
+	const float h = kPadY * 2.0f + kHeaderH + kRowH * kRows;
+	dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + w, y0 + h), IM_COL32(12, 16, 22, 205), 5.0f);
+	dl->AddRect(ImVec2(x0, y0), ImVec2(x0 + w, y0 + h), IM_COL32(130, 165, 210, 180), 5.0f);
+	dl->AddText(ImVec2(x0 + kPadX, y0 + kPadY), IM_COL32(235, 240, 248, 255), "MaterialRules Debug Key");
+	for (int i = 0; i < (int)(sizeof(kItems) / sizeof(kItems[0])); ++i) {
+		const int col = i / kRows;
+		const int row = i % kRows;
+		const float ix = x0 + kPadX + col * kColW;
+		const float iy = y0 + kPadY + kHeaderH + row * kRowH;
+		dl->AddRectFilled(ImVec2(ix, iy + 2.0f), ImVec2(ix + 10.0f, iy + 12.0f), kItems[i].color, 2.0f);
+		dl->AddRect(ImVec2(ix, iy + 2.0f), ImVec2(ix + 10.0f, iy + 12.0f), IM_COL32(20, 20, 20, 200), 2.0f);
+		dl->AddText(ImVec2(ix + 15.0f, iy), IM_COL32(230, 234, 240, 255), kItems[i].label);
+	}
 }
 
 void DrawOverlayAndFloating() {

@@ -230,17 +230,41 @@ namespace FdIndirect {
 	// --- Reflections' material copy (DeferredReflections) ------------------------------------------------------------------------------
 	inline IDirect3DPixelShader9* ReflPS = nullptr;  inline bool ReflPSFailed = false;  inline bool ReflLogged = false;
 	// In place of CapturedNormals::MergeIntoReflMaterial (same target, same blend). False: not run (the caller then runs the old merge or none).
-	inline bool ReflMaterial(IDirect3DDevice9* d, IDirect3DSurface9* target) {
+	inline bool ReflMaterial(IDirect3DDevice9* d, IDirect3DSurface9* target, IDirect3DBaseTexture9* depth = nullptr) {
 		if (!d || !target || ReflPSFailed || !ReflectionsOn()) return false;
 		if (!ReflPS && !(ReflPS = CapturedNormals::FullScreenShader(d, FdIndirectShaders::kReflMaterialPS, "UNOFFICIAL DeferredReflections material", ReflPSFailed))) return false;
+		if (!depth && TheTextureManager) {
+			static IDirect3DBaseTexture9** depthSlot = nullptr;
+			if (!depthSlot) {
+				std::string name = "TESR_DepthBuffer";
+				depthSlot = TheTextureManager->GetTextureSlotByName(name);
+			}
+			depth = depthSlot ? *depthSlot : nullptr;
+		}
+		const UInt32 frame = TheFrameRateManager->FrameNumber;
 		IDirect3DBaseTexture9* vmDepth = CapturedNormals::ViewModelDepthTexture();
-		const bool clipVm = vmDepth && !CapturedNormals::VmCapturedThisFrame(TheFrameRateManager->FrameNumber);
-		float saved[4] = {};
-		d->GetPixelShaderConstantF(0, saved, 1);
-		const float q[4] = { clipVm ? 1.0f : 0.0f, CapturedNormals::DepthReversed() ? 1.0f : 0.0f, 0.0f, 0.0f };
-		d->SetPixelShaderConstantF(0, q, 1);
-		CapturedNormals::FullScreenPass(d, target, ReflPS, CapturedNormals::MaterialTexture, true, D3DBLEND_INVDESTALPHA, D3DBLEND_DESTALPHA, clipVm ? vmDepth : nullptr);
-		d->SetPixelShaderConstantF(0, saved, 1);
+		const bool vmCaptured = vmDepth && CapturedNormals::VmCapturedThisFrame(frame);
+		const bool clipVm = vmDepth && !vmCaptured;
+		const D3DXMATRIX* proj = (const D3DXMATRIX*)Constant("TESR_ProjectionTransform");
+		const D3DXVECTOR4* camera = Constant("TESR_CameraData");
+		const D3DXVECTOR4* scale = Constant("TESR_RenderScale");
+		const bool canValidate = depth && CapturedNormals::Texture && CapturedNormals::Data.x > 0.0f &&
+			proj && camera && fabs(proj->_11) > 1.0e-6f && fabs(proj->_22) > 1.0e-6f;
+		const float vmScale = vmDepth ? (1.0f / CapturedNormals::ViewModelFovScale()) * (vmCaptured ? 1.0f : -1.0f) : 0.0f;
+		float saved[3][4] = {};
+		d->GetPixelShaderConstantF(0, &saved[0][0], 3);
+		const float c[3][4] = {
+			{ clipVm ? 1.0f : 0.0f, CapturedNormals::DepthReversed() ? 1.0f : 0.0f, CapturedNormals::Data.y, CapturedNormals::Data.z },
+			{ proj ? 1.0f / proj->_11 : 1.0f, proj ? 1.0f / proj->_22 : 1.0f, vmScale, camera ? camera->y : 1.0f },
+			{ scale ? scale->z : 1.0f, scale ? scale->w : 1.0f, 0.0f, canValidate ? 1.0f : 0.0f }
+		};
+		d->SetPixelShaderConstantF(0, &c[0][0], 3);
+		IDirect3DBaseTexture9* mat = CapturedNormals::MaterialTexture;
+		CapturedNormals::FullScreenPass(d, target, ReflPS, mat, true, D3DBLEND_INVDESTALPHA, D3DBLEND_DESTALPHA,
+			vmDepth ? vmDepth : mat,
+			CapturedNormals::Texture ? CapturedNormals::Texture : mat,
+			depth ? depth : mat);
+		d->SetPixelShaderConstantF(0, &saved[0][0], 3);
 		if (!ReflLogged) { ReflLogged = true; Logger::Log("UNOFFICIAL DeferredReflections: the reflections' material from G-buffer v2 (shiny objects reflect by their smoothness whatever way they face; plants, skin, grass, hair, eyes rough) and the shading normal in place of the smooth one"); }
 		return true;
 	}
@@ -254,7 +278,7 @@ namespace FdIndirect {
 	inline IDirect3DBaseTexture9* ALAlbedo(IDirect3DDevice9* d, IDirect3DBaseTexture9* depth = nullptr) {
 		IDirect3DBaseTexture9* plain = CapturedNormals::AlbedoTexture;
 		const bool metalSplit = ALAlbedoOn();
-		const bool depthValidate = false;
+		const bool depthValidate = depth && CapturedNormals::Texture && CapturedNormals::Data.x > 0.0f;
 		if (!d || !plain || ALPSFailed || (!metalSplit && !depthValidate)) return plain;
 		const UInt32 frame = TheFrameRateManager->FrameNumber;
 		if (frame == ALFrame) return ALMade ? (IDirect3DBaseTexture9*)ALAlbedoTarget.Texture : plain;

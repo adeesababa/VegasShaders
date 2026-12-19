@@ -45,8 +45,8 @@ public:
 		// UNOFFICIAL 2026-10-27 RenderScale (effects/TAAUpscale.cpp): below 1, the world scene is drawn at this fraction of the
 		// screen's width and height and FSR 2 upscales it to the screen before NVR's effects, instead of resolving at native
 		// resolution after tonemapping. 1 (default) = off: native, exactly as before.
-		float	RenderScale;	// [0.5-1]
-		int		Upscaler;		// 0 FSR 3.1, 1 DLSS (Upscaler::Choose, core/Upscaler.h)
+		float	RenderScale;	// [0.33-1]
+		int		Upscaler;		// 0 Fast TSR, 1 NVIDIA DLSS, 2 AMD FSR 3.1
 		int		DebugView;		// RenderScale: 0 off, 1 the low-resolution world as drawn (its corner), 2 it stretched without FSR, 3 FSR's motion input
 		bool	LowResEffects;	// UNOFFICIAL 2026-10-27 RenderScale v2: the weapon and NVR's pre-tonemap effects run small too, upscaled after them
 		bool	SmoothEffects = true;	// UNOFFICIAL 2026-11-01: frames upscaled before the effects (LowResEffects off) get TAA's own resolve after them
@@ -224,6 +224,7 @@ private:
 	bool		lastPathPreTonemap = false;	// UNOFFICIAL 2026-11-21: last FSR / DLSS frame ran in pre-tonemap HDR
 	bool		preTonemapRanThisFrame = false;	// UNOFFICIAL 2026-11-21: PreTonemapNativeAA resolved this frame before tonemap
 	int			preLastWidth = 0, preLastHeight = 0;
+	int			lastNativeUpscaler = -1;
 	UInt32		fsrPreFrames = 0;
 	bool		FSRWanted();			// FSRSettings.Enabled and the extension there and no failure so far
 	bool		FSRDraw(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, bool reset);
@@ -316,6 +317,7 @@ private:
 		bool		Jittered = false;
 		bool		HistoryValid = false;	// last world scene was upscaled too, with the same render size
 		UINT		LastRenderWidth = 0, LastRenderHeight = 0;
+		int			LastUpscaler = -1;
 		D3DXMATRIX	PrevView;				// the camera of the last upscaled frame (motion vectors)
 		D3DXVECTOR4	PrevProjection = D3DXVECTOR4(0, 0, 0, 0);
 		D3DXVECTOR4	PrevCameraPosition = D3DXVECTOR4(0, 0, 0, 0);
@@ -333,6 +335,7 @@ private:
 		bool		Whole = false;			// UpscaleRun found the world drawn at full resolution anyway (nothing to put back)
 		UInt32		DrawsSmall = 0, DrawsFull = 0, DrawsOther = 0;	// this world scene's passes by viewport (NoteWorldDraw)
 		UInt32		DrawsElsewhere = 0;		// UNOFFICIAL 2026-11-16: ... with the whole viewport of another render target (the game's water refraction copy): left as drawn
+		UInt32		FullDrawnInARow = 0;	// consecutive non-transient frames drawn at full resolution before latching Failed
 		bool		MixedLogged = false;
 		UInt32		Frames = 0, SkippedFrames = 0, LoggedSkips = 0;
 		float		LoggedScale = 0.0f;
@@ -363,6 +366,7 @@ private:
 	// UNOFFICIAL 2026-11-07 (perf-rr): a rect frame's end after DLSS RR denoised and upscaled it at the RR point (TAAFSR.cpp): the rect
 	// ends, the depths go full size, TESR_DepthBuffer / normals redrawn; UpscaleAfterEffects then finds nothing pending (no second upscale).
 	void	UpscaleAfterRayReconstruction(IDirect3DDevice9* Device, IDirect3DSurface9* ChainTarget);
+	void	TsrReleaseResources();
 
 	bool	WillResolveThisFrame();
 

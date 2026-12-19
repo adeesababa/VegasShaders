@@ -71,11 +71,11 @@ float4 ExposureGT7PS(VSOUT IN) : COLOR0
 
 	if (state.a > 50.0) {
 		// White balance toward D65 (colour temperature smoothed over time, tint from the weather lights).
-		float T = 1e6 / state.a;
+		float T = clamp(1e6 / max(state.a, 50.0), GT7WB_MIN_K, GT7WB_MAX_K);
 		color = GT7WhiteBalance(color, GT7WhiteXY(T, envDuv), GT7WBStrength());
 
 		// Exposure: only below the light adaptation limit, as far as the short-term adaptation has got.
-		color *= exp2(max(GT7LightLimit() - state.r, 0.0) * GT7AEStrength());
+		color *= exp2(clamp(max(GT7LightLimit() - state.r, 0.0) * GT7AEStrength(), 0.0, 16.0));
 	}
 	return delinearize(float4(max(color, 0.0), 1));
 }

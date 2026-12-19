@@ -379,7 +379,9 @@ namespace ManyLamps {
 	inline void PutTiles(float* t, int pitch, const std::vector<const ShadowSceneLight*>& order) {
 		float* a = t + pitch * TileRow();
 		float* b = a + pitch;
-		TileCopy.assign(order.size() * 9, 0.0f);	// (TableLampsParity)
+		// (TableLampsParity) the copy's only reader is ParityCheck: kept only while the test is on (2026-12-12; empty, ParityCheck returns at once)
+		const bool parity = TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Atlas", "TableLampsParity") != 0;
+		if (parity) TileCopy.assign(order.size() * 9, 0.0f); else TileCopy.clear();
 		if (!PointShadowForward::Active || !PointShadowForward::AtlasTexture) return;
 		if (!DeferredAtStartup() && TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Atlas", "TableLampsLive") == 0) return;	// live A/B: no tiles, unshadowed
 		static std::unordered_map<const ShadowSceneLight*, int> slotOf;
@@ -400,8 +402,10 @@ namespace ManyLamps {
 			c[0] = (float)s.slot;
 			c[1] = manyId >= 0 ? (float)manyId : RtLampShadows::TracedMany ? -1.0f : RtLampShadows::TracedSlot(s.slot);
 			c[2] = 0.0f; c[3] = 1.0f;
-			memcpy(&TileCopy[n * 9], p, 8 * sizeof(float));
-			TileCopy[n * 9 + 8] = (float)s.slot;
+			if (parity) {
+				memcpy(&TileCopy[n * 9], p, 8 * sizeof(float));
+				TileCopy[n * 9 + 8] = (float)s.slot;
+			}
 			StatTiled++;
 			if (s.slot >= ShadowCubeMapsMax) StatTiledPool++;
 		}

@@ -19,12 +19,14 @@ layout(set = 1, binding = 3, rgba16f) uniform image2D i_scene; // Scene HDR/LDR 
 layout(set = 1, binding = 4) uniform texture2D t_spatterAtlas; // BloodSpatterAtlas.dds
 layout(set = 1, binding = 5) uniform texture2D t_shadowAtlas;  // TESR_ShadowAtlas
 layout(set = 1, binding = 6) uniform texture2D t_avgLuma;      // TESR_AvgLumaBuffer
+layout(set = 1, binding = 7) uniform texture2D t_material;     // TESR_MaterialBuffer (2026-12-12: the stream hits the world, not bodies)
+layout(set = 1, binding = 8) uniform texture2D t_albedo;       // TESR_AlbedoBuffer
 
 layout(push_constant) uniform Push {
     uint pointSampler;  // POINT, CLAMP
     uint noiseSampler;  // LINEAR, MIPMAP_LINEAR, WRAP
     uint linearSampler; // LINEAR, CLAMP
-    uint pad1;
+    uint hasMaterial;   // 1: t_material / t_albedo are the G-buffer's (else every surface counts, as before)
 } pc;
 
 struct GeyserInfo {
@@ -62,7 +64,7 @@ layout(set = 2, binding = 0, std140) uniform JetsUBO {
     vec4  world;    // xyz = camPos, w = isExterior
     vec4  params;   // strength, fadeStart, fadeEnd, timeSec
     vec4  sunDir;   // toSun.xyz, sunIntensity
-    vec4  sunColor; // linear sunCol.rgb, 0
+    vec4  sunColor; // linear sunCol.rgb, sheenScale (SheenExterior / SheenInterior)
     vec4  gamma;    // gamma, 1/gamma, isLinear, depthMode
     vec4  ambient;  // flat outdoor ambient, w = skyScale
     vec4  skySH[9];
@@ -75,7 +77,7 @@ layout(set = 2, binding = 0, std140) uniform JetsUBO {
     GeyserInfo   geysers[16];
     BurstInfo    bursts[16];
     LensDrop     lensDrops[24];
-    GibChunkInfo gibChunks[48];
+    GibChunkInfo gibChunks[96];   // kMaxGibChunks (2026-12-12: was 48)
     vec4         geyserColor[16];
     ivec4        lampCounts;    // x = lampCount (0..8)
     vec4         lampPosRad[8]; // xyz = world pos, w = reach
@@ -214,6 +216,18 @@ bool SegmentOverlapsTile(vec3 A, vec3 B, float rad, vec2 tileMin, vec2 tileMax) 
     const vec2 maxP = max(pA + vec2(rxA, ryA), pB + vec2(rxB, ryB));
     return (maxP.x >= tileMin.x && minP.x <= tileMax.x &&
             maxP.y >= tileMin.y && minP.y <= tileMax.y);
+}
+
+// (2026-12-12) as BloodCapture.comp's IsStaticOrLand: ground and static objects (the stream passes behind bodies, never stops on them)
+bool HitsWorld(ivec2 px) {
+    if (pc.hasMaterial == 0u) return true;
+    const vec2 uv = (vec2(px) + 0.5) * cb.cam[5].zw;
+    if (textureLod(sampler2D(t_albedo, NVR_SAMPLER(pc.pointSampler)), uv, 0.0).a <= 1.0001) return false;
+    const vec4 mat = textureLod(sampler2D(t_material, NVR_SAMPLER(pc.pointSampler)), uv, 0.0);
+    if (mat.r <= 0.5) return false;
+    float model = floor(mat.r + 0.01);
+    if (model > 15.5) model -= 16.0;
+    return abs(model - 1.0) < 0.5 || abs(model - 4.0) < 0.5;
 }
 
 shared uint s_hitStreamCount;
@@ -472,10 +486,26 @@ vec3 ApplySceneFog(vec3 linCol, vec3 hitPos, float hitDist, vec3 rayDir, float s
     return pow(max(foggedEnc, vec3(0.0)), vec3(cb.gamma.x));
 }
 
-void EvalPointLamps(vec3 hitPos, vec3 N, vec3 V, vec3 rayDir, out vec3 lampDiff, out vec3 lampSss, out vec3 lampSpec) {
+// Highlight-only wet blood GGX (F0 = 0.02, tight lobe only — zero broad Fresnel veil / SSS washout).
+float WetGgx(vec3 N, vec3 V, vec3 L, float NdotV, float a2) {
+    const float NdotL = dot(N, L);
+    if (NdotL <= 0.0) return 0.0;
+    const vec3 H = normalize(L + V);
+    const float NdotH = max(dot(N, H), 0.0);
+    const float VdotH = max(dot(V, H), 0.0);
+    const float d = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    const float D = a2 / max(3.14159265 * d * d, 1.0e-6);
+    const float gv = NdotL * sqrt(NdotV * NdotV * (1.0 - a2) + a2);
+    const float gl = NdotV * sqrt(NdotL * NdotL * (1.0 - a2) + a2);
+    const float vis = 0.5 / max(gv + gl, 1.0e-5);
+    const float F = 0.02 + 0.98 * pow(1.0 - VdotH, 5.0);
+    return min(D * vis * F * NdotL, 16.0);
+}
+
+void EvalPointLamps(vec3 hitPos, vec3 N, vec3 V, float a2, out vec3 lampDiff, out vec3 lampSpec) {
     lampDiff = vec3(0.0);
-    lampSss = vec3(0.0);
     lampSpec = vec3(0.0);
+    const float NdotV = max(dot(N, V), 1.0e-3);
     const int nLamps = min(cb.lampCounts.x, 8);
     for (int i = 0; i < nLamps; i++) {
         const vec4 lp = cb.lampPosRad[i];
@@ -488,40 +518,39 @@ void EvalPointLamps(vec3 hitPos, vec3 N, vec3 V, vec3 rayDir, out vec3 lampDiff,
         const float att = attLin * attLin;
         const vec3 L = toL / dist;
         const vec3 col = cb.lampCol[i].rgb * att;
-        const float ndlRaw = dot(N, L);
-        const float ndl = pow(saturate(ndlRaw), 1.25);
-        const float wrap = saturate(ndlRaw * 0.5 + 0.5);
-        const float back = pow(saturate(dot(rayDir, L)), 2.0);
-        const vec3 H = normalize(L + V);
-        const float spec = pow(saturate(dot(N, H)), 140.0) * 0.55;
+        const float ndl = pow(saturate(dot(N, L)), 1.25);
         lampDiff += col * ndl;
-        lampSss += col * (0.18 + 0.55 * wrap + 0.85 * back);
-        lampSpec += col * spec;
+        if (a2 > 0.0) {
+            lampSpec += col * WetGgx(N, V, L, NdotV, a2);
+        }
     }
 }
 
 vec3 ShadeBloodLiquid(vec3 hitPos, vec3 N, vec3 rayDir, float thick, float edgeTrans, float dropVar, vec3 bloodAlb, bool bMovie) {
-    // UNOFFICIAL 2026-12-09 (round 2): the decal's own albedo (DecalAlbedo, the pools' colour), lit by diffuse light only. Removed: the
-    // made-up clotCore / rubyThin colours, the subsurface rim glow, the wet environment sheen and the sun / lamp specular highlights.
+    // DecalAlbedo diffuse base (preserved from 12-09 color fix) + tight highlight-only WetGgx (r=0.14, F0=0.02).
     const vec3 toSun = normalize(cb.sunDir.xyz + vec3(0.0, 0.0, 1.0e-5));
     const vec3 sunCol = cb.sunColor.rgb * cb.sunDir.w;
+    const float sheenScale = max(cb.sunColor.w, 0.0);
+    const float a2 = (sheenScale > 1.0e-3) ? (0.14 * 0.14 * 0.14 * 0.14) : 0.0;
     const vec3 shE = cb.skySH[0].rgb + cb.skySH[1].rgb * N.y + cb.skySH[2].rgb * N.z + cb.skySH[3].rgb * N.x;
     const vec3 skyAmb = cb.ambient.rgb + pow(max(shE, vec3(0.0)), vec3(cb.gamma.x * 0.5)) * cb.ambient.w;
     const vec3 ambSafe = max(skyAmb, vec3(0.0025, 0.0022, 0.0022));
     const float sunVis = SampleSunShadow(hitPos, N);
 
     const vec3 V = -rayDir;
+    const float NdotV = max(dot(N, V), 1.0e-3);
     const float sunLit = saturate(dot(N, toSun)) * sunVis;
     const float hemi = saturate(N.z * 0.5 + 0.5);
     const vec3 topAmb = ambSafe * mix(0.28, 1.15, hemi);
     const float groundLobe = clamp(0.45 - 0.55 * N.z, 0.0, 1.0);
     const vec3 groundBounce = vec3(0.48, 0.34, 0.21) * sunCol * (groundLobe * 0.22 * smoothstep(0.02, 0.25, toSun.z) * mix(0.42, 1.0, sunVis));
 
-    vec3 lampDiff, lampSss, lampSpec;
-    EvalPointLamps(hitPos, N, V, rayDir, lampDiff, lampSss, lampSpec);
+    vec3 lampDiff, lampSpec;
+    EvalPointLamps(hitPos, N, V, a2, lampDiff, lampSpec);
+    const vec3 sunSpec = (a2 > 0.0 && dot(N, toSun) > 0.0) ? (sunCol * (WetGgx(N, V, toSun, NdotV, a2) * sunVis)) : vec3(0.0);
 
     const vec3 alb = max(bloodAlb, vec3(0.0));
-    return alb * (topAmb * 0.78 + groundBounce + sunCol * sunLit + lampDiff);
+    return alb * (topAmb * 0.78 + groundBounce + sunCol * sunLit + lampDiff) + (sunSpec + lampSpec) * sheenScale;
 }
 
 mat3 EulerMat(vec3 r) {
@@ -538,33 +567,35 @@ mat3 EulerMat(vec3 r) {
 vec3 ShadeGibMeat(vec3 hitPos, vec3 N, vec3 rayDir, float boneMask, float varSeed, vec3 bloodCol, bool bMovie) {
     const vec3 toSun = normalize(cb.sunDir.xyz + vec3(0.0, 0.0, 1.0e-5));
     const vec3 sunCol = cb.sunColor.rgb * cb.sunDir.w;
+    const float sheenScale = max(cb.sunColor.w, 0.0) * (1.0 - saturate(boneMask) * 0.75);
+    const float a2 = (sheenScale > 1.0e-3) ? (0.14 * 0.14 * 0.14 * 0.14) : 0.0;
     const vec3 shE = cb.skySH[0].rgb + cb.skySH[1].rgb * N.y + cb.skySH[2].rgb * N.z + cb.skySH[3].rgb * N.x;
     const vec3 skyAmb = cb.ambient.rgb + pow(max(shE, vec3(0.0)), vec3(cb.gamma.x * 0.5)) * cb.ambient.w;
     const vec3 ambSafe = max(skyAmb, vec3(0.0025, 0.0022, 0.0022));
     const float sunVis = SampleSunShadow(hitPos, N);
 
     const vec3 V = -rayDir;
+    const float NdotV = max(dot(N, V), 1.0e-3);
     const float sunLit = pow(saturate(dot(N, toSun)), 1.3) * sunVis;
     const float hemi = saturate(N.z * 0.5 + 0.5);
     const vec3 topAmb = ambSafe * mix(0.28, 1.10, hemi);
     const float groundLobe = clamp(0.45 - 0.55 * N.z, 0.0, 1.0);
     const vec3 groundBounce = vec3(0.48, 0.34, 0.21) * sunCol * (groundLobe * 0.22 * smoothstep(0.02, 0.25, toSun.z) * mix(0.42, 1.0, sunVis));
 
-    vec3 lampDiff, lampSss, lampSpec;
-    EvalPointLamps(hitPos, N, V, rayDir, lampDiff, lampSss, lampSpec);
+    vec3 lampDiff, lampSpec;
+    EvalPointLamps(hitPos, N, V, a2, lampDiff, lampSpec);
+    const vec3 sunSpec = (a2 > 0.0 && dot(N, toSun) > 0.0) ? (sunCol * (WetGgx(N, V, toSun, NdotV, a2) * sunVis)) : vec3(0.0);
 
-    const vec3 bCol = clamp(bloodCol, vec3(0.005), vec3(1.0));
-    const float gRatio = clamp(cb.gamma.x / 2.2, 1.0, 1.6);
-    const vec3 bDeep = pow(bCol, vec3(gRatio));
-    const vec3 bCalM = mix(pow(bCol, vec3(gRatio)), bCol, 0.35);
-    const vec3 clotMeat = bCalM * (bMovie ? 0.052 : 0.038) + vec3(0.0008);
-    const vec3 rawMeat  = bCalM * (bMovie ? 0.095 : 0.072) + vec3(0.0016);
+    // (2026-12-12) bloodCol is the decal albedo (DecalAlbedo: hue x level x Brightness), as the streams, drops and pools use.
+    const vec3 bCol = max(bloodCol, vec3(0.0));
+    const vec3 clotMeat = bCol * (bMovie ? 0.85 : 0.62) + vec3(0.0005);
+    const vec3 rawMeat  = bCol * (bMovie ? 1.60 : 1.17) + vec3(0.0010);
     const vec3 meatAlb = mix(clotMeat, rawMeat, varSeed);
     const vec3 boneAlb = vec3(0.24, 0.19, 0.14);
     const vec3 alb = mix(meatAlb, boneAlb, saturate(boneMask));
 
-    // 2026-12-09 (owner: gib globs keep a sheen the geysers lost): diffuse light only, as ShadeBloodLiquid.
-    return alb * (topAmb * 0.78 + groundBounce + sunCol * sunLit + lampDiff);
+    // Diffuse base unchanged + tight highlight-only WetGgx (r=0.14, F0=0.02, attenuated on bone).
+    return alb * (topAmb * 0.78 + groundBounce + sunCol * sunLit + lampDiff) + (sunSpec + lampSpec) * sheenScale;
 }
 
 vec3 FilmicCompress(vec3 c) {
@@ -642,12 +673,12 @@ void main() {
                 vec3 hitWorldPos = vec3(0.0);
                 bool touchesTile = false;
 
+                // (2026-12-12) the hit test BloodCapture.comp pools from (see there): the world only, the start never behind, and a
+                // step may go as far behind the surface as it moved in depth
                 ivec2 cPx0;
                 float prevViewZ = 0.0;
                 bool prevBehind = false;
-                if (ProjectWorld(pPrev, cPx0, prevViewZ)) {
-                    prevBehind = (prevViewZ > SampleSceneViewZ(cPx0) + 2.0);
-                }
+                if (!ProjectWorld(pPrev, cPx0, prevViewZ)) prevViewZ = 0.0;
 
                 const float segMaxR = baseR * 2.2 * press + 2.0;
                 for (int k = 1; k <= 14; k++) {
@@ -660,18 +691,20 @@ void main() {
                     float curViewZ;
                     if (ProjectWorld(pCur, cPx, curViewZ)) {
                         const float surfZ = SampleSceneViewZ(cPx);
-                        if (curViewZ > surfZ + 2.0) {
-                            if ((k >= 3 || minS > 0.05) && !prevBehind && (curViewZ - surfZ) < 26.0) {
-                                const float fracHit = saturate((surfZ - prevViewZ) / max(curViewZ - prevViewZ, 1.0e-3));
-                                pSegEnd = mix(pPrev, pCur, fracHit);
-                                hitS = mix(sPrev, s, fracHit);
-                                hitFlag = 1.0;
-                                hitWorldPos = pSegEnd;
-                                stopNow = true;
+                        if (HitsWorld(cPx)) {
+                            if (curViewZ > surfZ + 2.0) {
+                                if (!prevBehind && (curViewZ - surfZ) < 26.0 + abs(curViewZ - prevViewZ)) {
+                                    const float fracHit = saturate((surfZ - prevViewZ) / max(curViewZ - prevViewZ, 1.0e-3));
+                                    pSegEnd = mix(pPrev, pCur, fracHit);
+                                    hitS = mix(sPrev, s, fracHit);
+                                    hitFlag = 1.0;
+                                    hitWorldPos = pSegEnd;
+                                    stopNow = true;
+                                }
+                                prevBehind = true;
+                            } else {
+                                prevBehind = false;
                             }
-                            prevBehind = true;
-                        } else {
-                            prevBehind = false;
                         }
                         prevViewZ = curViewZ;
                     } else {
@@ -731,7 +764,7 @@ void main() {
                 if (isBlobBurst) {
                     const float ang = Hash11(b.meta.y + fk * 17.3) * 6.28318;
                     const float elev = 0.06 + 0.88 * Hash11(b.meta.y + fk * 41.1);
-                    dir = normalize(vec3(cos(ang), sin(ang), elev));
+                    dir = normalize(vec3(cos(ang), sin(ang), elev) + vec3(b.dirPower.xy * 1.6, 0.0));	// (2026-12-12) its lobe (BloodFluid.h GibStyle)
                 } else {
                     const float rx = Hash11(b.meta.y + fk * 11.3) - 0.5;
                     const float ry = Hash11(b.meta.y + fk * 23.7) - 0.5;
@@ -813,9 +846,9 @@ void main() {
             }
         }
 
-        // C. Cooperative Workgroup Gib Chunk Tile Culling (48 chunks max)
-        if (int(tid) < gibCount) {
-            const GibChunkInfo gc = cb.gibChunks[tid];
+        // C. Cooperative Workgroup Gib Chunk Tile Culling (96 chunks, 64 threads: a second round for the rest; 48 per tile)
+        for (uint gIdx = tid; int(gIdx) < gibCount; gIdx += 64u) {
+            const GibChunkInfo gc = cb.gibChunks[gIdx];
             if (gc.rotFade.w > 0.01) {
                 const bool isSettled = gc.posRad.w < 0.0;
                 const float boundRad = abs(gc.posRad.w);
@@ -838,7 +871,7 @@ void main() {
                     }
                     if (touchesTile) {
                         const uint slot = atomicAdd(s_tileGibCount, 1u);
-                        if (slot < 48u) s_tileGibIdx[slot] = tid;
+                        if (slot < 48u) s_tileGibIdx[slot] = gIdx;
                     }
                 }
             }
@@ -1116,7 +1149,7 @@ void main() {
         bestGibN = normalize(R * (bumpN * invS));
         bestGibBone = (gc.scaleSeed.w < 0.0) ? smoothstep(0.45, 0.72, nL.x) * (1.0 - smoothstep(0.18, 0.42, length(nL.yz))) : 0.0;
         bestGibVar = fract(lump * 0.75 + Hash11(seedAbs) * 0.5);
-        bestGibCol = gc.color.rgb;
+        bestGibCol = DecalAlbedo(gc.color);	// (2026-12-12, owner: the largest glob not the colour of the rest) as every other piece: with the level and Brightness
     }
 
     if (bestAlpha <= 0.01 && mistAlpha <= 0.01 && bestGibAlpha <= 0.01 && lensCount <= 0) return;
@@ -1130,9 +1163,9 @@ void main() {
         const vec3 mistCol = mistSrcCol;	// (2026-12-09) the decal albedo, not the old 0.050 / 0.065 made-up colour
         const vec3 mistW = cb.world.xyz + rayDir * mistDist;
         const float mistVis = SampleSunShadow(mistW, vec3(0.0, 0.0, 1.0));
-        vec3 mistLampDiff, mistLampSss, mistLampSpec;
-        EvalPointLamps(mistW, vec3(0.0, 0.0, 1.0), -rayDir, rayDir, mistLampDiff, mistLampSss, mistLampSpec);
-        const vec3 ambScale = max(cb.ambient.rgb + cb.sunColor.rgb * (0.28 * mistVis) + mistLampSss * 0.45, vec3(0.005));
+        vec3 mistLampDiff, mistLampSpec;
+        EvalPointLamps(mistW, vec3(0.0, 0.0, 1.0), -rayDir, 0.0, mistLampDiff, mistLampSpec);
+        const vec3 ambScale = max(cb.ambient.rgb + cb.sunColor.rgb * (0.28 * mistVis) + mistLampDiff * 0.45, vec3(0.005));
         vec3 mistLit = mistCol * ambScale;
         mistLit = ApplySceneFog(mistLit, mistW, mistDist, rayDir, mistVis);
         mistLit = cb.counts2.z > 0 ? FilmicCompress(mistLit) : ApplySceneExposure(mistLit);

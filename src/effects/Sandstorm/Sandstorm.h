@@ -112,6 +112,19 @@ public:
 	bool	ShouldRender();
 	bool	IsSandstorm(TESWeather* Weather);
 	void	ClearWind();			// no storm wind on the grass and leaves (the effect off, or no storm)
+	void	ResetState() {
+		Intensity = 0.0f;
+		Time = 0.0;
+		LastFrame = 0;
+		LastWeather = nullptr;
+		LastSecond = nullptr;
+		FirstIsStorm = false;
+		SecondIsStorm = false;
+		LoggedWeather = nullptr;
+		LoggedSecond = nullptr;
+		Underwater = false;
+		ClearWind();
+	}
 
 	// UNOFFICIAL 2026-10-25 (NVR DXVK): every technique as src\hlsl\NewVegas\Compute\Sandstorm<Pass>.frag (EffectRecord::ExtRender):
 	// the dust grid, its two sums, the streaks and the glow into the effect's own buffers (ExtDrawTo), the composite and the

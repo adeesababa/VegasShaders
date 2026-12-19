@@ -19,7 +19,7 @@ static void Expect(const char* section, const char* key, float value, Verdict wa
 
 int main() {
 	// an old default of a fix: passed over
-	Expect("Shaders.PBR.Linear", "LinearScene", 0.0f, Verdict::PassOver);
+	Expect("Shaders.ShadowsInteriors.Main", "NearFade", 0.0f, Verdict::PassOver);
 	Expect("Shaders.AmbientLight.Main", "AlbedoBuffer", 0.0f, Verdict::PassOver);
 	Expect("Shaders.Exposure.Main", "LightAdaptSpeed", 50.0f, Verdict::PassOver);
 	Expect("Shaders.AmbientOcclusion.RT", "GIOffscreen", 0.1f, Verdict::PassOver);
@@ -28,7 +28,7 @@ int main() {
 	Expect("Main.Main.Misc", "FlashDetect", 1.0f, Verdict::PassOver);
 	Expect("Shaders.VolumetricLight.Main", "NightStrength", 0.45f, Verdict::PassOver);	// no single new key
 	// the same keys with any other value: the preset's own choice
-	Expect("Shaders.PBR.Linear", "LinearScene", 1.0f, Verdict::Set);
+	Expect("Shaders.ShadowsInteriors.Main", "NearFade", 1.0f, Verdict::Set);
 	Expect("Shaders.AmbientLight.Main", "AlbedoBuffer", 1.0f, Verdict::Set);
 	Expect("Shaders.Exposure.Main", "LightAdaptSpeed", 0.5f, Verdict::Set);
 	Expect("Shaders.SMAA.Status", "Enabled", 0.0f, Verdict::Set);
@@ -41,11 +41,13 @@ int main() {
 	Expect("Shaders.Bloom.Main", "Strength", 2.0f, Verdict::Set);
 	// renamed keys
 	Expect("Main.Main.ReducedQuality", "TerrainParallaxLite", 1.0f, Verdict::Rename, "Main.Main.ReducedQuality", "ParallaxLite");
-	Expect("Shaders.Cloth.Main", "Interiors", 1.0f, Verdict::Rename, "Shaders.Cloth.Interiors", "Enabled");
 	// the four old sun-shadow object lists (2026-11-18): the near one carries over key by key, the others are passed over
 	Expect("Shaders.ShadowsExteriors.FormsNear", "Actors", 1.0f, Verdict::Rename, "Shaders.ShadowsExteriors.Forms", "Actors");
 	Expect("Shaders.ShadowsExteriors.FormsLod", "Books", 1.0f, Verdict::PassOver);
 	Expect("Shaders.ShadowsExteriors.Forms", "Actors", 0.0f, Verdict::Set);
+	Expect("Shaders.PBR.Dust", "Enabled", 1.0f, Verdict::PassOver);
+	Expect("Shaders.Cloth.Main", "Interiors", 1.0f, Verdict::PassOver);
+	Expect("Shaders.Cloth.Interiors", "Enabled", 1.0f, Verdict::PassOver);
 	// no section / key
 	Expect(nullptr, "Mode", 2.0f, Verdict::Set);
 	printf(failures ? "%d FAILED\n" : "all passed\n", failures);

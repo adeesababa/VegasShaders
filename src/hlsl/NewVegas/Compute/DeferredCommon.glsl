@@ -27,6 +27,13 @@ float FDModel(float r) {
     return m;
 }
 
+// IEEE FP16 ULP is 1/64 in [16, 32), so 0.49 * 1.0 rounds down to 31/64 = 0.484375.
+// Dividing by 0.484375 restores exact 1.0 for pure metals, and skipping model 4 prevents FD_FAR_LAND_MARK (20 + 1/64) bleeding.
+float DecodeGBufferMetal(float r) {
+    if (abs(FDModel(r) - 4.0) < 0.5) return 0.0;
+    return clamp((r - floor(r + 0.004)) / 0.484375, 0.0, 1.0);
+}
+
 float FDLightFreeKeep(float a) {
     if (HasFlag(kFlagGBufferV2)) return saturate(a > 2.5 ? a - 3.0 : a - 1.0);
     const float base = a < 4.5 ? 3.0 : a < 6.5 ? 5.0 : 7.0;
@@ -222,8 +229,8 @@ PbrV2Pixel PbrV2Setup(vec3 graded, float metal, float r, float dielF0, vec3 N, v
     p.s.alpha = PbrAlpha(r);
     p.s.a2 = p.s.alpha * p.s.alpha;
     p.s.f0 = f0;
-    p.s.visVBase = sqrt(p.s.NdotV * p.s.NdotV * (1.0 - p.s.a2) + p.s.a2);
-    const float g = clamp((1.0 / 18.0) * log2(2.0 / p.s.a2 - 1.0), 0.0, 1.0);
+    p.s.visVBase = sqrt(max(p.s.NdotV * p.s.NdotV * (1.0 - p.s.a2) + p.s.a2, 0.0));
+    const float g = clamp((1.0 / 18.0) * log2(max(2.0 / max(p.s.a2, 1.0e-5) - 1.0, 1.0)), 0.0, 1.0);
     p.s.chanFdV = 1.0 - 0.75 * PbrPow5(1.0 - p.s.NdotV);
     p.s.chanFdMix = clamp(2.2 * g - 0.5, 0.0, 1.0);
     p.s.chanFbScale = (34.5 * g - 59.0) * g + 24.5;
@@ -232,16 +239,14 @@ PbrV2Pixel PbrV2Setup(vec3 graded, float metal, float r, float dielF0, vec3 N, v
     const float ess = max(dfg.x + dfg.y, 1.0e-3);
     p.s.specScale = vec3(1.0) + f0 * (1.0 / ess - 1.0);
     const float f0Max = max(f0.x, max(f0.y, f0.z));
-    const float pbrSetupF90 = clamp(50.0 * f0Max, 0.0, 1.0);
-    const float reflScale = clamp(1.0 + cb.pbrMath.y, 0.0, 2.0);
-    // Keep full grazing Fresnel on glossy/satin surfaces (r <= 0.40) while rolling off grazing rim sheen on rough matte walls (r >= 0.78).
-    const float dielSmooth = smoothstep(0.88, 0.32, r);
-    const float dielF90 = max(clamp(dielSmooth * reflScale, 0.0, 1.0), f0Max);
-    const float metalSmooth = smoothstep(0.92, 0.35, r);
-    const float metalF90 = mix(f0Max, pbrSetupF90, metalSmooth * smoothstep(0.02, 0.20, f0Max));
-    p.s.f90 = mix(dielF90, metalF90, metal);
+    // PbrDfgLut.h is pre-integrated for F90 = 1.0; keep analytic F90 = clamp(50 * f0Max, 0, 1) to match Kulla-Conty specScale
+    // while reserving roughness-damped F90 strictly for PbrV2IblEnvSpec. Preserve VanillaBridge's capped dielectric diffuse F0 split.
+    p.s.f90 = clamp(50.0 * f0Max, 0.0, 1.0);
     p.s.envSpec = (f0 * dfg.x + vec3(p.s.f90 * dfg.y)) * p.s.specScale;
-    const vec3 kD = max(vec3(1.0) - p.s.envSpec, vec3(0.0)) * (1.0 - metal);
+    const vec3 f0Diff = (metal < 0.05 && dielF0 > 0.04) ? ReflectivityF0Rough(mix(vec3(0.04), p.metalCol, metal), r) : f0;
+    const vec3 specScaleDiff = (metal < 0.05 && dielF0 > 0.04) ? (vec3(1.0) + f0Diff * (1.0 / ess - 1.0)) : p.s.specScale;
+    const vec3 envSpecDiff = (metal < 0.05 && dielF0 > 0.04) ? ((f0Diff * dfg.x + vec3(p.s.f90 * dfg.y)) * specScaleDiff) : p.s.envSpec;
+    const vec3 kD = max(vec3(1.0) - envSpecDiff, vec3(0.0)) * (1.0 - metal);
     p.s.diffuse = graded * kD * dfg.z;
     return p;
 }
@@ -252,10 +257,11 @@ PbrV2Pixel PbrV2Setup(vec3 graded, float metal, float r, float dielF0, vec3 N, v
 const float kPbrV2MatteF0 = 0.025;
 float PbrV2MatteRough(float r) { return r < 0.08 ? 0.78 : clamp(r, 0.55, 0.92); }
 
-// Unified IBL helpers (Lagarde 2014 dominant direction + premultiplied cube unpack + local-light energy match + SpecularOcc).
+// Unified IBL helpers (Lagarde 2014 Eq. 69 dominant direction + premultiplied cube unpack + local-light energy match + SpecularOcc).
 vec3 PbrV2DominantDir(vec3 N, vec3 V, float rough) {
-    const float f = rough * (sqrt(max(1.0 - rough, 0.0)) + rough);
-    return PbrNormalize(mix(reflect(-V, N), N, f));
+    const float s = clamp(1.0 - rough, 0.0, 1.0);
+    const float f = s * (sqrt(s) + rough);
+    return PbrNormalize(mix(N, reflect(-V, N), f));
 }
 float PbrV2CubeLod(float rough, float maxMip, float invCubeStrength) {
     return rough * maxMip * mix(invCubeStrength, 1.0, clamp((rough - 0.2) / 0.3, 0.0, 1.0));
@@ -315,26 +321,13 @@ vec3 PbrV2Light(PbrV2Pixel p, vec3 N, vec3 V, vec3 L, vec3 Lspec, float areaNorm
         const vec3 H = PbrNormalize(V + Lspec);
         const vec3 NxH = cross(N, H);
         const float VdotH = clamp(dot(V, H), 0.0, 1.0);
-        PbrSurf coat;
-        coat.diffuse = vec3(0.0);
-        coat.f0 = vec3(0.04);
-        coat.specScale = vec3(1.0);
-        coat.envSpec = vec3(0.0);
-        coat.alpha = PbrAlpha(0.06);
-        coat.a2 = coat.alpha * coat.alpha;
-        coat.NdotV = p.s.NdotV;
-        coat.visVBase = sqrt(coat.NdotV * coat.NdotV * (1.0 - coat.a2) + coat.a2);
-        coat.f90 = 1.0;
-        coat.chanFdV = 1.0;
-        coat.chanFdMix = 0.0;
-        coat.chanFbScale = 0.0;
-        coat.chanFbExp = -8.9;
+        const float coatAlpha = PbrAlpha(0.06);
         const float coatW = p.clearcoat * p.metal;
-        const float Fc = 0.04 + 0.96 * PbrPow5(1.0 - VdotH);
+        const float Fc = PbrCoatFresnel(0.04, VdotH);
         // The light's size against the coat's own (much narrower) lobe: sqrt(areaNorm) = alpha / alpha' gives the widening back.
         const float widen = areaNorm >= 1.0 ? 0.0 : p.s.alpha * (inversesqrt(max(areaNorm, 1.0e-8)) - 1.0);
-        const float coatRatio = coat.alpha / clamp(coat.alpha + widen, 1.0e-4, 1.0);
-        const float coatSpec = PbrSpecularLobe(coat, min(NdotLs, 1.0), clamp(dot(N, H), 0.0, 1.0), dot(NxH, NxH), VdotH, coatRatio * coatRatio).x * NdotLs;
+        const float coatRatio = coatAlpha / clamp(coatAlpha + widen, 1.0e-4, 1.0);
+        const float coatSpec = PbrCoatLobeH(0.04, 0.06, p.s.NdotV, NdotLs, clamp(dot(N, H), 0.0, 1.0), dot(NxH, NxH), VdotH, coatRatio * coatRatio);
         total = total * (1.0 - coatW * Fc) + vec3(coatSpec * coatW);
     }
     return total;
@@ -342,7 +335,8 @@ vec3 PbrV2Light(PbrV2Pixel p, vec3 N, vec3 V, vec3 L, vec3 Lspec, float areaNorm
 
 // A lamp with a bulb of some size (world units). toLamp: surface to the bulb's centre, not normalised.
 vec3 PbrV2Lamp(PbrV2Pixel p, vec3 N, vec3 V, vec3 toLamp, float dist, float bulbRadius) {
-    return PbrV2Light(p, N, V, toLamp * (1.0 / dist), PbrSphereSpecDir(N, V, toLamp, bulbRadius), PbrAreaNorm(p.s.alpha, bulbRadius / dist));
+    const float invDist = 1.0 / max(dist, 1.0e-4);
+    return PbrV2Light(p, N, V, toLamp * invDist, PbrSphereSpecDir(N, V, toLamp, bulbRadius), PbrAreaNorm(p.s.alpha, bulbRadius * invDist));
 }
 
 // Multi-layer weapon finish helpers (VmCoat): hue-adaptive multi-tone chameleon color shift + UV-locked micro-flake normal + sparkle + glossy clearcoat.
@@ -381,19 +375,20 @@ PbrV2Pixel PbrV2SetupCoat(vec3 graded, float metal, float r, float dielF0, vec3 
     const float NdotV = dot(N, V);
     if (allowNonMetalCoat && pearl > 0.001) {
         const vec3 chamBase = EvalChameleonColor(graded, max(NdotV, 0.0001), pearl, metal);
-        PbrV2Pixel p = PbrV2Setup(mix(graded, chamBase, 0.35), metal, r, dielF0, N, V, clearcoat, 0.0);
+        const vec3 blendedAlbedo = mix(graded, chamBase, 0.35);
+        PbrV2Pixel p = PbrV2Setup(blendedAlbedo, metal, r, dielF0, N, V, clearcoat, 0.0);
         p.metalCol = chamBase;
-        p.s = PbrSetup(mix(graded, chamBase, 0.35), ReflectivityF0Rough(mix(vec3(dielF0), p.metalCol, metal), r), metal, r, NdotV);
-        const float reflScale = clamp(1.0 + cb.pbrMath.y, 0.0, 2.0);
-        const float s1 = 1.0 - clamp(r, 0.0, 1.0);
-        const float f0Max = max(p.s.f0.x, max(p.s.f0.y, p.s.f0.z));
-        const float dielF90 = max(clamp(s1 * s1 * reflScale, 0.0, 1.0), f0Max);
-        const float metalF90 = mix(f0Max, p.s.f90, s1 * s1 * smoothstep(0.03, 0.25, f0Max));
-        p.s.f90 = mix(dielF90, metalF90, metal);
-        const vec3 dfg = PbrDfg(p.s.NdotV, r);
-        p.s.envSpec = (p.s.f0 * dfg.x + vec3(p.s.f90 * dfg.y)) * p.s.specScale;
-        const vec3 kD = max(vec3(1.0) - p.s.envSpec, vec3(0.0)) * (1.0 - metal);
-        p.s.diffuse = mix(graded, chamBase, 0.35) * kD * dfg.z;
+        if (metal > 0.001) {
+            const vec3 f0 = ReflectivityF0Rough(mix(vec3(dielF0), chamBase, metal), r);
+            const vec3 dfg = PbrDfg(p.s.NdotV, r);
+            const float ess = max(dfg.x + dfg.y, 1.0e-3);
+            p.s.f0 = f0;
+            p.s.specScale = vec3(1.0) + f0 * (1.0 / ess - 1.0);
+            p.s.f90 = clamp(50.0 * max(f0.x, max(f0.y, f0.z)), 0.0, 1.0);
+            p.s.envSpec = (f0 * dfg.x + vec3(p.s.f90 * dfg.y)) * p.s.specScale;
+            const vec3 kD = max(vec3(1.0) - p.s.envSpec, vec3(0.0)) * (1.0 - metal);
+            p.s.diffuse = blendedAlbedo * kD * dfg.z;
+        }
         if (clearcoat > 0.001) p.clearcoat = clearcoat;
         return p;
     }
@@ -448,28 +443,30 @@ vec3 PbrV2LightDualCoat(PbrV2Pixel p, vec3 N, vec3 Ncoat, vec3 V, vec3 L, vec3 L
         const vec3 NxH = cross(Ncoat, H);
         const float VdotH = clamp(dot(V, H), 0.0, 1.0);
         const float coatNdotV = clamp(dot(Ncoat, V), 1.0e-4, 1.0);
-        PbrSurf coat;
-        coat.diffuse = vec3(0.0);
-        coat.f0 = vec3(0.055);
-        coat.specScale = vec3(1.0);
-        coat.envSpec = vec3(0.0);
-        coat.alpha = PbrAlpha(0.028);
-        coat.a2 = coat.alpha * coat.alpha;
-        coat.NdotV = coatNdotV;
-        coat.visVBase = sqrt(coat.NdotV * coat.NdotV * (1.0 - coat.a2) + coat.a2);
-        coat.f90 = 1.0;
-        coat.chanFdV = 1.0;
-        coat.chanFdMix = 0.0;
-        coat.chanFbScale = 0.0;
-        coat.chanFbExp = -8.9;
+        const float coatAlpha = PbrAlpha(0.028);
         const float coatW = allowNonMetalCoat ? p.clearcoat : (p.clearcoat * p.metal);
-        const float Fc = 0.055 + 0.945 * PbrPow5(1.0 - VdotH);
+        const float Fc = PbrCoatFresnel(0.055, VdotH);
         const float widen = areaNorm >= 1.0 ? 0.0 : p.s.alpha * (inversesqrt(max(areaNorm, 1.0e-8)) - 1.0);
-        const float coatRatio = coat.alpha / clamp(coat.alpha + widen, 1.0e-4, 1.0);
-        const float coatSpec = PbrSpecularLobe(coat, min(NdotLs, 1.0), clamp(dot(Ncoat, H), 0.0, 1.0), dot(NxH, NxH), VdotH, coatRatio * coatRatio).x * NdotLs;
+        const float coatRatio = coatAlpha / clamp(coatAlpha + widen, 1.0e-4, 1.0);
+        const float coatSpec = PbrCoatLobeH(0.055, 0.028, coatNdotV, NdotLs, clamp(dot(Ncoat, H), 0.0, 1.0), dot(NxH, NxH), VdotH, coatRatio * coatRatio);
         total = total * (1.0 - coatW * Fc) + vec3(coatSpec * coatW * 1.85);
     }
     return total;
+}
+
+void ApplyPbrV2ClothSheen(inout vec3 total, vec3 albedo, vec3 N, vec3 V, vec3 L, float rough, float metal, float sheenStrength, vec3 rad) {
+    if (metal > 0.35 || sheenStrength <= 1.0e-4) return;
+    const float NdotL = dot(N, L);
+    if (!(NdotL > 0.0)) return;
+    const float NdotV = clamp(dot(N, V), 1.0e-4, 1.0);
+    const float clothW = clamp((1.0 - metal) * smoothstep(0.20, 0.55, rough) * sheenStrength, 0.0, 0.85);
+    if (clothW <= 1.0e-4) return;
+    const float albLuma = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
+    const vec3 sheenTint = mix(albedo, vec3(albLuma), 0.35);
+    const vec3 sheenCol = clamp(sheenTint * clothW, vec3(0.0), vec3(0.85));
+    const float sheenRough = clamp(max(rough, 0.45), 0.25, 1.0);
+    const float atten = PbrClothSheenAtten(sheenCol, sheenRough, NdotV, min(NdotL, 1.0));
+    total = total * atten + PbrClothSheenLobe(sheenCol, sheenRough, N, V, L) * rad;
 }
 
 const float kFdFoliageLeafBase = 16.0;
@@ -527,9 +524,9 @@ vec3 PBRSun(float metal, float r, vec3 baseColor, vec3 N, vec3 V, vec3 L, vec3 r
     const float LdotR = dot(toLight, mirrorDir);
     const vec3 offAxis = mirrorDir - LdotR * toLight;
     const vec3 offAxisDir = dot(offAxis, offAxis) > 1.0e-12 ? normalize(offAxis) : vec3(0.0);
-    const vec3 sunDirV = LdotR < discCos ? normalize(discCos * toLight + offAxisDir * discSin) : mirrorDir;
+    const vec3 sunDirV = LdotR < discCos ? safeNormalize(discCos * toLight + offAxisDir * discSin, toLight) : mirrorDir;
 
-    const vec3 halfV = normalize(viewV + sunDirV);
+    const vec3 halfV = safeNormalize(viewV + sunDirV, nrm);
     const float rawNdotS = shades(nrm, sunDirV);
     const float NdotS = max(rawNdotS, 0.00001);
     const float NdotV = max(shades(nrm, viewV), 0.00001);

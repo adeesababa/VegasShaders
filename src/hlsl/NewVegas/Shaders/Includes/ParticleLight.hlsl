@@ -43,7 +43,7 @@ float3 ParticleVertexLight(float3 cameraRelativePos) {
 float4 TESR_ParticleData : register(c168); // as above
 // UNOFFICIAL 2026-11-09 (roadmap track 3 bench): TESR_SunColor was pinned to c170, which HudRaindrops::SetDrawConstants writes on every
 // geometry pass (zero when dry) after the shader's constants are uploaded: the sun term read black on every particle and blood decal.
-// c192-c193: only bound by name elsewhere (ObjectDust, Skin), never written per draw.
+// c192-c193: only bound by name elsewhere (Skin), never written per draw.
 float4 TESR_SunColor : register(c192);     // rgb: the weather's sun (directional) colour
 #ifdef PARTICLE_SUN_PHASE
 float4 TESR_ParticlePhase : register(c193); // (not c171: BarrelHeat writes c171-c173 per draw) xyz: toward the sun (world), w: Henyey-Greenstein anisotropy g (0 = the flat SunShare)

@@ -228,11 +228,22 @@ void InstallCheck::OnPlugins(const std::vector<std::string>& plugins) {
 	gLoadedPlugins = plugins;
 	gPluginsSeen = true;
 	Clear("orphaned_shaders");
-	bool hasShaderLoader = false, hasDofFix = false;
+	Clear("alpha_fixes");
+	bool hasShaderLoader = false, hasDofFix = false, hasAlphaFixes = false;
 	for (const std::string& p : plugins) {
 		const std::string low = Lower(p);
 		if (low == "fallout shader loader.dll" || low == "shaderloader.dll") hasShaderLoader = true;
 		if (low.find("dof-fix") != std::string::npos || low.find("doffix") != std::string::npos) hasDofFix = true;
+		if (low == "alpha fixes.dll") hasAlphaFixes = true;
+	}
+	if (hasAlphaFixes) {
+		char fartIni[MAX_PATH] = {};
+		if (GetFullPathNameA("Data\\NVSE\\Plugins\\FART.ini", MAX_PATH, fartIni, nullptr) > 0 &&
+			GetPrivateProfileIntA("Main", "bAlphaBlendFix", 0, fartIni) != 0) {
+			Add(Level::Warning, "alpha_fixes",
+				"Alpha Fixes.dll has bAlphaBlendFix = 1 in Data\\NVSE\\Plugins\\FART.ini",
+				"bAlphaBlendFix = 1 forces opaque submeshes with fAlpha/fFadeAlpha < 1 into the transparent bucket (visor/shield transparency can bleed onto opaque armor and static parts). Set bAlphaBlendFix = 0 in Data\\NVSE\\Plugins\\FART.ini.");
+		}
 	}
 	if (hasShaderLoader && !hasDofFix && FileContains("Data\\Shaders\\Loose\\ISDOF.pso", "DepthParams")) {
 		Add(Level::Warning, "orphaned_shaders",

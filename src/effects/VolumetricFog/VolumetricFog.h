@@ -184,6 +184,7 @@ public:
 		bool shadow, IDirect3DTexture9* aoTexture);
 
 	void	RegisterTextures();
+	void	ReleaseResources();
 	bool	RenderDedicated(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget,
 		IDirect3DSurface9* RenderedSurface);
 	void Render(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget,

@@ -12,13 +12,16 @@ struct VSOUT
 float4 Blur3(float2 tex_uv, float2 upper_left, float2 lower_right) {
     float wts[1] = { 0.5f };
     float offs[1] = { 0.6f };
+    float2 half_texel = 0.5f * TESR_ShadowBlur.x;
+    float2 uv_min = upper_left + half_texel;
+    float2 uv_max = lower_right - half_texel;
     
     float2 ofs = BlurDirection * offs[0] * TESR_ShadowBlur.x;
 
-    float2 offset_uv = clamp(tex_uv.xy + ofs, upper_left, lower_right);
+    float2 offset_uv = clamp(tex_uv.xy + ofs, uv_min, uv_max);
     float4 pix = tex2Dlod(SourceBuffer, float4(offset_uv, 0.0f, 0.0f)) * wts[0];
     
-    offset_uv = clamp(tex_uv.xy - ofs, upper_left, lower_right);
+    offset_uv = clamp(tex_uv.xy - ofs, uv_min, uv_max);
     pix += tex2Dlod(SourceBuffer, float4(offset_uv, 0.0f, 0.0f)) * wts[0];
 
     return pix;
@@ -27,17 +30,20 @@ float4 Blur3(float2 tex_uv, float2 upper_left, float2 lower_right) {
 float4 Blur5(float2 tex_uv, float2 upper_left, float2 lower_right) {
     float wts[2] = { 0.2941176470f, 0.3529411764f };
     float offs[2] = { 0.0f, 1.3333333333f };
+    float2 half_texel = 0.5f * TESR_ShadowBlur.x;
+    float2 uv_min = upper_left + half_texel;
+    float2 uv_max = lower_right - half_texel;
     
-    float4 pix = tex2Dlod(SourceBuffer, float4(tex_uv.xy, 0.0f, 0.0f)) * wts[0];
+    float4 pix = tex2Dlod(SourceBuffer, float4(clamp(tex_uv.xy, uv_min, uv_max), 0.0f, 0.0f)) * wts[0];
     
     float2 ofs, offset_uv;
     for (int k = 1; k < 2; k++) {
         ofs = BlurDirection * offs[k] * TESR_ShadowBlur.x;
         
-        offset_uv = clamp(tex_uv.xy + ofs, upper_left, lower_right);
+        offset_uv = clamp(tex_uv.xy + ofs, uv_min, uv_max);
         pix += tex2Dlod(SourceBuffer, float4(offset_uv, 0.0f, 0.0f)) * wts[k];
         
-        offset_uv = clamp(tex_uv.xy - ofs, upper_left, lower_right);
+        offset_uv = clamp(tex_uv.xy - ofs, uv_min, uv_max);
         pix += tex2Dlod(SourceBuffer, float4(offset_uv, 0.0f, 0.0f)) * wts[k];
     }
     
@@ -47,17 +53,20 @@ float4 Blur5(float2 tex_uv, float2 upper_left, float2 lower_right) {
 float4 Blur9(float2 tex_uv, float2 upper_left, float2 lower_right) {
     float wts[3] = { 0.2270270270f, 0.3162162162f, 0.0702702703f };
     float offs[3] = { 0.0f, 1.3846153846f, 3.2307692308f };
+    float2 half_texel = 0.5f * TESR_ShadowBlur.x;
+    float2 uv_min = upper_left + half_texel;
+    float2 uv_max = lower_right - half_texel;
     
-    float4 pix = tex2Dlod(SourceBuffer, float4(tex_uv.xy, 0.0f, 0.0f)) * wts[0];
+    float4 pix = tex2Dlod(SourceBuffer, float4(clamp(tex_uv.xy, uv_min, uv_max), 0.0f, 0.0f)) * wts[0];
     
     float2 ofs, offset_uv;
     for (int k = 1; k < 3; k++) {
         ofs = BlurDirection * offs[k] * TESR_ShadowBlur.x;
         
-        offset_uv = clamp(tex_uv.xy + ofs, upper_left, lower_right);
+        offset_uv = clamp(tex_uv.xy + ofs, uv_min, uv_max);
         pix += tex2Dlod(SourceBuffer, float4(offset_uv, 0.0f, 0.0f)) * wts[k];
         
-        offset_uv = clamp(tex_uv.xy - ofs, upper_left, lower_right);
+        offset_uv = clamp(tex_uv.xy - ofs, uv_min, uv_max);
         pix += tex2Dlod(SourceBuffer, float4(offset_uv, 0.0f, 0.0f)) * wts[k];
     }
     

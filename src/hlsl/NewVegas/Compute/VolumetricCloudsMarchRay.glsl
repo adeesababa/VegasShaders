@@ -15,16 +15,14 @@ float Phase(float cosT, float g) {
 }
 
 vec4 MarchRay(vec3 dir, float jitter, float stepScale, bool fixedExit, bool towers) {
-    float steps = max(Steps * stepScale, 4.0);
-    // (2026-10-25 Towering, as the .fx) the storm techniques march with at least the 64 steps the D3D9 loop allows. UNOFFICIAL 2026-10-27
-    // (user: towering clouds noisy at Steps 256, "changing cloud steps seems to do nothing"): it was ALWAYS 64, whatever Steps said; here
-    // (no loop limit) Steps counts (the CPU's count, already a quarter more for each extra layer depth).
-    if (towers) steps = max(max(Steps, 64.0) * stepScale, 4.0);
+    // Cap march steps to prevent runaway stalls and allow clean early-out once opaque.
+    float steps = clamp(Steps * stepScale, 4.0, 96.0);
+    if (towers) steps = clamp(max(Steps, 64.0) * stepScale, 4.0, 96.0);
     vec3 camera = cb.cameraPosition.xyz * MetresPerUnit;
     float baseAbove = max(Base - camera.z, 50.0);
     float tStart = ShellDistance(dir.z, baseAbove);
     float tEnd = ShellDistance(dir.z, baseAbove + Thickness);
-    if (dir.z < -0.15 || tStart > MaxDistance) return vec4(0.0, 0.0, 0.0, 1.0);
+    if (dir.z < -0.15 || tStart > MaxDistance || Coverage <= 0.001 || Density <= 0.0001) return vec4(0.0, 0.0, 0.0, 1.0);
     tEnd = min(tEnd, tStart + 4.0 * Thickness + 8000.0);
     float dt = (tEnd - tStart) / steps;
 
@@ -37,47 +35,7 @@ vec4 MarchRay(vec3 dir, float jitter, float stepScale, bool fixedExit, bool towe
     vec3 skyLow = linearize(cb.horizonColor.rgb);
     vec3 ambientTop = skyTop * AmbientStrength * (1.0 - 0.4 * RainDark);
     vec3 ambientBottom = mix(skyLow, skyTop, 0.5) * AmbientStrength * 0.5 * (1.0 - 0.6 * RainDark);
-    // #if PHYSICAL_SKY_ON
-    if (pc.physicalSky != 0u && cb.physSky.x > 0.0) {
-        float share = cb.physSky.x, tint = cb.physSky.z, tableScale = 0.001 * cb.physSky.y;
-        vec3 through = exp(-AtmSunDepth(AtmGround + Base + 0.5 * Thickness, cb.physSkySun.z, cb.physSky.w));
-        vec3 physSun = luma(sun) * through / max(luma(through), 1e-4);
-        sun = mix(sun, mix(physSun, sun, tint), share);
-        // UNOFFICIAL PhysicalSkyLight (push physicalSkyLight): the sky light at the physical sky's own brightness, as the .fx; off, as before.
-        if (pc.physicalSkyLight != 0u) {
-            // Physical sky light (see VolumetricClouds.fx.hlsl): sky-view table radiance per unit sunlight, integrated over
-            // the hemisphere each part of the cloud faces, times the sunlight above the air. AmbientStrength: 1 = physical.
-            float sunTOA = luma(sun) / max(luma(through), 1e-4);
-            vec3 up = vec3(0.0);
-            for (int ub = 0; ub < 3; ub++) {
-                float bandV = ub == 0 ? 0.35 : (ub == 1 ? 0.632 : 0.882);
-                float bandW = ub == 2 ? 0.234 : 0.383;
-                up += (LINEAR_LOD(t_skyView, vec2(0.0, bandV)).rgb + LINEAR_LOD(t_skyView, vec2(0.5, bandV)).rgb
-                    + LINEAR_LOD(t_skyView, vec2(1.0, bandV)).rgb) * (bandW / 3.0);
-            }
-            up *= 0.001;
-            float groundAlbedo = cb.physSkySun.w > 0.0 ? cb.physSkySun.w : 0.3 /* ground reflectance when the physical sky sets none (desert soil) */;
-            vec3 sunAtGround = exp(-AtmSunDepth(AtmGround, cb.physSkySun.z, cb.physSky.w)) * max(cb.physSkySun.z, 0.0);
-            vec3 groundRad = groundAlbedo / AtmPi * (sunAtGround + AtmPi * up);
-            vec3 physTopAbs = up * (sunTOA * 2.0 * AtmPi);
-            vec3 physLowAbs = groundRad * (sunTOA * 2.0 * AtmPi);
-            vec3 physTop = mix(physTopAbs, luma(physTopAbs) * skyTop / max(luma(skyTop), 1e-6), tint);
-            vec3 physLow = mix(physLowAbs, luma(physLowAbs) * skyLow / max(luma(skyLow), 1e-6), tint);
-            ambientTop = mix(ambientTop, physTop * AmbientStrength * (1.0 - 0.4 * RainDark), share);
-            ambientBottom = mix(ambientBottom, physLow * AmbientStrength * (1.0 - 0.6 * RainDark), share);
-        }
-        else {
-            vec3 zenith = LINEAR_LOD(t_skyView, vec2(0.5, 1.0)).rgb * tableScale;
-            vec3 low = (LINEAR_LOD(t_skyView, vec2(0.0, 0.35)).rgb + LINEAR_LOD(t_skyView, vec2(0.5, 0.35)).rgb +
-                LINEAR_LOD(t_skyView, vec2(1.0, 0.35)).rgb) * (tableScale / 3.0);
-            zenith *= luma(skyTop) / max(luma(zenith), 1e-6);
-            low *= luma(skyLow) / max(luma(low), 1e-6);
-            vec3 physTop = mix(zenith, skyTop, tint);
-            vec3 physLow = mix(low, skyLow, tint);
-            ambientTop = mix(ambientTop, physTop * AmbientStrength * (1.0 - 0.4 * RainDark), share);
-            ambientBottom = mix(ambientBottom, mix(physLow, physTop, 0.5) * AmbientStrength * 0.5 * (1.0 - 0.6 * RainDark), share);
-        }
-    }
+    bool physSkyDone = !(pc.physicalSky != 0u && cb.physSky.x > 0.0);
     float lightStep = (towers ? BaseThickness : Thickness) / 12.0;   // (Towering: the ordinary clouds keep their light march)
     float lightRise = max(light.z, 0.1);
 
@@ -89,13 +47,7 @@ vec4 MarchRay(vec3 dir, float jitter, float stepScale, bool fixedExit, bool towe
     vec3 scattered = vec3(0.0);
     float transmittance = 1.0;
     float depthSum = 0.0, depthWeight = 0.0;
-    // The D3D9 technique March never leaves this loop early: the compiler writes its 'break' as 'break_ne -c, -c' (the same value
-    // on both sides, never taken; checked with fxc), so every ray runs all 64 steps. That is kept here (no exit unless fixedExit;
-    // or towers, since 2026-10-27).
-    // UNOFFICIAL 2026-10-26: Steps above 64 (Vulkan only: no unrolled loop here) march that many; up to 64 this is the D3D9 loop.
-    // (2026-10-27 Towering, as the .fx) the storm techniques always take the exit: a ray stops once the cloud is opaque.
-    float loopEnd = max(64.0, steps);
-    for (float i = 0.0; i < loopEnd && (!(fixedExit || towers) || !(i >= steps || transmittance < 0.01)); i += 1.0) {
+    for (float i = 0.0; i < steps && transmittance >= 0.01; i += 1.0) {
         float t = tStart + (i + jitter) * dt;
         float altitude = camera.z + t * dir.z + t * t / (2.0 * EarthRadius);
         float h = (altitude - Base) / Thickness;
@@ -103,6 +55,45 @@ vec4 MarchRay(vec3 dir, float jitter, float stepScale, bool fixedExit, bool towe
         float lod = saturate(t / 40000.0) * 2.0 * (1.0 - 0.5 * saturate(Sharpness));
         float density = CloudDensity(p, h, lod, false, towers);
         if (density > 0.0) {
+            // Defer SkyView LUT & Chapman atmosphere integrals until the ray actually hits a cloud (skips 100% on clear sky rays).
+            if (!physSkyDone) {
+                physSkyDone = true;
+                float share = cb.physSky.x, tint = cb.physSky.z, tableScale = 0.001 * cb.physSky.y;
+                vec3 through = exp(-AtmSunDepth(AtmGround + Base + 0.5 * Thickness, cb.physSkySun.z, cb.physSky.w));
+                vec3 physSun = luma(sun) * through / max(luma(through), 1e-4);
+                sun = mix(sun, mix(physSun, sun, tint), share);
+                if (pc.physicalSkyLight != 0u) {
+                    float sunTOA = luma(sun) / max(luma(through), 1e-4);
+                    vec3 up = vec3(0.0);
+                    for (int ub = 0; ub < 3; ub++) {
+                        float bandV = ub == 0 ? 0.35 : (ub == 1 ? 0.632 : 0.882);
+                        float bandW = ub == 2 ? 0.234 : 0.383;
+                        up += (LINEAR_LOD(t_skyView, vec2(0.0, bandV)).rgb + LINEAR_LOD(t_skyView, vec2(0.5, bandV)).rgb
+                            + LINEAR_LOD(t_skyView, vec2(1.0, bandV)).rgb) * (bandW / 3.0);
+                    }
+                    up *= 0.001;
+                    float groundAlbedo = cb.physSkySun.w > 0.0 ? cb.physSkySun.w : 0.3;
+                    vec3 sunAtGround = exp(-AtmSunDepth(AtmGround, cb.physSkySun.z, cb.physSky.w)) * max(cb.physSkySun.z, 0.0);
+                    vec3 groundRad = groundAlbedo / AtmPi * (sunAtGround + AtmPi * up);
+                    vec3 physTopAbs = up * (sunTOA * 2.0 * AtmPi);
+                    vec3 physLowAbs = groundRad * (sunTOA * 2.0 * AtmPi);
+                    vec3 physTop = mix(physTopAbs, luma(physTopAbs) * skyTop / max(luma(skyTop), 1e-6), tint);
+                    vec3 physLow = mix(physLowAbs, luma(physLowAbs) * skyLow / max(luma(skyLow), 1e-6), tint);
+                    ambientTop = mix(ambientTop, physTop * AmbientStrength * (1.0 - 0.4 * RainDark), share);
+                    ambientBottom = mix(ambientBottom, physLow * AmbientStrength * (1.0 - 0.6 * RainDark), share);
+                }
+                else {
+                    vec3 zenith = LINEAR_LOD(t_skyView, vec2(0.5, 1.0)).rgb * tableScale;
+                    vec3 low = (LINEAR_LOD(t_skyView, vec2(0.0, 0.35)).rgb + LINEAR_LOD(t_skyView, vec2(0.5, 0.35)).rgb +
+                        LINEAR_LOD(t_skyView, vec2(1.0, 0.35)).rgb) * (tableScale / 3.0);
+                    zenith *= luma(skyTop) / max(luma(zenith), 1e-6);
+                    low *= luma(skyLow) / max(luma(low), 1e-6);
+                    vec3 physTop = mix(zenith, skyTop, tint);
+                    vec3 physLow = mix(low, skyLow, tint);
+                    ambientTop = mix(ambientTop, physTop * AmbientStrength * (1.0 - 0.4 * RainDark), share);
+                    ambientBottom = mix(ambientBottom, mix(physLow, physTop, 0.5) * AmbientStrength * 0.5 * (1.0 - 0.6 * RainDark), share);
+                }
+            }
             float opticalDepth = 0.0;
             float reach = 0.0;
             if (towers) {

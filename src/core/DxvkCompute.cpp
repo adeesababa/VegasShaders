@@ -39,6 +39,9 @@ namespace {
 			sPipelineNames[pipeline] = name;
 	}
 
+	IDirect3DPixelShader9* sLandLastShader = nullptr;
+	int sLandLastLayers = 0;
+
 	GpuTimer* TimerForPipeline(ID3D9NvrExtPipeline* pipeline) {
 		if (!sSpvTiming || !sSpvDevice || !pipeline) return nullptr;
 		auto it = sSpvTimers.find(pipeline);
@@ -205,6 +208,12 @@ void DxvkCompute::Initialize(IDirect3DDevice9* device) {
 
 const char* DxvkCompute::Status() {
 	return StatusText;
+}
+
+void DxvkCompute::UnregisterPipeline(ID3D9NvrExtPipeline* Pipeline) {
+	if (!Pipeline) return;
+	sPipelineNames.erase(Pipeline);
+	sSpvTimers.erase(Pipeline);
 }
 
 void DxvkCompute::Fail(const char* Reason) {
@@ -945,14 +954,21 @@ void DxvkCompute::NoteLandPixelShader(IDirect3DPixelShader9* Shader, const D3DXM
 	if (Shader && layers >= 1 && layers <= 7) LandPixelShaders.emplace_back(Shader, layers);
 }
 
+void DxvkCompute::ForgetLandPixelShader(IDirect3DPixelShader9* Shader) {
+	if (!Shader) return;
+	if (sLandLastShader == Shader) { sLandLastShader = nullptr; sLandLastLayers = 0; }
+	LandPixelShaders.erase(
+		std::remove_if(LandPixelShaders.begin(), LandPixelShaders.end(),
+			[Shader](const auto& entry) { return entry.first == Shader; }),
+		LandPixelShaders.end());
+}
+
 int DxvkCompute::LandLayersOf(IDirect3DPixelShader9* Shader) {
-	static IDirect3DPixelShader9* last = nullptr;
-	static int lastLayers = 0;
-	if (Shader == last) return lastLayers;
-	last = Shader;
-	lastLayers = 0;
-	for (const auto& entry : LandPixelShaders) if (entry.first == Shader) { lastLayers = entry.second; break; }
-	return lastLayers;
+	if (Shader == sLandLastShader) return sLandLastLayers;
+	sLandLastShader = Shader;
+	sLandLastLayers = 0;
+	for (const auto& entry : LandPixelShaders) if (entry.first == Shader) { sLandLastLayers = entry.second; break; }
+	return sLandLastLayers;
 }
 
 bool DxvkCompute::DisplaceShadowsWanted() {

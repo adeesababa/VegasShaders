@@ -67,7 +67,7 @@ vec2 PackedSSAOValues(vec2 uv) {
         vec3 randomScale = random(uv * float(i) / 2.0);
         sampleX *= randomScale;
         sampleY *= randomScale;
-        float scale = mix(bias, 1.0, pows(1.0 + float(i) / float(kernelSize), 2.0));
+        float scale = mix(bias, 1.0, pows(float(i) / float(kernelSize), 2.0));
         sampleX *= scale * (dot(normal, sampleX) < 0.0 ? -1.0 : 1.0);
         sampleY *= scale * (dot(normal, sampleY) < 0.0 ? -1.0 : 1.0);
 

@@ -1,5 +1,5 @@
 #include "RenderPass.h"
-#include "ClothWind.h"
+#include "PipboyFit.h"
 #include "PlantWind.h"	// UNOFFICIAL 2026-10-20 plant wind: a static plant's shadow moves with it
 #include "ShadowBoneUpload.h"
 #include "LeanHooks.h"	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the cube passes' lean constants and the one-call bone upload
@@ -189,7 +189,7 @@ static const NiSourceTexture* WindTexture(NiGeometry* caster, bool& noTexture) {
 }
 
 static bool WindLeavesStill(NiGeometry* caster) {
-	if (caster->skinInstance || ClothWind::NonZeroSent || ClothWind::ActiveWeights || ClothWind::ActiveWalk || ClothWind::ActiveSkin || ClothWind::ActiveStill)
+	if (caster->skinInstance || PlantWind::NonZeroSent)
 		return false;
 	const int generation = TheShaderManager->Effects.ShadowsExteriors->Settings.OrthoMap.SkySettingsGeneration;
 	if (generation != StillGeneration) {
@@ -203,30 +203,27 @@ static bool WindLeavesStill(NiGeometry* caster) {
 	return entry.texture == diffuse && entry.still && entry.path == diffuse->ddsPath1;
 }
 
-// After the normal calls for a caster WindLeavesStill did not clear: what their caches now say about its texture.
+// After the normal calls for a caster WindLeavesStill did not clear: what PlantWind's cache now says about its texture.
 static void LearnWindVerdict(NiGeometry* caster) {
 	if (caster->skinInstance) return;
 	bool noTexture;
 	const NiSourceTexture* diffuse = WindTexture(caster, noTexture);
 	if (!diffuse) return;
-	auto cloth = ClothWind::ByTexture.find(diffuse);
 	auto plant = PlantWind::ByTexture.find(diffuse);
-	if (cloth == ClothWind::ByTexture.end() || plant == PlantWind::ByTexture.end()) return;	// a call returned before its verdict
-	if (cloth->second.first != diffuse->ddsPath1 || plant->second.first != diffuse->ddsPath1) return;
+	if (plant == PlantWind::ByTexture.end()) return;	// a call returned before its verdict
+	if (plant->second.first != diffuse->ddsPath1) return;
 	StillTexture& entry = StillTextures[StillSlot(diffuse)];
 	entry.texture = diffuse;
 	entry.path = diffuse->ddsPath1;
-	entry.still = !cloth->second.second && !plant->second.second;
+	entry.still = !plant->second.second;
 }
 
-// UNOFFICIAL 2026-10-31 SunLayers: true when the cloth or plant wind moves this caster's texture (their own verdicts, filled by
+// UNOFFICIAL 2026-10-31 SunLayers: true when plant wind moves this caster's texture (its own verdict, filled by
 // ForGeometry; an unknown texture counts as still).
 static bool WindMoves(NiGeometry* caster) {
 	bool noTexture;
 	const NiSourceTexture* diffuse = WindTexture(caster, noTexture);
 	if (!diffuse) return false;
-	auto cloth = ClothWind::ByTexture.find(diffuse);
-	if (cloth != ClothWind::ByTexture.end() && cloth->second.second && cloth->second.first == diffuse->ddsPath1) return true;
 	auto plant = PlantWind::ByTexture.find(diffuse);
 	return plant != PlantWind::ByTexture.end() && plant->second.second && plant->second.first == diffuse->ddsPath1;
 }
@@ -275,9 +272,8 @@ void RenderPass::RenderAccum() {
 #if NVR_TEST_TOOLS
 		if (stats) t2 = SunShadowStats::Now();
 #endif
-		if (!leanWind || !WindLeavesStill(caster)) {	// (2026-11-30 LeanHooks: leanWind, which is Lean: the cube passes keep both calls)
-			ClothWind::ForGeometry(TheRenderManager->device, caster, true, FirstPerson);	// UNOFFICIAL cloth wind: the cloth's shadow moves with it
-			PlantWind::ForGeometry(TheRenderManager->device, caster, true, FirstPerson);	// UNOFFICIAL 2026-10-20 plant wind: so does a static plant's
+		if (!leanWind || !WindLeavesStill(caster)) {	// (2026-11-30 LeanHooks: leanWind, which is Lean: the cube passes keep the call)
+			PlantWind::ForGeometry(TheRenderManager->device, caster, true, FirstPerson);	// UNOFFICIAL 2026-10-20 plant wind: a static plant's shadow moves with it
 			if (leanWind) LearnWindVerdict(caster);
 		}
 		if (LayerMode == 1 && (caster->skinInstance || this == LayerTreePass || WindMoves(caster))) {	// UNOFFICIAL 2026-10-31 SunLayers
@@ -285,7 +281,7 @@ void RenderPass::RenderAccum() {
 			if (owner != LayerGeoRef.end() && owner->second) {	// (land and LOD have no reference: drawn, as still)
 				if (LayerMovingRefs) LayerMovingRefs->insert(owner->second);
 				LayerHeldBack++;
-				ClothWind::AfterDraw(TheRenderManager->device);
+				PlantWind::AfterDraw(TheRenderManager->device);
 				continue;
 			}
 		}
@@ -302,7 +298,7 @@ void RenderPass::RenderAccum() {
 		}
 
 		RenderGeometry(caster);
-		ClothWind::AfterDraw(TheRenderManager->device);	// UNOFFICIAL 2026-10-19: no cloth values left behind for other draws
+		PlantWind::AfterDraw(TheRenderManager->device);	// UNOFFICIAL 2026-10-19: no plant wind values left behind for other draws
 #if NVR_TEST_TOOLS
 		if (stats) {
 			const unsigned long long t4 = SunShadowStats::Now();
@@ -365,9 +361,9 @@ void RenderPass::DrawGeometryBuffer(NiGeometry* caster, NiGeometryBufferData* bu
 
 	uint16_t dirtyFlags = caster->geomData->m_usDirtyFlags;
 	NiTriStrips* strips = caster->IsTriStrips();
-	// RenderTriStripsAlt (0xE74840) / RenderTriShapeAlt (0xE745A0), through ClothWind::OnlyRender (UNOFFICIAL 2026-10-20: with still
-	// cloth's per-vertex weights in stream 1 when ForGeometry chose them; else exactly these calls)
-	ClothWind::OnlyRender(strips != nullptr, NiDX9Renderer::GetSingleton(), caster);
+	typedef void(__thiscall* OnlyRenderFn)(void*, NiGeometry*);
+	const OnlyRenderFn fn = strips ? (OnlyRenderFn)0x00E74840 : (OnlyRenderFn)0x00E745A0;
+	fn(NiDX9Renderer::GetSingleton(), caster);
 	// Add back the dirty flag that are reset with vanilla render functions.
 	caster->geomData->m_usDirtyFlags = dirtyFlags;
 }
@@ -378,7 +374,7 @@ void RenderPass::DrawSkinnedGeometryBuffer(NiGeometry* caster, NiGeometryBufferD
 #if NVR_TEST_TOOLS
 	if (SunShadowStats::Current) SunShadowStats::Current->partitions++;
 #endif
-	ClothWind::DrawPartition(NiDX9Renderer::GetSingleton(), buffers, slice, nullptr);  // DrawSkinnedGeometry (0xE6D310; UNOFFICIAL 2026-10-19: with worn cloth's per-vertex weights in stream 1 when ForGeometry chose them)
+	PipboyFit::DrawPartition(NiDX9Renderer::GetSingleton(), buffers, slice, nullptr);  // DrawSkinnedGeometry (0xE6D310)
 }
 
 
@@ -497,6 +493,14 @@ int SkinnedGeoShadowRenderPass::TestObject(NiGeometry* caster) {
 	if (skin->IsKindOf<BSDismemberSkinInstance>() && !((BSDismemberSkinInstance*)skin)->IsRenderable)
 		return 2; // claimed as skinned geometry, nothing to draw
 
+	// UNOFFICIAL 2026-12-12 (owner: a long sun shadow with nothing standing there, after gibbing ghouls; reproducible): the game's blood
+	// and bullet marks on bodies are skinned meshes named "Decal", without the decal shader flags CheckShaderFlags looks for. The 12:51
+	// log caught one whose "Bip01 Head" bone was ~1200 units from the mark (the head blown away): its triangles stretch from the body
+	// to the head and cast a long wedge. A mark on a surface casts nothing: claimed here, so every shadow route (sun cascades, the
+	// one-walk cascades, lamp cubes) leaves it out.
+	if (caster->m_pcName && caster->m_pcName[0] == 'D' && !strcmp(caster->m_pcName, "Decal"))
+		return 2;
+
 	// only accum if valid data present; claimed in any case because we still found skinned geo either way
 	if (caster->skinInstance->SkinPartition && caster->skinInstance->SkinPartition->Partitions)
 		return 1;
@@ -562,6 +566,66 @@ static void UploadPartitionBones(NiSkinInstance* skin, NiSkinPartition::Partitio
 	if (LeanBoneLimit && 9 + 3 * (UInt32)part->Bones > LeanBoneLimit) VertexRun.valid = false;
 }
 
+// UNOFFICIAL 2026-12-12 (owner: a wide sun shadow with nothing standing there, once dead ghouls piled up / gibbed): a log line, once
+// per mesh (40 in all), for a skinned caster whose bones the shadow draw is about to use lie where no body can be: a bone object more
+// than 1200 units from the mesh, or a bone matrix with a non-finite value, a scale past 8, or a translation more than 400 units from
+// the mesh's other bones (the matrices are measured from the camera, not the mesh: the 12-12 12:26 log). Reads only.
+static bool SkinShadowSuspect(NiGeometry* caster, NiSkinInstance* skin, char* why, size_t whySize) {
+	__try {
+		const NiPoint3 at = caster->m_worldTransform.pos;
+		const UInt32 bones = (std::min)(skin->Bones, (UInt32)256);
+		float worst = 0.0f; int worstBone = -1; const char* kind = "";
+		// the middle of the bones' matrix translations (min/max box), for the spread test
+		float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
+		if (skin->BoneMatrixes)
+			for (UInt32 b = 0; b < bones; b++) {
+				const float* m = (const float*)skin->BoneMatrixes + b * 12;
+				const float t[3] = { m[3], m[7], m[11] };
+				for (int k = 0; k < 3; k++) if (isfinite(t[k])) { lo[k] = (std::min)(lo[k], t[k]); hi[k] = (std::max)(hi[k], t[k]); }
+			}
+		const float mid[3] = { 0.5f * (lo[0] + hi[0]), 0.5f * (lo[1] + hi[1]), 0.5f * (lo[2] + hi[2]) };
+		for (UInt32 b = 0; b < bones; b++) {
+			NiAVObject* bo = skin->BoneObjects ? skin->BoneObjects[b] : nullptr;
+			if (bo) {
+				const float dx = bo->m_worldTransform.pos.x - at.x, dy = bo->m_worldTransform.pos.y - at.y, dz = bo->m_worldTransform.pos.z - at.z;
+				const float d = sqrtf(dx * dx + dy * dy + dz * dz);
+				if (!isfinite(d) || d > 1200.0f) { if (!isfinite(d) || d > worst) { worst = isfinite(d) ? d : 1e30f; worstBone = (int)b; kind = "bone object far from the mesh"; } }
+			}
+			if (skin->BoneMatrixes) {
+				const float* m = (const float*)skin->BoneMatrixes + b * 12;
+				bool bad = false;
+				for (int k = 0; k < 12; k++) if (!isfinite(m[k])) bad = true;
+				const float tx = m[3] - mid[0], ty = m[7] - mid[1], tz = m[11] - mid[2];
+				const float t = sqrtf(tx * tx + ty * ty + tz * tz);
+				const float s = sqrtf(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
+				if (bad || t > 400.0f || s > 8.0f) {
+					const float v = bad ? 1e30f : (std::max)(t, s * 150.0f);
+					if (v > worst) { worst = v; worstBone = (int)b; kind = bad ? "bone matrix not finite" : t > 400.0f ? "bone matrix far from the other bones" : "bone matrix stretched"; }
+				}
+			}
+		}
+		if (worstBone < 0) return false;
+		NiAVObject* bo = skin->BoneObjects ? skin->BoneObjects[worstBone] : nullptr;
+		const float* m = skin->BoneMatrixes ? (const float*)skin->BoneMatrixes + worstBone * 12 : nullptr;
+		_snprintf_s(why, whySize, _TRUNCATE, "mesh \"%s\" under \"%s\" at %.0f %.0f %.0f, %u bones: %s, bone %d \"%s\" (object at %.0f %.0f %.0f; matrix t %.0f %.0f %.0f, row 0 %.2f %.2f %.2f)",
+			caster->m_pcName ? caster->m_pcName : "", skin->RootParent && skin->RootParent->m_pcName ? skin->RootParent->m_pcName : "",
+			at.x, at.y, at.z, bones, kind, worstBone, bo && bo->m_pcName ? bo->m_pcName : "",
+			bo ? bo->m_worldTransform.pos.x : 0.0f, bo ? bo->m_worldTransform.pos.y : 0.0f, bo ? bo->m_worldTransform.pos.z : 0.0f,
+			m ? m[3] : 0.0f, m ? m[7] : 0.0f, m ? m[11] : 0.0f, m ? m[0] : 0.0f, m ? m[1] : 0.0f, m ? m[2] : 0.0f);
+		return true;
+	} __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+static void SkinShadowCheck(NiGeometry* caster, NiSkinInstance* skin) {
+	static NiGeometry* logged[40] = {};
+	static int count = 0;
+	if (count >= 40) return;
+	for (int i = 0; i < count; i++) if (logged[i] == caster) return;
+	char why[600];
+	if (!SkinShadowSuspect(caster, skin, why, sizeof(why))) return;
+	logged[count++] = caster;
+	Logger::Log("UNOFFICIAL Sun shadow: a body part with bones in odd places is drawn into the shadow maps: %s", why);
+}
+
 void SkinnedGeoShadowRenderPass::RenderGeometry(NiGeometry* caster) {
 	NiGeometryData* data = caster->geomData;
 	NiGeometryBufferData* buffer = data->m_pkBuffData;
@@ -573,6 +637,7 @@ void SkinnedGeoShadowRenderPass::RenderGeometry(NiGeometry* caster) {
 
 	NiSkinPartition* partitions = skin->SkinPartition;
 	TheRenderManager->CalculateBoneMatrixes(skin, &caster->m_worldTransform);
+	SkinShadowCheck(caster, skin);	// UNOFFICIAL 2026-12-12: log only
 
 	if (skin->SkinToWorldWorldToSkin)
 		memcpy(&TheShaderManager->Effects.ShadowsExteriors->Constants.ShadowWorld, skin->SkinToWorldWorldToSkin, 0x40);

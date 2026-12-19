@@ -32,11 +32,13 @@
 #include "../../core/PassSums.h"
 #include "../../core/LampsInOnePass.h"
 #include "../../core/OnePassDepth.h"	// UNOFFICIAL 2026-10-26 LampsDepthFirst: the one many-lamp passes drawn depth first
-#include "../../core/ClothWind.h"
+#include "../../core/ClothTag.h"
+#include "../../core/PipboyFit.h"
 #include "../../core/PlantWind.h"	// UNOFFICIAL 2026-10-20 plant wind ([Shaders.Plants.Wind])
 #include "../../core/EffectSelfTest.h"
 #include "../../core/MaterialRules.h"
 #include "../../core/EyeMesh.h"	// UNOFFICIAL 2026-12-09: eyes without the eye flag (Character Kit Remake)
+#include "../../core/MaterialResolver.h"
 #include "../../core/MaterialEditor.h"
 #include "../../core/PbrPop.h"	// UNOFFICIAL 2026-10-18 PBR pop-in: SpecularFade, SpecularLODPasses (+ test diagnostic)
 #include "../../core/CasterView.h"	// UNOFFICIAL 2026-10-28, diagnostic: which objects cast into the sun cascade that covers them
@@ -44,6 +46,7 @@
 #define MIXCHECK_IMPLEMENTATION	// UNOFFICIAL 2026-10-30 NvrDxvkMixCheck: the check's bodies are compiled here, once
 #include "../../core/MixCheck.h"
 #include "../../core/CapturedNormals.h"	// UNOFFICIAL 2026-10-28 CapturedNormals: the main list's surfaces write their smooth normals
+#include "../../core/MaterialPayload.h"
 #include "../../core/VmCoat.h"
 #include "../../core/GBufferCensus.h"	// UNOFFICIAL 2026-11-14 GBufferCensus (test only): every draw of one frame by place, shader, blend and G-buffer write
 #include "../../core/PassSort.h"	// UNOFFICIAL 2026-11-14 PassSort (test only): pass 0xFC sorted by mesh before the main list (FD-BATCH-DESIGN.md iv)
@@ -58,6 +61,7 @@
 #include "../../core/DeferredFirstPerson.h"	// UNOFFICIAL 2026-11-15 the first-person view model through the deferred renderer (+ GearWeather)
 #include "../../core/WorldSurface.h"	// UNOFFICIAL 2026-11-24 world-space detail & weathering over deferred world surfaces
 #include "../../core/BloodFluid.h"	// UNOFFICIAL 2026-11-28 FP32 Vulkan compute viscous blood fluid sim + deferred G-buffer injection
+#include "../../core/HudRainWorld.h"	// UNOFFICIAL 2026-12-08 deferred world-object raindrops (AllObjects) via Vulkan compute
 #include "../../core/DeferredTransparents.h"	// UNOFFICIAL 2026-11-15 forward+ for the blended list ([Main.Main.Quality] DeferredTransparents)
 #include "../../core/DeferredDepth.h"	// UNOFFICIAL 2026-11-14 DeferredDepth: the world depth for the deferred passes
 #include "../../core/Occlusion.h"	// UNOFFICIAL 2026-11-29 Occlusion: the occluder grid after the depth copy
@@ -86,7 +90,6 @@ void HdrOutputNoteDesktop() { HdrOutput::NoteDesktop(); }	// UNOFFICIAL 2026-10-
 #include "../../core/AlphaHash.h"	// UNOFFICIAL 2026-11-03 SmoothCutouts
 #include "../../core/NpcCharacterMaps.h"	// UNOFFICIAL 2026-11-08 CharacterShadowMapNpcs: an NPC's draws get its own character map
 #include "../../core/CharacterObjectReach.h"	// UNOFFICIAL 2026-10-23 CharacterObjectReach: head/face/headgear object draws flagged (c204)
-#include "../../core/DustDraw.h"	// 2026-11-04 dust on top surfaces: static world draws flagged (b14)
 #include "../../core/DxvkCompute.h"	// UNOFFICIAL 2026-10-26: DXVK PROFILE lines (F10 profiling on NVR DXVK 1.5)
 #include "../../core/DxvkLoader.h"
 #include "../../core/ShadowAtlas.h"	// UNOFFICIAL 2026-10-30 ShadowAtlas (WorldStartConvert)
@@ -120,7 +123,8 @@ static void EndPreSceneTimer() {
 
 // UNOFFICIAL 2026-11-21: per-draw 3D menu isolation around TESMain::DrawWorldMenu3D (0x008703BC -> 0x00872940).
 static UInt32 gMenu3DTarget = 0;
-static UInt32 gMenu3DReturn = 0;
+static UInt32 gMenu3DRetTmp = 0;
+static UInt32 gMenu3DReturns[16] = {};
 static volatile LONG gMenu3DDepth = 0;
 // UNOFFICIAL 2026-11-22: guard around ProcessImageSpaceShaders so Tonemapping (IS*) never gets treated as a 3D menu draw.
 static volatile LONG gInImageSpaceDepth = 0;
@@ -131,11 +135,29 @@ struct ImageSpaceScope {
 
 static __declspec(naked) void DrawWorldMenu3DCallHook() {
 	__asm {
-		pop     dword ptr [gMenu3DReturn]
+		pop     dword ptr [gMenu3DRetTmp]
+		pushfd
+		push    eax
+		push    ecx
+		mov     eax, dword ptr [gMenu3DDepth]
+		and     eax, 15
+		mov     ecx, dword ptr [gMenu3DRetTmp]
+		mov     dword ptr [gMenu3DReturns + eax*4], ecx
 		inc     dword ptr [gMenu3DDepth]
+		pop     ecx
+		pop     eax
+		popfd
 		call    dword ptr [gMenu3DTarget]
+		pushfd
+		push    eax
 		dec     dword ptr [gMenu3DDepth]
-		jmp     dword ptr [gMenu3DReturn]
+		mov     eax, dword ptr [gMenu3DDepth]
+		and     eax, 15
+		mov     eax, dword ptr [gMenu3DReturns + eax*4]
+		mov     dword ptr [gMenu3DRetTmp], eax
+		pop     eax
+		popfd
+		jmp     dword ptr [gMenu3DRetTmp]
 	}
 }
 
@@ -180,13 +202,35 @@ bool IsInVanillaDoFDepthPass() {
 
 #define DEFINE_DOF_DEPTH_STUB(N) \
 	static UInt32 gDoFDepthTarget##N = 0; \
-	static UInt32 gDoFDepthReturn##N = 0; \
+	static UInt32 gDoFDepthRetTmp##N = 0; \
+	static UInt32 gDoFDepthReturns##N[16] = {}; \
+	static volatile LONG gDoFDepthIdx##N = 0; \
 	static __declspec(naked) void DoFDepthCallHook##N() { \
-		__asm { pop dword ptr [gDoFDepthReturn##N] } \
+		__asm { pop dword ptr [gDoFDepthRetTmp##N] } \
+		__asm { pushfd } \
+		__asm { push eax } \
+		__asm { push ecx } \
+		__asm { mov eax, dword ptr [gDoFDepthIdx##N] } \
+		__asm { and eax, 15 } \
+		__asm { mov ecx, dword ptr [gDoFDepthRetTmp##N] } \
+		__asm { mov dword ptr [gDoFDepthReturns##N + eax*4], ecx } \
+		__asm { inc dword ptr [gDoFDepthIdx##N] } \
 		__asm { inc dword ptr [gInDoFDepthDepth] } \
+		__asm { pop ecx } \
+		__asm { pop eax } \
+		__asm { popfd } \
 		__asm { call dword ptr [gDoFDepthTarget##N] } \
+		__asm { pushfd } \
+		__asm { push eax } \
 		__asm { dec dword ptr [gInDoFDepthDepth] } \
-		__asm { jmp dword ptr [gDoFDepthReturn##N] } \
+		__asm { dec dword ptr [gDoFDepthIdx##N] } \
+		__asm { mov eax, dword ptr [gDoFDepthIdx##N] } \
+		__asm { and eax, 15 } \
+		__asm { mov eax, dword ptr [gDoFDepthReturns##N + eax*4] } \
+		__asm { mov dword ptr [gDoFDepthRetTmp##N], eax } \
+		__asm { pop eax } \
+		__asm { popfd } \
+		__asm { jmp dword ptr [gDoFDepthRetTmp##N] } \
 	}
 
 DEFINE_DOF_DEPTH_STUB(0)
@@ -195,7 +239,9 @@ DEFINE_DOF_DEPTH_STUB(1)
 
 // UNOFFICIAL 2026-12-08: isolate FOVATSEffectManager::DrawTargetToTexture (0x008741AF -> 0x00800F30) from World G-buffer / Deferred spans.
 static UInt32 gVatsTargetTarget = 0;
-static UInt32 gVatsTargetReturn = 0;
+static UInt32 gVatsTargetRetTmp = 0;
+static UInt32 gVatsTargetReturns[16] = {};
+static volatile LONG gVatsTargetIdx = 0;
 static volatile LONG gInVatsTargetDraw = 0;
 static bool gVatsSavedSkinWorld = false;
 static bool gVatsSavedReflWriting = false;
@@ -204,11 +250,16 @@ static void __cdecl VatsTargetLeave();
 
 static __declspec(naked) void VatsTargetDrawCallHook() {
 	__asm {
-		pop     dword ptr [gVatsTargetReturn]
+		pop     dword ptr [gVatsTargetRetTmp]
 		pushfd
 		push    eax
 		push    ecx
 		push    edx
+		mov     eax, dword ptr [gVatsTargetIdx]
+		and     eax, 15
+		mov     ecx, dword ptr [gVatsTargetRetTmp]
+		mov     dword ptr [gVatsTargetReturns + eax*4], ecx
+		inc     dword ptr [gVatsTargetIdx]
 		call    VatsTargetEnter
 		pop     edx
 		pop     ecx
@@ -220,11 +271,16 @@ static __declspec(naked) void VatsTargetDrawCallHook() {
 		push    ecx
 		push    edx
 		call    VatsTargetLeave
+		dec     dword ptr [gVatsTargetIdx]
+		mov     eax, dword ptr [gVatsTargetIdx]
+		and     eax, 15
+		mov     eax, dword ptr [gVatsTargetReturns + eax*4]
+		mov     dword ptr [gVatsTargetRetTmp], eax
 		pop     edx
 		pop     ecx
 		pop     eax
 		popfd
-		jmp     dword ptr [gVatsTargetReturn]
+		jmp     dword ptr [gVatsTargetRetTmp]
 	}
 }
 
@@ -966,9 +1022,11 @@ static void PrepareSceneCameras() {
 
 using RenderMethod = void(__thiscall*)(Main*, BSRenderedTexture*, int, int);
 RenderMethod Render = reinterpret_cast<RenderMethod>(Hooks::Render);
-static bool MaterialWFor(const void* Pass, float& w, bool inSpan, int ruleHint = -1);	// UNOFFICIAL 2026-11-15 (below, MaterialForPass): c211.w for MergeCopies' key (2026-11-30 LeanHooks: ruleHint, MergeCopies' -1)
+static bool MaterialWFor(const void* Pass, float& w, bool inSpan, int ruleHint = -1, int hangsHint = -1);	// UNOFFICIAL 2026-11-15 (below, MaterialForPass): c211.w for MergeCopies' key (2026-11-30 LeanHooks: ruleHint, MergeCopies' -1)
 static bool GpuWorldSkipMaterial(NiGeometry* geometry, const NiSourceTexture* diffuse);
 static void GpuWorldQueryMaterial(NiGeometry* geometry, const NiSourceTexture* diffuse, bool hangsOnSkeleton, GpuDrivenWorld::MaterialInfo& out);
+static void GpuWorldTouchRmaos(const NiSourceTexture* diffuse);
+static UInt64 GpuWorldDynamicStateKey();
 
 // UNOFFICIAL 2026-11-28 (deepprobe-live): the test build's own stack samplers run until the game exits; the Performance probe must not
 // start a second sampler beside them (DeepProbe.h, StartCapture).
@@ -1082,9 +1140,8 @@ void __fastcall RenderHook(Main* This, UInt32 edx, BSRenderedTexture* RenderedTe
 	LampScissor::BeginFrame();	// UNOFFICIAL: LampScissor
 	OnePassDepth::BeginFrame(TheRenderManager->device);	// UNOFFICIAL 2026-10-26 LampsDepthFirst
 	PassSums::BeginFrame(PassSums::ModeFromSettings());	// UNOFFICIAL ExactPassSums, and 2026-10-21 LampSums (the extra lamp passes summed in linear light)
-	ClothWind::BeginFrame(Tes ? Tes->sky : nullptr, TheShaderManager->GameState.isExterior);	// UNOFFICIAL cloth wind
 	PipboyFit::BeginFrame();	// UNOFFICIAL 2026-11-03 PipboyFit
-	PlantWind::BeginFrame(Tes ? Tes->sky : nullptr, TheShaderManager->GameState.isExterior);	// UNOFFICIAL 2026-10-20 plant wind (after the cloth: it uses its bookkeeping)
+	PlantWind::BeginFrame(Tes ? Tes->sky : nullptr, TheShaderManager->GameState.isExterior);	// UNOFFICIAL 2026-10-20 plant wind
 	DeferredRenderer::BeginFrame();	// UNOFFICIAL 2026-11-14 full deferred renderer (before LampsInOnePass: its one-pass wish; before DeferredLamps: its live switch)
 	InteriorRecordCensus::Frame(!TheShaderManager->GameState.isExterior && Player && Player->parentCell, DeferredRenderer::Live);	// UNOFFICIAL 2026-11-16 fast-restart (log only, F10)
 	DeferredTransparents::BeginFrame();	// UNOFFICIAL 2026-11-15 forward+ for the blended list (off: nothing)
@@ -1107,7 +1164,6 @@ void __fastcall RenderHook(Main* This, UInt32 edx, BSRenderedTexture* RenderedTe
 	PbrPop::SpecFade::BeginFrame();	// UNOFFICIAL 2026-10-18 SpecularFade
 	PbrPop::SpecDistance::BeginFrame();	// UNOFFICIAL 2026-10-27 SpecularDistance (before the scene walk builds the objects' passes)
 	CharacterObjectReach::BeginFrame();	// UNOFFICIAL 2026-10-23 CharacterObjectReach
-	DustDraw::BeginFrame();	// 2026-11-04 dust: which object draws may take it (core/DustDraw.h)
 	FoldHighlights::BeginFrame();	// UNOFFICIAL 2026-10-21 FoldHighlights
 	LinearScene::BeginFrame(TheRenderManager->device);	// UNOFFICIAL 2026-10-28 LinearScene
 	ForwardCloudShadows::BeginFrame(TheRenderManager->device);	// UNOFFICIAL 2026-11-04 ForwardCloudShadows (the clouds' last map, its constants)
@@ -1854,7 +1910,7 @@ template <typename Lookup> static bool CapTextureLookup(Lookup& lookup, size_t& 
 namespace MaterialRulesDraw {
 	static MaterialRules::Table Table;
 	static bool Loaded = false;
-	struct Entry { std::string Path; MaterialRules::MatchResult Match; unsigned Frame = ~0u; };	// Frame: UNOFFICIAL 2026-11-04, the frame its path was last compared in
+	struct Entry { std::string Path; MaterialRules::MatchResult Match; unsigned TexTag = 0; };
 	static std::unordered_map<const NiSourceTexture*, Entry> ByTexture;
 	static size_t ByTextureCap = 4096;	// UNOFFICIAL 2026-11-12: ByTexture is bounded (CapTextureLookup above)
 	static unsigned ByTextureCleared = ~0u;
@@ -1891,6 +1947,7 @@ namespace MaterialRulesDraw {
 		ByMeshName.clear();
 		LoggedMatches.clear();
 		Active = false;
+		MaterialRules::BumpMaterialRevision();
 		GpuDrivenWorld::InvalidateMaterialCache();
 	}
 
@@ -1953,21 +2010,14 @@ namespace MaterialRulesDraw {
 		const NiSourceTexture* diffuse = lighting->ppTextures[0] ? lighting->ppTextures[0][0] : nullptr;
 		if (!diffuse || !diffuse->ddsPath1 || !diffuse->ddsPath1[0]) return 0;
 		auto known = ByTexture.find(diffuse);
-		// UNOFFICIAL 2026-11-04 (cpu-workers trims): the path is compared once per texture per frame, not at every pass of every object: the
-		// compare guards against a freed texture's address being reused, and a texture an object is drawn with stays alive for the frame.
-		const unsigned frame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0;
 		MaterialRules::MatchResult pathMatch;
-		if (known != ByTexture.end() && known->second.Frame == frame) {
-			pathMatch = known->second.Match;
-		}
-		else if (known != ByTexture.end() && known->second.Path == diffuse->ddsPath1) {
-			known->second.Frame = frame;
+		if (known != ByTexture.end() && (LeanHooks::On ? LeanHooks::TexSame(known->second.TexTag, known->second.Path, diffuse->ddsPath1) : known->second.Path == diffuse->ddsPath1)) {
 			pathMatch = known->second.Match;
 		}
 		else {
 			pathMatch = Table.MatchDetailed(MaterialRules::Normalize(diffuse->ddsPath1));
 			CapTextureLookup(ByTexture, ByTextureCap, ByTextureCleared);	// UNOFFICIAL 2026-11-12: was insert-only (known is not used past here)
-			ByTexture[diffuse] = { std::string(diffuse->ddsPath1), pathMatch, frame };
+			ByTexture[diffuse] = { std::string(diffuse->ddsPath1), pathMatch, LeanHooks::TexTag() };
 		}
 
 		const UInt32 flags = EyeMesh::Flags(property);	// (2026-12-09: + the eye bit for eyes without it)
@@ -1981,6 +2031,7 @@ namespace MaterialRulesDraw {
 		sig.IsWindowEnv = (flags & (1u << BSSP_WINDOW_ENVIRONMENT_MAPPING)) != 0;
 		sig.IsRefraction = (flags & (1u << BSSP_REFRACTION)) != 0;
 		sig.IsDecal = (flags & ((1u << BSSP_DECAL) | (1u << BSSP_DYNAMIC_DECAL))) != 0;
+		sig.IsSkinned = (flags & 0x2u) != 0 || geometry->skinInstance != nullptr;
 		sig.HasEnvMap = (flags & (1u << BSSP_ENVIRONMENT_MAPPING)) != 0 && !sig.IsFaceGen && !sig.IsHair && !sig.IsEyeEnv && !sig.IsWindowEnv;
 		sig.HasEnvMask = sig.HasEnvMap && lighting->ppTextures[5] && lighting->ppTextures[5][0] != nullptr;
 		sig.EnvMapScale = sig.HasEnvMap ? std::clamp(property->fEnvMapScale, 0.0f, 4.0f) : 0.0f;
@@ -2062,7 +2113,7 @@ namespace MaterialRulesDraw {
 			const bool metal = pbr->MaterialRulesSettings.MetalOn && rule.Metal != MaterialRules::MetalOff;
 			values[0] = 1.0f;
 			values[1] = metal ? rule.Strength : 0.0f;
-			values[2] = rule.Metal == MaterialRules::MetalFull ? 2.0f : 0.0f;	// "mask" is the guess until the _m mask is bound
+			values[2] = metal ? (rule.Metal == MaterialRules::MetalFull ? 2.0f : (rule.Metal == MaterialRules::MetalMask ? ((Active && Current[2] == 1.5f) ? 1.5f : 1.0f) : 0.0f)) : 0.0f;
 			values[3] = rule.Reflections;
 			values[4] = rule.RoughMin;
 			values[5] = rule.RoughMax;
@@ -2129,6 +2180,7 @@ namespace RmaosDraw {
 		bool InBsa = false; ID3D9NvrExtSharedImage* SharedImg = nullptr; uint64_t RemoteId = 0; UInt32 AssetWidth = 0, AssetHeight = 0;
 		std::string CoatFile; IDirect3DTexture9* CoatTexture = nullptr; bool CoatMissing = false; bool CoatQueued = false; unsigned long long CoatBytes = 0;
 		bool CoatInBsa = false; ID3D9NvrExtSharedImage* CoatSharedImg = nullptr; uint64_t CoatRemoteId = 0;
+		uint32_t InFlightReads = 0;
 		float ReflRough = -1.0f; unsigned ReflGeneration = 0;	// UNOFFICIAL 2026-10-21 RoughnessOverrides (core/ReflMaterial.h), cached per map
 		unsigned long long Bytes = 0; double LastDrawMs = 0.0, LastSeenMs = 0.0; };
 	struct PendingAsset { uint64_t ReqId = 0; Map* Target = nullptr; bool IsCoat = false; std::string File; bool InBsa = false; };
@@ -2158,6 +2210,15 @@ namespace RmaosDraw {
 	static int EffectiveBudgetMB = 512;			// UNOFFICIAL 2026-11-23: tightened dynamically when 32-bit VA is tight
 	static float EffectiveKeepSeconds = 30.0f;
 	static int VaPressureTier = 0;
+	static int VramPressureTier = 0;
+	static void* LastWorldSpace = nullptr;
+	static bool LastCellInit = false;
+	static bool LastIsInterior = false;
+	static bool WsPurgePending = false;
+	static double WsPurgeCutoffMs = 0.0;
+	static double WsPurgeReadyAtMs = 0.0;
+	static unsigned long long WsPurgeDropped = 0;
+	static unsigned long long WsPurgeDroppedBytes = 0;
 	static bool Trimming = false, ToldBudget = false, ToldAllInUse = false;
 	static int Converted = 0;	// UNOFFICIAL 2026-11-18 DdsTranscode: maps converted so far (a line each for the first 40)
 	static double SettingsAtMs = -1.0e30, ScanAtMs = 0.0, CountAtMs = 0.0;
@@ -2208,6 +2269,8 @@ namespace RmaosDraw {
 		static float NoMask = 1.0f;
 		static float Amount = 0.5f;	// UNOFFICIAL 2026-11-09 FromGameDataAmount: the flag's strength x this (the game's env pass ADDS a reflection, it does not turn the surface into metal)
 		static bool Dirty = false;	// c94 holds an object's value: AfterObject puts "no flag" back, so a draw that never comes through ForObject inherits nothing
+		static float Cached[4] = {};
+		static bool CacheValid = false;
 		static unsigned long long Flagged = 0, Masked = 0, Bodies = 0;
 		static std::unordered_set<std::string> Seen;	// (log) each flagged or left-out geometry once, at most 60 a session
 	}
@@ -2221,8 +2284,15 @@ namespace RmaosDraw {
 				job = std::move(ToRead.front());
 				ToRead.pop_front();
 			}
-			std::ifstream file(job.File, std::ios::binary);
-			if (file) job.Bytes.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+			std::ifstream file(job.File, std::ios::binary | std::ios::ate);
+			if (file) {
+				const std::streamoff sz = file.tellg();
+				if (sz > 0 && sz <= (std::streamoff)(256u * 1024u * 1024u)) {
+					job.Bytes.resize((size_t)sz);
+					file.seekg(0, std::ios::beg);
+					if (!file.read((char*)job.Bytes.data(), sz)) job.Bytes.clear();
+				}
+			}
 			// UNOFFICIAL 2026-11-18 (core/DdsTranscode.h): a DX10-header DDS (BC7 above all, which D3D9 does not have) made readable by D3DX9
 			// here, off the render thread; the line goes to the log when Upload makes the texture
 			char why[256];
@@ -2340,7 +2410,7 @@ namespace RmaosDraw {
 		if (!CapTextureLookup(ByTexture, ByTextureCap, ByTextureCleared) || ByPath.size() < 16384) return;
 		for (auto entry = ByPath.begin(); entry != ByPath.end();) {
 			const Map& map = entry->second;
-			if (!map.Texture && !map.CoatTexture && !map.Queued && !map.CoatQueued && FrameNowMs - map.LastSeenMs > 600000.0 && EditorPreviews.find(entry->first) == EditorPreviews.end()) entry = ByPath.erase(entry); else ++entry;
+			if (!map.Texture && !map.CoatTexture && !map.Queued && !map.CoatQueued && map.InFlightReads == 0 && FrameNowMs - map.LastSeenMs > 600000.0 && EditorPreviews.find(entry->first) == EditorPreviews.end()) entry = ByPath.erase(entry); else ++entry;
 		}
 	}
 
@@ -2374,6 +2444,7 @@ namespace RmaosDraw {
 		IDirect3DBaseTexture9* Bound[16] = {};
 		bool Known[16] = {};
 		Stages() {
+			if (!TheRenderManager || !TheRenderManager->device) return;
 			for (DWORD stage = 0; stage < 16; stage++) {
 				Known[stage] = SUCCEEDED(TheRenderManager->device->GetTexture(stage, &Bound[stage]));
 				if (Bound[stage]) Bound[stage]->Release();
@@ -2410,22 +2481,59 @@ namespace RmaosDraw {
 		}
 	}
 
+	struct DeferredDrop {
+		IDirect3DTexture9* tex = nullptr;
+		ID3D9NvrExtSharedImage* sharedImg = nullptr;
+		uint64_t remoteId = 0;
+		UInt32 readyFrame = 0;
+	};
+	static inline std::vector<DeferredDrop> DeferredDrops;
+	static inline UInt32 DropFrameSeq = 0;
+
+	static void DrainDeferredDrops(bool forceAll = false) {
+		if (DeferredDrops.empty()) return;
+		auto* asset = AssetBank::GetExtAsset();
+		for (size_t i = 0; i < DeferredDrops.size(); ) {
+			DeferredDrop& d = DeferredDrops[i];
+			if (forceAll || (SInt32)(DropFrameSeq - d.readyFrame) >= 0) {
+				if (d.sharedImg) {
+					if (asset && d.tex) asset->SetTextureOverride(d.tex, nullptr);
+					d.sharedImg->Release();
+					d.sharedImg = nullptr;
+				}
+				if (d.remoteId && AssetBank::IsReady()) {
+					AssetBank::ReleaseRemoteResource(d.remoteId);
+					d.remoteId = 0;
+				}
+				if (d.tex) {
+					d.tex->Release();
+					d.tex = nullptr;
+				}
+				DeferredDrops[i] = DeferredDrops.back();
+				DeferredDrops.pop_back();
+			} else {
+				i++;
+			}
+		}
+	}
+
 	static void Drop(Map& map, Stages& stages) {
+		bool dropped = false;
 		auto dropTex = [&](IDirect3DTexture9*& tex, unsigned long long& bytes, ID3D9NvrExtSharedImage*& sharedImg, uint64_t& remoteId) {
 			if (!tex) return;
+			dropped = true;
 			DetachTexture(tex, stages);
-			if (sharedImg) {
-				if (auto* asset = AssetBank::GetExtAsset())
-					asset->SetTextureOverride(tex, nullptr);
-				sharedImg->Release();
+			// Defer sharedImg/remoteId/tex release past GpuDrivenWorld::QueueRetireBindlessSlot (+10f) so NvrRtHelper
+			// cannot sub-allocate a new VkImage into this slab offset while DXVK bindless still holds the old VkImageView.
+			if (sharedImg || remoteId) {
+				DeferredDrops.push_back({ tex, sharedImg, remoteId, DropFrameSeq + 16u });
 				sharedImg = nullptr;
-			}
-			if (remoteId) {
-				AssetBank::ReleaseRemoteResource(remoteId);
 				remoteId = 0;
+				tex = nullptr;
+			} else {
+				tex->Release();
+				tex = nullptr;
 			}
-			tex->Release();
-			tex = nullptr;
 			HeldBytes -= (std::min)(HeldBytes, bytes);
 			ReleasedBytes += bytes;
 			bytes = 0;
@@ -2434,14 +2542,22 @@ namespace RmaosDraw {
 		};
 		dropTex(map.Texture, map.Bytes, map.SharedImg, map.RemoteId);
 		dropTex(map.CoatTexture, map.CoatBytes, map.CoatSharedImg, map.CoatRemoteId);
-		map.Queued = false;
-		map.CoatQueued = false;
+		if (dropped) MaterialRules::BumpMaterialRevision();
 	}
 
 	static void ShutdownAssetBank() {
+		DrainDeferredDrops(true);
+		for (PendingAsset& p : PendingAssets) {
+			if (!p.Target) continue;
+			if (p.IsCoat) p.Target->CoatQueued = false;
+			else p.Target->Queued = false;
+			if (p.Target->InFlightReads > 0) p.Target->InFlightReads--;
+		}
 		PendingAssets.clear();
 		auto* asset = AssetBank::GetExtAsset();
-		auto clean = [&](IDirect3DTexture9* tex, ID3D9NvrExtSharedImage*& sharedImg, uint64_t& remoteId) {
+		Stages stages;
+		auto cleanHeldTex = [&](IDirect3DTexture9*& tex, unsigned long long& bytes, ID3D9NvrExtSharedImage*& sharedImg, uint64_t& remoteId) {
+			const bool wasAssetBank = (sharedImg != nullptr || remoteId != 0);
 			if (tex) GpuDrivenWorld::ForgetRawTexture(tex);
 			if (sharedImg) {
 				if (asset && tex) asset->SetTextureOverride(tex, nullptr);
@@ -2452,16 +2568,25 @@ namespace RmaosDraw {
 				AssetBank::ReleaseRemoteResource(remoteId);
 				remoteId = 0;
 			}
+			if (wasAssetBank && tex) {
+				DetachTexture(tex, stages);
+				tex->Release();
+				tex = nullptr;
+				HeldBytes -= (std::min)(HeldBytes, bytes);
+				bytes = 0;
+				if (Loaded > 0) Loaded--;
+			}
 		};
 		for (Map* map : Held) {
 			if (!map) continue;
-			clean(map->Texture, map->SharedImg, map->RemoteId);
-			clean(map->CoatTexture, map->CoatSharedImg, map->CoatRemoteId);
+			cleanHeldTex(map->Texture, map->Bytes, map->SharedImg, map->RemoteId);
+			cleanHeldTex(map->CoatTexture, map->CoatBytes, map->CoatSharedImg, map->CoatRemoteId);
 		}
+		Held.erase(std::remove_if(Held.begin(), Held.end(), [](const Map* map) { return !map || (!map->Texture && !map->CoatTexture); }), Held.end());
 		for (auto& kv : EditorPreviews) {
 			EditorBackup& bk = kv.second;
-			clean(bk.Tex, bk.SharedImg, bk.RemoteId);
-			clean(bk.CoatTexture, bk.CoatSharedImg, bk.CoatRemoteId);
+			cleanHeldTex(bk.Tex, bk.Bytes, bk.SharedImg, bk.RemoteId);
+			cleanHeldTex(bk.CoatTexture, bk.CoatBytes, bk.CoatSharedImg, bk.CoatRemoteId);
 		}
 	}
 
@@ -2484,12 +2609,14 @@ namespace RmaosDraw {
 			const uint64_t reqId = AssetBank::SubmitRequest(req);
 			if (reqId) {
 				queued = true;
+				map->InFlightReads++;
 				PendingAssets.push_back({ reqId, map, isCoat, file, inBsa });
 			}
 			return;
 		}
 		if (inBsa) return;
 		queued = true;
+		map->InFlightReads++;
 		std::lock_guard<std::mutex> hold(Lock);
 		if (!WorkerStarted) { WorkerStarted = true; std::thread(Worker).detach(); }
 		ToRead.push_back({ map, file, {}, {}, isCoat });
@@ -2517,9 +2644,11 @@ namespace RmaosDraw {
 			if (BudgetMB > 0) {
 				if (AssetBank::IsReady()) {
 					VaPressureTier = 0;
+					VramPressureTier = 0;
 					EffectiveBudgetMB = BudgetMB;
 					EffectiveKeepSeconds = KeepSeconds;
 				} else {
+					VramPressureTier = 0;
 					MEMORYSTATUSEX ms = { sizeof(ms) };
 					const double usedMB = GlobalMemoryStatusEx(&ms) ? (ms.ullTotalVirtual - ms.ullAvailVirtual) / 1048576.0 : 0.0;
 					int nextTier = VaPressureTier;
@@ -2553,6 +2682,48 @@ namespace RmaosDraw {
 			}
 		}
 		const double mb = 1.0 / (1024.0 * 1024.0);
+		// Worldspace / interior-exterior transition flush: wait 2.5s so active player/1P/companion maps refresh LastDrawMs,
+		// then evict all maps not drawn since the transition so dead worldspace _rmaos.dds cannot pin shared slabs.
+		if (TESObjectCELL* cell = Player ? Player->parentCell : nullptr) {
+			void* curWs = (void*)cell->worldSpace;
+			const bool curInt = cell->IsInterior();
+			if (LastCellInit && (curWs != LastWorldSpace || curInt != LastIsInterior)) {
+				if (!Held.empty()) {
+					WsPurgePending = true;
+					WsPurgeCutoffMs = BudgetClockMs;
+					WsPurgeReadyAtMs = FrameNowMs + 2500.0;
+					WsPurgeDropped = 0;
+					WsPurgeDroppedBytes = 0;
+				}
+			}
+			LastWorldSpace = curWs;
+			LastIsInterior = curInt;
+			LastCellInit = true;
+		}
+		if (WsPurgePending && FrameNowMs >= WsPurgeReadyAtMs) {
+			static std::vector<Map*> wsStale;
+			wsStale.clear();
+			for (Map* map : Held) {
+				if (map && (map->Texture || map->CoatTexture) && map->LastDrawMs <= WsPurgeCutoffMs && !IsPreviewMap(map))
+					wsStale.push_back(map);
+			}
+			if (!wsStale.empty()) {
+				const size_t nDrop = (std::min)(wsStale.size(), (size_t)16);
+				const unsigned long long beforeBytes = HeldBytes;
+				Stages stages;
+				for (size_t i = 0; i < nDrop; i++) Drop(*wsStale[i], stages);
+				WsPurgeDropped += nDrop;
+				if (beforeBytes > HeldBytes) WsPurgeDroppedBytes += (beforeBytes - HeldBytes);
+				Held.erase(std::remove_if(Held.begin(), Held.end(), [](const Map* map) { return !map || (!map->Texture && !map->CoatTexture); }), Held.end());
+			}
+			if (wsStale.size() <= 16) {
+				WsPurgePending = false;
+				if (WsPurgeDropped > 0) {
+					Logger::Log("UNOFFICIAL Rmaos worldspace flush: released %llu stale maps (%.1f MB); now %u loaded, %.1f MB",
+						WsPurgeDropped, WsPurgeDroppedBytes * mb, (unsigned)Held.size(), HeldBytes * mb);
+				}
+			}
+		}
 		if (Released != ReleasedTold && FrameNowMs >= CountAtMs) {	// a count now and then, not a line per release
 			Logger::Log("UNOFFICIAL Rmaos budget: %llu maps released so far (%llu since the last line, %.0f MB in all); now %u loaded, %.0f of %d MB",
 				Released, Released - ReleasedTold, ReleasedBytes * mb, (unsigned)Held.size(), HeldBytes * mb, EffectiveBudgetMB);
@@ -2587,7 +2758,7 @@ namespace RmaosDraw {
 			}
 			return;
 		}
-		const size_t count = (std::min)(unseen.size(), VaPressureTier >= 2 ? (size_t)16 : kPerFrame);
+		const size_t count = (std::min)(unseen.size(), (VaPressureTier >= 2) ? (size_t)16 : kPerFrame);
 		std::partial_sort(unseen.begin(), unseen.begin() + count, unseen.end(), [](const Map* a, const Map* b) { return a->LastDrawMs < b->LastDrawMs; });
 		Stages stages;
 		for (size_t i = 0; i < count && HeldBytes > target; i++) Drop(*unseen[i], stages);
@@ -2604,7 +2775,10 @@ namespace RmaosDraw {
 	// milliseconds (at least one) instead of two: a new place's maps (hundreds indoors) arrive in a fraction of the frames, so fewer
 	// objects are seen changing their look when theirs comes in. 0 = two a frame, as before.
 	static void Upload() {
+		DropFrameSeq++;
+		DrainDeferredDrops(false);
 		Current[0] = -1.0f;
+		EnvData::CacheValid = false;
 		if (EnvData::Compiled) {
 			EnvData::Live = TheSettingManager->GetSettingI("Shaders.PBR.EnvMaps", "FromGameData") != 0;
 			EnvData::NoMask = std::clamp(TheSettingManager->GetSettingF("Shaders.PBR.EnvMaps", "FromGameDataNoMask"), 0.0f, 1.0f);
@@ -2623,7 +2797,9 @@ namespace RmaosDraw {
 		const double start = CpuTimer::NowMs();
 		FrameNowMs = start;
 		int uploaded = 0;
+		const int maxAssetPerFrame = budget > 0.0f ? 64 : 8;
 		for (size_t i = 0; i < PendingAssets.size(); ) {
+			if (uploaded >= maxAssetPerFrame || (budget > 0.0f && uploaded > 0 && CpuTimer::NowMs() - start >= budget)) break;
 			AssetBank::CompletionItem item = {};
 			if (!AssetBank::TryTakeCompletion(PendingAssets[i].ReqId, item)) {
 				i++;
@@ -2646,6 +2822,7 @@ namespace RmaosDraw {
 					item.image->Release();
 					if (item.comp.resourceId) AssetBank::ReleaseRemoteResource(item.comp.resourceId);
 					dstQueued = false;
+					if (target.InFlightReads > 0) target.InFlightReads--;
 					continue;
 				}
 				IDirect3DTexture9* stub = nullptr;
@@ -2654,6 +2831,7 @@ namespace RmaosDraw {
 				const HRESULT hrOvr = (SUCCEEDED(hrStub) && stub && asset) ? asset->SetTextureOverride(stub, item.image) : E_FAIL;
 				if (SUCCEEDED(hrStub) && SUCCEEDED(hrOvr)) {
 					dstQueued = false;
+					if (target.InFlightReads > 0) target.InFlightReads--;
 					const bool alreadyHeld = p.IsCoat ? (target.Texture != nullptr) : (target.CoatTexture != nullptr);
 					dstTex = stub;
 					dstShared = item.image;
@@ -2684,6 +2862,7 @@ namespace RmaosDraw {
 						Wake.notify_one();
 					} else {
 						dstQueued = false;
+						if (target.InFlightReads > 0) target.InFlightReads--;
 						dstMissing = true;
 					}
 				}
@@ -2694,6 +2873,7 @@ namespace RmaosDraw {
 				Wake.notify_one();
 			} else {
 				dstQueued = false;
+				if (target.InFlightReads > 0) target.InFlightReads--;
 				dstMissing = true;
 				Logger::Log("[Rmaos] AssetBank could not load %s (status=%d: %s)", p.File.c_str(), item.comp.status, item.comp.detail);
 			}
@@ -2710,11 +2890,12 @@ namespace RmaosDraw {
 			IDirect3DTexture9* texture = nullptr;
 			if (!job.Bytes.empty())
 				D3DXCreateTextureFromFileInMemoryEx(TheRenderManager->device, job.Bytes.data(), (UINT)job.Bytes.size(), D3DX_DEFAULT_NONPOW2,
-					D3DX_DEFAULT_NONPOW2, D3DX_DEFAULT, 0, D3DFMT_UNKNOWN, D3DPOOL_DEFAULT, D3DX_DEFAULT, D3DX_DEFAULT, 0, NULL, NULL, &texture);
+					D3DX_DEFAULT_NONPOW2, D3DX_DEFAULT, 0, D3DFMT_UNKNOWN, D3DPOOL_MANAGED, D3DX_DEFAULT, D3DX_DEFAULT, 0, NULL, NULL, &texture);
 			// UNOFFICIAL 2026-11-12 BudgetMB: the map's read is over (Queued off: a map released later may be asked for again), and a
 			// texture is counted: its bytes, in Held, and as drawn now, so it has KeepSeconds to be seen before it can be released.
 			// (A map that already has a texture cannot come here, one read at a time; if it ever did, the new one is not kept.)
 			Map& target = *job.Target;
+			if (target.InFlightReads > 0) target.InFlightReads--;
 			if (IsPreviewMap(&target)) {
 				if (texture) texture->Release();
 				if (job.IsCoat) target.CoatQueued = false;
@@ -2750,6 +2931,7 @@ namespace RmaosDraw {
 				Converted == 40 ? " (the last such line this session)" : "");
 			uploaded++;
 		}
+		if (uploaded > 0) MaterialRules::BumpMaterialRevision();
 #if NVR_TEST_TOOLS
 		// DIAGNOSTIC (pbrpop, with [Main.Main.Misc] PbrPopLog on): how fast a place's maps arrive.
 		static unsigned lines = 0;
@@ -2882,8 +3064,21 @@ namespace RmaosDraw {
 			map->ReflGeneration = ReflMaterial::OverrideGeneration;
 		}
 		ReflMaterial::DrawRough = on ? map->ReflRough : -1.0f;
-		// UNOFFICIAL 2026-11-09 FromGameData: the object's env-map data (c94) and, where it has a mask and no _rmaos map, the mask on s2
+		// UNOFFICIAL 2026-11-09 FromGameData & MaterialRules::MetalMask: bind _m mask on s2 when applicable, and update c94 only when changed
 		IDirect3DBaseTexture9* envMask = nullptr;
+		if (!on && MaterialRulesDraw::Active && MaterialRulesDraw::Current[0] > 0.5f &&
+			MaterialRulesDraw::Current[2] > 0.5f && MaterialRulesDraw::Current[2] < 1.75f &&
+			(vtable == 0x10AE0D0 || vtable == 0x10B9910) && !(property->ulFlags[0] & BSShaderProperty::Landscape)) {
+			NiSourceTexture** mask = ((BSShaderPPLightingProperty*)property)->ppTextures[5];
+			if (mask && *mask && (*mask)->rendererData) envMask = (*mask)->rendererData->dTexture;
+		}
+		const float wantMaskFlag = envMask ? 1.5f : 1.0f;
+		if (MaterialRulesDraw::Active && MaterialRulesDraw::Current[0] > 0.5f &&
+			MaterialRulesDraw::Current[2] > 0.5f && MaterialRulesDraw::Current[2] < 1.75f &&
+			MaterialRulesDraw::Current[2] != wantMaskFlag) {
+			MaterialRulesDraw::Current[2] = wantMaskFlag;
+			TheRenderManager->device->SetPixelShaderConstantF(197, MaterialRulesDraw::Current, 1);
+		}
 		if (EnvData::Compiled) {
 			float env[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 			if (EnvData::Live) {
@@ -2918,14 +3113,19 @@ namespace RmaosDraw {
 					}
 				}
 			}
-			// every non-land draw: the effects drawn between scenes write c94 too, so a cached value could be stale.
 			// UNOFFICIAL 2026-12-09 (audit): not on land draws. On the land shaders c94 is TESR_TerrainParallaxIso, uploaded by the
 			// record's SetCT only on a shader handle change, so a second land draw with the same shader read the env data instead
 			// (parallax self-shadows off, SkipEmptyLayers off). A land bind after a non-land draw is a handle change and restores it.
 			const bool land = property && (property->ulFlags[0] & BSShaderProperty::Landscape);
 			if (!land) {
-				TheRenderManager->device->SetPixelShaderConstantF(94, env, 1);
+				if (!EnvData::CacheValid || memcmp(env, EnvData::Cached, sizeof(env)) != 0) {
+					TheRenderManager->device->SetPixelShaderConstantF(94, env, 1);
+					memcpy(EnvData::Cached, env, sizeof(env));
+					EnvData::CacheValid = true;
+				}
 				EnvData::Dirty = env[1] > 0.0f;
+			} else {
+				EnvData::CacheValid = false;
 			}
 		}
 		Send(values, on ? map->Texture : (IDirect3DTexture9*)envMask);
@@ -2949,7 +3149,11 @@ namespace RmaosDraw {
 		VmCoat::CurrentCoatTex = nullptr;
 		if (!EnvData::Compiled || !EnvData::Dirty) return;
 		const float env[4] = { EnvData::Live ? 1.0f : 0.0f, 0.0f, 0.0f, EnvData::NoMask };
-		TheRenderManager->device->SetPixelShaderConstantF(94, env, 1);
+		if (!EnvData::CacheValid || memcmp(env, EnvData::Cached, sizeof(env)) != 0) {
+			TheRenderManager->device->SetPixelShaderConstantF(94, env, 1);
+			memcpy(EnvData::Cached, env, sizeof(env));
+			EnvData::CacheValid = true;
+		}
 		EnvData::Dirty = false;
 	}
 
@@ -2972,9 +3176,10 @@ namespace RmaosDraw {
 		return !map->Missing || !map->CoatMissing;
 	}
 
-	// Query _rmaos texture for GpuDrivenWorld bindless static batching (returns true only when ready & no coat/fade/overMaps).
-	static bool QueryForGpuWorld(const NiSourceTexture* diffuse, IDirect3DTexture9*& outTex, float& outAoStrength, bool& outMetalFromMap) {
+	// Query _rmaos and optional _coat sidecar textures for GpuDrivenWorld bindless static batching.
+	static bool QueryForGpuWorld(const NiSourceTexture* diffuse, IDirect3DTexture9*& outTex, IDirect3DTexture9*& outCoatTex, float& outAoStrength, bool& outMetalFromMap) {
 		outTex = nullptr;
+		outCoatTex = nullptr;
 		outAoStrength = 0.0f;
 		outMetalFromMap = false;
 		EnsureChecked();
@@ -2993,24 +3198,37 @@ namespace RmaosDraw {
 		}
 		if (!map) return false;
 		map->LastSeenMs = FrameNowMs;
-		if (!map->CoatMissing) {
-			if (!map->CoatTexture && !map->CoatQueued)
+		if (!map->CoatMissing && !map->CoatTexture) {
+			if (!map->CoatQueued)
 				QueueFile(map, true);
-			return false; // Coat textures stay on D3D9 until CoatMissing is confirmed
+			return false; // Coat textures wait until uploaded before entering GDW
 		}
-		if (map->Missing) return false;
-		if (!map->Texture) {
+		if (!map->Missing && !map->Texture) {
 			if (!map->Queued)
 				QueueFile(map, false);
 			return false; // Streaming in; wait until uploaded
 		}
 		if (FadeSeconds > 0.0f && (FrameNowMs - map->ArrivedMs) < 1000.0 * (double)FadeSeconds) return false;
+		if (map->Missing && map->CoatMissing) return false;
 		map->LastDrawMs = BudgetClockMs;
 		BudgetDraws++;
 		outTex = map->Texture;
+		outCoatTex = map->CoatTexture;
 		outAoStrength = pbr->RmaosSettings.OcclusionNow;
 		outMetalFromMap = pbr->RmaosSettings.MetalFromMap;
-		return true;
+		return (outTex != nullptr || outCoatTex != nullptr);
+	}
+
+	static void TouchForGpuWorld(const NiSourceTexture* diffuse) {
+		if (!diffuse || !diffuse->ddsPath1 || !diffuse->ddsPath1[0]) return;
+		auto known = ByTexture.find(diffuse);
+		if (known == ByTexture.end()) return;
+		if (!(LeanHooks::On ? LeanHooks::TexSame(known->second.Tag, known->second.Path, diffuse->ddsPath1) : known->second.Path == diffuse->ddsPath1)) return;
+		Map* map = known->second.Found;
+		if (!map) return;
+		map->LastSeenMs = FrameNowMs;
+		map->LastDrawMs = BudgetClockMs;
+		BudgetDraws++;
 	}
 
 	int LoadedCount() { return Loaded; }
@@ -3064,17 +3282,16 @@ namespace RmaosDraw {
 		map->RemoteId = 0;
 		map->Missing = false;
 		map->InBsa = false;
-		map->Queued = false;
 		map->CoatTexture = nullptr;
 		map->CoatSharedImg = nullptr;
 		map->CoatRemoteId = 0;
 		map->CoatMissing = true;
-		map->CoatQueued = false;
 		map->ArrivedMs = -1.0e9;
 		map->LastSeenMs = FrameNowMs;
 		map->LastDrawMs = BudgetClockMs;
 		map->ReflGeneration = 0;
 		ByTexture.clear();
+		MaterialRules::BumpMaterialRevision();
 		GpuDrivenWorld::InvalidateMaterialCache();
 		return true;
 	}
@@ -3112,6 +3329,7 @@ namespace RmaosDraw {
 			map.LastSeenMs = FrameNowMs;
 		}
 		ByTexture.clear();
+		MaterialRules::BumpMaterialRevision();
 		GpuDrivenWorld::InvalidateMaterialCache();
 	}
 
@@ -3131,7 +3349,7 @@ namespace RmaosDraw {
 		char why[256] = {};
 		DdsTranscode::ToLegacy(loadBytes, why, sizeof(why));
 		if (FAILED(D3DXCreateTextureFromFileInMemoryEx(TheRenderManager->device, loadBytes.data(), (UINT)loadBytes.size(),
-			D3DX_DEFAULT_NONPOW2, D3DX_DEFAULT_NONPOW2, D3DX_DEFAULT, 0, D3DFMT_UNKNOWN, D3DPOOL_MANAGED,
+			D3DX_DEFAULT_NONPOW2, D3DX_DEFAULT_NONPOW2, D3DX_DEFAULT, 0, D3DFMT_UNKNOWN, D3DPOOL_DEFAULT,
 			D3DX_DEFAULT, D3DX_DEFAULT, 0, nullptr, nullptr, &fresh)) || !fresh) {
 			return false;
 		}
@@ -3185,7 +3403,6 @@ namespace RmaosDraw {
 		map->File = fullFilePath;
 		map->Missing = false;
 		map->InBsa = false;
-		map->Queued = false;
 		map->Texture = fresh;
 		map->Bytes = BytesOf(fresh);
 		map->ArrivedMs = -1.0e9;
@@ -3197,14 +3414,35 @@ namespace RmaosDraw {
 		if (!hadHeldEntry) Held.push_back(map);
 
 		ByTexture.clear();
+		MaterialRules::BumpMaterialRevision();
 		GpuDrivenWorld::InvalidateMaterialCache();
 		Logger::Log("[MaterialEditor] Saved & hot-loaded _rmaos map: %s", fullFilePath.c_str());
 		return true;
 	}
 }
 
+static MaterialResolver::GlobalSettings CurrentMaterialGlobals() {
+	MaterialResolver::GlobalSettings g = {};
+	RmaosDraw::EnsureChecked();
+	if (!MaterialRulesDraw::Loaded) MaterialRulesDraw::Load();
+	PBRShaders* pbr = TheShaderManager ? TheShaderManager->Shaders.PBR : nullptr;
+	if (pbr) {
+		g.rulesEnabled      = pbr->MaterialRulesSettings.Enabled;
+		g.metalOn           = pbr->MaterialRulesSettings.MetalOn;
+		g.debugView         = pbr->MaterialRulesSettings.DebugView;
+		g.rmaosEnabled      = pbr->RmaosSettings.On && RmaosDraw::Compiled;
+		g.rmaosAoStrength   = pbr->RmaosSettings.OcclusionNow;
+		g.rmaosMetalFromMap = pbr->RmaosSettings.MetalFromMap;
+	}
+	g.envLive           = RmaosDraw::EnvData::Compiled && RmaosDraw::EnvData::Live;
+	g.envAmount         = RmaosDraw::EnvData::Amount;
+	g.envNoMask         = RmaosDraw::EnvData::NoMask;
+	g.noHighlightGlobal = CapturedNormals::NoHighlightFlag && CapturedNormals::PtCodesCompiled;
+	return g;
+}
+
 namespace MaterialEditorBridge {
-	bool QueryRule(const std::string& normPath, const char* meshName, MaterialRules::Rule& outRule, bool& outIsFileRule, bool& outHasLiveOverride) {
+	bool QueryRule(const std::string& normPath, const char* meshName, MaterialRules::Rule& outRule, bool& outIsFileRule, bool& outHasLiveOverride, const MaterialRules::MeshSignals* signals) {
 		outIsFileRule = false;
 		outHasLiveOverride = false;
 		if (!MaterialRulesDraw::Loaded) MaterialRulesDraw::Load();
@@ -3212,20 +3450,18 @@ namespace MaterialEditorBridge {
 			outRule = MaterialRules::Rule();
 			return false;
 		}
-		const MaterialRules::MatchResult base = MaterialRulesDraw::Table.MatchDetailed(normPath);
-		outIsFileRule = (base.Kind == MaterialRules::MatchKind::Exact);
-		auto ovIt = MaterialRulesDraw::LiveOverrides.find(normPath);
-		if (ovIt != MaterialRulesDraw::LiveOverrides.end()) {
-			outHasLiveOverride = true;
-			outRule = ovIt->second;
-			return true;
-		}
-		MaterialRules::MeshSignals sig = {};
-		sig.MeshName = meshName ? meshName : "";
-		sig.HasSpecular = true;
-		const int idx = MaterialRulesDraw::Table.RefineWithMesh(base, sig, nullptr, -1, false);
-		outRule = MaterialRulesDraw::Table.Get(idx);
-		return idx > 0;
+		MaterialResolver::SurfaceInput in = {};
+		in.table = &MaterialRulesDraw::Table;
+		in.liveOverrides = &MaterialRulesDraw::LiveOverrides;
+		in.normDiffuse = normPath;
+		in.signals = signals ? *signals : MaterialRules::MeshSignals{};
+		in.signals.MeshName = meshName ? meshName : "";
+		if (!signals) in.signals.HasSpecular = true;
+		const MaterialResolver::ResolvedMaterial res = MaterialResolver::ResolveSurface(CurrentMaterialGlobals(), in);
+		outIsFileRule = res.isExactFileRule;
+		outHasLiveOverride = res.hasLiveOverride;
+		outRule = res.rule;
+		return res.hasLiveOverride || res.ruleIndex > 0;
 	}
 
 	void SetLiveRuleOverride(const std::string& normPath, const MaterialRules::Rule& rule) {
@@ -3690,10 +3926,10 @@ namespace GrassFirst {
 		NiDX9RenderState* state = TheRenderManager->renderState;
 		Saved.constants = (RestoreMask & 1) && SUCCEEDED(device->GetVertexShaderConstantF(0, &Saved.vs[0][0], 256)) &&
 			SUCCEEDED(device->GetPixelShaderConstantF(0, &Saved.ps[0][0], 224));
-		Saved.clothNonZero = ClothWind::NonZeroSent;
-		Saved.clothGrass = ClothWind::GrassInC248;
+		Saved.clothNonZero = PlantWind::NonZeroSent;
+		Saved.clothGrass = PlantWind::GrassInC248;
 		if (RestoreMask & 2) for (unsigned i = 0; i < sizeof(kRenderStates); i++) Saved.rs[i] = state->GetRenderState((D3DRENDERSTATETYPE)kRenderStates[i]);
-		if (RestoreMask & 4) for (DWORD s = 0; s < 16; s++) for (DWORD t = 1; t < 14; t++) {
+		if (RestoreMask & 4) for (DWORD s = 0; s < 8; s++) for (DWORD t = 1; t < 14; t++) {
 			DWORD v = 0;
 			device->GetSamplerState(s, (D3DSAMPLERSTATETYPE)t, &v);	// the device: some sampler states bypass the cache (SetSamplerStateHook)
 			Saved.ss[s][t] = v;
@@ -3708,14 +3944,14 @@ namespace GrassFirst {
 		NiDX9RenderState* state = TheRenderManager->renderState;
 		if (Saved.constants) {
 			device->SetVertexShaderConstantF(0, &Saved.vs[0][0], 256);
-			ClothWind::OnVSConstantsRestored(Saved.vs[248], Saved.clothNonZero, Saved.clothGrass);
+			PlantWind::OnVSConstantsRestored(Saved.vs[248], Saved.clothNonZero, Saved.clothGrass);
 			device->SetPixelShaderConstantF(0, &Saved.ps[0][0], 224);
 		}
 		if (RestoreMask & 2) for (unsigned i = 0; i < sizeof(kRenderStates); i++) {
 			const D3DRENDERSTATETYPE rs = (D3DRENDERSTATETYPE)kRenderStates[i];
 			if (state->GetRenderState(rs) != Saved.rs[i]) { state->SetRenderState(rs, Saved.rs[i], RenderStateArgs); StatRestored++; }
 		}
-		if (RestoreMask & 4) for (DWORD s = 0; s < 16; s++) for (DWORD t = 1; t < 14; t++) {
+		if (RestoreMask & 4) for (DWORD s = 0; s < 8; s++) for (DWORD t = 1; t < 14; t++) {
 			DWORD v = 0;
 			device->GetSamplerState(s, (D3DSAMPLERSTATETYPE)t, &v);
 			if (v != Saved.ss[s][t]) {
@@ -4169,7 +4405,9 @@ namespace GrassFirst {
 				LARGE_INTEGER t1 = prof ? MainListProf::Now() : LARGE_INTEGER{};
 				if (prof) MainListProf::DefDepthSum += MainListProf::DiffMs(t0, t1);
 				ShaderSplit::MarkStage("DFR SKIN PRE"); DeferredSkin::BeforePasses(dev);
+				MaterialPayload::FillRemaining(dev, nullptr, !ReflMaterial::Writing);
 				ShaderSplit::MarkStage("WORLD SURF"); WorldSurface::Apply(dev);
+				ShaderSplit::MarkStage("HUD RAIN"); HudRainWorld::Apply(dev);
 				LARGE_INTEGER t2 = prof ? MainListProf::Now() : LARGE_INTEGER{};
 				if (prof) MainListProf::DefOtherSum += MainListProf::DiffMs(t1, t2);
 				ShaderSplit::MarkStage("DFR SUN"); DeferredSun::Apply(dev);
@@ -4323,6 +4561,7 @@ namespace GrassFirst {
 		}
 		if (ShaderSplit::CurrentContext == ShaderSplit::World && first == kGrassFirstId && last == kGrassLastId && !ActiveAccumulator && GpuDrivenWorld::AllGrassClaimed()) {
 			ThisCall(kRenderBatches, accumulator, first, last, arg3, group);
+			CapturedNormals::GrassLateEnd(TheRenderManager->device);
 			return;
 		}
 		struct GrassCacheScope {
@@ -4428,6 +4667,10 @@ namespace GrassFirst {
 			FadeSeenMin = FadeSeenMax = 0.0f;
 		}
 		ThisCall(kRenderBatches, accumulator, first, last, arg3, group);
+		// Unbind late-grass G-buffer MRTs before blended/refraction/clear passes run (prevents GlassMask::BeforeStage
+		// saving & restoring RT1..3 across ClearHook and leaving the G-buffer exposed to the refraction target clear).
+		if (ShaderSplit::CurrentContext == ShaderSplit::World && first == kGrassFirstId && last == kGrassLastId)
+			CapturedNormals::GrassLateEnd(TheRenderManager->device);
 	}
 
 	// BSBatchRenderer::RenderPassImmediately: while the early grass call runs, each grass pass is recorded, and drawn now (near
@@ -4636,6 +4879,8 @@ namespace GameEyes {
 	static std::unordered_map<const void*, ShaderRecordPixel*> EyeDeferredRecords;
 	static unsigned long long EyeDeferredDraws = 0;
 	static NiD3DPixelShaderEx* EyePS = nullptr;
+	static bool EyeDeferred = false;
+	static ShaderRecordPixel* EyeSavedOwn = nullptr;
 	static unsigned long long EyeDrawCount = 0;
 
 	static ShaderRecordPixel* RecordFor(NiD3DPixelShaderEx* ps, bool deferred = false) {
@@ -4679,10 +4924,12 @@ namespace GameEyes {
 		}
 		if (!deferred) record = RecordFor(ps);
 		if (!record || !record->ShaderHandle) return false;
+		EyeSavedOwn = ShaderRecordPixel::Current;
 		record->SetCT();
 		TheRenderManager->device->SetPixelShader(record->ShaderHandle);
 		EyePS = ps;
 		Eye = true;
+		EyeDeferred = deferred;
 		if (deferred) {	// drawn deferred: BoundDeferred stays (AfterDraw marks it, its lamp passes are skipped); no beam of its own (the pass lights it)
 			if (++EyeDeferredDraws == 1) Logger::Log("UNOFFICIAL eye variant: the first eye drawn with its lighting-free record (%s)", ps->Name ? ps->Name : "?");
 			CapturedNormals::EyeDrawNow = true;
@@ -4717,7 +4964,7 @@ namespace GameEyes {
 		EyeAtBind = false;
 		ProbePass = nullptr;
 		if (!pass || !pass->geometry) return;
-		const BSShaderProperty* prop = static_cast<const BSShaderProperty*>(((NiGeometry*)pass->geometry)->GetProperty(NiProperty::kType_Shade));
+		const BSShaderProperty* prop = AsBSShaderProp((const NiShadeProperty*)((NiGeometry*)pass->geometry)->GetProperty(NiProperty::kType_Shade));
 		const bool eye = EyeMesh::Is(prop);	// (2026-12-09: the flag, or a texture under characters\eyes\)
 		if (eye) ProbePass = pass;
 		// UNOFFICIAL 2026-11-09 EnvProbe: env-mapped objects (BSS1 Environment_Mapping 0x80), each texture set once (at most 60 a session):
@@ -4768,18 +5015,21 @@ namespace GameEyes {
 			if (EyePS) {
 				device->SetPixelShader(EyePS->ShaderHandle);
 				DeferredRenderer::OnBind(EyePS->ShaderHandle, EyePS->Name);	// (2026-11-15) the run's own record again (see ApplyEye)
-				for (int v = ShaderRecordType::Default; v <= ShaderRecordType::Interior; v++) {
-					ShaderRecordPixel* own = (ShaderRecordPixel*)EyePS->ShaderProg[v];
-					if (own && own->ShaderHandle == EyePS->ShaderHandle) {	// (constants only: the stages hold the game's textures for the next draws)
-						const bool clear = own->ClearSamplers;
-						own->ClearSamplers = false;
-						own->SetCT();
-						own->ClearSamplers = clear;
-						break;
+				ShaderRecordPixel* restoreRec = (EyeSavedOwn && EyeSavedOwn->ShaderHandle == EyePS->ShaderHandle) ? EyeSavedOwn : nullptr;
+				if (!restoreRec) {
+					for (int v = ShaderRecordType::Default; v <= ShaderRecordType::Interior; v++) {
+						ShaderRecordPixel* own = (ShaderRecordPixel*)EyePS->ShaderProg[v];
+						if (own && own->ShaderHandle == EyePS->ShaderHandle) { restoreRec = own; break; }
 					}
 				}
+				if (restoreRec) {	// (constants only: the stages hold the game's textures for the next draws)
+					const bool clear = restoreRec->ClearSamplers;
+					restoreRec->ClearSamplers = false;
+					restoreRec->SetCT();
+					restoreRec->ClearSamplers = clear;
+				}
 			}
-			Eye = false; EyePS = nullptr;
+			Eye = false; EyeDeferred = false; EyePS = nullptr; EyeSavedOwn = nullptr;
 		}
 		EyeWanted = false;
 		if (!Active) return;
@@ -4791,7 +5041,25 @@ namespace GameEyes {
 }
 
 // (ShaderManager::ReloadShaders, the warm slot's reloadshaders) the eye records are made again from the .hlsl on their next use
-void GameEyesForgetRecords() { GameEyes::EyeRecords.clear(); GameEyes::EyeDeferredRecords.clear(); }
+void GameEyesForgetRecords() {
+	for (auto& kv : GameEyes::EyeRecords) delete kv.second;
+	for (auto& kv : GameEyes::EyeDeferredRecords) delete kv.second;
+	GameEyes::EyeRecords.clear();
+	GameEyes::EyeDeferredRecords.clear();
+}
+void GameEyesForgetShader(NiD3DPixelShaderEx* pixel) {
+	if (!pixel) return;
+	if (auto it = GameEyes::EyeRecords.find(pixel); it != GameEyes::EyeRecords.end()) {
+		delete it->second;
+		GameEyes::EyeRecords.erase(it);
+	}
+	if (auto it = GameEyes::EyeDeferredRecords.find(pixel); it != GameEyes::EyeDeferredRecords.end()) {
+		delete it->second;
+		GameEyes::EyeDeferredRecords.erase(it);
+	}
+	if (GameEyes::EyePS == pixel) { GameEyes::EyePS = nullptr; GameEyes::Eye = false; }
+	if (GameEyes::PS == pixel) { GameEyes::PS = nullptr; GameEyes::Active = false; }
+}
 
 // UNOFFICIAL 2026-11-12 HairAndEyes (core/FlashlightDeferred.h BeamBegin), for the log's counts only: a hair shader bound in the world's
 // pass while the flashlight's beam is in it: in the main list (before the light pass: its draws mark their pixels) or after it (the
@@ -4835,17 +5103,18 @@ void __fastcall SetShadersHook(BSShader* This, UInt32 edx, UInt32 PassIndex) {
 	if (VertexShader) {
 		// (UNOFFICIAL 2026-11-12 ForceVertexConstants: as ForcePixelConstants below, round an extra camera's scene)
 		vertexOurs = ShaderOwnership::MaySetUp(VertexShader, "vertex");
-		if (vertexOurs) VertexShader->SetupShader(ForceVertexConstants ? nullptr : VertexShader2);
-		ForceVertexConstants = false;
+		if (vertexOurs) {
+			VertexShader->SetupShader(ForceVertexConstants ? nullptr : VertexShader2);
+			ForceVertexConstants = false;
+		}
 	}
 	else
 		Logger::Log("Error getting vertex shader for pass %s", Pointers::Functions::GetPassDescription(PassIndex));
-	// UNOFFICIAL cloth wind: which objects drew with a vanilla vertex shader (they must not get cloth: see ClothWind.h SAFETY)
-	ClothWind::NoteVertexShader(VertexShader ? VertexShader->Name : nullptr);
+	PlantWind::NoteVertexShader(VertexShader ? VertexShader->Name : nullptr);
 	GrassShaders::BoundGrassVS = VertexShader && VertexShader->Name && !memcmp(VertexShader->Name, "GRASS", 5);
 	if (!GrassShaders::BoundGrassVS) GrassShaders::PendingTstgRestore = false;
-	ClothWind::NoteShaders(ClothWind::PassGeometry ? ClothWind::PassGeometry : Geometry, VertexShader && VertexShader->ShaderHandleBackup && VertexShader->ShaderHandle != VertexShader->ShaderHandleBackup &&
-		ClothWind::CapableName(VertexShader->Name), VertexShader ? VertexShader->Name : nullptr);
+	PlantWind::NoteShaders(PlantWind::PassGeometry ? PlantWind::PassGeometry : Geometry, VertexShader && VertexShader->ShaderHandleBackup && VertexShader->ShaderHandle != VertexShader->ShaderHandleBackup &&
+		PlantWind::CapableName(VertexShader->Name), VertexShader ? VertexShader->Name : nullptr);
 	// UNOFFICIAL 2026-11-14 phase 3 foliage (core/DeferredFoliage.h): GrassFirst's early grass opens the G-buffer span at its bind
 	// (GrassShaders::SetForDraw, below); while the foliage is deferred that happens here, before the pixel shader is set up, so the first
 	// early grass pass of the frame already takes its deferred record (CapturedNormals::GrassBind is idempotent: the later call finds it open).
@@ -4854,9 +5123,11 @@ void __fastcall SetShadersHook(BSShader* This, UInt32 edx, UInt32 PassIndex) {
 	ShaderRecordPixel::Current = nullptr;
 	if (PixelShader) {
 		pixelOurs = ShaderOwnership::MaySetUp(PixelShader, "pixel");
-		if (pixelOurs) PixelShader->SetupShader(ForcePixelConstants ? nullptr : PixelShader2);
-		ForcePixelConstants = false;
-		NpcCharacterMaps::ForDraw(TheRenderManager->device, (const NiAVObject*)(ClothWind::PassGeometry ? ClothWind::PassGeometry : Geometry), ShaderSplit::CurrentContext == ShaderSplit::World, true);	// UNOFFICIAL 2026-11-08 CharacterShadowMapNpcs
+		if (pixelOurs) {
+			PixelShader->SetupShader(ForcePixelConstants ? nullptr : PixelShader2);
+			ForcePixelConstants = false;
+		}
+		NpcCharacterMaps::ForDraw(TheRenderManager->device, (const NiAVObject*)(PlantWind::PassGeometry ? PlantWind::PassGeometry : Geometry), ShaderSplit::CurrentContext == ShaderSplit::World, true);	// UNOFFICIAL 2026-11-08 CharacterShadowMapNpcs
 	} else
 		Logger::Log("Error getting pixel shader for pass %s", Pointers::Functions::GetPassDescription(PassIndex));
 	// UNOFFICIAL 2026-10-22 MarkShaders (test only, [Shaders.PBR.Main] MarkShadersTo > 0): the vertex + pixel shader pairs the game draws with,
@@ -4978,28 +5249,18 @@ void __fastcall SetShadersHook(BSShader* This, UInt32 edx, UInt32 PassIndex) {
 	// leaves a black texture black. Every draw of that model takes the game's own pair, as the menu's 3D view above (the next bind picks the
 	// mod's again). Asked only outside the world / first-person / reflection passes, and the model is walked only while the game says the
 	// scope is up. B42 Optics' lens is drawn in the first-person pass: untouched. false = the mod's shaders there, as before.
+	IDirect3DVertexShader9* savedTmpVS = nullptr;
+	IDirect3DPixelShader9* savedTmpPS = nullptr;
 	if (ScopeOverlay::KeepBlack && ShaderSplit::CurrentContext == ShaderSplit::Outside && ScopeOverlay::InDraw(Geometry)) {
 		const bool nvrPixel = PixelShader && PixelShader->ShaderHandleBackup && PixelShader->ShaderHandle != PixelShader->ShaderHandleBackup;
 		const bool nvrVertex = VertexShader && VertexShader->ShaderHandleBackup && VertexShader->ShaderHandle != VertexShader->ShaderHandleBackup;
-		if (nvrPixel) PixelShader->ShaderHandle = (IDirect3DPixelShader9*)PixelShader->ShaderHandleBackup;
-		if (nvrVertex) VertexShader->ShaderHandle = (IDirect3DVertexShader9*)VertexShader->ShaderHandleBackup;
+		if (nvrPixel) { savedTmpPS = PixelShader->ShaderHandle; PixelShader->ShaderHandle = (IDirect3DPixelShader9*)PixelShader->ShaderHandleBackup; }
+		if (nvrVertex) { savedTmpVS = VertexShader->ShaderHandle; VertexShader->ShaderHandle = (IDirect3DVertexShader9*)VertexShader->ShaderHandleBackup; }
 		ScopeOverlay::Note(nvrPixel || nvrVertex, VertexShader ? VertexShader->Name : nullptr, PixelShader ? PixelShader->Name : nullptr);
 	}
-	// UNOFFICIAL 2026-10-27 [Shaders.PBR.Main] GameShaderEyes (user: "pbr seems to apply to eyeballs and can darken them in some areas. it
-	// looks a bit odd. can we skip eyeballs?"): an eyeball is a small sphere, and NVR's object shaders light it as one -- the sun's and the
-	// lamps' falloff across it, its own sun shadow and the eyelids' -- so half of each eye went dark, where the game's own shader keeps it
-	// evenly bright with its environment map. The game marks its eye meshes (Eye_Environment_Mapping, BSSP flag 17): those draw with the
-	// game's own shaders, as the race menu's face above (the next bind picks NVR's again). Off: NVR's shaders, as before.
-	// 2026-10-28 (user: "pbr will pop in and out on a couple objects when im turning while standing still"; PbrPopLog + LinearSceneCensus,
-	// Freeside: road pieces and walls switching 0 <-> 1 lamp were drawn with the GAME's SLS2011 / SLS2000 ~30 times a frame): the swap above
-	// changed the shared shader object, and the game binds once for a whole run of one pass kind, so every object after an eye in that run
-	// (roads, walls, windows) was drawn with the game's flat shader too, depending on what was on screen. Now only the eye's own draw gets the
-	// game's shaders on the device (GameEyes::Before / OnBind / After, the draw hooks below); the shader objects keep NVR's.
 	// UNOFFICIAL lit particles (Shaders.Particles): the NOLIGHT replacements are shader model 3, and D3D9 cannot pair a
-	// 3.0 shader with the game's 2.x one. Where only one side of a NOLIGHT draw has a replacement -- NOLIGHTTEXVC.pso
-	// behind the game's glow/muzzle-flash vertex shaders, or NOLIGHT016/017.vso in front of the flame/spark pixel
-	// shader -- the draw gets the game's own pair. Skipped entirely while the collection is off.
-	// (2026-11-05 soft particles: every NOLIGHT shader has a replacement but the skinned NOLIGHT008-015.vso, so those are the draws left here.)
+	// 3.0 shader with the game's 2.x one. Where only one side of a NOLIGHT draw has a replacement, draw with the game's pair
+	// without permanently mutating the shared ShaderHandle across subsequent batches.
 	if (VertexShader && PixelShader && TheShaderManager->Shaders.Particles && TheShaderManager->Shaders.Particles->Enabled) {
 		const bool nvrVertex = VertexShader->ShaderHandleBackup && VertexShader->ShaderHandle != VertexShader->ShaderHandleBackup;
 		const bool nvrPixel = PixelShader->ShaderHandleBackup && PixelShader->ShaderHandle != PixelShader->ShaderHandleBackup;
@@ -5007,12 +5268,12 @@ void __fastcall SetShadersHook(BSShader* This, UInt32 edx, UInt32 PassIndex) {
 		const bool family = particleFamily(VertexShader->Name) || particleFamily(PixelShader->Name);
 		// The first-person pass (the player's own muzzle flash, Pip-Boy glow) always gets the game's pair.
 		if (family && ShaderSplit::CurrentContext == ShaderSplit::FirstPerson) {
-			if (nvrVertex) VertexShader->ShaderHandle = (IDirect3DVertexShader9*)VertexShader->ShaderHandleBackup;
-			if (nvrPixel) PixelShader->ShaderHandle = (IDirect3DPixelShader9*)PixelShader->ShaderHandleBackup;
+			if (nvrVertex) { if (!savedTmpVS) savedTmpVS = VertexShader->ShaderHandle; VertexShader->ShaderHandle = (IDirect3DVertexShader9*)VertexShader->ShaderHandleBackup; }
+			if (nvrPixel) { if (!savedTmpPS) savedTmpPS = PixelShader->ShaderHandle; PixelShader->ShaderHandle = (IDirect3DPixelShader9*)PixelShader->ShaderHandleBackup; }
 		}
 		else if (nvrVertex != nvrPixel && family) {
-			if (nvrVertex) VertexShader->ShaderHandle = (IDirect3DVertexShader9*)VertexShader->ShaderHandleBackup;
-			else PixelShader->ShaderHandle = (IDirect3DPixelShader9*)PixelShader->ShaderHandleBackup;
+			if (nvrVertex) { if (!savedTmpVS) savedTmpVS = VertexShader->ShaderHandle; VertexShader->ShaderHandle = (IDirect3DVertexShader9*)VertexShader->ShaderHandleBackup; }
+			else { if (!savedTmpPS) savedTmpPS = PixelShader->ShaderHandle; PixelShader->ShaderHandle = (IDirect3DPixelShader9*)PixelShader->ShaderHandleBackup; }
 		}
 	}
 #if NVR_TEST_TOOLS
@@ -5051,18 +5312,21 @@ void __fastcall SetShadersHook(BSShader* This, UInt32 edx, UInt32 PassIndex) {
 	GameShaderPairs::BeforeBind(VertexShader, PixelShader, LeanHooks::On ? (vertexOurs && pixelOurs ? 1 : 0) : -1);	// (2026-11-30 LeanHooks: the answers above)
 	DeferredTransparents::BeforeBind(ShaderSplit::CurrentContext == ShaderSplit::World);	// UNOFFICIAL 2026-11-15 DeferredTransparents: the bind's context, for SetupShader
 	SetShaders(This, PassIndex);
-	GameShaderPairs::AfterBind(VertexShader, PixelShader);
 	IDirect3DVertexShader9* const boundVS = GameShaderPairs::BoundVertex ? GameShaderPairs::BoundVertex : (VertexShader ? VertexShader->ShaderHandle : nullptr);
 	IDirect3DPixelShader9* const boundPS = GameShaderPairs::BoundPixel ? GameShaderPairs::BoundPixel : (PixelShader ? PixelShader->ShaderHandle : nullptr);
+	if (savedTmpVS && VertexShader) VertexShader->ShaderHandle = savedTmpVS;
+	if (savedTmpPS && PixelShader) PixelShader->ShaderHandle = savedTmpPS;
+	GameShaderPairs::AfterBind(VertexShader, PixelShader);
 	FlashlightLamp::NoteBind(PixelShader ? PixelShader->Name : "", PixelShader && boundPS == (IDirect3DPixelShader9*)PixelShader->ShaderHandleBackup,
 		VertexShader ? VertexShader->Name : "", VertexShader && boundVS == (IDirect3DVertexShader9*)VertexShader->ShaderHandleBackup, GameShaderPairs::BoundNote);	// UNOFFICIAL 2026-11-13 (the FLASHLAMP look: the pair this pass draws with)
 	HairBeamBind(PixelShader);	// UNOFFICIAL 2026-11-12 HairAndEyes: the log's counts
 	GameEyes::OnBind(PixelShader, VertexShader);	// UNOFFICIAL GameShaderEyes: inside an eye's draw, the game's shaders on the device (see above)
 	MaterialRulesDraw::AfterBind();	// UNOFFICIAL material rules: this object's class again over the bind's "no rule"
 	RmaosDraw::AfterBind();	// UNOFFICIAL 2026-11-19: re-bind stage 2 _rmaos / _m texture if the shader bind touched it
+	if (ShaderRecordPixel::Current && ShaderRecordPixel::Current->IsLand) RmaosDraw::EnvData::CacheValid = false;
 	ReflectionProbe::AfterBind();  // UNOFFICIAL ReflectionClipFix: the clip plane re-issued once the pass's shaders are bound
 	HandBlood::SetForDraw();	// UNOFFICIAL: blood on the first-person weapon and gloves
-	if (TheShaderManager->Effects.HudRaindrops) TheShaderManager->Effects.HudRaindrops->SetDrawConstants(ShaderSplit::CurrentContext == ShaderSplit::FirstPerson);	// UNOFFICIAL 2026-11-04: rain drops (Wetness Effects HudRaindrops)
+	// HUD_RAIN_ON = 0 in SM 3.0 templates: per-pixel raindrops are handled in deferred passes (HudRainWorld + GearWeather).
 	if (TheShaderManager->Shaders.Puddles) TheShaderManager->Shaders.Puddles->SetDrawConstants(ShaderSplit::CurrentContext == ShaderSplit::FirstPerson || (Geometry && Geometry->skinInstance));	// UNOFFICIAL 2026-11-12: no standing water on the first-person model or skinned meshes (actors)
 	LampScissor::OnBind(PixelShader, ShaderSplit::CurrentContext == ShaderSplit::World);	// UNOFFICIAL LampScissor
 	HiddenObjectCulling::OnBind(PixelShader);	// UNOFFICIAL HiddenObjectCulling: only lamp-only passes may be skipped
@@ -5084,7 +5348,7 @@ void __fastcall SetShadersHook(BSShader* This, UInt32 edx, UInt32 PassIndex) {
 	DeferredSun::OnBind(boundPS);	// UNOFFICIAL 2026-11-14 DeferredSun: counts the lighting-free binds of the span
 	DeferredLamps::OnBind(boundPS);	// UNOFFICIAL 2026-10-31 DeferredLamps: counts the deferred binds, reads the frame globals once
 	DeferredRenderer::OnBind(boundPS, PixelShader ? PixelShader->Name : nullptr);	// UNOFFICIAL 2026-11-14 full deferred renderer: is a deferred record bound
-	if (GameEyes::Eye) DeferredRenderer::BoundDeferred = DeferredRenderer::BoundPlain = false;	// UNOFFICIAL 2026-11-15: an eye's bind inside its draw: the eye record is forward (GameEyes::ApplyEye)
+	if (GameEyes::Eye && !GameEyes::EyeDeferred) DeferredRenderer::BoundDeferred = DeferredRenderer::BoundPlain = false;	// UNOFFICIAL 2026-11-15: an eye's bind inside its draw: forward eye record only (GameEyes::ApplyEye)
 	DeferredTransparents::OnBind(boundPS);	// UNOFFICIAL 2026-11-15 a forward+ record: the table, the atlas, c180 / c181 (after the others' binds)
 	ScopeSunShadows::ForDraw(*(const PointShadowForward::RenderPassView**)0x011F91E0);	// UNOFFICIAL ScopeFix outdoors
 	OnePassDepth::Reapply(TheRenderManager->device);	// UNOFFICIAL LampsDepthFirst: a bind inside a depth-only draw keeps the depth-only shader
@@ -5649,7 +5913,7 @@ static bool TreeFoliagePassToday(const NiSourceTexture* diffuse) {
 // UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, pointer-map-front-caches and texture-path-compare-once-per-frame): the same memo of the
 // same pure verdict of the path (fixed word lists), at namespace scope (no thread-safe-static guard at each call, half of this function's
 // sampled time) and with the path compared once per texture per RenderHook call (LeanHooks.h TexSame). Its own map: the verdicts agree.
-static std::unordered_map<const void*, ClothWind::TexVerdict> TreeFoliageByTexture;
+static std::unordered_map<const void*, PlantWind::TexVerdict> TreeFoliageByTexture;
 static bool TreeFoliagePass(const NiSourceTexture* diffuse) {
 	if (!LeanHooks::On) return TreeFoliagePassToday(diffuse);
 	if (!diffuse || !diffuse->ddsPath1) return false;
@@ -5658,11 +5922,11 @@ static bool TreeFoliagePass(const NiSourceTexture* diffuse) {
 	if (it != TreeFoliageByTexture.end()) return it->second.second;
 	if (TreeFoliageByTexture.size() >= 4096) TreeFoliageByTexture.clear();
 	const bool isFoliage = TreeFoliageOfPath(diffuse->ddsPath1);
-	TreeFoliageByTexture.emplace(diffuse, std::make_pair(std::string(diffuse->ddsPath1), isFoliage));
+	TreeFoliageByTexture.emplace(diffuse, PlantWind::TexVerdict(std::string(diffuse->ddsPath1), isFoliage));
 	return isFoliage;
 }
 static bool TreeFoliageOfPath(const char* ddsPath1) {
-	const std::string p = ClothWind::Norm(ddsPath1);
+	const std::string p = PlantWind::Norm(ddsPath1);
 	bool isFoliage = false;
 	static const char* const kExcludes[] = {
 		"stump", "log", "fallen", "deadwood", "bark", "trunk", "plank", "board", "crate", "sign",
@@ -5687,9 +5951,9 @@ static bool TreeFoliageOfPath(const char* ddsPath1) {
 // UNOFFICIAL 2026-11-15 (MergeCopies batch 3: c211.w differed between merged copies) the value MaterialForPass sends, in one place: false when
 // it sends nothing for this pass (then c211.w keeps what the last pass left).
 // MergeCopies plans before the G-buffer span opens (its world draws are all inside it): it asks with inSpan = true.
-static void MaterialForPass(void* Pass, int ruleHint) {	// (2026-11-30 LeanHooks: ruleHint, MaterialRulesDraw::SssModelFor)
+static void MaterialForPass(void* Pass, int ruleHint, int hangsHint = -1) {	// (2026-11-30 LeanHooks: ruleHint, MaterialRulesDraw::SssModelFor)
 	float w = 0.0f;
-	if (MaterialWFor(Pass, w, CapturedNormals::InSpan, ruleHint)) PbrPop::SpecFade::SendMaterial(TheRenderManager->device, w);	// c211.w (c217 is the RT lamp shadows')
+	if (MaterialWFor(Pass, w, CapturedNormals::InSpan, ruleHint, hangsHint)) PbrPop::SpecFade::SendMaterial(TheRenderManager->device, w);	// c211.w (c217 is the RT lamp shadows')
 }
 // UNOFFICIAL 2026-11-27 equip-weather: an unskinned mesh under a skeleton bone (the same name test as IsSeeThroughPass's
 // CharactersKeepDepth walk). No cache: the answer must follow a weapon that is dropped or picked up, and MergeCopies asks at plan
@@ -5735,7 +5999,7 @@ static bool HangsOnSkeleton(const NiGeometry* geometry) {
 // walk is pure, the side-effecting cloth / plant / rule lookups run in the same cases and order), (3) floorf(radius) as (float)(int)radius
 // for radius >= 0 (it is clamped to [0, 1e6]: below 2^24, so exact; NaN still goes to floorf; -0 gives +0, and class + 16 * (+-0) is the
 // same float, the class being > 0). The same w for every pass.
-static bool MaterialWForLean(const void* Pass, float& w, bool inSpan, int ruleHint) {
+static bool MaterialWForLean(const void* Pass, float& w, bool inSpan, int ruleHint, int hangsHint = -1) {
 	if (!inSpan || !CapturedNormals::MaterialCompiled || !CapturedNormals::MaterialTexture) return false;
 	NiGeometry* geometry = ((const PointShadowForward::RenderPassView*)Pass)->geometry;
 	if (!geometry) return false;
@@ -5745,14 +6009,15 @@ static bool MaterialWForLean(const void* Pass, float& w, bool inSpan, int ruleHi
 		NiSourceTexture** textures = ((BSShaderPPLightingProperty*)property)->ppTextures[0];
 		const NiSourceTexture* diffuse = textures ? *textures : nullptr;
 		if (diffuse) {
-			auto cloth = ClothWind::ByTexture.find(diffuse);
-			if (cloth != ClothWind::ByTexture.end() && cloth->second.second) materialClass = 3.0f;
+			if (ClothTag::ClassifyTexture(diffuse)) materialClass = 3.0f;
 			else if (!geometry->skinInstance && (PlantPass(geometry) || TreeFoliagePass(diffuse))) materialClass = 5.0f;
 		}
 	}
 	if (materialClass == 0.0f) {
 		const int sssModel = MaterialRulesDraw::SssModelFor(geometry, ruleHint);
-		materialClass = sssModel > 0 ? (float)sssModel : (geometry->skinInstance || HangsOnSkeleton(geometry)) ? 2.0f : 1.0f;
+		if (sssModel > 0) materialClass = (float)sssModel;
+		else if (geometry->skinInstance) materialClass = 2.0f;
+		else materialClass = ((hangsHint >= 0 ? hangsHint != 0 : HangsOnSkeleton(geometry))) ? 2.0f : 1.0f;
 	}
 	const float radius = geometry->m_kWorldBound ? std::clamp(geometry->m_kWorldBound->Radius, 0.0f, 1.0e6f) : 0.0f;
 	constexpr UInt32 kEnvMapped = (1u << BSSP_ENVIRONMENT_MAPPING) | (1u << BSSP_EYE_ENVIRONMENT_MAPPING) | (1u << BSSP_WINDOW_ENVIRONMENT_MAPPING);
@@ -5762,18 +6027,14 @@ static bool MaterialWForLean(const void* Pass, float& w, bool inSpan, int ruleHi
 	return true;
 }
 static bool MaterialWForToday(const void* Pass, float& w, bool inSpan);
-static bool MaterialWFor(const void* Pass, float& w, bool inSpan, int ruleHint) {
-	if (LeanHooks::On) return MaterialWForLean(Pass, w, inSpan, ruleHint);	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x)
+static bool MaterialWFor(const void* Pass, float& w, bool inSpan, int ruleHint, int hangsHint) {
+	if (LeanHooks::On) return MaterialWForLean(Pass, w, inSpan, ruleHint, hangsHint);	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x)
 	return MaterialWForToday(Pass, w, inSpan);
 }
 static bool GpuWorldSkipMaterial(NiGeometry* geometry, const NiSourceTexture* diffuse) {
 	const bool plantBlock = PlantWind::StaticsOn || (ForwardCloudShadows::Active && !ForwardCloudShadows::PlantShadows);
 	if (diffuse) {
 		if (RmaosDraw::HasSidecarMap(diffuse)) return true;
-		if (ClothWind::S.On && ClothWind::S.CompiledIn) {
-			auto cloth = ClothWind::ByTexture.find(diffuse);
-			if (cloth != ClothWind::ByTexture.end() && cloth->second.second) return true;
-		}
 		if (plantBlock && TreeFoliagePass(diffuse)) return true;
 	}
 	if (plantBlock && PlantPass(geometry)) return true;
@@ -5784,15 +6045,14 @@ static void GpuWorldQueryMaterial(NiGeometry* geometry, const NiSourceTexture* d
 	out.matClass = (hangsOnSkeleton || (geometry && geometry->skinInstance)) ? 2u : 1u;
 	bool lockedClass = false;
 	const bool plantBlock = PlantWind::StaticsOn || (ForwardCloudShadows::Active && !ForwardCloudShadows::PlantShadows);
+	IDirect3DTexture9* coatTex = nullptr;
 	if (diffuse) {
 		if (RmaosDraw::HasSidecarMap(diffuse)) {
-			if (!RmaosDraw::QueryForGpuWorld(diffuse, out.rmaosTex, out.rmaosAoStrength, out.rmaosMetalFromMap)) {
+			if (!RmaosDraw::QueryForGpuWorld(diffuse, out.rmaosTex, coatTex, out.rmaosAoStrength, out.rmaosMetalFromMap) || coatTex != nullptr) {
 				out.skip = true; out.skipSub = 1u; return;
 			}
 		}
-		auto cloth = ClothWind::ByTexture.find(diffuse);
-		if (cloth != ClothWind::ByTexture.end() && cloth->second.second) {
-			if (ClothWind::S.On && ClothWind::S.CompiledIn) { out.skip = true; out.skipSub = 2u; return; }
+		if (ClothTag::ClassifyTexture(diffuse)) {
 			out.matClass = 3u;
 			lockedClass = true;
 		}
@@ -5805,35 +6065,60 @@ static void GpuWorldQueryMaterial(NiGeometry* geometry, const NiSourceTexture* d
 		if (plantBlock) { out.skip = true; out.skipSub = 4u; return; }
 		if (!lockedClass && (!geometry || !geometry->skinInstance)) { out.matClass = 5u; lockedClass = true; }
 	}
+	if (PlantWind::StaticsOn && (!geometry || !geometry->skinInstance) && diffuse && PlantWind::ClassifyTexture(diffuse)) {
+		out.skip = true; out.skipSub = 4u; return;
+	}
 	if (geometry && geometry->skinInstance && PipboyFit::S.On && PipboyFit::S.ThirdPerson && !PipboyFit::InPowerArmor && PipboyFit::OnPlayer(geometry)) { out.skip = true; out.skipSub = 5u; return; }
 
-	PBRShaders* pbr = TheShaderManager ? TheShaderManager->Shaders.PBR : nullptr;
-	if (pbr && pbr->MaterialRulesSettings.DebugView) { out.skip = true; out.skipSub = 6u; return; }
+	const MaterialResolver::GlobalSettings globals = CurrentMaterialGlobals();
+	if (globals.debugView) { out.skip = true; out.skipSub = 6u; return; }
 
-	RmaosDraw::EnsureChecked();
-	out.envLive = RmaosDraw::EnvData::Compiled && RmaosDraw::EnvData::Live;
-	out.envAmount = RmaosDraw::EnvData::Amount;
-	out.envNoMask = RmaosDraw::EnvData::NoMask;
-
-	if (!MaterialRulesDraw::Loaded) MaterialRulesDraw::Load();
-	const MaterialRules::Rule* live = MaterialRulesDraw::LiveOverrideOf(geometry);
-	const int ruleIdx = live ? 0 : MaterialRulesDraw::RuleFor(geometry, false);
-	if (live || ruleIdx > 0) {
-		out.hasRule = true;
-		const MaterialRules::Rule& rule = live ? *live : MaterialRulesDraw::Table.Get(ruleIdx);
-		const int sssModel = MaterialRules::SssModelId(rule.Sss);
-		if (!lockedClass && sssModel > 0 && sssModel <= 15) out.matClass = (UInt8)sssModel;
-		if (pbr && pbr->MaterialRulesSettings.Enabled) {
-			if (pbr->MaterialRulesSettings.MetalOn && rule.Metal != MaterialRules::MetalOff)
-				out.metal = rule.Strength;
-			if (rule.RoughMin >= 0.0f) {
-				out.roughMin = rule.RoughMin;
-				out.roughMax = rule.RoughMax;
-			}
-			out.replaceAuthored = rule.ReplaceAuthored;
-			out.ruleReflective = (rule.RoughMin >= 0.0f && rule.RoughMin <= 0.50f && rule.Reflections >= 0.50f);
+	MaterialResolver::SurfaceInput in = {};
+	in.table = &MaterialRulesDraw::Table;
+	in.liveOverrides = &MaterialRulesDraw::LiveOverrides;
+	in.normDiffuse = (diffuse && diffuse->ddsPath1 && diffuse->ddsPath1[0]) ? MaterialRules::Normalize(diffuse->ddsPath1) : std::string();
+	in.rmaosReady = (out.rmaosTex != nullptr);
+	in.hasCoatTex = false;
+	in.lockedClass = lockedClass;
+	in.baseClass = out.matClass;
+	if (geometry) {
+		BSShaderProperty* property = (BSShaderProperty*)geometry->GetProperty(NiProperty::PropertyType::kType_Shade);
+		if (property && property->IsLightingProperty()) {
+			const BSShaderPPLightingProperty* lighting = (const BSShaderPPLightingProperty*)property;
+			const UInt32 flags = EyeMesh::Flags(property);	// (2026-12-09: + the eye bit for eyes without it, matching MaterialRulesDraw)
+			in.signals.IsFaceGen = (flags & (1u << BSSP_FACEGEN)) != 0;
+			in.signals.IsHair = (flags & (1u << BSSP_HAIR)) != 0;
+			in.signals.IsEyeEnv = (flags & (1u << BSSP_EYE_ENVIRONMENT_MAPPING)) != 0;
+			in.signals.IsWindowEnv = (flags & (1u << BSSP_WINDOW_ENVIRONMENT_MAPPING)) != 0;
+			in.signals.IsRefraction = (flags & (1u << BSSP_REFRACTION)) != 0;
+			in.signals.IsDecal = (flags & ((1u << BSSP_DECAL) | (1u << BSSP_DYNAMIC_DECAL))) != 0;
+			in.signals.IsSkinned = (flags & 0x2u) != 0 || geometry->skinInstance != nullptr;
+			in.signals.HasEnvMap = (flags & (1u << BSSP_ENVIRONMENT_MAPPING)) != 0 && !in.signals.IsFaceGen && !in.signals.IsHair && !in.signals.IsEyeEnv && !in.signals.IsWindowEnv;
+			in.signals.HasEnvMask = in.signals.HasEnvMap && lighting->ppTextures[5] && lighting->ppTextures[5][0] != nullptr;
+			in.signals.EnvMapScale = in.signals.HasEnvMap ? std::clamp(property->fEnvMapScale, 0.0f, 4.0f) : 0.0f;
+			in.signals.HasSpecular = (flags & BSShaderProperty::Specular) != 0;
 		}
+		if (const NiMaterialProperty* mat = (const NiMaterialProperty*)geometry->GetProperty(NiProperty::PropertyType::kType_Material)) {
+			in.signals.HasMaterial = true;
+			in.signals.Glossiness = mat->fShine;
+			in.signals.SpecularLuma = 0.2126f * mat->spec.r + 0.7152f * mat->spec.g + 0.0722f * mat->spec.b;
+			const float emitLuma = (0.2126f * mat->emit.r + 0.7152f * mat->emit.g + 0.0722f * mat->emit.b) * mat->fEmitMult;
+			in.signals.IsEmissive = emitLuma > 0.25f;
+		}
+		in.signals.MeshName = geometry->m_pcName;
 	}
+
+	const MaterialResolver::ResolvedMaterial resolved = MaterialResolver::ResolveSurface(globals, in);
+	out.matClass        = resolved.matClass;
+	out.envLive         = globals.envLive;
+	out.envAmount       = globals.envAmount;
+	out.envNoMask       = globals.envNoMask;
+	out.hasRule         = resolved.hasRule;
+	out.metal           = resolved.metalStrength;
+	out.roughMin        = resolved.roughMin;
+	out.roughMax        = resolved.roughMax;
+	out.replaceAuthored = resolved.replaceAuthored;
+	out.ruleReflective  = resolved.ruleReflective;
 }
 static bool MaterialWForToday(const void* Pass, float& w, bool inSpan) {
 	if (!inSpan || !CapturedNormals::MaterialCompiled || !CapturedNormals::MaterialTexture) return false;
@@ -5849,8 +6134,7 @@ static bool MaterialWForToday(const void* Pass, float& w, bool inSpan) {
 		NiSourceTexture** textures = ((BSShaderPPLightingProperty*)property)->ppTextures[0];
 		const NiSourceTexture* diffuse = textures ? *textures : nullptr;
 		if (diffuse) {
-			auto cloth = ClothWind::ByTexture.find(diffuse);
-			if (cloth != ClothWind::ByTexture.end() && cloth->second.second) materialClass = 3.0f;
+			if (ClothTag::ClassifyTexture(diffuse)) materialClass = 3.0f;
 			else if (!geometry->skinInstance && (PlantPass(geometry) || TreeFoliagePass(diffuse))) materialClass = 5.0f;
 		}
 	}
@@ -5872,15 +6156,17 @@ static bool MaterialWForToday(const void* Pass, float& w, bool inSpan) {
 	return true;
 }
 
-static void ForwardShadowsForPass(void* Pass, int ruleHint) {	// (2026-11-30 LeanHooks: ruleHint, MaterialRulesDraw::ForObject's for this pass)
+static void ForwardShadowsForPass(void* Pass, int ruleHint, int hangsHint = -1, bool materialStaged = false) {	// (2026-11-30 LeanHooks: ruleHint, MaterialRulesDraw::ForObject's for this pass)
 	// UNOFFICIAL 2026-11-04 the flashlight's game lamp for this draw (core/FlashlightLamp.h), first: everything below reads the lamps' dimmers
 	FlashlightLamp::ForPass(Pass, ShaderSplit::CurrentContext == ShaderSplit::World && CapturedNormals::InSpan);
 	EnvLightFade::ForPass(Pass, ShaderSplit::CurrentContext == ShaderSplit::FirstPerson, ShaderSplit::CurrentContext == ShaderSplit::World);	// UNOFFICIAL 2026-11-04/20 (1st-person kLightingOffset + multi-lamp crossblend)
 	if (ShaderSplit::CurrentContext == ShaderSplit::FirstPerson) ShadowManager::ViewModelLogDraw(((const PointShadowForward::RenderPassView*)Pass)->geometry);	// UNOFFICIAL 2026-11-04 CharacterShadowMapLog
-	if (ShaderSplit::CurrentContext == ShaderSplit::World) MaterialForPass(Pass, ruleHint);	// UNOFFICIAL 2026-10-29 MaterialBuffer
-	// UNOFFICIAL 2026-11-12/20: always send the 1st-person viewmodel's own material class whenever VmSpan is open so G-buffer v2 records
-	// never inherit the last world draw's class (e.g. land or plant) and Reflections / ShadingNormals read accurate weapon materials.
-	else if (ShaderSplit::CurrentContext == ShaderSplit::FirstPerson && CapturedNormals::VmSpan) MaterialForPass(Pass, ruleHint);
+	if (!materialStaged) {
+		if (ShaderSplit::CurrentContext == ShaderSplit::World) MaterialForPass(Pass, ruleHint, hangsHint);	// UNOFFICIAL 2026-10-29 MaterialBuffer
+		// UNOFFICIAL 2026-11-12/20: always send the 1st-person viewmodel's own material class whenever VmSpan is open so G-buffer v2 records
+		// never inherit the last world draw's class (e.g. land or plant) and Reflections / ShadingNormals read accurate weapon materials.
+		else if (ShaderSplit::CurrentContext == ShaderSplit::FirstPerson && CapturedNormals::VmSpan) MaterialForPass(Pass, ruleHint, hangsHint);
+	}
 	// UNOFFICIAL 2026-11-04 ForwardCloudShadows: this draw's strength (0 for plants with PlantShadows off; 2026-11-16 fast-restart: always sent,
 	// 0 while off, since every outdoor record has the lookup; the plant test only while on)
 	ForwardCloudShadows::ForPass(TheRenderManager->device, ForwardCloudShadows::Active && !ForwardCloudShadows::PlantShadows && PlantPass(((const PointShadowForward::RenderPassView*)Pass)->geometry),
@@ -5902,15 +6188,14 @@ static void ForwardShadowsForPass(void* Pass, int ruleHint) {	// (2026-11-30 Lea
 static void DepthOnlyStandard(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32 Arg4) {
 	IDirect3DDevice9* device = TheRenderManager->device;
 	NiGeometry* geometry = ((const PointShadowForward::RenderPassView*)Pass)->geometry;
-	ClothWind::ForGeometry(device, geometry, false, false);
 	PlantWind::ForGeometry(device, geometry, false, false);
-	ClothWind::PassGeometry = geometry;
+	PlantWind::PassGeometry = geometry;
 	OnePassDepth::BeginDepth(device);
 	RenderPassStandard(Pass, Arg2, Arg3, Arg4);
 	OnePassDepth::EndDepth(device);
 	OnePassDepth::DepthDrawn = true;
-	ClothWind::PassGeometry = nullptr;
-	ClothWind::AfterDraw(device);
+	PlantWind::PassGeometry = nullptr;
+	PlantWind::AfterDraw(device);
 }
 
 // UNOFFICIAL 2026-11-05 soft particles: BSShaderNoLighting::SetupGeometryConstants 0xBC9A50 (vtable slot 0x10BB2AC), run for every
@@ -6043,62 +6328,98 @@ static float OuterLodDitherOffset() {
 
 static void OuterRingResolveMaterial(const char* diffPath, uint32_t flags, float envMapScale, bool hasEnvMask, float specPower, bool isEmissive, OuterRingLod::OuterMatResolved& out) {
 	out = {};
-	out.noHighlightGlobal = CapturedNormals::NoHighlightFlag && CapturedNormals::PtCodesCompiled;
-	RmaosDraw::EnsureChecked();
-	out.envLive   = RmaosDraw::EnvData::Compiled && RmaosDraw::EnvData::Live;
-	out.envAmount = RmaosDraw::EnvData::Amount;
-	out.envNoMask = RmaosDraw::EnvData::NoMask;
+	const MaterialResolver::GlobalSettings globals = CurrentMaterialGlobals();
+	out.noHighlightGlobal = globals.noHighlightGlobal;
+	out.envLive           = globals.envLive;
+	out.envAmount         = globals.envAmount;
+	out.envNoMask         = globals.envNoMask;
+	out.rmaosOn           = globals.rmaosEnabled;
+	out.rmaosAoStrength   = globals.rmaosAoStrength;
+	out.rmaosMetalFromMap = globals.rmaosMetalFromMap;
 
-	if (!MaterialRulesDraw::Loaded) MaterialRulesDraw::Load();
-	PBRShaders* pbr = TheShaderManager ? TheShaderManager->Shaders.PBR : nullptr;
-	if (pbr) {
-		out.rmaosOn           = pbr->RmaosSettings.On && RmaosDraw::Compiled;
-		out.rmaosAoStrength   = pbr->RmaosSettings.OcclusionNow;
-		out.rmaosMetalFromMap = pbr->RmaosSettings.MetalFromMap;
-	}
-	if (!diffPath || !diffPath[0]) return;
+	MaterialResolver::SurfaceInput in = {};
+	in.table = &MaterialRulesDraw::Table;
+	in.liveOverrides = &MaterialRulesDraw::LiveOverrides;
+	in.normDiffuse = (diffPath && diffPath[0]) ? MaterialRules::Normalize(diffPath) : std::string();
+	in.signals.HasEnvMap    = (flags & 0x4000u) != 0u;
+	in.signals.HasEnvMask   = hasEnvMask;
+	in.signals.EnvMapScale  = in.signals.HasEnvMap ? std::clamp(envMapScale, 0.0f, 4.0f) : 0.0f;
+	in.signals.HasSpecular  = (flags & 0x0004u) != 0u;
+	in.signals.HasMaterial  = true;
+	in.signals.Glossiness   = specPower;
+	in.signals.SpecularLuma = in.signals.HasSpecular ? 0.5f : 0.0f;
+	in.signals.IsEmissive   = isEmissive;
 
-	const std::string normPath = MaterialRules::Normalize(diffPath);
-	const MaterialRules::Rule* live = (!MaterialRulesDraw::LiveOverrides.empty())
-		? ([&]() -> const MaterialRules::Rule* {
-			auto it = MaterialRulesDraw::LiveOverrides.find(normPath);
-			return it != MaterialRulesDraw::LiveOverrides.end() ? &it->second : nullptr;
-		}())
-		: nullptr;
-	const MaterialRules::MatchResult base = live ? MaterialRules::MatchResult{} : MaterialRulesDraw::Table.MatchDetailed(normPath);
-	MaterialRules::MeshSignals sig = {};
-	sig.HasEnvMap   = (flags & 0x4000u) != 0u;
-	sig.HasEnvMask  = hasEnvMask;
-	sig.EnvMapScale = sig.HasEnvMap ? std::clamp(envMapScale, 0.0f, 4.0f) : 0.0f;
-	sig.HasSpecular = (flags & 0x0004u) != 0u;
-	sig.HasMaterial = true;
-	sig.Glossiness  = specPower;
-	sig.SpecularLuma = sig.HasSpecular ? 0.5f : 0.0f;
-	sig.IsEmissive  = isEmissive;
-
-	const int ruleIdx = live ? 0 : MaterialRulesDraw::Table.RefineWithMesh(base, sig, nullptr, 0, false);
-	if (live || ruleIdx > 0) {
-		out.hasRule = true;
-		const MaterialRules::Rule& rule = live ? *live : MaterialRulesDraw::Table.Get(ruleIdx);
-		const int sssModel = MaterialRules::SssModelId(rule.Sss);
-		if (sssModel > 0 && sssModel <= 15) out.matClass = (uint8_t)sssModel;
-		if (pbr && pbr->MaterialRulesSettings.Enabled) {
-			if (pbr->MaterialRulesSettings.MetalOn && rule.Metal != MaterialRules::MetalOff)
-				out.metal = rule.Strength;
-			if (rule.RoughMin >= 0.0f) {
-				out.roughMin = rule.RoughMin;
-				out.roughMax = rule.RoughMax;
-			}
-			out.replaceAuthored = rule.ReplaceAuthored;
-		}
-	}
+	const MaterialResolver::ResolvedMaterial resolved = MaterialResolver::ResolveSurface(globals, in);
+	out.matClass        = resolved.matClass;
+	out.hasRule         = resolved.hasRule;
+	out.metal           = resolved.metalStrength;
+	out.roughMin        = resolved.roughMin;
+	out.roughMax        = resolved.roughMax;
+	out.replaceAuthored = resolved.replaceAuthored;
 }
 
 static bool sOuterLodClipSet = false;
+static bool gSkipWaterPlanarThisFrame = false;
+
+struct WaterDepthCullState {
+	bool valid = false;
+	NiPoint3 camPos = {};
+	NiPoint3 fwd = {}, up = {}, side = {};
+	float l = 0.0f, r = 0.0f, b = 0.0f, t = 0.0f, zNear = 0.0f, zFar = 0.0f;
+	float invL = 1.0f, invR = 1.0f, invB = 1.0f, invT = 1.0f;
+};
+static WaterDepthCullState gWaterDepthCull = {};
+
+static void SetupWaterDepthCull(NiCamera* cam) {
+	gWaterDepthCull.valid = false;
+	if (!cam || cam->Frustum.Ortho) return;
+	const NiFrustum& f = cam->Frustum;
+	if (f.Right <= f.Left || f.Top <= f.Bottom || f.Far <= f.Near || f.Near < 0.0f) return;
+	const NiMatrix33& axes = cam->m_worldTransform.rot;
+	gWaterDepthCull.camPos = cam->m_worldTransform.pos;
+	gWaterDepthCull.fwd    = { axes.data[0][0], axes.data[1][0], axes.data[2][0] };
+	gWaterDepthCull.up     = { axes.data[0][1], axes.data[1][1], axes.data[2][1] };
+	gWaterDepthCull.side   = { axes.data[0][2], axes.data[1][2], axes.data[2][2] };
+	gWaterDepthCull.l = f.Left; gWaterDepthCull.r = f.Right;
+	gWaterDepthCull.b = f.Bottom; gWaterDepthCull.t = f.Top;
+	gWaterDepthCull.zNear = f.Near; gWaterDepthCull.zFar = f.Far;
+	gWaterDepthCull.invL = sqrtf(1.0f + f.Left * f.Left);
+	gWaterDepthCull.invR = sqrtf(1.0f + f.Right * f.Right);
+	gWaterDepthCull.invB = sqrtf(1.0f + f.Bottom * f.Bottom);
+	gWaterDepthCull.invT = sqrtf(1.0f + f.Top * f.Top);
+	gWaterDepthCull.valid = true;
+}
+
+static bool IsWaterDepthPassOutsideFrustum(NiGeometry* geo) {
+	if (!geo || !gWaterDepthCull.valid) return false;
+	const NiShadeProperty* sp = (const NiShadeProperty*)geo->GetProperty(NiProperty::kType_Shade);
+	if (!sp || (sp->m_eShaderType != NiShadeProperty::kProp_Lighting && sp->m_eShaderType != NiShadeProperty::kProp_Water))
+		return false;
+	const NiBound* bound = geo->GetWorldBound();
+	if (!bound || bound->Radius <= 0.0f) return false;
+	const float dx = bound->Center.x - gWaterDepthCull.camPos.x;
+	const float dy = bound->Center.y - gWaterDepthCull.camPos.y;
+	const float dz = bound->Center.z - gWaterDepthCull.camPos.z;
+	const float vz = dx * gWaterDepthCull.fwd.x + dy * gWaterDepthCull.fwd.y + dz * gWaterDepthCull.fwd.z;
+	const float rad = bound->Radius + 64.0f;
+	if (vz + rad < gWaterDepthCull.zNear || vz - rad > gWaterDepthCull.zFar) return true;
+	const float vx = dx * gWaterDepthCull.side.x + dy * gWaterDepthCull.side.y + dz * gWaterDepthCull.side.z;
+	if (vx - gWaterDepthCull.l * vz < -rad * gWaterDepthCull.invL) return true;
+	if (gWaterDepthCull.r * vz - vx < -rad * gWaterDepthCull.invR) return true;
+	const float vy = dx * gWaterDepthCull.up.x + dy * gWaterDepthCull.up.y + dz * gWaterDepthCull.up.z;
+	if (vy - gWaterDepthCull.b * vz < -rad * gWaterDepthCull.invB) return true;
+	if (gWaterDepthCull.t * vz - vy < -rad * gWaterDepthCull.invT) return true;
+	return false;
+}
 
 void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32 Arg4) {
 	OnePassDepth::HookSeen = true;
 	if (OnePassDepth::InDepth) { DepthOnlyStandard(Pass, Arg2, Arg3, Arg4); return; }	// UNOFFICIAL LampsDepthFirst, step 1
+	if (ShaderSplit::CurrentContext == ShaderSplit::Reflections && gSkipWaterPlanarThisFrame && gWaterDepthCull.valid) {
+		const PointShadowForward::RenderPassView* rpv = (const PointShadowForward::RenderPassView*)Pass;
+		if (rpv && rpv->geometry && IsWaterDepthPassOutsideFrustum(rpv->geometry)) return;
+	}
 	TerrainProbe::Note((const PointShadowForward::RenderPassView*)Pass);	// UNOFFICIAL 2026-10-17 terrain study, diagnostic
 #if NVR_TEST_TOOLS
 	LampsInOnePass::Census::Note(Pass, ShaderSplit::CurrentContext == ShaderSplit::World);	// UNOFFICIAL, diagnostic (F10 only)
@@ -6116,9 +6437,8 @@ void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32
 		return;
 	}
 	PassSums::BeforePass(Pass, ShaderSplit::CurrentContext == ShaderSplit::World, TheRenderManager->device);	// UNOFFICIAL ExactPassSums
-	ClothWind::ForGeometry(TheRenderManager->device, ((const PointShadowForward::RenderPassView*)Pass)->geometry, false, ShaderSplit::CurrentContext == ShaderSplit::FirstPerson);	// UNOFFICIAL cloth wind
-	PlantWind::ForGeometry(TheRenderManager->device, ((const PointShadowForward::RenderPassView*)Pass)->geometry, false, ShaderSplit::CurrentContext == ShaderSplit::FirstPerson);	// UNOFFICIAL 2026-10-20 plant wind (cleaned by ClothWind::AfterDraw)
-	if (HiddenObjectCulling::Before(Pass, ShaderSplit::CurrentContext == ShaderSplit::World)) { ClothWind::AfterDraw(TheRenderManager->device); return; }	// UNOFFICIAL HiddenObjectCulling
+	PlantWind::ForGeometry(TheRenderManager->device, ((const PointShadowForward::RenderPassView*)Pass)->geometry, false, ShaderSplit::CurrentContext == ShaderSplit::FirstPerson);	// UNOFFICIAL 2026-10-20 plant wind
+	if (HiddenObjectCulling::Before(Pass, ShaderSplit::CurrentContext == ShaderSplit::World)) { PlantWind::AfterDraw(TheRenderManager->device); return; }	// UNOFFICIAL HiddenObjectCulling
 	if (ShaderSplit::CurrentContext == ShaderSplit::World) { BeatSeries::Add(BeatSeries::WorldPasses); if (HiddenObjectCulling::BoundLamp) BeatSeries::Add(BeatSeries::LampPasses); }	// UNOFFICIAL 2026-11-11 BeatSeries (the pass is drawn)
 	ReflectionProbe::OnObject(Pass, false);
 	const int ruleHint = MaterialRulesDraw::ForObject((const PointShadowForward::RenderPassView*)Pass);	// UNOFFICIAL material rules (2026-11-30 LeanHooks: its rule, for ForwardShadowsForPass)
@@ -6127,26 +6447,36 @@ void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32
 			pbr->SetFirstPersonWeapon(TheRenderManager->device, IsFirstPersonWeaponGeometry(((const PointShadowForward::RenderPassView*)Pass)->geometry));
 	}
 	RmaosDraw::ForObject((const PointShadowForward::RenderPassView*)Pass);	// UNOFFICIAL _rmaos maps
-	if (RmaosDraw::ShouldSkipEnvPass((const PointShadowForward::RenderPassView*)Pass)) { RmaosDraw::AfterObject(); ClothWind::AfterDraw(TheRenderManager->device); return; }
+	if (RmaosDraw::ShouldSkipEnvPass((const PointShadowForward::RenderPassView*)Pass)) { RmaosDraw::AfterObject(); PlantWind::AfterDraw(TheRenderManager->device); return; }
+	NiGeometry* passGeo = ((const PointShadowForward::RenderPassView*)Pass)->geometry;
+	int hangsSkeleton = (passGeo && passGeo->skinInstance) ? 1 : -1;
+	auto getHangsOnSkeleton = [&]() -> bool {
+		if (hangsSkeleton < 0) hangsSkeleton = (passGeo && HangsOnSkeleton(passGeo)) ? 1 : 0;
+		return hangsSkeleton != 0;
+	};
+	bool materialStaged = false;
+	if (ShaderSplit::CurrentContext == ShaderSplit::World || (ShaderSplit::CurrentContext == ShaderSplit::FirstPerson && CapturedNormals::VmSpan)) {
+		float matW = 0.0f;
+		if (MaterialWFor(Pass, matW, CapturedNormals::InSpan, ruleHint, hangsSkeleton)) PbrPop::SpecFade::SetMaterialPending(matW);
+		materialStaged = true;
+	}
 	{	// UNOFFICIAL SpecularFade, and FoldHighlights' switches for this draw (same constant)
 		float fold = 0.0f, foldVertexColor = 0.0f;
 		FoldHighlights::ForDraw(TheRenderManager->device, Pass, ShaderSplit::CurrentContext == ShaderSplit::World, fold, foldVertexColor);
-		PbrPop::SpecFade::ForDraw(TheRenderManager->device, ((const PointShadowForward::RenderPassView*)Pass)->geometry, fold, foldVertexColor);
+		PbrPop::SpecFade::ForDraw(TheRenderManager->device, passGeo, fold, foldVertexColor);
 	}
-	CharacterObjectReach::ForDraw(TheRenderManager->device, ((const PointShadowForward::RenderPassView*)Pass)->geometry, ShaderSplit::CurrentContext == ShaderSplit::World);	// UNOFFICIAL 2026-10-23
-	NpcCharacterMaps::ForDraw(TheRenderManager->device, (const NiAVObject*)((const PointShadowForward::RenderPassView*)Pass)->geometry, ShaderSplit::CurrentContext == ShaderSplit::World, false);	// UNOFFICIAL 2026-11-08
-	// (2026-11-27 equip-weather: not a rigid mesh on a skeleton's bones: the dust's patches are fixed in the world too and slid over a carried weapon)
-	DustDraw::ForDraw(TheRenderManager->device, DustDraw::Compiled && ShaderSplit::CurrentContext == ShaderSplit::World && !(((const PointShadowForward::RenderPassView*)Pass)->geometry && HangsOnSkeleton(((const PointShadowForward::RenderPassView*)Pass)->geometry)));	// 2026-11-04: a static mesh in the world scene takes dust
-	ForwardShadowsForPass(Pass, ruleHint);
+	CharacterObjectReach::ForDraw(TheRenderManager->device, passGeo, ShaderSplit::CurrentContext == ShaderSplit::World);	// UNOFFICIAL 2026-10-23
+	NpcCharacterMaps::ForDraw(TheRenderManager->device, (const NiAVObject*)passGeo, ShaderSplit::CurrentContext == ShaderSplit::World, false);	// UNOFFICIAL 2026-11-08
+	ForwardShadowsForPass(Pass, ruleHint, hangsSkeleton, materialStaged);
 	if (LampScissor::Before((const PointShadowForward::RenderPassView*)Pass, ShaderSplit::CurrentContext == ShaderSplit::World, false) == LampScissor::Skip) {
 		HiddenObjectCulling::Abandon();	// (a lamp-only pass is never an object's first pass in practice; if it was, its query is not used)
 		RmaosDraw::AfterObject();
-		ClothWind::AfterDraw(TheRenderManager->device);
+		PlantWind::AfterDraw(TheRenderManager->device);
 		FlashlightLamp::AfterPass();	// UNOFFICIAL 2026-11-04
 		EnvLightFade::AfterPass();
 		return;
 	}
-	ClothWind::PassGeometry = ((const PointShadowForward::RenderPassView*)Pass)->geometry;	// UNOFFICIAL 2026-10-19 cloth: SetShadersHook notes this object
+	PlantWind::PassGeometry = ((const PointShadowForward::RenderPassView*)Pass)->geometry;
 #if NVR_TEST_TOOLS
 	CasterView::BeforeDraw(TheRenderManager->device, Pass, ShaderSplit::CurrentContext == ShaderSplit::World);	// UNOFFICIAL 2026-10-28, diagnostic
 #endif
@@ -6189,39 +6519,51 @@ void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32
 			}
 			return false;
 		};
-		if (ShaderSplit::CurrentContext == ShaderSplit::World && GpuDrivenWorld::IsOuterActive()) {
-			const PointShadowForward::RenderPassView* rpvFade = (const PointShadowForward::RenderPassView*)Pass;
-			if (rpvFade && rpvFade->geometry && !rpvFade->geometry->skinInstance) {
-				NiProperty* spFade = rpvFade->geometry->GetProperty(NiProperty::PropertyType::kType_Shade);
-				BSShaderProperty* bssFade = isBSShaderProp(spFade) ? static_cast<BSShaderProperty*>(spFade) : nullptr;
-				const bool isLodOrBillboard = bssFade && (((bssFade->ulFlags[1] & 0x4u) != 0u) || ((bssFade->ulFlags[0] & BSShaderProperty::Tree_Billboard) != 0u));
-				if (!isLodOrBillboard) {
-					const UInt32 refFid = GpuDrivenWorld::ResolveGeometryRefFid(rpvFade->geometry);
-					const bool outerCov = (refFid != 0u) && GpuDrivenWorld::IsOuterRefCovered(refFid);
-					if (outerCov && bssFade && bssFade->fFadeAlpha > 0.001f && bssFade->fFadeAlpha < 1.0f)
-						bssFade->fFadeAlpha = 1.0f;
-					if (outerCov)
-						GpuDrivenWorld::NotifyNearRefDrawn(refFid);
-				}
+		const bool worldCtx = (ShaderSplit::CurrentContext == ShaderSplit::World);
+		const PointShadowForward::RenderPassView* rpv = (const PointShadowForward::RenderPassView*)Pass;
+		const NiProperty* spCached = (worldCtx && rpv && rpv->geometry) ? rpv->geometry->GetProperty(NiProperty::PropertyType::kType_Shade) : nullptr;
+		BSShaderProperty* bssCached = isBSShaderProp(spCached) ? static_cast<BSShaderProperty*>(const_cast<NiProperty*>(spCached)) : nullptr;
+		const bool outerActive = GpuDrivenWorld::IsOuterActive();
+		bool hasRefFid = false;
+		UInt32 cachedRefFid = 0u;
+		auto getRefFid = [&]() -> UInt32 {
+			if (!hasRefFid) {
+				cachedRefFid = (rpv && rpv->geometry) ? GpuDrivenWorld::ResolveGeometryRefFid(rpv->geometry) : 0u;
+				hasRefFid = true;
+			}
+			return cachedRefFid;
+		};
+		if (worldCtx && outerActive && rpv && rpv->geometry && !rpv->geometry->skinInstance) {
+			const bool isLodOrBillboard = bssCached && (((bssCached->ulFlags[1] & 0x4u) != 0u) || ((bssCached->ulFlags[0] & BSShaderProperty::Tree_Billboard) != 0u));
+			if (!isLodOrBillboard) {
+				const UInt32 refFid = getRefFid();
+				const bool outerCov = (refFid != 0u) && GpuDrivenWorld::IsOuterRefCovered(refFid);
+				if (outerCov && bssCached && bssCached->fFadeAlpha > 0.001f && bssCached->fFadeAlpha < 1.0f)
+					bssCached->fFadeAlpha = 1.0f;
+				if (outerCov)
+					GpuDrivenWorld::NotifyNearRefDrawn(refFid);
 			}
 		}
-		DeferredRenderer::BeforeDraw(Pass, (ShaderSplit::CurrentContext == ShaderSplit::World || DeferredRenderer::ViewModelRoot), TheRenderManager->device);	// UNOFFICIAL 2026-11-14 fd-fixes: a blended draw takes the forward record
+		DeferredRenderer::BeforeDraw(Pass, (worldCtx || DeferredRenderer::ViewModelRoot), TheRenderManager->device);	// UNOFFICIAL 2026-11-14 fd-fixes: a blended draw takes the forward record
 		if (DeferredRenderer::SwappedFrom) RmaosDraw::AfterBind();
-		if (DeepProbe::CensusActive()) DeepProbe::NoteDraw(((const PointShadowForward::RenderPassView*)Pass)->geometry, false, (int)ShaderSplit::CurrentContext);
+		if (DeepProbe::CensusActive()) DeepProbe::NoteDraw(rpv->geometry, false, (int)ShaderSplit::CurrentContext);
+		bool appliedOuterClip = false;
 		{
-			const PointShadowForward::RenderPassView* rpv = (const PointShadowForward::RenderPassView*)Pass;
-			const NiProperty* spClip = (ShaderSplit::CurrentContext == ShaderSplit::World && rpv && rpv->geometry)
-				? rpv->geometry->GetProperty(NiProperty::PropertyType::kType_Shade)
-				: nullptr;
-			const BSShaderProperty* bss = isBSShaderProp(spClip) ? static_cast<const BSShaderProperty*>(spClip) : nullptr;
+			const BSShaderProperty* bss = bssCached;
 			float clipBox[4] = {};
-			const bool clipObjLod = bss && (bss->ulFlags[1] & 0x4u) && GpuDrivenWorld::IsOuterActive() &&
+			const bool isObjLodFlag = bss && (bss->ulFlags[1] & 0x4u) != 0u;
+			// Imposter REFRs (XSRF extra data, e.g. Strip animated neon) get ulFlags[1] |= 0x4 from TESObjectREFR,
+			// but hang under a BSFadeNode with a linked TESObjectREFR* (real BGSDistantObjectBlock Object LOD has refFid == 0).
+			const bool clipObjLod = outerActive && isObjLodFlag &&
+			    getRefFid() == 0u &&
 			    OuterRingLod::GetActiveLodClipParams(OuterLodDitherOffset(), clipBox);
-			const bool clipTreeLod = !clipObjLod && bss && (bss->ulFlags[0] & BSShaderProperty::Tree_Billboard) && GpuDrivenWorld::IsOuterActive() &&
+			const bool clipTreeLod = !clipObjLod && outerActive && bss &&
+			    (bss->ulFlags[0] & BSShaderProperty::Tree_Billboard) != 0u &&
 			    OuterRingLod::GetActiveTreeBillboardClipParams(OuterLodDitherOffset(), clipBox);
 			if (clipObjLod || clipTreeLod) {
 				TheRenderManager->device->SetPixelShaderConstantF(95, clipBox, 1);
 				sOuterLodClipSet = true;
+				appliedOuterClip = true;
 				static bool sLoggedClip = false;
 				if (!sLoggedClip && clipObjLod) {
 					sLoggedClip = true;
@@ -6239,7 +6581,7 @@ void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32
 				TheRenderManager->device->SetPixelShaderConstantF(95, kZeroClip, 1);
 				sOuterLodClipSet = false;
 			}
-			if (bss && TextureOffload::Observing() && !rpv->geometry->skinInstance && !HangsOnSkeleton(rpv->geometry)) {	// (2026-12-11: off, no walk)
+			if (TextureOffload::detail::Enabled && TextureOffload::detail::AssetExt != nullptr && bss && !rpv->geometry->skinInstance && !getHangsOnSkeleton()) {	// (2026-12-11: off, no walk)
 				const UInt32 propVtbl = *(const UInt32*)bss;
 				if ((propVtbl == 0x10AE0D0u || propVtbl == 0x10B9910u) &&
 					!(bss->ulFlags[0] & (BSShaderProperty::Landscape | BSShaderProperty::FaceGen | BSShaderProperty::Hair | BSShaderProperty::Model_Space_Normals | BSShaderProperty::Tree_Billboard))) {
@@ -6255,6 +6597,11 @@ void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32
 		}
 		if (MergeCopies::InList) MergeCopies::Entry(Pass, Arg2, Arg3, Arg4, RenderPassStandard);
 		else RenderPassStandard(Pass, Arg2, Arg3, Arg4);
+		if (appliedOuterClip) {
+			static constexpr float kZeroClip[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+			TheRenderManager->device->SetPixelShaderConstantF(95, kZeroClip, 1);
+			sOuterLodClipSet = false;
+		}
 	}
 	DeferredRenderer::AfterDraw(Pass, (ShaderSplit::CurrentContext == ShaderSplit::World || DeferredRenderer::ViewModelRoot));	// UNOFFICIAL 2026-11-14 full deferred renderer: mark / count
 	DeferredTransparents::AfterDraw(Pass, ShaderSplit::CurrentContext == ShaderSplit::World);	// UNOFFICIAL 2026-11-15 forward+: mark / count
@@ -6274,8 +6621,8 @@ void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32
 	FoldHighlights::AfterDraw(TheRenderManager->device);	// UNOFFICIAL, diagnostic
 	CasterView::After(TheRenderManager->device);	// UNOFFICIAL 2026-10-28, diagnostic
 #endif
-	ClothWind::PassGeometry = nullptr;
-	ClothWind::AfterDraw(TheRenderManager->device);	// UNOFFICIAL 2026-10-19: no cloth values left behind for other draws
+	PlantWind::PassGeometry = nullptr;
+	PlantWind::AfterDraw(TheRenderManager->device);
 	LampScissor::After();
 	HiddenObjectCulling::After();
 	PointShadowForward::NoteDraw((const PointShadowForward::RenderPassView*)Pass, ShaderSplit::CurrentContext == ShaderSplit::World);	// LogLamps diagnostic
@@ -6299,9 +6646,8 @@ void __cdecl RenderPassSkinnedHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32 
 		return;
 	}
 	PassSums::BeforePass(Pass, ShaderSplit::CurrentContext == ShaderSplit::World, TheRenderManager->device);	// UNOFFICIAL ExactPassSums
-	ClothWind::ForGeometry(TheRenderManager->device, ((const PointShadowForward::RenderPassView*)Pass)->geometry, false, ShaderSplit::CurrentContext == ShaderSplit::FirstPerson);	// UNOFFICIAL cloth wind
 	PipboyFit::ForGeometry(((const PointShadowForward::RenderPassView*)Pass)->geometry, ShaderSplit::CurrentContext == ShaderSplit::FirstPerson);	// UNOFFICIAL 2026-11-03 PipboyFit
-	if (HiddenObjectCulling::Before(Pass, ShaderSplit::CurrentContext == ShaderSplit::World)) { PipboyFit::AfterDraw(); ClothWind::AfterDraw(TheRenderManager->device); return; }	// UNOFFICIAL HiddenObjectCulling
+	if (HiddenObjectCulling::Before(Pass, ShaderSplit::CurrentContext == ShaderSplit::World)) { PipboyFit::AfterDraw(); PlantWind::AfterDraw(TheRenderManager->device); return; }	// UNOFFICIAL HiddenObjectCulling
 	if (ShaderSplit::CurrentContext == ShaderSplit::World) { BeatSeries::Add(BeatSeries::WorldPasses); if (HiddenObjectCulling::BoundLamp) BeatSeries::Add(BeatSeries::LampPasses); }	// UNOFFICIAL 2026-11-11 BeatSeries (the pass is drawn)
 	ReflectionProbe::OnObject(Pass, true);
 	const int ruleHint = MaterialRulesDraw::ForObject((const PointShadowForward::RenderPassView*)Pass);	// UNOFFICIAL material rules (2026-11-30 LeanHooks: its rule, for ForwardShadowsForPass)
@@ -6310,7 +6656,13 @@ void __cdecl RenderPassSkinnedHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32 
 			pbr->SetFirstPersonWeapon(TheRenderManager->device, IsFirstPersonWeaponGeometry(((const PointShadowForward::RenderPassView*)Pass)->geometry));
 	}
 	RmaosDraw::ForObject((const PointShadowForward::RenderPassView*)Pass);	// UNOFFICIAL _rmaos maps
-	if (RmaosDraw::ShouldSkipEnvPass((const PointShadowForward::RenderPassView*)Pass)) { RmaosDraw::AfterObject(); PipboyFit::AfterDraw(); ClothWind::AfterDraw(TheRenderManager->device); return; }
+	if (RmaosDraw::ShouldSkipEnvPass((const PointShadowForward::RenderPassView*)Pass)) { RmaosDraw::AfterObject(); PipboyFit::AfterDraw(); PlantWind::AfterDraw(TheRenderManager->device); return; }
+	bool materialStaged = false;
+	if (ShaderSplit::CurrentContext == ShaderSplit::World || (ShaderSplit::CurrentContext == ShaderSplit::FirstPerson && CapturedNormals::VmSpan)) {
+		float matW = 0.0f;
+		if (MaterialWFor(Pass, matW, CapturedNormals::InSpan, ruleHint, -1)) PbrPop::SpecFade::SetMaterialPending(matW);
+		materialStaged = true;
+	}
 	{	// UNOFFICIAL SpecularFade, and FoldHighlights' switches for this draw (same constant)
 		float fold = 0.0f, foldVertexColor = 0.0f;
 		FoldHighlights::ForDraw(TheRenderManager->device, Pass, ShaderSplit::CurrentContext == ShaderSplit::World, fold, foldVertexColor);
@@ -6318,9 +6670,8 @@ void __cdecl RenderPassSkinnedHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32 
 	}
 	CharacterObjectReach::ForDraw(TheRenderManager->device, ((const PointShadowForward::RenderPassView*)Pass)->geometry, ShaderSplit::CurrentContext == ShaderSplit::World);	// UNOFFICIAL 2026-10-23
 	NpcCharacterMaps::ForDraw(TheRenderManager->device, (const NiAVObject*)((const PointShadowForward::RenderPassView*)Pass)->geometry, ShaderSplit::CurrentContext == ShaderSplit::World, false);	// UNOFFICIAL 2026-11-08
-	DustDraw::ForDraw(TheRenderManager->device, false);	// 2026-11-04: skinned (people, creatures, armour, arms): no dust
-	ForwardShadowsForPass(Pass, ruleHint);
-	ClothWind::PassGeometry = ((const PointShadowForward::RenderPassView*)Pass)->geometry;	// UNOFFICIAL 2026-10-19 cloth: SetShadersHook notes this object
+	ForwardShadowsForPass(Pass, ruleHint, -1, materialStaged);
+	PlantWind::PassGeometry = ((const PointShadowForward::RenderPassView*)Pass)->geometry;
 #if NVR_TEST_TOOLS
 	CasterView::BeforeDraw(TheRenderManager->device, Pass, ShaderSplit::CurrentContext == ShaderSplit::World);	// UNOFFICIAL 2026-10-28, diagnostic
 #endif
@@ -6361,9 +6712,9 @@ void __cdecl RenderPassSkinnedHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32 
 	FoldHighlights::AfterDraw(TheRenderManager->device);	// UNOFFICIAL, diagnostic
 	CasterView::After(TheRenderManager->device);	// UNOFFICIAL 2026-10-28, diagnostic
 #endif
-	ClothWind::PassGeometry = nullptr;
+	PlantWind::PassGeometry = nullptr;
 	PipboyFit::AfterDraw();
-	ClothWind::AfterDraw(TheRenderManager->device);	// UNOFFICIAL 2026-10-19: no cloth values left behind for other draws
+	PlantWind::AfterDraw(TheRenderManager->device);
 	HiddenObjectCulling::After();
 	PointShadowForward::NoteDraw((const PointShadowForward::RenderPassView*)Pass, ShaderSplit::CurrentContext == ShaderSplit::World);	// LogLamps diagnostic
 }
@@ -6388,6 +6739,32 @@ HRESULT __fastcall SetSamplerStateHook(NiDX9RenderState* This, UInt32 edx, UInt3
 	auto* typeMap = reinterpret_cast<UInt16*>(0x126F92C);
 	if (typeMap[Type] < 5)
 		return SetSamplerState(This, Sampler, Type, Value, Save);
+	// Cache the remaining untracked D3D9 sampler states per main-thread StateEpoch to drop ~2k-3.5k redundant DXVK calls/frame.
+	const bool onFrameThread = ConstantFilter::Thread != 0 && (DWORD)__readfsdword(0x24) == ConstantFilter::Thread;
+	if (LeanHooks::On && !ConstantFilter::Recording && !SharedDrawState::StateRecording && SharedDrawState::StateEpochHooked &&
+		onFrameThread && Sampler < 16u && (UInt32)Type < 16u) {
+		static LONG sCacheEpoch = -1;
+		static unsigned sCacheFlips = ~0u;
+		static UInt16 sValidMask[16] = {};
+		static UInt32 sValues[16][16] = {};
+		const LONG epoch = SharedDrawState::StateEpoch;
+		const unsigned flips = LeanHooks::Flips;
+		if (sCacheEpoch != epoch || sCacheFlips != flips) {
+			memset(sValidMask, 0, sizeof(sValidMask));
+			sCacheEpoch = epoch;
+			sCacheFlips = flips;
+		}
+		const UInt16 bit = (UInt16)(1u << (UInt32)Type);
+		if ((sValidMask[Sampler] & bit) && sValues[Sampler][(UInt32)Type] == Value)
+			return D3D_OK;
+		const HRESULT hr = TheRenderManager->device->SetSamplerState(Sampler, Type, Value);
+		if (SUCCEEDED(hr)) {
+			sValidMask[Sampler] |= bit;
+			sValues[Sampler][(UInt32)Type] = Value;
+		}
+		return hr;
+	}
+	if (!onFrameThread) SharedDrawState::StateEpochBump();
 	return TheRenderManager->device->SetSamplerState(Sampler, Type, Value);
 
 }
@@ -6425,7 +6802,7 @@ namespace SandstormGlass {
 		void* pass = *(void**)0x011F91E0;   // BSShaderManager::pCurrentRenderPass; its first member is the geometry
 		NiGeometry* geometry = pass ? *(NiGeometry**)pass : nullptr;
 		NiShadeProperty* shade = geometry ? (NiShadeProperty*)geometry->GetProperty(NiProperty::kType_Shade) : nullptr;
-		BSShaderProperty* preBss = (BSShaderProperty*)shade;
+		BSShaderProperty* preBss = AsBSShaderProp(shade);
 		const bool glassNamed = glassMask && geometry && BlendedLayerFix::IsGlassNamedGeometry(geometry, preBss);
 		Device->GetRenderState(D3DRS_ALPHATESTENABLE, &test);
 		Device->GetRenderState(D3DRS_ALPHAREF, &reference);
@@ -6473,7 +6850,7 @@ namespace SandstormGlass {
 			if (!alphaProp || !(alphaProp->flags & NiAlphaProperty::ALPHA_BLEND_MASK)) return false;
 			NiMaterialProperty* mat = geometry->propertyState.m_spMaterialProperty;
 			bool hasAlpha = (mat && mat->fAlpha < 0.99f);
-			BSShaderProperty* bss = (BSShaderProperty*)shade;
+			BSShaderProperty* bss = AsBSShaderProp(shade);
 			if (bss && bss->fAlpha < 0.99f) hasAlpha = true;
 			const bool meshTranslucent = hasAlpha;
 			if (glassMask && bss && (bss->ulFlags[0] & ((1u << BSSP_DECAL) | (1u << BSSP_DYNAMIC_DECAL)))) return false;
@@ -6482,13 +6859,12 @@ namespace SandstormGlass {
 				if (!glassFlag) {
 					if (!MaterialRulesDraw::Loaded) MaterialRulesDraw::Load();
 					const int ruleIdx = MaterialRulesDraw::RuleFor(geometry, false);
-					if (ruleIdx) {
-						const MaterialRules::Rule& rule = MaterialRulesDraw::Table.Get(ruleIdx);
-						const bool isGlassRule = _stricmp(rule.Name.c_str(), "glass") == 0 ||
-							BlendedLayerFix::ContainsInsensitive(rule.Name.c_str(), "glass") ||
-							BlendedLayerFix::ContainsInsensitive(rule.Name.c_str(), "window");
-						if (!isGlassRule && rule.RoughMin >= 0.35f) return false;
-					}
+					if (!ruleIdx) return false;
+					const MaterialRules::Rule& rule = MaterialRulesDraw::Table.Get(ruleIdx);
+					const bool isGlassRule = _stricmp(rule.Name.c_str(), "glass") == 0 ||
+						BlendedLayerFix::ContainsInsensitive(rule.Name.c_str(), "glass") ||
+						BlendedLayerFix::ContainsInsensitive(rule.Name.c_str(), "window");
+					if (!isGlassRule && rule.RoughMin >= 0.35f) return false;
 				}
 			}
 			if (!hasAlpha && bss && (bss->ulFlags[1] & BSShaderProperty::Vertex_Colors) &&
@@ -6541,14 +6917,19 @@ namespace SandstormGlass {
 		// the game does it, then once more into the glass mask.
 		if (InBlendedStage && !HideDepth && GlassOn && IsSeeThroughPass(Device, true)) {
 			const HRESULT result = Next(Device, Type, Base, MinIndex, Vertices, Start, Count);
-			if (SUCCEEDED(result)) GlassMask::Redraw(Device, [&]() { return Next(Device, Type, Base, MinIndex, Vertices, Start, Count); });
+			if (SUCCEEDED(result)) {
+				CapturedNormals::BeforeForeignDraw(Device);
+				GlassMask::Redraw(Device, [&]() { return Next(Device, Type, Base, MinIndex, Vertices, Start, Count); });
+			}
 			return result;
 		}
 		if (InBlendedStage && HideDepth && IsSeeThroughPass(Device)) {
 			HiddenDraws++;
-			Device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);   // set back at once: the render state cache never sees it
+			DWORD savedZWrite = TRUE;
+			Device->GetRenderState(D3DRS_ZWRITEENABLE, &savedZWrite);
+			if (savedZWrite) Device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
 			const HRESULT result = Next(Device, Type, Base, MinIndex, Vertices, Start, Count);
-			Device->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+			if (savedZWrite) Device->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
 			return result;
 		}
 		return Next(Device, Type, Base, MinIndex, Vertices, Start, Count);
@@ -6644,7 +7025,7 @@ void InstallMaterialDrawHooks() {
 	const bool rtActors = TheSettingManager->GetSettingI("Main.Main.RayTracing", "Actors") != 0;
 	// UNOFFICIAL 2026-11-09 WeaponMask: the RT weapon reflections tag the weapon's draws through these hooks too
 	const bool rtWeapon = TheSettingManager->GetSettingI("Shaders.Reflections.RT", "Enabled") != 0 && TheSettingManager->GetSettingF("Shaders.Reflections.RT", "Weapon") > 0.0f;
-	if (!ReflMaterial::CompiledIn() && !rtActors && !rtWeapon && !GearWeather::WantedAtStartup() && !ViewModelMotion::WantedAtStartup()) return;	// (2026-11-15 + GearWeather + ViewModelMotion)
+	if (!ReflMaterial::CompiledIn() && !rtActors && !rtWeapon && !WeaponMask::WantedAtStartup() && !GearWeather::WantedAtStartup() && !ViewModelMotion::WantedAtStartup()) return;	// (2026-11-15 + GearWeather + ViewModelMotion + WeaponMask)
 	static const UInt32 kSites[2] = { 0x00B992E3, 0x00B99339 };
 	const bool callsThere = *(const UInt8*)kSites[0] == 0xE8 && *(const UInt8*)kSites[1] == 0xE8;
 	if (callsThere) {
@@ -7102,6 +7483,7 @@ void __fastcall RenderWorldSceneGraphHook(Main* This, UInt32 edx, Sun* SkySun, U
 		static GpuTimer worldTimer("World scene (game)");
 		GpuProfileScope gpu(worldTimer, TheRenderManager->device);
 		ShaderSplit::BeginContext(ShaderSplit::World);
+		RmaosDraw::EnvData::CacheValid = false;
 		HiddenObjectCulling::BeginWorld();
 		Diagnostics::WorldTargetNote(TheRenderManager->device);	// UNOFFICIAL 2026-11-11: SESSION world target line (once, and when it changes)
 		HandBlood::Update();	// UNOFFICIAL: blood on the first-person weapon and gloves (once a frame)
@@ -7110,7 +7492,12 @@ void __fastcall RenderWorldSceneGraphHook(Main* This, UInt32 edx, Sun* SkySun, U
 		SandstormGlass::BeginWorld();	// UNOFFICIAL sandport: ThroughBlended (RenderBlendedHook)
 		WaterMaskDraw::BeginWorld(FrameWorldCalls == 1);	// UNOFFICIAL 2026-11-12 PTWaterMask: this scene's water draws into the path tracer's mask (nothing unless it asked)
 		// UNOFFICIAL 2026-10-20 MaterialAware reflections (core/ReflMaterial.h): blended passes keep off the scene's alpha.
-		ReflMaterial::BeginWorld(TheRenderManager->renderState, TheRenderManager->device, ReflMaterial::CompiledIn() && TheSettingManager->GetSettingI("Shaders.Reflections.Main", "MaterialAware") > 0);
+		{
+			ReflectionsEffect* refl = TheShaderManager->Effects.Reflections;
+			const bool reflLive = ReflMaterial::CompiledIn() && TheSettingManager->GetSettingI("Shaders.Reflections.Main", "MaterialAware") > 0 && !(refl && refl->MaterialCopyLikelySkipped());
+			ReflMaterial::AoPayloadActive = DeferredRenderer::Live && CapturedNormals::PayloadCompiled && LinearScene::Live;
+			ReflMaterial::BeginWorld(TheRenderManager->renderState, TheRenderManager->device, reflLive);
+		}
 		// UNOFFICIAL 2026-11-03 SmoothCutouts (core/AlphaHash.h): alpha-tested objects hashed while TAA / FSR / DLSS jitter this scene.
 		UINT ahW = 0, ahH = 0; D3DXVECTOR2 ahJitter(0.0f, 0.0f);	// (2026-11-16 HashStyle auto: an upscaler resolves this scene)
 		const bool ahUpscaler = TAA && (TAAEffect::WorldDrawnSmall(ahW, ahH, ahJitter) || TAA->UsesUpscaler());
@@ -7135,6 +7522,7 @@ void __fastcall RenderWorldSceneGraphHook(Main* This, UInt32 edx, Sun* SkySun, U
 			WorldSceneGraph->camera->LODAdjust = 0.05f;
 		}
 		RenderWorldSceneGraph(This, SkySun, IsFirstPerson, WireFrame, Arg4);
+		CapturedNormals::GrassLateEnd(TheRenderManager->device);
 		if (fallbackLodLock && WorldSceneGraph && WorldSceneGraph->camera) {
 			WorldSceneGraph->camera->LODAdjust = fallbackSavedLodAdj;
 		}
@@ -7156,6 +7544,8 @@ void __fastcall RenderWorldSceneGraphHook(Main* This, UInt32 edx, Sun* SkySun, U
 			TheShaderManager->Effects.SkinScattering->Unbind();
 		}
 		HiddenObjectCulling::EndWorld();
+		ManyLamps::Bound = false;
+		LandLamps::Bound = false;
 		ShaderSplit::EndContext();
 	}
 
@@ -7218,6 +7608,7 @@ void __fastcall RenderFirstPersonHook(Main* This, UInt32 edx, NiDX9Renderer* Ren
 	TheRenderManager->Clear(nullptr, NiRenderer::kClear_ZBUFFER);
 	//ThisCall(0x00874C10, Global);
 	ShaderSplit::BeginContext(ShaderSplit::FirstPerson);
+	RmaosDraw::EnvData::CacheValid = false;
 	// UNOFFICIAL: the first-person model's metal strength ([Shaders.PBR.Metal] FirstPerson) for this pass only.
 	PBRShaders* pbr = TheShaderManager->Shaders.PBR;
 	if (pbr) pbr->BeginFirstPerson(TheRenderManager->device);
@@ -7259,13 +7650,14 @@ void __fastcall RenderFirstPersonHook(Main* This, UInt32 edx, NiDX9Renderer* Ren
 	// eliminating gamma-space additive ONLY_SPECULAR desaturation and 1-pass vs multi-pass brightness snaps when crossing light boundaries.
 	const bool fpLinear = !DeferredFirstPerson::Decided;
 	if (fpLinear) { LinearScene::SkipOpaqueConversion = false; LinearScene::BeginSpan(TheRenderManager->device); }
-	CapturedNormals::BeginViewModelSpan(TheRenderManager->device);
+	if (!nativeLayer || CapturedNormals::VmNativeSwapped) CapturedNormals::BeginViewModelSpan(TheRenderManager->device);
 	DeferredFirstPerson::SpanOpened(TheRenderManager->device);
 	// UNOFFICIAL 2026-11-07/20 perf-mirrorfix: the arms and gun write their own alpha over the world's materials (core/ReflMaterial.h);
 	// only subtract last frame's reflection coverage from the gun's env map when RT weapon reflections are actually active.
 	ReflectionsEffect* reflEff = TheShaderManager->Effects.Reflections;
+	ReflMaterial::AoPayloadActive = DeferredRenderer::Live && CapturedNormals::PayloadCompiled && LinearScene::Live;
 	ReflMaterial::BeginFirstPerson(TheRenderManager->renderState, TheRenderManager->device,
-		ReflMaterial::CompiledIn() && TheSettingManager->GetSettingI("Shaders.Reflections.Main", "MaterialAware") > 0,
+		ReflMaterial::CompiledIn() && TheSettingManager->GetSettingI("Shaders.Reflections.Main", "MaterialAware") > 0 && !(reflEff && reflEff->MaterialCopyLikelySkipped()),
 		reflEff && reflEff->WeaponReflectionsActive(), IsEnvTemplatePixelShaderBound());
 	{
 		bool vmCapture = false, vmJitter = false;
@@ -7318,7 +7710,7 @@ void __fastcall RenderFirstPersonHook(Main* This, UInt32 edx, NiDX9Renderer* Ren
 	GrassShaders::BoundGrassVS = false;
 	PipboyFit::AfterDraw();
 	if (TheRenderManager) {
-		ClothWind::ForceZero(TheRenderManager->device);
+		PlantWind::ForceZero(TheRenderManager->device);
 		if (PipboyFit::S.CompiledIn) PipboyFit::Off(TheRenderManager->device);
 	}
 	RenderFirstPerson(This, Renderer, Geo, SkySun, RenderedTexture);
@@ -7349,6 +7741,7 @@ void __fastcall RenderFirstPersonHook(Main* This, UInt32 edx, NiDX9Renderer* Ren
 	PbrPop::ActorPasses::FirstPersonNow = 0;
 	WeaponMask::End(TheRenderManager->device, TheFrameRateManager->FrameNumber);	// UNOFFICIAL 2026-11-09: the stencil's tags into TESR_WeaponMask (core/WeaponMask.h)
 	if (!nativeLayer) SkyCoverage::DrawViewModel(TheRenderManager->device);	// UNOFFICIAL 2026-11-04: the weapon out of the sky share (core/SkyCoverage.h)	// (2026-11-13: not in the small frame with FirstPersonNativeScale)
+	GunFX::CaptureFirstPersonRig(TheRenderManager->device, This->camera, nativeLayer);
 	if (!nativeLayer) GunFX::ApplyFirstPersonSurface(TheRenderManager->device, This->camera, DeferredFirstPerson::Decided);
 	if (viewModelShadows) {
 		// The map holds the viewmodel now, not what the world's draws read: nothing later this frame reads it (w 0).
@@ -7356,12 +7749,23 @@ void __fastcall RenderFirstPersonHook(Main* This, UInt32 edx, NiDX9Renderer* Ren
 		shadows->Constants.CharacterCenter = savedCharacterCenter;
 		shadows->Constants.CharacterData = savedCharacterData;
 		shadows->Constants.CharacterData.w = 0.0f;
+		if (TheRenderManager && TheRenderManager->device)
+			TheRenderManager->device->SetPixelShaderConstantF(214, (const float*)&shadows->Constants.CharacterData, 1);
 	}
 	if (TheShaderManager->Effects.SkinScattering) TheShaderManager->Effects.SkinScattering->Unbind();	// UNOFFICIAL the skin blur
 	if (pbr) pbr->EndFirstPerson(TheRenderManager->device);
+	ManyLamps::Bound = false;
+	LandLamps::Bound = false;
 	ShaderSplit::EndContext();
 	FirstPersonNative::End();	// UNOFFICIAL 2026-11-13 FirstPersonNativeScale: coverage into the layer's alpha, the scene target back, depth cleared
 	ResolveViewModelDepth();
+	// Refresh MaterialPayload on 1st-person pixels when DeferredFirstPerson fell back to forward (e.g. ADS/camera mod),
+	// so Reflections never reads stale world GDW MaterialPayload behind the hands/weapon.
+	if (!nativeLayer && (!TheFrameRateManager || DeferredFirstPerson::FrameValidFrame != TheFrameRateManager->FrameNumber) &&
+		CapturedNormals::PayloadDrawn && TheTextureManager && TheTextureManager->DepthTextureViewModel) {
+		MaterialPayload::RefreshViewModel(TheRenderManager->device, nullptr, TheTextureManager->DepthTextureViewModel,
+			TheRenderManager->IsReversedDepth(), !ReflMaterial::FirstPersonLive);
+	}
 	if (ViewModelMotion::CaptureWanted) {
 		static GpuTimer vmMotionTimer("Viewmodel motion");
 		GpuProfileScope gpuVm(vmMotionTimer, TheRenderManager->device);
@@ -7374,7 +7778,6 @@ using RenderReflectionsMethod = void(__thiscall*)(WaterManager*, NiCamera*, Shad
 RenderReflectionsMethod RenderReflections = reinterpret_cast<RenderReflectionsMethod>(Hooks::RenderReflections);
 
 bool gWaterPlanarSkipHooksOk = false;
-static bool gSkipWaterPlanarThisFrame = false;
 
 WaterMTSetupWorldReflFn WaterMTSetupWorldRefl = reinterpret_cast<WaterMTSetupWorldReflFn>(Hooks::WaterMTSetupWorldRefl);
 WaterMTRenderWorldReflFn WaterMTRenderWorldRefl = reinterpret_cast<WaterMTRenderWorldReflFn>(Hooks::WaterMTRenderWorldRefl);
@@ -7435,16 +7838,24 @@ void __fastcall RenderReflectionsHook(WaterManager* This, UInt32 edx, NiCamera* 
 	ReflectionsEffect* reflections = TheShaderManager->Effects.Reflections;
 	const bool skipPlanar = gWaterPlanarSkipHooksOk && reflections && reflections->WaterSkipsPlanar();
 	struct PlanarSkipGuard {
-		explicit PlanarSkipGuard(bool on) { gSkipWaterPlanarThisFrame = on; }
-		~PlanarSkipGuard() { gSkipWaterPlanarThisFrame = false; }
-	} planarSkipGuard(skipPlanar);
+		PlanarSkipGuard(bool on, NiCamera* cam) {
+			gSkipWaterPlanarThisFrame = on;
+			if (on) SetupWaterDepthCull(cam);
+		}
+		~PlanarSkipGuard() {
+			gWaterDepthCull.valid = false;
+			gSkipWaterPlanarThisFrame = false;
+		}
+	} planarSkipGuard(skipPlanar, Camera);
 
 	if (!TheSettingManager->SettingsMain.Main.ForceReflections) {
 		// Hooked for profiling in this mode: the game's water update pass, unchanged unless CheapReflections is on.
 		static GpuTimer reflectionsTimer("Water reflections (game)");
+		static GpuTimer waterDepthTimer("Water depth/update (game)");
 		static CpuTimer reflectionsCpuTimer("Water reflections (CPU)");
-		CpuProfileScope cpu(reflectionsCpuTimer);
-		GpuProfileScope gpu(reflectionsTimer, TheRenderManager->device);
+		static CpuTimer waterDepthCpuTimer("Water depth/update (CPU)");
+		CpuProfileScope cpu(skipPlanar ? waterDepthCpuTimer : reflectionsCpuTimer);
+		GpuProfileScope gpu(skipPlanar ? waterDepthTimer : reflectionsTimer, TheRenderManager->device);
 		CheapReflectionScope cheap;
 		UnderwaterTerrainReflectionScope underwaterTerrain;
 		ShaderSplit::BeginContext(ShaderSplit::Reflections);
@@ -7468,9 +7879,11 @@ void __fastcall RenderReflectionsHook(WaterManager* This, UInt32 edx, NiCamera* 
 	{
 		// ForceReflections renders the full world again into the water reflection map.
 		static GpuTimer reflectionsTimer("Water reflections (game)");
+		static GpuTimer waterDepthTimer("Water depth/update (game)");
 		static CpuTimer reflectionsCpuTimer("Water reflections (CPU)");
-		CpuProfileScope cpu(reflectionsCpuTimer);
-		GpuProfileScope gpu(reflectionsTimer, TheRenderManager->device);
+		static CpuTimer waterDepthCpuTimer("Water depth/update (CPU)");
+		CpuProfileScope cpu(skipPlanar ? waterDepthCpuTimer : reflectionsCpuTimer);
+		GpuProfileScope gpu(skipPlanar ? waterDepthTimer : reflectionsTimer, TheRenderManager->device);
 		CheapReflectionScope cheap;
 		UnderwaterTerrainReflectionScope underwaterTerrain;
 		ShaderSplit::BeginContext(ShaderSplit::Reflections);
@@ -7680,22 +8093,22 @@ void __cdecl ProcessImageSpaceShadersHook(NiDX9Renderer* Renderer, BSRenderedTex
 	const auto& mainSettings = TheSettingManager->SettingsMain.Main;
 
 	PrepareSceneCameras();
+	IDirect3DTexture9* srcTex = SourceTarget ? SourceTarget->GetD3DTexture(0) : nullptr;
 #if NVR_TEST_TOOLS
 	EffectSelfTest::BeginFrame();	// UNOFFICIAL, diagnostic: NeonSpillSelfTest (sets its configuration after the settings are read)
 	SettingShots::BeginFrame();		// UNOFFICIAL, test only: the auto-test's A/B shots (SettingShots.h)
 	ParityTest::BeginFrame();		// UNOFFICIAL 2026-11-14, test only: the parity self-test (ParityTest.h; after the shots, which may start it)
-	if (ParityTest::CaptureNow && SourceTarget) {	// its 'world' point: the scene target before any effect (as the 'world' shots below)
+	if (ParityTest::CaptureNow && srcTex) {	// its 'world' point: the scene target before any effect (as the 'world' shots below)
 		IDirect3DSurface9* scene = nullptr;
-		if (SUCCEEDED(SourceTarget->GetD3DTexture(0)->GetSurfaceLevel(0, &scene)) && scene) { ParityTest::Capture(ParityTest::World, scene); scene->Release(); }
+		if (SUCCEEDED(srcTex->GetSurfaceLevel(0, &scene)) && scene) { ParityTest::Capture(ParityTest::World, scene); scene->Release(); }
 	}
-	if (SettingShots::WorldCapture && SourceTarget) {	// UNOFFICIAL, test only: 'world' shots, the game's scene buffer before NVR's effects
+	if (SettingShots::WorldCapture && srcTex) {	// UNOFFICIAL, test only: 'world' shots, the game's scene buffer before NVR's effects
 		IDirect3DSurface9* scene = nullptr;
-		if (SUCCEEDED(SourceTarget->GetD3DTexture(0)->GetSurfaceLevel(0, &scene)) && scene) { SettingShots::CaptureWorld(device, scene); scene->Release(); }
+		if (SUCCEEDED(srcTex->GetSurfaceLevel(0, &scene)) && scene) { SettingShots::CaptureWorld(device, scene); scene->Release(); }
 	}
 #endif
 
-	if (SourceTarget && mainSettings.RenderPreTonemapping) {
-		SourceTarget->GetD3DTexture(0)->GetSurfaceLevel(0, &gameSurface);	// the game's render target, as a surface
+	if (srcTex && mainSettings.RenderPreTonemapping && SUCCEEDED(srcTex->GetSurfaceLevel(0, &gameSurface)) && gameSurface) {	// the game's render target, as a surface
 
 		// Disable render state settings that create artefacts
 		// Render states that create artefacts, set in this order (POINTSIZE last: it is the flicker fix)
@@ -7724,9 +8137,9 @@ void __cdecl ProcessImageSpaceShadersHook(NiDX9Renderer* Renderer, BSRenderedTex
 		}
 	}
 #if NVR_TEST_TOOLS
-	if (SettingShots::WorldCapture && SourceTarget) {	// UNOFFICIAL 2026-11-02, test only: the scene buffer as the game's image space gets it
+	if (SettingShots::WorldCapture && srcTex) {	// UNOFFICIAL 2026-11-02, test only: the scene buffer as the game's image space gets it
 		IDirect3DSurface9* scene = nullptr;
-		if (SUCCEEDED(SourceTarget->GetD3DTexture(0)->GetSurfaceLevel(0, &scene)) && scene) { SettingShots::CapturePreImageSpace(TheRenderManager->device, scene); scene->Release(); }
+		if (SUCCEEDED(srcTex->GetSurfaceLevel(0, &scene)) && scene) { SettingShots::CapturePreImageSpace(TheRenderManager->device, scene); scene->Release(); }
 	}
 #endif
 
@@ -7759,7 +8172,7 @@ void __cdecl ProcessImageSpaceShadersHook(NiDX9Renderer* Renderer, BSRenderedTex
 		ParityTest::Capture(ParityTest::Final, outputSurface);	// UNOFFICIAL 2026-11-14, test only: the parity self-test's 'final' point
 		SettingShots::Capture(outputSurface);	// UNOFFICIAL, test only
 #endif
-		ReShadeIntegration::RenderEffects(outputSurface);	// UNOFFICIAL: with ReShade loaded, its effects here (before the HUD) on NVR's depth
+		{ SharedDrawState::OwnPass ownPass; ReShadeIntegration::RenderEffects(outputSurface); }	// UNOFFICIAL: with ReShade loaded, its effects here (before the HUD) on NVR's depth
 		if (HdrOutput::S.Active) {
 			static GpuTimer hdrMarkTimer("HDR scene copy (mark)");
 			GpuProfileScope gpu(hdrMarkTimer, device);
@@ -7839,7 +8252,7 @@ void __fastcall RenderInterfaceHook(void* apThis, void*, void* apCuller, bool ab
 		dev->SetRenderState(D3DRS_ZWRITEENABLE, savedZWrite);
 		dev->SetRenderState(D3DRS_STENCILENABLE, savedStencil);
 	}
-	ReShadeIntegration::BeforeNVRMenu();	// UNOFFICIAL 2026-10-25: ReShade's effects under NVR's menu, never on it
+	{ SharedDrawState::OwnPass ownPass; ReShadeIntegration::BeforeNVRMenu(); }	// UNOFFICIAL 2026-10-25: ReShade's effects under NVR's menu, never on it
 	ImGuiManager::Render();
 #if NVR_TEST_TOOLS
 	SettingShots::CaptureMenu();	// UNOFFICIAL 2026-10-19, test only: 'menu' shots (the menu drawn on the picture)

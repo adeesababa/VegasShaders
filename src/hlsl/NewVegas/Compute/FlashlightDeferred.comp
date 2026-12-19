@@ -14,6 +14,7 @@ layout(set = 1, binding = 3) uniform texture2D t_depth;      // DeferredDepth::L
 layout(set = 1, binding = 4) uniform texture2D t_shadowMap;  // spot shadow map (POINT, CLAMP)
 layout(set = 1, binding = 5) uniform texture2D t_cookie;     // flashlight cookie (LINEAR, CLAMP)
 layout(set = 1, binding = 6, rgba16f) uniform image2D i_scene; // Scene HDR RT0
+layout(set = 1, binding = 7) uniform texture2D t_matPayload;   // CapturedNormals::MaterialPayloadTexture (RGBA8)
 
 layout(push_constant) uniform Push {
     uint linearSampler;   // 0: LINEAR, CLAMP (cookie)
@@ -60,10 +61,12 @@ const uint kFlagSceneIsLinear   = 1u << 10u;
 const uint kFlagPbrV2           = 1u << 11u;   // [Shaders.PBR.Main] PbrV2: the PbrCore.glsl BRDF
 const uint kFlagBeamOnly        = 1u << 12u;   // Post-world EffectChain volumetric beam pass (CombinedDepthTexture + optional DepthTextureViewModel)
 const uint kFlagBeamHasVmDepth  = 1u << 13u;   // t_normals holds DepthTextureViewModel in kFlagBeamOnly mode
+const uint kFlagMatPayload      = 1u << 14u;   // Compact RGBA8 material payload (t_matPayload)
 
 bool HasFlag(uint bit) { return (pc.flags & bit) != 0u; }
 
 #include "DeferredCommon.glsl"
+#include "MaterialPayload.glsl"
 
 float vanillaAtt(vec3 toLight, float radius) {
     float r = max(radius, 1.0e-3);
@@ -87,15 +90,13 @@ float LampAtt(float att) {
 }
 
 float FLShadowTap(vec2 uv, float distShare, float bias) {
-    float size = 1.0 / cb.flShadow.y;
-    vec2 t = uv * size - 0.5;
-    vec2 f = fract(t);
-    vec2 base = (floor(t) + 0.5) * cb.flShadow.y;
-    float s00 = textureLod(sampler2D(t_shadowMap, NVR_SAMPLER(pc.pointSampler)), base, 0.0).r + bias > distShare ? 1.0 : 0.0;
-    float s10 = textureLod(sampler2D(t_shadowMap, NVR_SAMPLER(pc.pointSampler)), base + vec2(cb.flShadow.y, 0.0), 0.0).r + bias > distShare ? 1.0 : 0.0;
-    float s01 = textureLod(sampler2D(t_shadowMap, NVR_SAMPLER(pc.pointSampler)), base + vec2(0.0, cb.flShadow.y), 0.0).r + bias > distShare ? 1.0 : 0.0;
-    float s11 = textureLod(sampler2D(t_shadowMap, NVR_SAMPLER(pc.pointSampler)), base + vec2(cb.flShadow.y), 0.0).r + bias > distShare ? 1.0 : 0.0;
-    return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
+    float texW = cb.flShadow.y;
+    vec2 t = uv / texW - 0.5;
+    vec2 base = floor(t);
+    vec2 f = t - base;
+    vec4 d = textureGather(sampler2D(t_shadowMap, NVR_SAMPLER(pc.pointSampler)), (base + 1.0) * texW, 0).wzxy;
+    vec4 lit = vec4(greaterThan(d + vec4(bias), vec4(distShare)));
+    return mix(mix(lit.x, lit.y, f.x), mix(lit.z, lit.w, f.x), f.y);
 }
 
 float FLShadow(vec3 position, vec3 smoothFacingN, float ndl, float dist) {
@@ -257,7 +258,8 @@ void main() {
                     surfShadowDbg = shadow;
                     float cookie = 1.0;
                     if (cb.flLook.x > 0.0) {
-                        vec3 side = cross(vec3(0.0, 0.0, 1.0), -cb.flDir.xyz);
+                        vec3 refUp = abs(cb.flDir.z) > 0.99 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 0.0, 1.0);
+                        vec3 side = cross(refUp, -cb.flDir.xyz);
                         side /= max(length(side), 1.0e-4);
                         vec3 upAxis = cross(-cb.flDir.xyz, side);
                         float invTan = cb.flDir.w / sqrt(max(1.0 - cb.flDir.w * cb.flDir.w, 1.0e-6));
@@ -267,13 +269,12 @@ void main() {
 
                     float model = FDModel(m.r);
                     bool isSkin = v2 && abs(model - 6.0) < 0.5;
-                    const float rawRough = GBufferRoughness(m.b);
+                    float rawRough = GBufferRoughness(m.b);
                     const bool objScale = !isSkin && abs(model - 4.0) >= 0.5 && !foliage;
                     const float roughScale = objScale ? max(1.0 + cb.pbrMath.w, 0.05) : 1.0;
                     const float metalScale = objScale ? max(1.0 + cb.pbrMath.z, 0.0) : 1.0;
                     float roughness = (objScale && rawRough >= 0.0) ? clamp(rawRough * roughScale, 0.04, 1.0) : rawRough;
-                    float metal = clamp(saturate((m.r - floor(m.r)) / 0.49) * metalScale, 0.0, 1.0);
-                    float diffKeep = HasFlag(kFlagPbrV2) ? 1.0 : DiffuseEnergyKeep(max(shades(N, -ray), 0.00001), roughness);
+                    float metal = clamp(DecodeGBufferMetal(m.r) * metalScale, 0.0, 1.0);
                     vec3 albedo = albedo4.rgb;
                     vec3 graded = mix(vec3(luma(albedo)), albedo, cb.pbrExtraData.x);
 
@@ -282,6 +283,18 @@ void main() {
                     float shaped = LampAtt(att);
 
                     float specF0Scalar = v2 ? (isSkin ? 0.028 : (abs(model - 4.0) < 0.5 ? 0.04 : FDSpecF0Decode(stored.a))) : 0.04;
+                    if (HasFlag(kFlagMatPayload) && !isSkin && abs(model - 4.0) >= 0.5 && !foliage) {
+                        const vec4 mp = texelFetch(t_matPayload, px, 0);
+                        if (HasMaterialPayload(mp)) {
+                            float mpMetal, mpRough, mpAo, mpF0;
+                            DecodeMaterialPayload(mp, mpMetal, mpRough, mpAo, mpF0);
+                            rawRough = mpRough;
+                            roughness = clamp(rawRough * roughScale, 0.04, 1.0);
+                            metal = clamp(mpMetal * metalScale, 0.0, 1.0);
+                            if (v2) specF0Scalar = mpF0;
+                        }
+                    }
+                    float diffKeep = HasFlag(kFlagPbrV2) ? 1.0 : DiffuseEnergyKeep(max(shades(N, -ray), 0.00001), roughness);
 
                     vec3 lit;
                     if (foliage) {
@@ -297,6 +310,9 @@ void main() {
                             const PbrV2Pixel p = PbrV2Setup(graded, metal, v2Rough, v2F0, N, -ray,
                                 matte ? 0.0 : clamp(cb.flModel.y, 0.0, 1.0), matte ? 0.0 : clamp(cb.flModel.z, 0.0, 1.0));
                             lit = shaped * (PbrV2Lamp(p, N, -ray, toLight, max(dist, 1.0e-3), 2.0) * scaledRad);
+                            if (abs(model - 3.0) < 0.5) {
+                                ApplyPbrV2ClothSheen(lit, graded, N, -ray, lightDir, v2Rough, metal, 0.42, scaledRad * shaped);
+                            }
                         } else if (v2 && cb.flModel.x > 0.5 && floor(m.r + 0.01) < 15.5) {
                             lit = shaped * ((1.0 - metal) * graded * (shades(N, lightDir) * scaledRad));
                         } else {
@@ -304,7 +320,7 @@ void main() {
                             float rawNdotL = shades(N, lightDir);
                             float NdotL = max(rawNdotL, 0.00001);
                             float NdotV = max(shades(N, V), 0.00001);
-                            vec3 H = normalize(V + lightDir);
+                            vec3 H = safeNormalize(V + lightDir, N);
                             float NdotH = shades(N, H);
                             float LdotH = shades(lightDir, H);
                             float pearl = clamp(cb.flModel.z, 0.0, 1.0);
@@ -319,11 +335,10 @@ void main() {
                             lit = (diff + specOut) * (rawNdotL * scaledRad);
                             if (clearcoat > 0.001 && metal > 0.05 && rawNdotL > 0.0) {
                                 float coatW = clearcoat * metal;
-                                float omc = 1.0 - LdotH;
-                                float omc2 = omc * omc;
-                                float Fc = 0.04 + 0.96 * (omc2 * omc2 * omc);
-                                float coatSpec = BRDFPi(0.06, vec3(Fc), NdotV, NdotL, NdotH).x * rawNdotL;
-                                lit = lit * (1.0 - 0.25 * coatW * Fc) + scaledRad * (coatSpec * coatW);
+                                float Fc = PbrCoatFresnel(0.04, LdotH);
+                                vec3 NxH = cross(N, H);
+                                float coatSpec = PbrCoatLobeH(0.04, 0.06, NdotV, rawNdotL, NdotH, dot(NxH, NxH), LdotH, 1.0);
+                                lit = lit * (1.0 - coatW * Fc) + scaledRad * (coatSpec * coatW);
                             }
                             lit *= shaped;
                         }
@@ -335,9 +350,12 @@ void main() {
                         }
 
                         if (cb.flGamma.y > 0.5) {
-                            float wrap = saturate(ndl * 0.5 + 0.5);
-                            float geomHorizon = smoothstep(-0.25, 0.1, dot(smoothFacingN, lightDir));
-                            lit = max(lit + shaped * (1.0 - metal) * graded * scaledRad * ((0.75 * wrap * wrap - saturate(ndl)) * geomHorizon), vec3(0.0));
+                            float ndlSafe = clamp(isnan(ndl) ? 0.0 : ndl, -1.0, 1.0);
+                            float wrap = saturate(ndlSafe * 0.5 + 0.5);
+                            float geomDot = dot(smoothFacingN, lightDir);
+                            float geomHorizon = smoothstep(-0.25, 0.1, isnan(geomDot) ? 0.0 : geomDot);
+                            float softDelta = max(0.75 * wrap * wrap - saturate(ndlSafe), 0.0) * geomHorizon;
+                            lit = max(lit + shaped * (1.0 - metal) * graded * scaledRad * softDelta, vec3(0.0));
                         }
                     }
 
@@ -369,7 +387,8 @@ void main() {
             vec3 upAxis = vec3(0.0, 1.0, 0.0);
             float invTan = 1.0;
             if (cb.flLook.x > 0.0) {
-                side = cross(vec3(0.0, 0.0, 1.0), -cb.flDir.xyz);
+                vec3 refUp = abs(cb.flDir.z) > 0.99 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 0.0, 1.0);
+                side = cross(refUp, -cb.flDir.xyz);
                 side /= max(length(side), 1.0e-4);
                 upAxis = cross(-cb.flDir.xyz, side);
                 invTan = cb.flDir.w / sqrt(max(1.0 - cb.flDir.w * cb.flDir.w, 1.0e-6));

@@ -221,8 +221,8 @@ float WetPerlin(float3 p) {
     float v7 = dot(WetGradient(i + float3(0, 1, 1)), f - float3(0, 1, 1));
     float v8 = dot(WetGradient(i + float3(1, 1, 1)), f - float3(1, 1, 1));
     float3 u = f * f * (3.0f - 2.0f * f);
-    return lerp(lerp(lerp(v1, v2, u.x), lerp(v3, v4, f.x), u.y),
-                lerp(lerp(v5, v6, u.x), lerp(v7, v8, f.x), u.y), u.z);
+    return lerp(lerp(lerp(v1, v2, u.x), lerp(v3, v4, u.x), u.y),
+                lerp(lerp(v5, v6, u.x), lerp(v7, v8, u.x), u.y), u.z);
 }
 
 // Reoriented normal mapping: detail n2 laid onto base n1 (CS's ReorientNormal).

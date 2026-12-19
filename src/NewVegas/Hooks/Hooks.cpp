@@ -1,6 +1,6 @@
 #include "Hooks.h"
 #include "../../core/PointShadowForward.h"
-#include "../../core/ClothWind.h"	// UNOFFICIAL 2026-10-19 cloth round 5: the partition draw hook
+#include "../../core/PipboyFit.h"	// UNOFFICIAL 2026-11-03 PipboyFit: the skinned partition draw hook
 #include "../../core/ParticleSize.h"	// UNOFFICIAL 2026-11-04 soft particles
 #include "../../core/GrassTiming.h"	// UNOFFICIAL 2026-11-09 grass-cache study (test builds, GrassTiming key)
 #include "../../core/DeferredDistant.h"	// UNOFFICIAL 2026-11-14 DeferredDistant: the RenderGeometryGroup detour
@@ -229,44 +229,17 @@ void AttachHooks() {
 	InstallGrassFirstHooks();	// UNOFFICIAL 2026-10-17 GrassFirst (Render.cpp): pass-through unless [Shaders.Grass.Main] DrawFirst = true
 	// UNOFFICIAL 2026-11-04 ParticleSize (core/ParticleSize.h): each particle's size on its vertices, for soft particles; lit particles on at startup only.
 	if (TheSettingManager->GetSettingI("Shaders.Particles.Status", "Enabled")) { ParticleSize::Install(); InstallSoftParticleHook(); }
-	// UNOFFICIAL 2026-10-19 cloth round 5 (core/ClothWind.h DrawPartition): the game's two per-partition draw calls in
-	// BSBatchRenderer::RenderPassImmediately_Skinned, so worn cloth can have its per-vertex weights in vertex stream 1. Only when the
-	// cloth code is compiled in ([Shaders.Cloth.Main] Enabled at startup) and both calls are the game's; otherwise mask 4 stays.
-	// UNOFFICIAL 2026-11-03 PipboyFit (core/PipboyFit.h) sends its constants from the same partition draw, so either one hooks it.
-	const bool clothOn = TheSettingManager->GetSettingI("Shaders.Cloth.Main", "Enabled") != 0;
-	if (!clothOn && TheSettingManager->GetSettingI("Shaders.PipboyFit.Main", "Enabled")) {
+	// UNOFFICIAL 2026-11-03 PipboyFit (core/PipboyFit.h): the game's two per-partition draw calls in
+	// BSBatchRenderer::RenderPassImmediately_Skinned, so sleeves under the Pip-Boy can be fitted per partition.
+	if (TheSettingManager->GetSettingI("Shaders.PipboyFit.Main", "Enabled")) {
 		auto isDrawPartition = [](UInt32 site) { return *(UInt8*)site == 0xE8 && site + 5 + *(SInt32*)(site + 1) == 0x00E6D310; };
 		if (isDrawPartition(0x00B992E3) && isDrawPartition(0x00B99339)) {
-			WriteRelCall(0x00B992E3, (UInt32)&ClothWind::DrawPartitionHook);
-			WriteRelCall(0x00B99339, (UInt32)&ClothWind::DrawPartitionHook);
+			WriteRelCall(0x00B992E3, (UInt32)&PipboyFit::DrawPartitionHook);
+			WriteRelCall(0x00B99339, (UInt32)&PipboyFit::DrawPartitionHook);
 			PipboyFit::HookOn = true;
 			Logger::Log("UNOFFICIAL PipboyFit: the skinned partition draws are hooked");
 		}
 		else Logger::Log("UNOFFICIAL PipboyFit: the calls at 00B992E3 / 00B99339 are not the game's partition draw (another plugin?); sleeves are not fitted");
-	}
-	if (clothOn) {
-		auto isDrawPartition = [](UInt32 site) { return *(UInt8*)site == 0xE8 && site + 5 + *(SInt32*)(site + 1) == 0x00E6D310; };
-		if (isDrawPartition(0x00B992E3) && isDrawPartition(0x00B99339)) {
-			WriteRelCall(0x00B992E3, (UInt32)&ClothWind::DrawPartitionHook);
-			WriteRelCall(0x00B99339, (UInt32)&ClothWind::DrawPartitionHook);
-			ClothWind::DrawHookOn = true;
-			PipboyFit::HookOn = true;
-			Logger::Log("UNOFFICIAL cloth wind: the skinned partition draws are hooked (per-vertex weights of worn cloth, [Shaders.Cloth.Main] UseWeights)");
-		}
-		else Logger::Log("UNOFFICIAL cloth wind: the calls at 00B992E3 / 00B99339 are not the game's partition draw (another plugin?); worn cloth keeps the skeleton mask");
-		// UNOFFICIAL 2026-10-20 still cloth (core/ClothWind.h OnlyRender): the renderer's still-object draws (NiDX9Renderer vtable 0x10EE4BC
-		// + 0x1B4 Do_OnlyRenderShape, + 0x1B8 Do_OnlyRenderTristrips; what the geometry's OnlyRenderImmediate calls after the pass set its
-		// shaders, streams and declaration), so still cloth can have its per-vertex weights in vertex stream 1. Whatever sits in the slots
-		// is called through (another plugin's patch keeps working).
-		const UInt32 shape = *(UInt32*)0x010EE670, strips = *(UInt32*)0x010EE674;
-		if (shape && strips) {
-			ClothWind::OnlyRenderShapeOriginal = (ClothWind::OnlyRenderFn)shape;
-			ClothWind::OnlyRenderStripsOriginal = (ClothWind::OnlyRenderFn)strips;
-			SafeWrite32(0x010EE670, (UInt32)&ClothWind::OnlyRenderShapeHook);
-			SafeWrite32(0x010EE674, (UInt32)&ClothWind::OnlyRenderStripsHook);
-			ClothWind::StillHookOn = true;
-			Logger::Log("UNOFFICIAL cloth wind: the still-object draws are hooked (%08X %08X; per-vertex weights of still cloth, [Shaders.Cloth.Main] StillWeights)", shape, strips);
-		}
 	}
 
 	// UNOFFICIAL 2026-11-07 perf-mirrorfix2 (Render.cpp MaterialDraw): on top of the cloth / Pip-Boy fit hooks above, calling on them

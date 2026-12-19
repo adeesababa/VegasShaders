@@ -131,6 +131,16 @@ namespace NewGrass {
 	// Statistics (per early call = per frame).
 	inline unsigned StatReplaced = 0, StatLetThrough = 0, StatSwallowed = 0, StatTufts = 0, StatVerts = 0, StatTris = 0, StatFar = 0, StatNotCard = 0, StatNormals = 0, Frames = 0;
 
+	inline void ReleaseResources() {
+		if (RampSurf) { RampSurf->Release(); RampSurf = nullptr; }
+		if (RampTex)  { RampTex->Release();  RampTex  = nullptr; }
+		if (RampSys)  { RampSys->Release();  RampSys  = nullptr; }
+		if (RampDecl) { RampDecl->Release(); RampDecl = nullptr; }
+		if (RampVS)   { RampVS->Release();   RampVS   = nullptr; }
+		if (RampPS)   { RampPS->Release();   RampPS   = nullptr; }
+		RampGpuFailed = false;
+	}
+
 	inline bool CreateResources(IDirect3DDevice9* device) {
 		if (Decl) return true;
 		D3DVERTEXELEMENT9 elements[] = { { 0, 0, D3DDECLTYPE_UBYTE4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0 }, D3DDECL_END() };
@@ -438,10 +448,14 @@ namespace NewGrass {
 			{ 0, 16, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0 }, D3DDECL_END() };
 		if (FAILED(device->CreateVertexDeclaration(elements, &RampDecl)) ||
 			FAILED(device->CreateTexture(12, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &RampTex, NULL)) ||
+			!RampTex ||
 			FAILED(RampTex->GetSurfaceLevel(0, &RampSurf)) ||
 			FAILED(device->CreateOffscreenPlainSurface(12, 1, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &RampSys, NULL))) {
 			Logger::Log("UNOFFICIAL NewGrass: ramp target failed: textures that cannot be locked get the default ramp");
-			if (RampTex) { RampTex->Release(); RampTex = nullptr; }
+			if (RampSurf) { RampSurf->Release(); RampSurf = nullptr; }
+			if (RampTex)  { RampTex->Release();  RampTex  = nullptr; }
+			if (RampSys)  { RampSys->Release();  RampSys  = nullptr; }
+			if (RampDecl) { RampDecl->Release(); RampDecl = nullptr; }
 			return false;
 		}
 		RampGpuFailed = false;

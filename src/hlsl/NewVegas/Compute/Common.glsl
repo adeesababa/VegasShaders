@@ -36,3 +36,12 @@ vec3 safeHdr3(vec3 c) {
     vec3 r = mix(clamp(c, vec3(0.0), vec3(65000.0)), vec3(0.0), isnan(c));
     return mix(r, mix(vec3(0.0), vec3(65000.0), greaterThan(c, vec3(0.0))), isinf(c));
 }
+
+vec3 safeNormalize(vec3 v, vec3 fallback) {
+    float l2 = dot(v, v);
+    return l2 > 1.0e-8 ? v * inversesqrt(l2) : fallback;
+}
+
+vec3 safeNormalize3(vec3 v) {
+    return safeNormalize(v, vec3(0.0, 0.0, 1.0));
+}

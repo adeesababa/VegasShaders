@@ -59,16 +59,22 @@ float AlphaHashKeep(float coverage, float2 vpos, float salt) {
 
 // The alpha the game's test should see: unchanged unless this draw is hashed; then 1 (kept: passes clip(a - ref) and the fixed-function
 // test against the same reference) or -1 (dropped by the clip).
+// Supports optional per-pass alphaTestRef encoded in frac(TESR_AlphaHash.x) * 2.5f (mode + ref * 0.4f); when ref < 0 and no encoded ref
+// is supplied (OPT variants without Toggles.w), leaves alpha unhashed so fixed-function D3DRS_ALPHAREF tests against the true threshold.
 float AlphaHash(float alpha, float ref, float2 vpos) {
     const float style = AlphaHashStyle();
     const float width = max(fwidth(alpha) * (TESR_AlphaHash.z - 16.0f * style), 1.0f / 255.0f);	// out of the branch: no derivatives inside one
     float result = alpha;
     if (NVR_AlphaHashDraw) {
         if (TESR_AlphaHash.x > 0.5f) {
-            const float band = style > 5.5f ? 3.0f : style > 4.5f ? 1.5f : style > 2.5f ? 2.0f : 1.0f;
-            const float soft = saturate((alpha - ref) * band + ref);
-            const float coverage = TESR_AlphaHash.x > 1.5f ? soft : saturate((alpha - ref) / width + 0.5f);
-            result = AlphaHashKeep(coverage, vpos, 0.0f);
+            const float encodedRef = frac(TESR_AlphaHash.x) * 2.5f;
+            const float useRef = encodedRef > 1.0e-4f ? encodedRef : ref;
+            if (useRef >= 0.0f) {
+                const float band = style > 5.5f ? 3.0f : style > 4.5f ? 1.5f : style > 2.5f ? 2.0f : 1.0f;
+                const float soft = saturate((alpha - useRef) * band + useRef);
+                const float coverage = TESR_AlphaHash.x > 1.5f ? soft : saturate((alpha - useRef) / width + 0.5f);
+                result = AlphaHashKeep(coverage, vpos, 0.0f);
+            }
         }
     }
     return result;

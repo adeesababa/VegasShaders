@@ -10,8 +10,8 @@
 //   (radians, 0..8 pi), w 1 = on (0: the callers run none of this -- the game's leaf motion exactly);
 //   TESR_PlantLeafWind2 x flutter (radians), y lean (units at full height; 0 = none), z 1 / the lean's full height (model units),
 //   w how much the gust's crest adds to the game's swing (x (1 + w));  TESR_PlantLeafWind3 xy the wind direction (world).
-// - PlantWindMove: static plants (ObjectTemplate.hlsl, Shadows\ShadowMap.vso), compiled in only with PLANT_WIND_ON. Per draw, in the
-//   cloth wind's registers c248-c253 (core/ClothWind.h; a plant draw is never a cloth draw), all in the object's own space p:
+// - PlantWindMove: static plants (ObjectTemplate.hlsl, Shadows\ShadowMap.vso), compiled in only with PLANT_WIND_ON. Per draw, in
+//   registers c248-c253 (core/PlantWind.h), all in the object's own space p:
 //   PlantA (c248) x -1 = a plant (else nothing runs), y the gust lean at full weight (world units), z the flutter (world units),
 //                 w 1 / the plant's height H (its root's bound top over its base)
 //   PlantB (c249) xyz the gust wave vector as dot(p, .), w its phase (clock / 4 - the object origin's share, wrapped on the CPU)
@@ -25,9 +25,6 @@
 #ifndef PLANT_WIND_ON
     #define PLANT_WIND_ON 0
 #endif
-#ifndef CLOTH_WIND_ON
-    #define CLOTH_WIND_ON 0
-#endif
 
 // The gust at world position P (xy): 0 between fronts, 1 at a crest (the grass's front^2 x patch).
 float PlantLeafGust(float2 P, float2 K, float clock) {
@@ -39,25 +36,12 @@ float PlantLeafGust(float2 P, float2 K, float clock) {
 }
 
 #if PLANT_WIND_ON
-#ifdef CLOTH_WIND_DECLARED
-    // the cloth's own declarations of c248-c253 (Includes/ClothWind.hlsl, included before this file). 2026-10-20: tested on the
-    // marker ClothWind.hlsl defines, not on CLOTH_WIND_ON: the SpeedTree leaf shaders include this file without ClothWind.hlsl, and
-    // with both switches on they failed to compile ('undeclared identifier ClothE'): the bush leaves were drawn without their vertex
-    // shader, flat and flung about round the player (user's 13:20 screenshot).
-    #define PlantA ClothA
-    #define PlantB ClothB
-    #define PlantC ClothC
-    #define PlantD ClothD
-    #define PlantE ClothE
-    #define PlantF ClothF
-#else
     float4 PlantA : register(c248);
     float4 PlantB : register(c249);
     float4 PlantC : register(c250);
     float4 PlantD : register(c251);
     float4 PlantE : register(c252);
     float4 PlantF : register(c253);
-#endif
 
 // The move of point p (object space, object units). Callers: [branch] if (PlantA.x < -0.5f) p += PlantWindMove(p).
 float3 PlantWindMove(float3 p) {

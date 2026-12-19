@@ -69,6 +69,11 @@ strip textures\nvdlc02\
 strip textures\nvdlc03\
 strip textures\nvdlc04\
 strip textures\nvdlc05\
+strip textures\nvdlcpre1\
+strip textures\nvdlcpre2\
+strip textures\nvdlcpre3\
+strip textures\nvdlcpre4\
+strip textures\nvdlcpcp\
 strip textures\dlc01\
 strip textures\dlc02\
 strip textures\dlc03\
@@ -163,6 +168,9 @@ folder textures\clutter\electronics\          plastic
 folder textures\clutter\computers\            plastic
 folder textures\terminals\                    default    # mostly playing cards, books and paper
 
+# Obsidian maps Goodsprings wooden porch planks onto this vehicle sheet
+file textures\vehicles\mobilehome02nv.dds wood
+
 # ---- broad top-level fallback buckets (yield to keywords, specific folders, pathwords, and live mesh signals) ----------
 folder textures\vehicles\                     vehicle   fallback
 folder textures\architecture\                 building  fallback
@@ -187,7 +195,7 @@ keyword gold       colouredmetal not=goldfinger,golden,marigold
 keyword aluminum   metal
 keyword aluminium  metal
 keyword titanium   metal
-keyword tin        metal         not=painting,curtain,satin,latin,bulletin,routing,lighting,setting,sitting,heating,waiting,mountain,fountain,curtains,platinum,martin,dustin,austin
+keyword tincan     metal
 keyword platinum   chrome
 keyword rust       rustymetal    not=crust,trust,frust
 keyword corrugat   corrugated
@@ -216,9 +224,10 @@ keyword generator  metal
 keyword safe       metal         not=safety
 keyword canister   metal
 keyword propane    paintedmetal
+keyword acunit     paintedmetal
 keyword barrel     metal         not=woodbarrel,oakbarrel
 keyword glass      glass         not=fxglass,hourglass
-keyword window     glass
+keyword window     glass         not=trim,frame,sill,shutter,board,bldg
 keyword windshield glass
 keyword lens       glass
 keyword crystal    glass
@@ -246,13 +255,19 @@ keyword wood       wood          not=hollywood,goodwood,hardwood
 keyword timber     wood
 keyword plank      wood
 keyword plywood    wood
-keyword log        wood          not=logo,dialog,catalog,analog,ecology,geology,biology,technology,astrolog
-keyword oak        wood          not=cloak,soak
-keyword pine       wood          not=spine,alpine
+keyword log        wood          not=logo,dialog,catalog,analog,ecology,geology,biology,technology,astrolog,hologram,eulogy
+keyword oak        wood          not=cloak,soak,leaf,leaves
+keyword pine       wood          not=spine,alpine,leaf,leaves,needle,frond
 keyword cedar      wood
 keyword bamboo     wood
 keyword maple      wood
 keyword bark       wood
+keyword shingle    wood
+keyword siding     wood          not=corrugated
+keyword lumber     wood
+keyword crate      wood          not=crater
+keyword shack      wood          not=ramshackle,fuselage
+keyword soffit     building
 keyword fence      wood          not=chainlink,metalfence,ironfence,wirefence
 keyword concrete   masonry
 keyword cement     masonry
@@ -290,7 +305,7 @@ keyword sand       ground        not=sandbag,sandal,sandwich,thousand
 keyword mud        ground
 keyword dust       ground        not=industrial
 keyword soil       ground
-keyword ash        ground        not=trash,cash,wash,crash,flash,splash,bash,mash,dash,sash,stash,hash
+keyword ash        ground        not=trash,cash,wash,crash,flash,splash,bash,mash,dash,sash,stash,hash,glash,ashur
 keyword road       ground        not=railroad,broad
 keyword path       ground        not=empath,sympath,telepath
 keyword crater     ground
@@ -328,7 +343,7 @@ keyword book       soft          not=jukebox
 keyword leather    leather
 keyword suede      leather
 keyword hide       leather       not=hideout
-keyword boot       leather       not=reboot,bootstrap,bootleg,robot
+keyword boot       leather       not=reboot,bootstrap,bootleg,robot,booth
 keyword shoe       leather       not=horseshoe
 keyword belt       leather       not=conveyor,fanbelt,ammo
 keyword holster    leather
@@ -348,7 +363,7 @@ keyword candle     wax
 keyword wax        wax
 keyword snow       snow          not=snowglobe
 keyword frost      snow
-keyword ice        snow          not=police,juice,device,office,service,sacrifice,price,slice,spice,dice,mice,nice,rice,twice,notice,practice,justice
+keyword ice        snow          not=police,juice,device,office,service,sacrifice,price,slice,spice,dice,mice,nice,rice,twice,notice,practice,justice,voice
 keyword meat       food
 keyword steak      food
 keyword bread      food
@@ -410,3 +425,18 @@ pathword grass      plant
 pathword robot      robot
 pathword powerarmor armourmetal
 pathword car        vehicle       not=card,carpet,cart,scar,cargo,caravan
+pathword radscorp     creature
+pathword scorpion     creature
+pathword deathclaw    creature
+pathword gecko        creature
+pathword mirelurk     creature
+pathword cazador      creature
+pathword nightstalker creature
+pathword brahmin      creature
+pathword bighorner    creature
+pathword molerat      creature
+pathword centaur      creature
+pathword yao          creature
+pathword lakelurk     creature
+pathword bloatfly     creature
+pathword mantis       creature

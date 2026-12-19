@@ -24,6 +24,13 @@ namespace ScopeFog {
 	inline bool Failed = false;
 	inline unsigned Logged = 0;		// bit 0: drawn, bit 1: cannot run
 
+	inline void ReleaseResources() {
+		if (Depth) { Depth->Release(); Depth = nullptr; }
+		if (PS) { PS->Release(); PS = nullptr; }
+		Width = Height = 0;
+		Failed = false;
+	}
+
 	inline void Cannot(const char* why) {
 		if (Logged & 2u) return;
 		Logged |= 2u;
@@ -101,8 +108,10 @@ namespace ScopeFog {
 		SharedDrawState::OwnPass ownPass;	// (the uploads below are this pass's: no lamp block is put "back" over them)
 		NiDX9RenderState* state = TheRenderManager->renderState;
 		IDirect3DVertexShader9* vs = nullptr; IDirect3DPixelShader9* ps = nullptr; IDirect3DVertexDeclaration9* decl = nullptr; DWORD fvf = 0;
+		IDirect3DVertexBuffer9* vb = nullptr; UINT vbOffset = 0, vbStride = 0;
 		IDirect3DBaseTexture9* tex0 = nullptr; D3DVIEWPORT9 vp = {};
 		d->GetVertexShader(&vs); d->GetPixelShader(&ps); d->GetVertexDeclaration(&decl); d->GetFVF(&fvf);
+		d->GetStreamSource(0, &vb, &vbOffset, &vbStride);
 		d->GetTexture(0, &tex0); d->GetViewport(&vp);
 		static const D3DRENDERSTATETYPE kRS[] = { D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ALPHABLENDENABLE, D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_BLENDOP,
 			D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_ALPHATESTENABLE, D3DRS_STENCILENABLE, D3DRS_SCISSORTESTENABLE, D3DRS_CULLMODE, D3DRS_COLORWRITEENABLE,
@@ -142,6 +151,7 @@ namespace ScopeFog {
 		d->SetPixelShaderConstantF(0, savedPS, 3);
 		d->SetViewport(&vp);
 		d->SetTexture(0, tex0); if (tex0) tex0->Release();
+		d->SetStreamSource(0, vb, vbOffset, vbStride); if (vb) vb->Release();
 		if (decl) { d->SetVertexDeclaration(decl); decl->Release(); } else d->SetFVF(fvf);
 		state->SetVertexShader(vs, false); if (vs) vs->Release();
 		state->SetPixelShader(ps, false); if (ps) ps->Release();

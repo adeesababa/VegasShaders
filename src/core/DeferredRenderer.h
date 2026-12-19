@@ -35,6 +35,33 @@
 #include "DeferredSun.h"
 #include "DeferredFoliage.h"	// UNOFFICIAL 2026-11-14 phase 3 foliage: its live state follows mode 2's (BeginFrame)
 #include "LateInteriors.h"	// UNOFFICIAL 2026-11-16 fast-restart (InteriorRecordCensus, log only)
+#include <cstring>
+
+#ifndef NVR_IS_BS_SHADER_PROP_DEFINED
+#define NVR_IS_BS_SHADER_PROP_DEFINED
+inline bool IsBSShaderProp(const NiShadeProperty* sp) {
+	if (!sp) return false;
+	thread_local static const NiRTTI* sBsRtti = nullptr;
+	const NiRTTI* r = sp->GetRTTI();
+	if (sBsRtti) {
+		for (; r; r = r->parent) if (r == sBsRtti) return true;
+		return false;
+	}
+	for (; r; r = r->parent) {
+		if (r->name && strcmp(r->name, "BSShaderProperty") == 0) {
+			sBsRtti = r;
+			return true;
+		}
+	}
+	return false;
+}
+inline BSShaderProperty* AsBSShaderProp(NiShadeProperty* sp) {
+	return IsBSShaderProp(sp) ? static_cast<BSShaderProperty*>(sp) : nullptr;
+}
+inline const BSShaderProperty* AsBSShaderProp(const NiShadeProperty* sp) {
+	return IsBSShaderProp(sp) ? static_cast<const BSShaderProperty*>(sp) : nullptr;
+}
+#endif
 
 namespace DeferredRenderer {
 	inline const char* kSection = "Main.Main.Quality";
@@ -246,7 +273,7 @@ namespace DeferredRenderer {
 	// not swapped: its fade over objects is a replace (alpha 1).
 	inline bool Blended(const NiGeometry* geometry) {
 		if (!geometry) return false;
-		const BSShaderProperty* property = (const BSShaderProperty*)geometry->propertyState.m_spShadeProperty;
+		const BSShaderProperty* property = AsBSShaderProp(geometry->propertyState.m_spShadeProperty);
 		if (property && (property->fAlpha < 1.0f || property->fFadeAlpha < 1.0f)) return true;
 		const NiAlphaProperty* alpha = geometry->propertyState.m_spAlphaProperty;
 		return alpha && (alpha->flags & 1);	// NiAlphaProperty::ALPHA_BLEND_MASK

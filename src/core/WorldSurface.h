@@ -64,10 +64,65 @@ namespace WorldSurface {
 		float sunDir[4];     // 23: toSun.xyz, w = sun weight
 		float sandInfo[4];   // 24: x = prints, y = the sole image's span, z = 0, w = 1: prints only (the rest of the pass is off)
 		float sandBound[4];  // 25: xy = a circle round the prints (relative to the camera), z = its radius
-		float sandPos[32][4];  // 26..57: xyz = the ankle (relative to the camera), w = heading (atan2 yaw)
-		float sandMeta[32][4]; // 58..89: x = foot (0 left, 1 right), y = strength, z = scale, w = 1: the sole read from the boot
+		float sandPos[64][4];  // 26..89: xyz = the ankle (relative to the camera), w = heading (atan2 yaw)
+		float sandMeta[64][4]; // 90..153: x = foot (0 left, 1 right), y = strength in the ground, z = scale, w = 1: the sole read from the boot
+		float sandExtra[64][4];	// 154..217 (2026-12-12: NPCs' prints too, and prints in dust drifts): x = strength in a drift, y = 1 a creature's paw
+		float waterPlanes[4][4];	// 218..221 (2026-12-12): the nearest water planes outdoors: xy = centre (relative to the camera), z = reach (0 = none), w = height (relative)
 	};
-	static_assert(sizeof(ComputeConstants) == 90 * 16, "WorldSurface ComputeConstants layout mismatch");
+	static_assert(sizeof(ComputeConstants) == 222 * 16, "WorldSurface ComputeConstants layout mismatch");
+
+	// UNOFFICIAL 2026-12-12 (owner: "the water shoreline effect inside world surface seems to appear on roads and different places instead
+	// of just by the shoreline"). The waterline band was drawn at one height over the whole view: TESR_WaterSettings' level, which is the
+	// nearest water plane's height wherever that plane is (TES::GetWaterHeight), else the cell's level. Any road or ledge at that height,
+	// however far from the water, got the wet band, the mud and the algae. Outdoors the band is now drawn only near the water planes
+	// themselves: the four nearest planes (by the distance across the ground to their bound's circle), each with its own circle and height.
+	// Indoors the cell's level as before (an interior's water is the cell's; WorldSurface's Interiors is off by default).
+	inline UInt32 WaterLogCell = 0;
+	inline int FillWaterPlanes(const D3DXVECTOR4& cam, float reach, float out[4][4]) {
+		memset(out, 0, sizeof(float) * 16);
+		if (!Tes || !Tes->waterManager) return 0;
+		struct Cand { float gap, x, y, r, z; };
+		Cand best[4];
+		int n = 0, seen = 0;
+		const DList<WaterGroup>& groups = Tes->waterManager->waterGroups;
+		DNode<WaterGroup>* g = groups.first;
+		for (UInt32 i = 0; g && i < groups.count && i < 64; i++, g = g->next) {
+			if (!g->data) continue;
+			DNode<TESObjectREFR>* p = g->data->waterPlanes.first;
+			for (UInt32 j = 0; p && j < g->data->waterPlanes.count && j < 512; j++, p = p->next) {
+				NiNode* node = p->data ? p->data->GetNode() : nullptr;
+				const NiBound* b = node ? node->m_kWorldBound : nullptr;
+				if (!b || !_finite(b->Center.x) || !_finite(b->Center.y) || !_finite(b->Center.z) || !(b->Radius > 0.0f) || b->Radius > 1.0e6f) continue;
+				seen++;
+				const float dx = b->Center.x - cam.x, dy = b->Center.y - cam.y;
+				const Cand c = { sqrtf(dx * dx + dy * dy) - b->Radius, dx, dy, b->Radius, b->Center.z - cam.z };
+				if (c.gap > reach) continue;	// past the pass's reach
+				int at;
+				if (n < 4) at = n++;
+				else if (c.gap < best[3].gap) at = 3;
+				else continue;
+				best[at] = c;
+				for (int k = at; k > 0 && best[k].gap < best[k - 1].gap; k--) { const Cand t = best[k]; best[k] = best[k - 1]; best[k - 1] = t; }
+			}
+		}
+		for (int k = 0; k < n; k++) {
+			out[k][0] = best[k].x; out[k][1] = best[k].y; out[k][2] = best[k].r + 256.0f; out[k][3] = best[k].z;
+		}
+		// once per cell: what the band is drawn against (the shore study: are lakes and rivers planes here?)
+		const UInt32 cellId = (Player && Player->parentCell) ? (UInt32)(uintptr_t)Player->parentCell : 0;
+		if (cellId != WaterLogCell) {
+			WaterLogCell = cellId;
+			char list[256] = "";
+			for (int k = 0; k < n; k++) {
+				char e[64];
+				sprintf_s(e, " [%.0f away, r %.0f, z %.1f]", best[k].gap, best[k].r, best[k].z + cam.z);
+				strcat_s(list, e);
+			}
+			Logger::Log("UNOFFICIAL WorldSurface waterline: player z %.1f, cell water %.1f, %d water planes, used%s", Player ? Player->pos.z : 0.0f,
+				(Player && Player->parentCell) ? Player->parentCell->GetWaterHeight() : 0.0f, seen, n ? list : " none (no band outdoors)");
+		}
+		return n;
+	}
 
 	inline void ReleaseCopies() {
 		for (int i = 0; i < 3; i++) {
@@ -108,6 +163,7 @@ namespace WorldSurface {
 				{ 1, 5, NVR_EXT_BIND_STORAGE_IMAGE,  5, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_albedo
 				{ 1, 6, NVR_EXT_BIND_STORAGE_IMAGE,  6, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_material
 				{ 1, 7, NVR_EXT_BIND_SAMPLED_IMAGE,  7, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_footShapes (2026-12-09 Footprints)
+				{ 1, 8, NVR_EXT_BIND_STORAGE_IMAGE,  8, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_payload (MaterialPayload sidecar)
 				{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 }, // Constants
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        0, NVR_EXT_VIEW_2D, FALSE, 0 }, // pointSampler
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        1, NVR_EXT_VIEW_2D, FALSE, 4 }, // noiseSampler
@@ -158,6 +214,11 @@ namespace WorldSurface {
 		IDirect3DBaseTexture9* depthBind = depthTex
 			? static_cast<IDirect3DBaseTexture9*>(depthTex)
 			: static_cast<IDirect3DBaseTexture9*>(CapturedNormals::Texture);
+		const bool hasPayload = CapturedNormals::PayloadCompiled && CapturedNormals::MaterialPayloadSurface != nullptr && CapturedNormals::PayloadDrawn;
+		if (!CapturedNormals::PayloadDummySurf && !hasPayload) {
+			d->CreateRenderTarget(1, 1, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &CapturedNormals::PayloadDummySurf, NULL);
+		}
+		IDirect3DSurface9* payloadBind = hasPayload ? CapturedNormals::MaterialPayloadSurface : CapturedNormals::PayloadDummySurf;
 		NVR_EXT_RESOURCE_BINDING bindings[] = {
 			{ 0, NVR_EXT_BIND_SAMPLED_IMAGE,  CopyTex[1],                       0, 0, 0, FALSE },
 			{ 1, NVR_EXT_BIND_SAMPLED_IMAGE,  CapturedNormals::Texture,         0, 0, 0, FALSE },
@@ -167,12 +228,14 @@ namespace WorldSurface {
 			{ 5, NVR_EXT_BIND_STORAGE_IMAGE,  CapturedNormals::AlbedoSurface,   0, 0, 0, FALSE },
 			{ 6, NVR_EXT_BIND_STORAGE_IMAGE,  CapturedNormals::MaterialSurface, 0, 0, 0, FALSE },
 			{ 7, NVR_EXT_BIND_SAMPLED_IMAGE,  FootPrints::ShapeTexture ? static_cast<IDirect3DBaseTexture9*>(FootPrints::ShapeTexture) : static_cast<IDirect3DBaseTexture9*>(ComputeRt0DummyTex), 0, 0, 0, FALSE },
+			{ 8, NVR_EXT_BIND_STORAGE_IMAGE,  payloadBind,                      0, 0, 0, FALSE },
 			{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, ComputeUbo,                       0, 0, sizeof(cb), FALSE },
 			{ 0, NVR_EXT_BIND_SAMPLER,        pointSamp,                        0, 0, 0, FALSE },
 			{ 1, NVR_EXT_BIND_SAMPLER,        noiseSamp,                        0, 0, 0, FALSE },
 		};
 		ComputePush push = {};
 		push.landOut = DeferredWetness::CompiledIn() ? 1u : 0u;
+		push.pad1    = hasPayload ? 1u : 0u;
 		NVR_EXT_DISPATCH_DESC dispatch = {};
 		dispatch.pPipeline = ComputePipeline;
 		dispatch.BindingCount = _countof(bindings);
@@ -261,14 +324,14 @@ namespace WorldSurface {
 
 		// UNOFFICIAL 2026-12-09 Footprints: the player's prints in outdoor land run through this pass even with it off (then the pass
 		// does nothing else, and only near the prints)
-		float sandPos[32][4] = {}, sandMeta[32][4] = {};
+		float sandPos[64][4] = {}, sandMeta[64][4] = {}, sandExtra[64][4] = {};
 		int sandN = 0;
 		{
 			const auto& gs0 = TheShaderManager->GameState;
 			FootPrints::Update(d);
 			const D3DXVECTOR4& c0 = TheRenderManager->CameraPosition;
 			const float cam0[3] = { c0.x, c0.y, c0.z };
-			if (gs0.isExterior && !gs0.isSnow && _finite(c0.x) && _finite(c0.y) && _finite(c0.z)) sandN = FootPrints::SandPrints(cam0, sandPos, sandMeta, 32);
+			if (gs0.isExterior && !gs0.isSnow && _finite(c0.x) && _finite(c0.y) && _finite(c0.z)) sandN = FootPrints::SandPrints(cam0, sandPos, sandMeta, sandExtra, 64);
 		}
 		const bool wsOn = TheSettingManager->GetSettingI("Shaders.WorldSurface.Status", "Enabled") != 0 &&
 			(TheShaderManager->GameState.isExterior || TheSettingManager->GetSettingI("Shaders.WorldSurface.Main", "Interiors") != 0);
@@ -408,7 +471,11 @@ namespace WorldSurface {
 		};
 		const float weights[4] = { detail, dust, rust, moss };
 		float waterRelZ = -100000.0f;
-		{
+		float waterPlanes[4][4] = {};
+		if (gs.isExterior) {	// (2026-12-12) outdoors: the planes, never one height for the whole view
+			if (waterline > 0.001f) FillWaterPlanes(camPos, maxDist, waterPlanes);
+		}
+		else {
 			auto wIt = TheShaderManager->FindConstant("TESR_WaterSettings");
 			if (wIt != TheShaderManager->ConstantsTable.end() && wIt->second) {
 				const float wh = wIt->second->x;
@@ -443,22 +510,43 @@ namespace WorldSurface {
 			memcpy(cb.gamma, gammaVec, sizeof(cb.gamma));
 			memcpy(cb.ambient, &amb.x, sizeof(cb.ambient));
 			memcpy(cb.skySH, sh, sizeof(cb.skySH));
-			if (sandN > 0) {
+			memcpy(cb.waterPlanes, waterPlanes, sizeof(cb.waterPlanes));
+			{	// (2026-12-12: always, for the dust drifts' slopes too; the shader tests w, never the direction)
 				const D3DXVECTOR4& sd = TheShaderManager->ShaderConst.SunDir;
 				cb.sunDir[0] = sd.x; cb.sunDir[1] = sd.y; cb.sunDir[2] = sd.z;
 				cb.sunDir[3] = gs.isExterior ? std::clamp(TheShaderManager->ShaderConst.SunAmount.x, 0.0f, 1.0f) : 0.0f;
+			}
+			if (sandN > 0) {
 				float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
 				for (int i = 0; i < sandN; i++) {
 					minX = (std::min)(minX, sandPos[i][0]); maxX = (std::max)(maxX, sandPos[i][0]);
 					minY = (std::min)(minY, sandPos[i][1]); maxY = (std::max)(maxY, sandPos[i][1]);
 				}
 				cb.sandInfo[0] = (float)sandN; cb.sandInfo[1] = FootPrints::Span; cb.sandInfo[3] = sandOnly ? 1.0f : 0.0f;
+				cb.sandInfo[2] = TheSettingManager->GetSettingI("Shaders.Footprints.Main", "SandDebug") != 0 ? 1.0f : 0.0f;	// (2026-12-12)
 				cb.sandBound[0] = 0.5f * (minX + maxX); cb.sandBound[1] = 0.5f * (minY + maxY);
 				cb.sandBound[2] = 0.5f * sqrtf((maxX - minX) * (maxX - minX) + (maxY - minY) * (maxY - minY)) + 32.0f;
 				memcpy(cb.sandPos, sandPos, sizeof(cb.sandPos));
 				memcpy(cb.sandMeta, sandMeta, sizeof(cb.sandMeta));
+				memcpy(cb.sandExtra, sandExtra, sizeof(cb.sandExtra));
 			}
-			if (TryApplyCompute(d, target, t, aDesc, mDesc, savedVp, box, depthTex, noiseVol, cb)) {
+			const bool computed = TryApplyCompute(d, target, t, aDesc, mDesc, savedVp, box, depthTex, noiseVol, cb);
+			// (2026-12-12, owner: the prints in the ground show nothing) with [Shaders.Footprints.Main] Log: every 3 s while prints are kept,
+			// what this pass got and whether its compute path (the only one that draws them) ran
+			static double lastSandLog = -1e9;
+			const double nowS = TheFrameRateManager ? TheFrameRateManager->Time : 0.0;
+			if (sandN > 0 && nowS - lastSandLog > 3.0 && TheSettingManager->GetSettingI("Shaders.Footprints.Main", "Log") != 0) {
+				lastSandLog = nowS;
+				int k = 0;
+				for (int i = 1; i < sandN; i++)
+					if (sandPos[i][0] * sandPos[i][0] + sandPos[i][1] * sandPos[i][1] < sandPos[k][0] * sandPos[k][0] + sandPos[k][1] * sandPos[k][1]) k = i;
+				Logger::Log("UNOFFICIAL WorldSurface prints: %d sent (%s, debug %s); nearest %.0f %.0f %.0f from the camera, strength %.2f, sole %s; "
+					"rectangle %ld,%ld-%ld,%ld of %ux%u; compute %s (frame format %d)",
+					sandN, sandOnly ? "the pass otherwise off" : "with the pass", cb.sandInfo[2] > 0.5f ? "on" : "off",
+					sandPos[k][0], sandPos[k][1], sandPos[k][2], sandMeta[k][1], sandMeta[k][3] > 0.5f ? "read" : "drawn",
+					box.left, box.top, box.right, box.bottom, t.Width, t.Height, computed ? "ran" : "DECLINED: the prints are not drawn", (int)t.Format);
+			}
+			if (computed) {
 				target->Release();
 				return;
 			}

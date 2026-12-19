@@ -12,6 +12,7 @@
 // Off (GlassReflect 0, the default): nothing hooked, no target, no draw.
 #include <d3d9.h>
 #include <d3dx9.h>
+#include <unordered_map>
 #include <vector>
 
 namespace GlassMask {
@@ -22,6 +23,7 @@ namespace GlassMask {
 	inline IDirect3DSurface9* MsaaSurface = nullptr;	// with the game's MSAA: what the redraws write, resolved into Texture
 	inline D3DSURFACE_DESC Made = {};
 	inline IDirect3DPixelShader9* PS2 = nullptr;  inline IDirect3DPixelShader9* PS3 = nullptr;	// "return 1" for vs_2_x / vs_3_0
+	inline std::unordered_map<IDirect3DVertexShader9*, bool> Vs3Cache;
 	inline UInt32 Draws = 0, Frames = 0;
 
 	inline bool Wanted() {
@@ -33,7 +35,29 @@ namespace GlassMask {
 		if (TextureSurface) { TextureSurface->Release(); TextureSurface = nullptr; }
 		if (Texture) { Texture->Release(); Texture = nullptr; }
 		if (MsaaSurface) { MsaaSurface->Release(); MsaaSurface = nullptr; }
+		Vs3Cache.clear();
 		Made = {};
+	}
+
+	inline bool IsVertexShader3(IDirect3DVertexShader9* vs) {
+		if (!vs) return false;
+		if (auto it = Vs3Cache.find(vs); it != Vs3Cache.end()) return it->second;
+		UINT size = 0;
+		DWORD version = 0;
+		vs->GetFunction(NULL, &size);
+		if (size >= 4) {
+			DWORD stackBuf[1024];
+			if (size <= sizeof(stackBuf)) {
+				if (SUCCEEDED(vs->GetFunction(stackBuf, &size))) version = stackBuf[0];
+			} else {
+				std::vector<DWORD> code(size / 4);
+				if (SUCCEEDED(vs->GetFunction(code.data(), &size))) version = code[0];
+			}
+		}
+		const bool is3 = (version & 0xFFFF) >= 0x0300;
+		if (Vs3Cache.size() >= 1024u) Vs3Cache.clear();
+		Vs3Cache[vs] = is3;
+		return is3;
 	}
 
 	inline IDirect3DPixelShader9* Compile(IDirect3DDevice9* d, const char* profile) {
@@ -76,33 +100,11 @@ namespace GlassMask {
 	// A world scene begins: the mask is cleared before its first glass draw (lazily, in BeforeStage).
 	inline void BeginWorld() { FrameCleared = false; Written = false; }
 
-	// The blended stage begins (world scene, world depth): make and clear the mask once per scene.
+	// The blended stage begins (world scene, world depth): ensure the mask target exists (clear lazily on first glass draw).
 	inline bool BeforeStage(IDirect3DDevice9* d) {
 		IDirect3DSurface9* rt0 = nullptr;
 		if (FAILED(d->GetRenderTarget(0, &rt0)) || !rt0) return false;
 		const bool ok = Ensure(d, rt0);
-		if (ok && !FrameCleared) {
-			D3DVIEWPORT9 vp = {};
-			RECT scissor = {};
-			DWORD scissorOn = FALSE, writeMask = 0xF;
-			IDirect3DSurface9* extra[3] = {};
-			d->GetViewport(&vp);
-			d->GetScissorRect(&scissor);
-			d->GetRenderState(D3DRS_SCISSORTESTENABLE, &scissorOn);
-			d->GetRenderState(D3DRS_COLORWRITEENABLE, &writeMask);
-			for (DWORD i = 1; i < 4; i++) if (SUCCEEDED(d->GetRenderTarget(i, &extra[i - 1])) && extra[i - 1]) d->SetRenderTarget(i, nullptr);
-			d->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
-			d->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
-			d->SetRenderTarget(0, DrawSurface());
-			d->Clear(0, NULL, D3DCLEAR_TARGET, D3DCOLOR_ARGB(0, 0, 0, 0), 1.0f, 0);
-			d->SetRenderTarget(0, rt0);
-			for (DWORD i = 1; i < 4; i++) if (extra[i - 1]) { d->SetRenderTarget(i, extra[i - 1]); extra[i - 1]->Release(); }
-			d->SetRenderState(D3DRS_COLORWRITEENABLE, writeMask);
-			d->SetRenderState(D3DRS_SCISSORTESTENABLE, scissorOn);
-			d->SetScissorRect(&scissor);
-			d->SetViewport(&vp);
-			FrameCleared = true;
-		}
 		rt0->Release();
 		return ok;
 	}
@@ -111,14 +113,9 @@ namespace GlassMask {
 	template <typename DrawFn> inline void Redraw(IDirect3DDevice9* d, DrawFn draw) {
 		IDirect3DVertexShader9* vs = nullptr;
 		d->GetVertexShader(&vs);
-		UINT size = 0;
-		DWORD version = 0;
-		if (vs) {
-			vs->GetFunction(NULL, &size);
-			if (size >= 4) { std::vector<DWORD> code(size / 4); vs->GetFunction(code.data(), &size); version = code[0]; }
-			vs->Release();
-		}
-		IDirect3DPixelShader9* mine = (version & 0xFFFF) >= 0x0300 ? PS3 : PS2;	// vs_3_0 needs ps_3_0; fixed function / vs_2_x take ps_2_0
+		const bool isVs3 = IsVertexShader3(vs);
+		if (vs) vs->Release();
+		IDirect3DPixelShader9* mine = isVs3 ? PS3 : PS2;	// vs_3_0 needs ps_3_0; fixed function / vs_2_x take ps_2_0
 		IDirect3DSurface9* rt0 = nullptr;
 		IDirect3DSurface9* extra[3] = {};
 		IDirect3DPixelShader9* ps = nullptr;
@@ -139,6 +136,16 @@ namespace GlassMask {
 		d->GetRenderState(D3DRS_SRGBWRITEENABLE, &srgb);
 		for (DWORD i = 1; i < 4; i++) if (SUCCEEDED(d->GetRenderTarget(i, &extra[i - 1])) && extra[i - 1]) d->SetRenderTarget(i, nullptr);
 		d->SetRenderTarget(0, DrawSurface());
+		if (!FrameCleared) {
+			if (scissorOn) d->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+			d->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+			d->Clear(0, NULL, D3DCLEAR_TARGET, D3DCOLOR_ARGB(0, 0, 0, 0), 1.0f, 0);
+			if (scissorOn) {
+				d->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+				d->SetScissorRect(&scissor);
+			}
+			FrameCleared = true;
+		}
 		d->SetViewport(&vp);
 		if (scissorOn) d->SetScissorRect(&scissor);
 		d->SetPixelShader(mine);

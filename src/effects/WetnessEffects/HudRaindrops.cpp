@@ -3,6 +3,7 @@
 #include "../../core/DxvkCompute.h"
 #include "HudRaindrops.h"
 #include "../../core/FrameClock.h"
+#include "../../core/RainState.h"
 
 void HudRaindropsEffect::RegisterConstants() {
 	TheShaderManager->RegisterConstant("TESR_HudRainData", &Constants.Data);
@@ -64,6 +65,7 @@ void HudRaindropsEffect::UpdateConstants() {
 		const float Progress = std::clamp(WorldSky->weatherPercent, 0.0f, 1.0f);
 		Rain = WorldSky->secondWeather ? Rainy(WorldSky->firstWeather) * Progress + Rainy(WorldSky->secondWeather) * (1.0f - Progress) : Rainy(WorldSky->firstWeather);
 	}
+	if (State.isExterior) Rain = max(Rain, RainState::Rain());
 
 	// While it rains, and for WetTime after (the drops could still be drying), the passes run.
 	if (Rain > 0.0f) DryingLeft = Settings.WetTime + 1.0f;
@@ -74,8 +76,10 @@ void HudRaindropsEffect::UpdateConstants() {
 	// there is out in the rain, and there is no ortho map to tell).
 	if (!State.isExterior || State.isUnderwater || !Settings.AllObjects)
 		WorldWet = 0.0f;
-	else if (Rain > 0.0f || Settings.DebugView > 0)
-		WorldWet = min(1.0f, WorldWet + Elapsed * max(Rain, Settings.DebugView > 0 ? 1.0f : 0.0f) / Settings.WetTime);
+	else if (Settings.DebugView > 0)
+		WorldWet = 1.0f;
+	else if (Rain > 0.0f)
+		WorldWet = min(1.0f, WorldWet + Elapsed * Rain / Settings.WetTime);
 	else
 		WorldWet = max(0.0f, WorldWet - Elapsed / Settings.WetTime);
 	if (WorldWet > 0.0f) TheShaderManager->orthoRequired = true;   // the objects' cover test

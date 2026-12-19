@@ -150,6 +150,7 @@ namespace Occlusion {
 		UInt32 frame = 0;
 		View view = {};
 		void* place = nullptr;
+		UINT rectW = 0, rectH = 0;
 		MipLayout lvl[kLevels] = {};
 	} GpuHizSnap[2] = {};
 	inline int GpuHizLatest = -1;
@@ -198,7 +199,7 @@ namespace Occlusion {
 	inline float SrcMinNear = 1.0f;
 	inline std::vector<float> Level[kLevels];
 	inline UINT LevelW[kLevels] = {}, LevelH[kLevels] = {};
-	inline UINT CpuWMax = kMaxCpuW;
+	inline UINT CpuWMax = kMaxCpuW, CpuHMax = kMaxCpuW;
 	inline std::vector<UInt8> LevelSet;
 	inline bool Valid = false, Checking = false;
 	inline int SlowLockLogs = 0;
@@ -261,6 +262,17 @@ namespace Occlusion {
 		DxvkCompute::Drop(GridComputePipe);
 		DxvkCompute::Drop(MipComputePipe);
 		if (ReadbackExt) { ReadbackExt->Release(); ReadbackExt = nullptr; }
+		SrcValid = false;
+		PrevValid = false;
+		Valid = false;
+		SrcW = 0; SrcH = 0;
+		PrevW = 0; PrevH = 0;
+		SrcPlace = nullptr;
+		PrevPlace = nullptr;
+		Src.clear();
+		Prev.clear();
+		Half.clear();
+		PrevHalf.clear();
 		ResourcesReady = false;
 		ResourcesAttempted = false;
 	}
@@ -292,6 +304,7 @@ namespace Occlusion {
 		const UINT cpuWMax = GridW > kMaxCpuW ? (GridW + 1) / 2 : GridW;
 		const UINT cpuHMax = GridW > kMaxCpuW ? (GridH + 1) / 2 : GridH;
 		CpuWMax = cpuWMax;
+		CpuHMax = cpuHMax;
 
 		// Try DXVK compute + async readback first
 		if (DxvkCompute::Available() && DxvkCompute::HasSpirv("OcclusionGrid") && DxvkCompute::HasSpirv("OcclusionHizMip") && !DxvkCompute::KeptOnD3D9("Occlusion")) {
@@ -415,6 +428,7 @@ namespace Occlusion {
 		ID3D9NvrExtBuffer* buf;
 		View prevView;
 		float camDelta[3];	// curCam - prevCam (rel_prev = rel_cur + camDelta)
+		UINT rectW, rectH;
 		MipLayout lvl[kLevels];
 	};
 	inline bool GetPrevGpuHiz(const double curEye[3], GpuHizInfo& out) {
@@ -430,6 +444,7 @@ namespace Occlusion {
 		out.buf = GpuHizBuf[snap.bufIdx];
 		out.prevView = snap.view;
 		out.camDelta[0] = dx; out.camDelta[1] = dy; out.camDelta[2] = dz;
+		out.rectW = snap.rectW; out.rectH = snap.rectH;
 		memcpy(out.lvl, snap.lvl, sizeof(out.lvl));
 		return true;
 	}
@@ -517,13 +532,14 @@ namespace Occlusion {
 
 			GpuHizSnapshot& snap = GpuHizSnap[cur];
 			snap.valid = true; snap.bufIdx = cur; snap.frame = f; snap.view = Now; snap.place = CurrentPlace();
+			snap.rectW = rectW; snap.rectH = rectH;
 			memcpy(snap.lvl, lvl, sizeof(lvl));
 			GpuHizLatest = cur;
 			LastFullHizFrame = f;
 			LastHizRectW = rectW;
 			LastHizRectH = rectH;
 
-			const int cpuL = (w > CpuWMax) ? 1 : 0;
+			const int cpuL = (w > CpuWMax || h > CpuHMax) ? 1 : 0;
 			const UINT cpuW = lvl[cpuL].w, cpuH = lvl[cpuL].h;
 			const UINT cpuBytes = cpuW * cpuH * 8u;
 			const UINT rbSlot = f & 3;
@@ -600,7 +616,7 @@ namespace Occlusion {
 				SrcW = c.cpuW; SrcH = c.cpuH;
 				memcpy(Src.data(), TmpRb.data(), c.cpuBytes);
 				if (allOk) {
-					if (c.w <= kMaxCpuW) memcpy(SrcAll.data(), TmpRbAll.data(), c.w * c.h * 4u);
+					if (c.cpuW == c.w && c.cpuH == c.h && (size_t)c.w * c.h <= SrcAll.size()) memcpy(SrcAll.data(), TmpRbAll.data(), c.w * c.h * 4u);
 					else {
 						for (UINT y = 0; y < SrcH; y++) {
 							const float* r0 = TmpRbAll.data() + (y * 2) * c.w;
@@ -1229,11 +1245,15 @@ namespace Occlusion {
 						continue;
 					}
 					if (!TestDueHash(Hash(rec.key), rec)) continue;
-					if (DistanceToBox(Now.pos, rec.mn, rec.mx) < kNearDistance) { rec.workerCovered = 0; rec.workerFrame = f; continue; }
+					if (DistanceToBox(Now.pos, rec.mn, rec.mx) < kNearDistance) {
+						rec.workerCovered = 0;
+						InterlockedExchange((volatile LONG*)&rec.workerFrame, (LONG)f);
+						continue;
+					}
 					tests += 1.0;
 					bool ov = false;
 					rec.workerCovered = CoveredPure(rec.corner, &ov) ? 1 : 0;
-					rec.workerFrame = f;
+					InterlockedExchange((volatile LONG*)&rec.workerFrame, (LONG)f);
 					if (ov) off += 1.0;
 				}
 				ResTests = tests; ResOffView = off;
@@ -1521,6 +1541,7 @@ namespace Occlusion {
 		const bool same = rec.kind != kNone && rec.ref == ref &&
 			(rec.kind == kMoving || (rec.scale == scale && rec.pos[0] == pos[0] && rec.pos[1] == pos[1] && rec.pos[2] == pos[2]));
 		if (!same) {
+			if (IsWorkerBusy()) WaitBatchDone();
 			rec = Record();
 			rec.key = node; rec.ref = ref; rec.scale = scale; rec.pos[0] = pos[0]; rec.pos[1] = pos[1]; rec.pos[2] = pos[2];
 			rec.kind = Classify(node, ref, tree, rec.actor);
@@ -1547,6 +1568,7 @@ namespace Occlusion {
 		const bool boundMoved = rec.geoms && (std::fabs(bound[0] - rec.bound[0]) > 1.0f || std::fabs(bound[1] - rec.bound[1]) > 1.0f ||
 			std::fabs(bound[2] - rec.bound[2]) > 1.0f || std::fabs(bound[3] - rec.bound[3]) > (std::max)(1.0f, rec.bound[3] * 0.01f));
 		if (!rec.geoms || rec.partial || (boundMoved && !rec.animated)) {
+			if (IsWorkerBusy()) WaitBatchDone();
 			if (boundMoved) S.rebuiltBound += 1;
 			BuildBox(node, bound, rec, tree);
 			CornerBox(rec.corner, rec.mn, rec.mx);
@@ -1591,18 +1613,24 @@ namespace Occlusion {
 		void* child = childBase ? *childBase : nullptr;
 		if (!child) return false;
 		UInt8 kind = kNone;
-		if (children == 1 && h[0] == 1024.0f && h[1] == 1024.0f && child && IsKindOf(child, Game::RTTI_NiGeometry)) kind = kLand;
-		else {
-			void* p = At<void*>(node, Game::Ni_Parent);
-			for (int i = 0; p && i < 4 && !kind; ++i, p = At<void*>(p, Game::Ni_Parent)) if (NameIs(p, "LandLOD")) kind = kLod;
+		Record* cached = FindExisting(node);
+		if (cached && cached->kind != kNone) {
+			kind = cached->kind;
+		} else {
+			if (children == 1 && h[0] == 1024.0f && h[1] == 1024.0f && child && IsKindOf(child, Game::RTTI_NiGeometry)) kind = kLand;
+			else {
+				void* p = At<void*>(node, Game::Ni_Parent);
+				for (int i = 0; p && i < 4 && !kind; ++i, p = At<void*>(p, Game::Ni_Parent)) if (NameIs(p, "LandLOD")) kind = kLod;
+			}
+			if (!kind) return false;
 		}
-		if (!kind) return false;
 		if (!(*(WithinFrustum_t**)shape)[Game::VSlot_MBShapeWithinFrustum](shape, (char*)culler + Game::Culler_Planes)) return false;
 		const UInt32 kh = Hash(node);
 		Record& rec = Find(node, kh);
 		const bool unchanged = rec.lastFrame != 0 && rec.kind == kind && rec.pos[0] == c[0] && rec.pos[1] == c[1] && rec.pos[2] == c[2] &&
 			rec.half[0] == h[0] && rec.half[1] == h[1] && rec.half[2] == h[2];
 		if (!unchanged) {
+			if (IsWorkerBusy()) WaitBatchDone();
 			rec = Record();
 			rec.key = node; rec.kind = kind; rec.geoms = 1;
 			for (int i = 0; i < 3; ++i) { rec.pos[i] = c[i]; rec.half[i] = h[i]; }
@@ -1701,7 +1729,7 @@ namespace Occlusion {
 	inline void* MainCuller = nullptr;
 	inline int FadeDepth = 0;
 
-	inline bool Active(void* culler) { return InMain && culler == MainCuller && !Faulted && GetCurrentThreadId() == MainThread; }
+	inline bool Active(void* culler) { return InMain && culler == MainCuller && !Faulted && (DWORD)__readfsdword(0x24) == MainThread; }
 
 	struct TestTimer {
 		bool on; LARGE_INTEGER t0;
@@ -1731,7 +1759,8 @@ namespace Occlusion {
 					__except (EXCEPTION_EXECUTE_HANDLER) { OnFault("the grid's read back"); Valid = false; Mode = 0; }
 				}
 			}
-			WaitBatchDone();
+			// Let the async occlusion worker overlap Phase 1/Phase 2 with OrigAccumulate;
+			// Covered() waits on GridReady as needed, and structural Record mutations wait on BatchDone.
 			InMain = Mode != 0;
 			MainCuller = culler;
 			FadeDepth = 0;
@@ -1760,9 +1789,10 @@ namespace Occlusion {
 		}
 		OrigAccumulate(camera, scene, culler);
 		if (lockLod0) ((NiCamera*)camera)->LODAdjust = savedLodAdj;
+		if (main) WaitBatchDone();
 		InMain = false;
 	}
-	inline UInt32 SafeReadFadeRefFid(void* node) {
+	__declspec(noinline) inline UInt32 SafeReadFadeRefFid(void* node) {
 		__try {
 			if (!node) return 0u;
 			const void* r = At<const void*>(node, Game::Fade_LinkedRef);
@@ -1770,9 +1800,10 @@ namespace Occlusion {
 		} __except (EXCEPTION_EXECUTE_HANDLER) {}
 		return 0u;
 	}
-	inline void SafeSnapFadeAlphaIfOuter(void* node) {
+	__declspec(noinline) inline void SafeSnapFadeAlphaIfOuterSlow(void* node) {
+		const UInt32 fid = SafeReadFadeRefFid(node);
+		if (fid == 0u || !GpuDrivenWorld::IsOuterRefCovered(fid)) return;
 		__try {
-			if (!node) return;
 			const UInt32 mult = At<UInt32>(node, Game::Fade_MultType);
 			if (mult == Game::kLodActors || mult == Game::kLodBodyPart || mult == Game::kLodMenu || mult == Game::kLodInvisible)
 				return;
@@ -1793,9 +1824,13 @@ namespace Occlusion {
 			}
 		} __except (EXCEPTION_EXECUTE_HANDLER) {}
 	}
+	inline void SafeSnapFadeAlphaIfOuter(void* node) {
+		if (!node || At<float>(node, Game::Fade_Alpha) >= 1.0f) return;
+		SafeSnapFadeAlphaIfOuterSlow(node);
+	}
 	inline void __fastcall FadeOnVisibleHook(void* node, void*, void* culler) {
-		if (FadeDepth == 0 && GpuDrivenWorld::IsOuterActive())
-			SafeSnapFadeAlphaIfOuter(node);
+		if (FadeDepth == 0 && node && At<float>(node, Game::Fade_Alpha) < 1.0f && GpuDrivenWorld::IsOuterActive())
+			SafeSnapFadeAlphaIfOuterSlow(node);
 		if (Active(culler)) {
 			if (FadeDepth == 0 && TimedFade(node, false)) return;
 			++FadeDepth; OrigFade(node, culler); --FadeDepth;
@@ -1804,8 +1839,8 @@ namespace Occlusion {
 		OrigFade(node, culler);
 	}
 	inline void __fastcall TreeOnVisibleHook(void* node, void*, void* culler) {
-		if (FadeDepth == 0 && GpuDrivenWorld::IsOuterActive())
-			SafeSnapFadeAlphaIfOuter(node);
+		if (FadeDepth == 0 && node && At<float>(node, Game::Fade_Alpha) < 1.0f && GpuDrivenWorld::IsOuterActive())
+			SafeSnapFadeAlphaIfOuterSlow(node);
 		if (Active(culler)) {
 			if (FadeDepth == 0 && TimedFade(node, true)) return;
 			if (FadeDepth == 0 && GpuDrivenWorld::IsOuterActive()) {

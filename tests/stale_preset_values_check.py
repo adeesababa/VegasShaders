@@ -37,6 +37,25 @@ LOOK_OR_CHOICE = {
     ('shaders.pbr.metal', 'roughness'), ('shaders.pbr.envmaps', 'lighting'), ('shaders.pbr.envmaps', 'strength'),
     ('shaders.pbr.envmaps', 'withmetal'), ('shaders.reflections.main', 'cubecapture'), ('shaders.reflections.main', 'cubefade'),
     ('shaders.ambientlight.main', 'exteriorbalance'),
+    # 106+: rain wetness & puddle material/look tuning (including Mirror 1 -> 0 and two prior Roughness look steps)
+    ('shaders.wetnesseffects.main', 'maxrainwetness'),
+    ('shaders.wetnesseffects.raindrops', 'raindropchance'),
+    ('shaders.wetnesseffects.reflections', 'edgefade'),
+    ('shaders.wetnesseffects.reflections', 'roughnesscutoff'),
+    ('shaders.wetnesseffects.reflections', 'thickness'),
+    ('shaders.puddles.main', 'cavity'),
+    ('shaders.puddles.main', 'coverage'),
+    ('shaders.puddles.main', 'darkening'),
+    ('shaders.puddles.main', 'edgesoftness'),
+    ('shaders.puddles.main', 'ripples'),
+    ('shaders.puddles.main', 'size'),
+    ('shaders.puddles.main', 'roughness'),
+    ('shaders.puddles.main', 'mirror'),
+    # 109-110: ground displacement & daylight shaft density look tuning
+    ('shaders.terrain.displacement', 'strength'),
+    ('shaders.terrain.displacement', 'contrast'),
+    ('shaders.terrain.displacement', 'bumpsize'),
+    ('shaders.volumetriclight.main', 'density'),
 }
 
 moved = []
@@ -62,18 +81,34 @@ for sec, key, old in moved:
         print(f'MISMATCH [{sec}] {key}: migration old value {old:g}, table {table[k]:g}')
         bad += 1
 # every key in the table must still be a setting of this build (a dead entry logs a misleading line)
-try:
-    import tomllib
-    d = tomllib.loads(open(os.path.join(root, 'resource/VegasShaders.defaults.toml'), encoding='utf-8').read())
-    tab = hdr[hdr.index('kOldDefaults[]'):hdr.index('kRenamed[]')]
-    for sec, key in re.findall(r'\{ "([^"]+)", "([^"]+)", [0-9.]+f', tab):
-        t = d
-        for part in ('_' + sec).split('.'):
-            t = t.get(part, {}) if isinstance(t, dict) else {}
-        if not (isinstance(t, dict) and key in t):
-            print(f'GONE     [{sec}] {key} is in StalePresetValues.h but not a setting of this build')
-            bad += 1
-except ImportError:
-    print('note: Python 3.11+ (tomllib) needed for the existence check; skipped')
+def _load_defaults_toml(path):
+    try:
+        import tomllib
+        return tomllib.loads(open(path, encoding='utf-8').read())
+    except ImportError:
+        tree = {}
+        cur = tree
+        for raw in open(path, encoding='utf-8'):
+            line = raw.split('#', 1)[0].strip()
+            if not line:
+                continue
+            if line.startswith('[') and line.endswith(']'):
+                cur = tree
+                for part in line[1:-1].strip().split('.'):
+                    cur = cur.setdefault(part.strip(), {})
+            elif '=' in line:
+                key = line.split('=', 1)[0].strip()
+                cur[key] = True
+        return tree
+
+d = _load_defaults_toml(os.path.join(root, 'resource/VegasShaders.defaults.toml'))
+tab = hdr[hdr.index('kOldDefaults[]'):hdr.index('kRenamed[]')]
+for sec, key in re.findall(r'\{ "([^"]+)", "([^"]+)", [0-9.]+f', tab):
+    t = d
+    for part in ('_' + sec).split('.'):
+        t = t.get(part, {}) if isinstance(t, dict) else {}
+    if not (isinstance(t, dict) and key in t):
+        print(f'GONE     [{sec}] {key} is in StalePresetValues.h but not a setting of this build')
+        bad += 1
 print(f'{len(moved)} migration entries parsed, {len(table)} in the table, {bad} problems')
 sys.exit(1 if bad else 0)

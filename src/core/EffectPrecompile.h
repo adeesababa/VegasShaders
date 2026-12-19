@@ -9,6 +9,7 @@
 #include "EffectCompiler47.h"	// UNOFFICIAL 2026-10-29 NewEffectCompiler
 #include "ShelvedEffects.h"	// UNOFFICIAL 2026-11-16: a release build compiles no shelved effect, even from an older install's files
 #include "CompileProgress.h"	// UNOFFICIAL 2026-11-20: startup shader-compile progress overlay
+#include "DxvkCompute.h"	// UNOFFICIAL: pure-Vulkan D3DX9 startup bypass checks
 
 // UNOFFICIAL 2026-10-28 (user: "we should port it"): NVR's effects compiled in parallel at startup, after Conor (mrfury97)'s fork
 // (github.com/mrfury97/Conor-sClaudeHell-NVR-SAL-Fork, commit ee3ac888, GPL-3.0-or-later: its ShaderPrecompile also does the effects;
@@ -38,6 +39,67 @@ namespace EffectPrecompile {
 	inline bool Started = false;
 	inline unsigned WaitedCount = 0;
 	inline double StartTime = 0.0;
+
+	// Verified zero-Effect-ref / zero-ExtFileTexture effects whose full render path is covered by NvrDxvkPasses SPIR-Vs.
+	// Note: BloomLegacy requires TESR_SourceBuffer; none of the other listed effects read TESR_SourceBuffer.
+	inline bool IsPureVulkanBypassName(const char* name) {
+		if (!name || !*name) return false;
+		static const char* const kBypass[] = {
+			"VolumetricLight", "Exposure", "LocalExposure", "BloomLegacy",
+			"DitherBuster", "FXAA", "ImageAdjust", "LowHF", "MotionBlur", "LUT"
+		};
+		for (const char* k : kBypass) if (strcmp(name, k) == 0) return true;
+		return false;
+	}
+
+	inline bool BypassUsesSourceBuffer(const char* name) {
+		return name && strcmp(name, "BloomLegacy") == 0;
+	}
+
+	inline bool BypassSpirvsPresent(const char* name) {
+		if (!name || !*name) return false;
+		auto hasAll = [](const char* const* list, size_t count) {
+			for (size_t i = 0; i < count; i++) if (!DxvkCompute::HasSpirv(list[i])) return false;
+			return true;
+		};
+		if (strcmp(name, "VolumetricLight") == 0) {
+			static const char* const kSpv[] = {
+				"VolumetricLightComposite", "VolumetricLightMarch", "VolumetricLightBlur", "VolumetricLightTemporal",
+				"VolumetricLightGridLight", "VolumetricLightGridRow", "VolumetricLightGridCarry", "VolumetricLightCompositeGrid"
+			};
+			return hasAll(kSpv, _countof(kSpv));
+		}
+		if (strcmp(name, "Exposure") == 0) {
+			static const char* const kSpv[] = { "Exposure", "ExposureCompute" };
+			return hasAll(kSpv, _countof(kSpv));
+		}
+		if (strcmp(name, "LocalExposure") == 0) {
+			static const char* const kSpv[] = { "LocalExposureMeasure", "LocalExposureBlurH", "LocalExposureBlurV", "LocalExposureMean" };
+			return hasAll(kSpv, _countof(kSpv));
+		}
+		if (strcmp(name, "BloomLegacy") == 0) {
+			static const char* const kSpv[] = { "BloomLegacyBloom", "BloomLegacyBlur", "BloomLegacyCombine" };
+			return hasAll(kSpv, _countof(kSpv));
+		}
+		if (strcmp(name, "DitherBuster") == 0) {
+			static const char* const kSpv[] = { "DitherBuster", "DitherBusterStable" };
+			return hasAll(kSpv, _countof(kSpv));
+		}
+		if (strcmp(name, "FXAA") == 0 || strcmp(name, "ImageAdjust") == 0 || strcmp(name, "LowHF") == 0 ||
+			strcmp(name, "MotionBlur") == 0 || strcmp(name, "LUT") == 0) {
+			return DxvkCompute::HasSpirv(name);
+		}
+		return false;
+	}
+
+	inline bool CanBypassStartupD3DX(const char* name) {
+		if (!IsPureVulkanBypassName(name)) return false;
+		if (!TheSettingManager || !DxvkCompute::Available()) return false;
+		if (!TheSettingManager->SettingsMain.Main.NvrDxvkPasses) return false;
+		if (TheSettingManager->SettingsMain.Main.NvrSm6Shaders) return false;
+		if (DxvkCompute::KeptOnD3D9(name)) return false;
+		return BypassSpirvsPresent(name);
+	}
 
 	inline bool WriteFile(const std::string& path, const void* data, size_t size) {
 		FILE* f = nullptr;
@@ -131,6 +193,7 @@ namespace EffectPrecompile {
 		HANDLE h = FindFirstFileA((std::string(EffectsPath) + "*.fx.hlsl").c_str(), &find);
 		if (h == INVALID_HANDLE_VALUE) return;
 		unsigned lazySkipped = 0;
+		unsigned vulkanBypassed = 0;
 		do {
 			std::string file(find.cFileName);
 			if (file.size() <= 8) continue;
@@ -138,6 +201,7 @@ namespace EffectPrecompile {
 			if (ShelvedEffects::Name(name.c_str())) continue;	// UNOFFICIAL 2026-11-16 (release builds only; false in development builds)
 			if (name == "SunDepthFit" && TheSettingManager->GetSettingI("Shaders.ShadowsExteriors.Main", "FitToDepth") == 0) { lazySkipped++; continue; }
 			if (EffectRecord::IsLazyEligibleName(name.c_str()) && !TheSettingManager->GetMenuShaderEnabled(name.c_str())) { lazySkipped++; continue; }
+			if (CanBypassStartupD3DX(name.c_str())) { vulkanBypassed++; continue; }
 			Job* job = new Job();
 			job->Source = std::string(EffectsPath) + file;
 			job->Preprocessed = std::string(EffectsPath) + "Cache\\" + name + ".fx.hlsl";
@@ -159,7 +223,7 @@ namespace EffectPrecompile {
 		CompileProgress::Begin();
 		CompileProgress::EffectWorkersActive.fetch_add((int)threads, std::memory_order_acq_rel);
 		for (unsigned i = 0; i < threads; i++) CompileProgress::SpawnWorker(Worker);	// (detached 4 MB stack: drained before ShaderPrecompile)
-		Logger::Log("UNOFFICIAL ParallelShaderCompile: %u effects on %u threads (biggest first; skipped %u inactive optional effects for lazy load).", (unsigned)Jobs.size(), threads, lazySkipped);
+		Logger::Log("UNOFFICIAL ParallelShaderCompile: %u effects on %u threads (biggest first; skipped %u inactive optional effects, %u pure-Vulkan effects bypassed D3DX).", (unsigned)Jobs.size(), threads, lazySkipped, vulkanBypassed);
 	}
 
 	// LoadEffect, before its own preprocess: waits for this effect's job (the first load only); its cache is then fresh.

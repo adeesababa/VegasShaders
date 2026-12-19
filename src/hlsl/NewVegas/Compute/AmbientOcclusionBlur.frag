@@ -22,8 +22,9 @@ void main() {
     vec2 cClamped = aoClampToRectIfOn(ruv, cb.reciprocalResolution.xy);
     vec2 center = LINEAR_LOD(t_ao, DedicatedUV(ruv)).rg;
     if (center.y >= endFade) { o_color = vec4(1.0, center.y, 0.0, 1.0); return; }
-    float rawDepth = projectedDepthFromLinear(LINEAR_LOD(t_depth, cClamped).x);
-    if (invertedDepth) rawDepth = 1.0 - rawDepth;
+    // projectedDepthFromLinear() always returns reversed-Z (nearZ / viewZ); convert unconditionally to standard [0, 1] depth
+    // so non-inverted-depth frames never divide blurRadius by ~0.005 (200x blur radius explosion).
+    float rawDepth = max(1.0 - projectedDepthFromLinear(LINEAR_LOD(t_depth, cClamped).x), 0.05);
     float depthTolerance = blurDrop * (0.5 + 2.0 * compress(GetNormal(cClamped).z));
     float sum = center.x * 0.114725602;
     float weights = 0.114725602;

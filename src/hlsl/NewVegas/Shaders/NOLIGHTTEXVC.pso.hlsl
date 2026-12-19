@@ -35,21 +35,22 @@ struct PS_OUTPUT {
 PS_OUTPUT main(PS_INPUT IN) {
     PS_OUTPUT OUT;
 
-    if (NVR_OuterLodClip.x > 0.0f) {
-        float dOuter = (NVR_OuterLodClip.x - length(IN.shadowWorldPos.xy)) * NVR_OuterLodClip.y;
-        if (dOuter >= 1.0f) {
-            clip(-1.0f);
-        } else if (dOuter > 0.0f) {
-            float2 pIgn = floor(IN.screenPos.xy) + NVR_OuterLodClip.z;
-            float nIgn = frac(52.9829189f * frac(dot(pIgn, float2(0.06711056f, 0.00583715f))));
-            if (nIgn < dOuter) clip(-1.0f);
-        }
-    }
-
+    // Compute screen-space derivatives in uniform control flow before any outer-LOD clip discard.
     const float3 dPx = ddx(IN.shadowWorldPos.xyz);
     const float3 dPy = ddy(IN.shadowWorldPos.xyz);
     const float2 dQx = ddx(IN.depthSize.zw);
     const float2 dQy = ddy(IN.depthSize.zw);
+
+    {
+        float outerClipVal = 1.0f;
+        [flatten] if (NVR_OuterLodClip.x > 0.0f) {
+            float dOuter = (NVR_OuterLodClip.x - length(IN.shadowWorldPos.xy)) * NVR_OuterLodClip.y;
+            float2 pIgn = floor(IN.screenPos.xy) + NVR_OuterLodClip.z;
+            float nIgn = frac(52.9829189f * frac(dot(pIgn, float2(0.06711056f, 0.00583715f))));
+            outerClipVal = (dOuter >= 1.0f || (dOuter > 0.0f && nIgn < dOuter)) ? -1.0f : 1.0f;
+        }
+        clip(outerClipVal);
+    }
 
     float4 base = tex2D(DiffuseMap, IN.uv.xy) * IN.color * MaterialColor;
     // Particles (vertexLight.w 1) always; falloff cards (NOLIGHT006, w 2) only when blended normally -- the glowing

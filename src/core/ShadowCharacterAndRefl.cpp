@@ -1,6 +1,5 @@
 // Character/viewmodel shadow maps and world reflection cubemap pass (extracted from ShadowManager.cpp).
 #include "SkinBones.h"	// 2026-11-18: a skin's bone slots may be stale
-#include "ClothWind.h"	// UNOFFICIAL 2026-11-21: sync c248 tracking across ViewModelShadowMap constant restore
 #include "SunFadeDeferred.h"	// UNOFFICIAL 2026-11-21: static/dynamic split during DeferredFade
 #include "ShadowFaceCull.h"
 #include "PortalVisibility.h"	// UNOFFICIAL 2026-11-24: skip occluded-room refs in interior reflections and spot/fallback shadows
@@ -348,7 +347,6 @@ bool ShadowManager::RenderViewModelShadowMap(NiCamera* FirstPersonCamera) {
 	}
 	Device->GetVertexShaderConstantF(0, &savedVSConst[0][0], 256);
 	Device->GetPixelShaderConstantF(0, &savedPSConst[0][0], 224);
-	const bool savedClothNonZero = ClothWind::NonZeroSent, savedClothGrass = ClothWind::GrassInC248;
 	const D3DXVECTOR4 savedData = Shadows->Constants.Data;
 	const D3DXMATRIX savedViewProj = Shadows->Constants.ShadowViewProj;
 	ShadowsExteriorEffect::ShadowMapSettings& map = Shadows->CharacterMap;
@@ -455,7 +453,7 @@ bool ShadowManager::RenderViewModelShadowMap(NiCamera* FirstPersonCamera) {
 	map.Forms.Actors = true;
 	map.Forms.AlphaEnabled = true;
 	// The Pip-Boy fit's object is the game's last first-person draw: last frame's here (this map comes before this frame's draws), maybe gone
-	// since (a weapon switch, the Pip-Boy): ClothWind's partition draws read it (crashed in PipboyFit::ForPartition). Off for this map.
+	// since (a weapon switch, the Pip-Boy): PipboyFit's partition draws read it (crashed in PipboyFit::ForPartition). Off for this map.
 	PipboyFit::Active = nullptr;
 	map.CustomClearRequired = false;
 	BeginShadowMap(&map, &viewProj);
@@ -494,7 +492,6 @@ bool ShadowManager::RenderViewModelShadowMap(NiCamera* FirstPersonCamera) {
 		}
 	}
 	Device->SetVertexShaderConstantF(0, &savedVSConst[0][0], 256);
-	ClothWind::OnVSConstantsRestored(savedVSConst[248], savedClothNonZero, savedClothGrass);
 	Device->SetPixelShaderConstantF(0, &savedPSConst[0][0], 224);
 	if (savedVS) savedVS->Release();
 	if (savedPS) savedPS->Release();
@@ -543,7 +540,7 @@ void ShadowManager::RenderReflectionCubeFace(ShadowSceneLight** castLamps, NiPoi
 	// BeginWorldCubeFaces redraws a face only when that light (or the camera's place) changed since.
 	const ShaderConstants& sc = TheShaderManager->ShaderConst;
 	struct LampCand { float key; NiPointLight* light; float lod; };
-	LampCand bestLamps[4] = {};
+	LampCand bestLamps[8] = {};
 	int lampCount = 0;
 	const D3DXVECTOR4& camPos = TheRenderManager->CameraPosition;
 	const float cullDist = refl->Settings.CubeDistance;
@@ -556,8 +553,8 @@ void ShadowManager::RenderReflectionCubeFace(ShadowSceneLight** castLamps, NiPoi
 		const float dx = p.x - camPos.x, dy = p.y - camPos.y, dz = p.z - camPos.z;
 		const float key = sqrtf(dx * dx + dy * dy + dz * dz) - light->Spec.r;
 		if (key > cullDist) return;
-		int at = lampCount < 4 ? lampCount++ : 4;
-		if (at == 4) { if (key >= bestLamps[3].key) return; at = 3; }
+		int at = lampCount < 8 ? lampCount++ : 8;
+		if (at == 8) { if (key >= bestLamps[7].key) return; at = 7; }
 		while (at > 0 && bestLamps[at - 1].key > key) { bestLamps[at] = bestLamps[at - 1]; at--; }
 		bestLamps[at] = { key, light, lod };
 	};
@@ -603,7 +600,6 @@ void ShadowManager::RenderReflectionCubeFace(ShadowSceneLight** castLamps, NiPoi
 	const int faceCount = refl->BeginWorldCubeFaces(faces, lightNow);
 	if (faceCount <= 0) return;
 	static GpuTimer reflCubeTimer("Reflection world cubemap");	// (2026-11-24 review: here, so both callers report under one name)
-	GpuProfileScope gpu(reflCubeTimer, dev);
 
 	struct PassGuard {
 		bool bindDiffuse, bindGlow, twoSided, lean, flipCull, skinnedAlpha;
@@ -725,28 +721,36 @@ void ShadowManager::RenderReflectionCubeFace(ShadowSceneLight** castLamps, NiPoi
 	const float invFogRange = 1.0f / (fogEnd - fogStart);
 
 	const bool hdr = *(const bool*)0x011F941E;
-	D3DXVECTOR4 psConsts[13] = {};
-	psConsts[0] = D3DXVECTOR4(sunDir.x, sunDir.y, sunDir.z, exterior ? (TheShaderManager->GameState.dayLight > 0.05f ? 1.0f : 0.45f) : 0.0f);
-	psConsts[1] = exterior
+	D3DXVECTOR4 gpuConsts[21] = {};
+	gpuConsts[0] = D3DXVECTOR4(sunDir.x, sunDir.y, sunDir.z, exterior ? (TheShaderManager->GameState.dayLight > 0.05f ? 1.0f : 0.45f) : 0.0f);
+	gpuConsts[1] = exterior
 		? D3DXVECTOR4(decodeLin(sc.sunColor.x) * linLight, decodeLin(sc.sunColor.y) * linLight, decodeLin(sc.sunColor.z) * linLight, fogStart)
 		: D3DXVECTOR4(0.0f, 0.0f, 0.0f, fogStart);
-	psConsts[2] = D3DXVECTOR4(decodeLin(cellAmb.x) * linAmb, decodeLin(cellAmb.y) * linAmb, decodeLin(cellAmb.z) * linAmb, invFogRange);
-	psConsts[3] = exterior
+	gpuConsts[2] = D3DXVECTOR4(decodeLin(cellAmb.x) * linAmb, decodeLin(cellAmb.y) * linAmb, decodeLin(cellAmb.z) * linAmb, invFogRange);
+	gpuConsts[3] = exterior
 		? D3DXVECTOR4(decodeLin(sc.skyColor.x) * linSky, decodeLin(sc.skyColor.y) * linSky, decodeLin(sc.skyColor.z) * linSky, 1.0f)
 		: D3DXVECTOR4(0.0f, 0.0f, 0.0f, 0.0f);
 	const D3DXVECTOR4& horSrc = exterior ? sc.horizonColor : sc.fogColor;
 	const float horScale = exterior ? linSky : 1.0f;
-	psConsts[4] = D3DXVECTOR4(decodeLin(horSrc.x) * horScale, decodeLin(horSrc.y) * horScale, decodeLin(horSrc.z) * horScale, (float)lampCount);
+	gpuConsts[4] = D3DXVECTOR4(decodeLin(horSrc.x) * horScale, decodeLin(horSrc.y) * horScale, decodeLin(horSrc.z) * horScale, (float)lampCount);
 	for (int i = 0; i < lampCount; i++) {
 		NiPointLight* light = bestLamps[i].light;
 		const NiPoint3& lp = light->m_worldTransform.pos;
 		const float r = (std::max)(light->Spec.r, 1.0f);
 		const float dimmer = hdr ? light->Dimmer : (std::min)(light->Dimmer, 1.0f);
 		const float colW = dimmer * bestLamps[i].lod;
-		psConsts[5 + i] = D3DXVECTOR4(lp.x - camPos.x, lp.y - camPos.y, lp.z - camPos.z, 1.0f / (r * r));
-		psConsts[9 + i] = D3DXVECTOR4(decodeLin(light->Diff.r * colW) * linLight, decodeLin(light->Diff.g * colW) * linLight, decodeLin(light->Diff.b * colW) * linLight, 0.0f);
+		gpuConsts[5 + i] = D3DXVECTOR4(lp.x - camPos.x, lp.y - camPos.y, lp.z - camPos.z, 1.0f / (r * r));
+		gpuConsts[13 + i] = D3DXVECTOR4(decodeLin(light->Diff.r * colW) * linLight, decodeLin(light->Diff.g * colW) * linLight, decodeLin(light->Diff.b * colW) * linLight, 0.0f);
 	}
-	dev->SetPixelShaderConstantF(1, (const float*)psConsts, 13);
+	D3DXVECTOR4 d3dConsts[13] = {};
+	for (int i = 0; i < 5; i++) d3dConsts[i] = gpuConsts[i];
+	const int d3dLamps = (std::min)(lampCount, 4);
+	d3dConsts[4].w = (float)d3dLamps;
+	for (int i = 0; i < d3dLamps; i++) {
+		d3dConsts[5 + i] = gpuConsts[5 + i];
+		d3dConsts[9 + i] = gpuConsts[13 + i];
+	}
+	dev->SetPixelShaderConstantF(1, (const float*)d3dConsts, 13);
 
 	dev->SetDepthStencilSurface(refl->Cubes.WorldDepth);
 	const D3DVIEWPORT9 vp = { 0, 0, refl->worldCubeSize, refl->worldCubeSize, 0.0f, 1.0f };
@@ -773,6 +777,7 @@ void ShadowManager::RenderReflectionCubeFace(ShadowSceneLight** castLamps, NiPoi
 	// books, apparatus) and nothing small; buildings, statics, trees, furniture, doors, terrain and LOD stay. At 128 texels a face and
 	// the reflections' blur, what goes is a few texels.
 	const bool lean = refl->Settings.CubeLean;
+	const float refCullDist = (lean && exterior) ? (std::min)(cullDist, 2560.0f) : cullDist;
 	reflForms.AlphaEnabled = true;
 	reflForms.Activators = !(lean && exterior);
 	reflForms.Actors = !lean;
@@ -845,8 +850,14 @@ void ShadowManager::RenderReflectionCubeFace(ShadowSceneLight** castLamps, NiPoi
 				const NiBound* b = refRoot->GetWorldBound();
 				if (b) {
 					const float dx = b->Center.x - camPos.x, dy = b->Center.y - camPos.y, dz = b->Center.z - camPos.z;
-					const float maxR = cullDist + b->Radius;
-					if (dx * dx + dy * dy + dz * dz > maxR * maxR) { refCounts.distant++; continue; }
+					const float distSq = dx * dx + dy * dy + dz * dz;
+					const float maxR = refCullDist + b->Radius;
+					if (distSq > maxR * maxR) { refCounts.distant++; continue; }
+					if (lean && distSq > 128.0f * 128.0f) {
+						// Skip objects projecting smaller than ~2.5 texels on this cubemap face.
+						const float minRadius = sqrtf(distSq) * (2.5f / (float)refl->worldCubeSize);
+						if (b->Radius < minRadius) { refCounts.distant++; continue; }
+					}
 				}
 				refCounts.kept++;
 				AccumChildren(refRoot, &reflForms, false, false, &planes);
@@ -878,7 +889,16 @@ void ShadowManager::RenderReflectionCubeFace(ShadowSceneLight** castLamps, NiPoi
 					}
 					if (NiNode* landRoot = cell->GetChildNode(TESObjectCELL::kCellNode_Land))
 						AccumChildren(landRoot, &reflForms, true, false, &planes);
-					accumCellRefs(cell);
+					const float refCellR = refCullDist + 512.0f;
+					bool walkRefs = true;
+					if (cell->coords) {
+						const float minX = (float)cell->coords->x * 4096.0f, maxX = minX + 4096.0f;
+						const float minY = (float)cell->coords->y * 4096.0f, maxY = minY + 4096.0f;
+						const float cx = (std::max)(minX, (std::min)(camPos.x, maxX)) - camPos.x;
+						const float cy = (std::max)(minY, (std::min)(camPos.y, maxY)) - camPos.y;
+						walkRefs = (cx * cx + cy * cy <= refCellR * refCellR);
+					}
+					if (walkRefs) accumCellRefs(cell);
 				}
 			}
 		} else {
@@ -896,9 +916,12 @@ void ShadowManager::RenderReflectionCubeFace(ShadowSceneLight** castLamps, NiPoi
 				(unsigned)alphaPass->GeometryList.size(), (unsigned)skinnedGeoPass->GeometryList.size(), (unsigned)speedTreePass->GeometryList.size());
 		}
 
-		GpuDrivenWorld::RenderReflCubePass(dev, fx->Constants.ShadowViewProj, psConsts, vp,
-			geometryPass, alphaPass, skinnedGeoPass, RenderPass::TwoSided, SkinnedGeoShadowRenderPass::AlphaTest);
-		RenderAccums();
+		{
+			GpuProfileScope gpu(reflCubeTimer, dev);
+			GpuDrivenWorld::RenderReflCubePass(dev, fx->Constants.ShadowViewProj, gpuConsts, vp,
+				geometryPass, alphaPass, skinnedGeoPass, RenderPass::TwoSided, SkinnedGeoShadowRenderPass::AlphaTest);
+			RenderAccums();
+		}
 		refl->MarkWorldCubeFaceRendered(f);
 		if (dumpThis) {
 			// (2026-11-28 review) from the game folder, not the working directory

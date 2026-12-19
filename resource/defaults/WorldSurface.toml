@@ -6,15 +6,15 @@ Distance = 2400.0                   # [400.0-6000.0] UNOFFICIAL (2026-11-24), li
 DebugView = 0                       # [0-1] UNOFFICIAL (2026-11-24), live, test only: 1 paints layer masks over the scene (red rust, green moss, blue waterline, yellow dust, grey detail).
 
 [_Shaders.WorldSurface.Dust]
-Enabled = true                      # UNOFFICIAL (2026-11-24), live: enables settled Mojave crevice dust outdoors and subtle aged dust indoors.
-Strength = 0.55                     # [0.0-2.0] UNOFFICIAL (2026-11-24), live: settled Mojave silt outdoors and aged crevice dust indoors in seams and on upward ledges.
+Enabled = true                      # UNOFFICIAL (2026-11-24), live: enables patchy drifts of Mojave dust and sand (low mounds the sun lights) on ground, ledges and roofs; never on walls.
+Strength = 0.55                     # [0.0-2.0] UNOFFICIAL (2026-11-24), live: strength and height of the dust and sand drifts on faces turned to the sky (2026-12-12: patchy, never on walls).
 
 [_Shaders.WorldSurface.Rust]
 Enabled = true                      # UNOFFICIAL (2026-11-24), live: enables exposed metal tarnish patina and pitted iron-oxide rust.
 Strength = 0.65                     # [0.0-2.0] UNOFFICIAL (2026-11-24), live: patchy iron-oxide corrosion on metallic structures, cars, fences, and signs.
 
 [_Shaders.WorldSurface.Waterline]
-Enabled = true                      # UNOFFICIAL (2026-11-24), live: enables capillary water darkening, shoreline mud, and damp algae above water level.
+Enabled = true                      # UNOFFICIAL (2026-11-24), live: enables capillary water darkening, shoreline mud, and damp algae above water level, outdoors only near the water itself (2026-12-12).
 Strength = 0.75                     # [0.0-2.0] UNOFFICIAL (2026-11-24), live: intensity of waterline darkening, shoreline mud, and damp algae.
 
 [_Shaders.WorldSurface.Moss]

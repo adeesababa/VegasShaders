@@ -114,7 +114,7 @@ void main() {
         return;
     }
 
-    float pxPerD = cb.sssCtrl.x * cb.sssView.z / z0;
+    float pxPerD = min(cb.sssCtrl.x * cb.sssView.z / z0, 14.0);
     for (int i = 0; i < SSS_TAPS; i++) {
         vec4 tap = cb.sssTaps[i];
         float ang = turn + 2.39996323 * float(i);

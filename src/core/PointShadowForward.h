@@ -295,7 +295,7 @@ namespace PointShadowForward {
 	// shadows whether c174+k held a cube map for light k when it was drawn: the TOPS rope shadow stopped where the next object began.)
 	struct AimPass { const char* vs; const char* ps; bool vsNvr, psNvr, shadowed; UInt16 passEnum; UInt8 numLights; bool strength;
 		UInt8 count; UInt8 index[6]; bool point[6]; bool uploaded[6]; const ShadowSceneLight* lamps[6]; };
-	struct AimHit { const void* geometry; float along, off, radius; UInt8 passes; AimPass pass[4]; };
+	struct AimHit { const void* geometry; char name[64]; float along, off, radius; UInt8 passes; AimPass pass[4]; };
 	inline AimHit AimHits[10];
 	inline int AimHitCount = 0;
 	inline UInt32 AimFrame = 0, AimLastLogFrame = 0;
@@ -1069,7 +1069,6 @@ namespace PointShadowForward {
 		auto slotOf = [](const ShadowSceneLight* light) { for (int s = 0; s < SlotCount; s++) if (Slots[s].light == light) return Slots[s].slot; return -1; };
 		for (int i = 0; i < AimHitCount && AimLines < 500; i++) {
 			const AimHit& h = AimHits[i];
-			const NiAVObject* object = (const NiAVObject*)h.geometry;
 			char text[1200] = "";
 			size_t used = 0;
 			for (int p = 0; p < h.passes && used + 160 < sizeof(text); p++) {
@@ -1085,7 +1084,7 @@ namespace PointShadowForward {
 				}
 			}
 			AimLines++;
-			Logger::Log("AIM   %s %p: bound radius %.0f, centre %.0f along the line, %.0f off it%s", object->m_pcName ? object->m_pcName : "(unnamed)",
+			Logger::Log("AIM   %s %p: bound radius %.0f, centre %.0f along the line, %.0f off it%s", h.name[0] ? h.name : "(unnamed)",
 				h.geometry, h.radius, h.along, h.off, text);
 		}
 	}
@@ -1108,7 +1107,9 @@ namespace PointShadowForward {
 		if (i == AimHitCount) {
 			if (AimHitCount == 10) return;
 			AimHits[i] = {};
-			AimHits[i].geometry = object; AimHits[i].along = along; AimHits[i].off = sqrtf((std::max)(off2, 0.0f)); AimHits[i].radius = bound.Radius;
+			AimHits[i].geometry = object;
+			if (object->m_pcName) strncpy_s(AimHits[i].name, sizeof(AimHits[i].name), object->m_pcName, _TRUNCATE);
+			AimHits[i].along = along; AimHits[i].off = sqrtf((std::max)(off2, 0.0f)); AimHits[i].radius = bound.Radius;
 			AimHitCount++;
 		}
 		AimHit& h = AimHits[i];

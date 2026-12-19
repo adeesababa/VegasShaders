@@ -34,6 +34,8 @@ namespace AlphaHash {
 	inline bool CoverLive = false;			// ... and raises their far alpha (FarCoverageScale > 0)
 	inline bool Sent = false;				// b15 as last sent
 	inline int SentSize = -1;				// b11 / b12 as last sent (size class 0-3; -1 unknown)
+	inline float WorldMode = 0.0f;			// scene-level TESR_AlphaHash.x (restored after per-pass overrides)
+	inline bool ModeOverridden = false;		// true while ForPass overrode TESR_AlphaHash.x away from WorldMode
 	inline UInt32 Frame = 0;				// world scenes begun (the noise moves once per frame's first one)
 	inline UInt32 Hashed = 0, HashedShown = 0;	// passes marked this frame / last frame (the log line)
 	inline D3DXVECTOR4 Constant = { 0.0f, 0.0f, 1.0f, 0.0f };	// TESR_AlphaHash
@@ -62,14 +64,39 @@ namespace AlphaHash {
 		SentSize = size;
 	}
 
+	// SkinTemplate pins TESR_SkinColor to c196; never push TESR_AlphaHash directly to c196 while a SKIN shader is bound.
+	inline bool CurrentPixelShaderIsSkin() {
+		const NiD3DPass* pass = *(NiD3DPass**)0x0126F74C;	// NiD3DShader::m_pCurrentPass
+		const NiD3DPixelShader* ps = pass ? pass->PixelShader : nullptr;
+		return ps && ps->Name && !memcmp(ps->Name, "SKIN", 4);
+	}
+
+	inline void SendMode(IDirect3DDevice9* device, float mode) {
+		Constant.x = mode;
+		if (!device || CurrentPixelShaderIsSkin()) return;
+		device->SetPixelShaderConstantF(196, &Constant.x, 1);
+	}
+
+	// Mode 2 (full coverage hashing) is restricted strictly to hair, SpeedTree leaves, and tall grass.
+	// Standard non-hair/non-foliage alpha-tested cutouts (e.g. 4844 fences/signs) use edge-only Mode 1.
+	inline bool IsMode2Surface(const BSShaderProperty* shade) {
+		if (!shade) return false;
+		const auto type = shade->m_eShaderType;
+		return type == NiShadeProperty::kProp_Hair ||
+			type == NiShadeProperty::kProp_SpeedTreeLeaf ||
+			type == NiShadeProperty::kProp_TallGrass ||
+			(shade->ulFlags[0] & BSShaderProperty::Hair) != 0;
+	}
+
 	// The world scene starts (RenderWorldSceneGraphHook, after TAA's BeginJitter). jittered: TAA's jitter is on for it. mipBias: the world
 	// textures' LOD bias this scene (TAAEffect::WorldMipBias: MipBias and RenderScale's), 0 or below. upscaler: an upscaler (FSR / DLSS) resolves
 	// this scene, not TAA's own resolve (TAAEffect::WorldDrawnSmall; picks HashStyle's auto value, below).
 	inline void BeginWorld(IDirect3DDevice9* device, bool firstWorld, bool jittered, float mipBias, bool upscaler = false) {
 		Sent = true; Send(device, false);	// whatever the device holds: 0 until a pass says otherwise
 		SentSize = -1;
+		ModeOverridden = false;
 		const bool hashIn = CompiledIn(), coverIn = CoverageCompiledIn();
-		if (!hashIn && !coverIn) { Live = HashLive = CoverLive = false; return; }
+		if (!hashIn && !coverIn) { Live = HashLive = CoverLive = false; WorldMode = 0.0f; Constant.x = 0.0f; return; }
 		const bool hashOn = hashIn && (TheSettingManager->GetSettingI(kSection, "Enabled") != 0);
 		const int mode = hashOn ? TheSettingManager->GetSettingI(kSection, "Mode") : 0;
 		const float scale = coverIn ? (std::clamp)(TheSettingManager->GetSettingF(kSection, "FarCoverageScale"), 0.0f, 0.5f) : 0.0f;
@@ -92,7 +119,8 @@ namespace AlphaHash {
 			}
 		}
 		// Interleaved gradient noise moves 5.588238 pixels a frame (Jimenez 2014): 64 frames before it repeats.
-		Constant.x = HashLive ? (float)(std::min)(mode, 2) : 0.0f;
+		WorldMode = HashLive ? (float)(std::min)(mode, 2) : 0.0f;
+		Constant.x = WorldMode;
 		// 2026-11-16 HashStyle (Includes/AlphaHash.hlsl): 0 the slide over 64 frames; 1 / 3 a still pattern whose threshold steps
 		// through 8 stratified values (bit-reversed eighths: the jitter cycle's length); 2 still. z carries the style above the edge width.
 		// (2026-11-16 round 3 decision) -1 = auto: 3 under TAA's own resolve (native D3D9, or the fork without FSR / DLSS: its exponential history
@@ -113,6 +141,8 @@ namespace AlphaHash {
 
 	inline void EndWorld(IDirect3DDevice9* device) {
 		Live = HashLive = CoverLive = false;
+		if (ModeOverridden || Constant.x != WorldMode) SendMode(device, WorldMode);
+		ModeOverridden = false;
 		Send(device, false);
 	}
 
@@ -131,18 +161,39 @@ namespace AlphaHash {
 	// Before each object pass. world: the pass belongs to the world scene (ShaderSplit::World).
 	inline void ForPass(NiGeometry* geometry, bool world, IDirect3DDevice9* device) {
 		bool mark = Live && world && geometry;
+		const BSShaderProperty* shade = nullptr;
 		if (mark) {
 			const NiAlphaProperty* alpha = geometry->propertyState.m_spAlphaProperty;
 			const UInt16 func = alpha ? (UInt16)((alpha->flags >> 10) & 7) : 0;	// NiAlphaProperty::TestFunction: 4 GREATER, 6 GREATEREQUAL
-			mark = alpha && (alpha->flags & NiAlphaProperty::TEST_ENABLE_MASK) && !(alpha->flags & NiAlphaProperty::ALPHA_BLEND_MASK) &&
+			shade = (const BSShaderProperty*)geometry->GetProperty(NiProperty::PropertyType::kType_Shade);
+			const bool fading = shade && (shade->fAlpha < 1.0f || shade->fFadeAlpha < 1.0f);
+			mark = alpha && alpha->alphaTestRef > 0 && !fading &&
+				(alpha->flags & NiAlphaProperty::TEST_ENABLE_MASK) && !(alpha->flags & NiAlphaProperty::ALPHA_BLEND_MASK) &&
 				(func == 4 || func == 6);
 		}
 		if (mark) {
+			const float passMode = (HashLive && WorldMode > 1.5f && !IsMode2Surface(shade)) ? 1.0f : WorldMode;
+			if (passMode != WorldMode) {
+				SendMode(device, passMode);
+				ModeOverridden = true;
+			} else if (ModeOverridden) {
+				SendMode(device, WorldMode);
+				ModeOverridden = false;
+			}
 			Hashed++;
 			if (CoverLive) SendSize(device, SizeClassOf(geometry));
+		} else if (ModeOverridden) {
+			SendMode(device, WorldMode);
+			ModeOverridden = false;
 		}
 		Send(device, mark);
 	}
 
-	inline void AfterPass(IDirect3DDevice9* device) { Send(device, false); }
+	inline void AfterPass(IDirect3DDevice9* device) {
+		if (ModeOverridden) {
+			SendMode(device, WorldMode);
+			ModeOverridden = false;
+		}
+		Send(device, false);
+	}
 }

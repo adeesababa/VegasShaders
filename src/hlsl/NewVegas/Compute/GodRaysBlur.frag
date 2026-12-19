@@ -38,5 +38,6 @@ void main() {
             count += 1.0;
         }
     }
-    o_color = vec4(sum / count, mix(1.0, GRAttenuation(ruv), pc.storeAttenuation));
+    float atten = pc.storeAttenuation > 0.0 ? mix(1.0, GRAttenuation(ruv), pc.storeAttenuation) : 1.0;
+    o_color = vec4(sum / count, atten);
 }

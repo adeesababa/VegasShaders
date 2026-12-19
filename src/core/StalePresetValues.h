@@ -102,6 +102,11 @@ namespace StalePresetValues {
 		{ "Main.Main.Performance", "Occlusion", 0.0f, 107 },
 		{ "Main.Main.Performance", "IOWorker2", 0.0f, 107 },
 		{ "Shaders.ShadowsExteriors.Main", "TwoSidedCasters", 0.0f, 107 },
+		{ "Shaders.ShadowsInteriors.Main", "LightPoints", 10.0f, 105 },
+		{ "Shaders.ShadowsInteriors.Main", "DrawDistance", 2800.0f, 105 },
+		{ "Shaders.ShadowsInteriors.Main", "NearFade", 0.0f, 111 },
+		{ "Shaders.Terrain.Parallax", "MaxDistance", 9392.0f, 111 },
+		{ "Shaders.TAA.FSR", "ReactiveMask", 0.0f, 111 },
 	};
 
 	// Keys that moved (UpdateOldDefaults 61 and 67): the value goes to the new key. [Shaders.VolumetricLight.Main] NightStrength (64) has
@@ -111,13 +116,15 @@ namespace StalePresetValues {
 	struct Renamed { const char* section; const char* key; const char* newSection; const char* newKey; };
 	static const Renamed kRenamed[] = {
 		{ "Main.Main.ReducedQuality", "TerrainParallaxLite", "Main.Main.ReducedQuality", "ParallaxLite" },
-		{ "Shaders.Cloth.Main", "Interiors", "Shaders.Cloth.Interiors", "Enabled" },
 		{ "Shaders.ShadowsExteriors.FormsNear", nullptr, "Shaders.ShadowsExteriors.Forms", nullptr },
 	};
 	static const OldDefault kDropped[] = {
 		{ "Shaders.VolumetricLight.Main", "NightStrength", 0.0f, 64 },
 		{ "Shaders.ShadowsExteriors.FormsMiddle", nullptr, 0.0f, 93 }, { "Shaders.ShadowsExteriors.FormsFar", nullptr, 0.0f, 93 },
 		{ "Shaders.ShadowsExteriors.FormsLod", nullptr, 0.0f, 93 },
+		{ "Shaders.PBR.Dust", nullptr, 0.0f, 112 },
+		{ "Shaders.Cloth.Main", nullptr, 0.0f, 113 },
+		{ "Shaders.Cloth.Interiors", nullptr, 0.0f, 113 },
 	};
 
 	inline bool SameNumber(float a, float b) { return std::fabs(a - b) <= 1.0e-4f * (std::fabs(b) > 1.0f ? std::fabs(b) : 1.0f); }

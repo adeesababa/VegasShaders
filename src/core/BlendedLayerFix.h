@@ -13,7 +13,34 @@
 //      immediately in ~Scope), so alpha=0 edge triangles never cut holes in smoke drawn after them or pollute GlassMask.
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <vector>
+
+#ifndef NVR_IS_BS_SHADER_PROP_DEFINED
+#define NVR_IS_BS_SHADER_PROP_DEFINED
+inline bool IsBSShaderProp(const NiShadeProperty* sp) {
+	if (!sp) return false;
+	thread_local static const NiRTTI* sBsRtti = nullptr;
+	const NiRTTI* r = sp->GetRTTI();
+	if (sBsRtti) {
+		for (; r; r = r->parent) if (r == sBsRtti) return true;
+		return false;
+	}
+	for (; r; r = r->parent) {
+		if (r->name && strcmp(r->name, "BSShaderProperty") == 0) {
+			sBsRtti = r;
+			return true;
+		}
+	}
+	return false;
+}
+inline BSShaderProperty* AsBSShaderProp(NiShadeProperty* sp) {
+	return IsBSShaderProp(sp) ? static_cast<BSShaderProperty*>(sp) : nullptr;
+}
+inline const BSShaderProperty* AsBSShaderProp(const NiShadeProperty* sp) {
+	return IsBSShaderProp(sp) ? static_cast<const BSShaderProperty*>(sp) : nullptr;
+}
+#endif
 
 namespace BlendedLayerFix {
 
@@ -115,7 +142,7 @@ namespace BlendedLayerFix {
 	// True for surface-hugging vertex-color-only NoLighting AO / shadow / grime shells.
 	inline bool IsNoLightVcOverlay(const NiGeometry* geometry, UInt16 passEnum, bool* outZWrite = nullptr) {
 		if (!geometry || !IsNoLightVcPass(passEnum)) return false;
-		const BSShaderProperty* shade = geometry->propertyState.GetShadeProperty<BSShaderProperty>();
+		const BSShaderProperty* shade = AsBSShaderProp(geometry->propertyState.m_spShadeProperty);
 		if (!shade || (shade->m_usFlags.field & NiShadeProperty::kFirstPerson) != 0) return false;
 		bool standardAlpha = false, multiplicative = false;
 		if (!IsBlendedNonAdditive(geometry->propertyState.m_spAlphaProperty, standardAlpha, multiplicative)) return false;
@@ -132,7 +159,7 @@ namespace BlendedLayerFix {
 	inline bool IsNoLightSurfaceOverlay(const NiGeometry* geometry, UInt16 passEnum, bool* outZWrite = nullptr) {
 		if (IsNoLightVcOverlay(geometry, passEnum, outZWrite)) return true;
 		if (!geometry || passEnum < 0x42 || passEnum > 0x51) return false;
-		const BSShaderProperty* shade = geometry->propertyState.GetShadeProperty<BSShaderProperty>();
+		const BSShaderProperty* shade = AsBSShaderProp(geometry->propertyState.m_spShadeProperty);
 		if (!shade || (shade->m_usFlags.field & NiShadeProperty::kFirstPerson) != 0) return false;
 		const NiAlphaProperty* alpha = geometry->propertyState.m_spAlphaProperty;
 		bool standardAlpha = false, multiplicative = false;
@@ -153,15 +180,20 @@ namespace BlendedLayerFix {
 	}
 
 	inline bool IsGlassNamedGeometry(const NiGeometry* geometry, const BSShaderProperty* shade) {
-		if (geometry && geometry->m_pcName &&
-			(ContainsInsensitive(geometry->m_pcName, "glass") || ContainsInsensitive(geometry->m_pcName, "window")))
-			return true;
+		static const char* const kGlassWords[] = { "glass", "window", "visor", "shield", "lens", "goggle", "helmetglass" };
+		if (geometry && geometry->m_pcName) {
+			for (const char* kw : kGlassWords) {
+				if (ContainsInsensitive(geometry->m_pcName, kw)) return true;
+			}
+		}
 		if (shade && const_cast<BSShaderProperty*>(shade)->IsLightingProperty()) {
 			const auto* lighting = reinterpret_cast<const BSShaderPPLightingProperty*>(shade);
 			const NiSourceTexture* diffuse = lighting->ppTextures[0] ? lighting->ppTextures[0][0] : nullptr;
-			if (diffuse && diffuse->ddsPath1 &&
-				(ContainsInsensitive(diffuse->ddsPath1, "glass") || ContainsInsensitive(diffuse->ddsPath1, "window")))
-				return true;
+			if (diffuse && diffuse->ddsPath1) {
+				for (const char* kw : kGlassWords) {
+					if (ContainsInsensitive(diffuse->ddsPath1, kw)) return true;
+				}
+			}
 		}
 		return false;
 	}
@@ -170,7 +202,7 @@ namespace BlendedLayerFix {
 		outSuppressNoLightZWrite = false;
 		outTempDecalFlag = false;
 		if (!geometry) return false;
-		const BSShaderProperty* shade = geometry->propertyState.GetShadeProperty<BSShaderProperty>();
+		const BSShaderProperty* shade = AsBSShaderProp(geometry->propertyState.m_spShadeProperty);
 		if (!shade || (shade->m_usFlags.field & NiShadeProperty::kFirstPerson) != 0) return false;
 		const NiAlphaProperty* alpha = geometry->propertyState.m_spAlphaProperty;
 		bool standardAlpha = false, multiplicative = false;
@@ -245,7 +277,7 @@ namespace BlendedLayerFix {
 				return false;
 			}
 			if (suppressNoLightZ || (tempDecal && pass->firstPass != 0 && pass->lastPass != 0)) {
-				BSShaderProperty* shade = pass->geometry->propertyState.GetShadeProperty<BSShaderProperty>();
+				BSShaderProperty* shade = AsBSShaderProp(pass->geometry->propertyState.m_spShadeProperty);
 				if (shade) {
 					if (suppressNoLightZ) outNoLightZWriteProps.push_back(shade);
 					else outTempDecalProps.push_back(shade);
@@ -257,8 +289,12 @@ namespace BlendedLayerFix {
 
 	// Scoped around RenderBlended(This, Arg) in RenderBlendedHook.
 	struct Scope {
-		std::vector<BSShaderProperty*> savedZWrite;
-		std::vector<BSShaderProperty*> savedDecalFlag;
+		struct SavedFlag {
+			BSShaderProperty* sp;
+			UInt32            bits;
+		};
+		std::vector<SavedFlag> savedZWrite;
+		std::vector<SavedFlag> savedDecalFlag;
 
 		Scope(void* accumulator, UInt32 arg, bool worldScene) {
 			if (!worldScene || !accumulator || arg >= 2u || !IsEnabled()) return;
@@ -272,12 +308,18 @@ namespace BlendedLayerFix {
 			static thread_local std::vector<RenderPassView*> layer1Passes;
 			static thread_local std::vector<BSShaderProperty*> tempDecalProps;
 			static thread_local std::vector<BSShaderProperty*> multiPassProps;
+			static thread_local std::vector<BSShaderProperty*> nonOverlayProps;
+			static thread_local std::vector<BSShaderProperty*> rawZWrite;
+			static thread_local std::vector<BSShaderProperty*> rawDecalFlag;
 			static thread_local std::vector<AlphaListNode*> nodes;
 			static thread_local std::vector<GeometryGroupView*> groups;
 			static thread_local std::vector<GeometryGroupView*> layer0;
 			static thread_local std::vector<GeometryGroupView*> layer1;
 			static thread_local std::vector<BSShaderProperty*> groupZProps;
 			static thread_local std::vector<BSShaderProperty*> groupDecalProps;
+			nonOverlayProps.clear();
+			rawZWrite.clear();
+			rawDecalFlag.clear();
 
 			const UInt32 clampedCount = renCount < 2u ? renCount : 2u;
 			for (UInt32 r = 0; r < clampedCount; r++) {
@@ -295,7 +337,7 @@ namespace BlendedLayerFix {
 						if (passNodes.size() >= 16384u || !n->pass || !n->pass->geometry) { ok = false; break; }
 						passNodes.push_back(n);
 						if (n->pass->firstPass == 0 || n->pass->lastPass == 0) {
-							BSShaderProperty* sp = n->pass->geometry->propertyState.GetShadeProperty<BSShaderProperty>();
+							BSShaderProperty* sp = AsBSShaderProp(n->pass->geometry->propertyState.m_spShadeProperty);
 							if (sp) multiPassProps.push_back(sp);
 						}
 					}
@@ -310,9 +352,9 @@ namespace BlendedLayerFix {
 							if (IsSurfaceOverlayPass(p->geometry, p->passEnum, suppressNoLightZ, tempDecal)) {
 								layer0Passes.push_back(p);
 								if (suppressNoLightZ || tempDecal) {
-									BSShaderProperty* sp = p->geometry->propertyState.GetShadeProperty<BSShaderProperty>();
+									BSShaderProperty* sp = AsBSShaderProp(p->geometry->propertyState.m_spShadeProperty);
 									if (sp) {
-										if (suppressNoLightZ) savedZWrite.push_back(sp);
+										if (suppressNoLightZ) rawZWrite.push_back(sp);
 										else if (!std::binary_search(multiPassProps.begin(), multiPassProps.end(), sp))
 											tempDecalProps.push_back(sp);
 									}
@@ -320,18 +362,20 @@ namespace BlendedLayerFix {
 							}
 							else {
 								layer1Passes.push_back(p);
+								BSShaderProperty* sp = AsBSShaderProp(p->geometry->propertyState.m_spShadeProperty);
+								if (sp) nonOverlayProps.push_back(sp);
 							}
 						}
 						if (!layer0Passes.empty() && !layer1Passes.empty()) {
 							size_t outIdx = 0;
 							for (RenderPassView* p : layer0Passes) passNodes[outIdx++]->pass = p;
 							for (RenderPassView* p : layer1Passes) passNodes[outIdx++]->pass = p;
-							for (BSShaderProperty* sp : tempDecalProps) savedDecalFlag.push_back(sp);
+							for (BSShaderProperty* sp : tempDecalProps) rawDecalFlag.push_back(sp);
 							static bool logged = false;
 							if (!logged) {
 								logged = true;
 								Logger::Log("UNOFFICIAL BlendedLayerFix: partitioned ungrouped alpha list (%zu overlays before %zu other passes; %zu z-write, %zu decal flags)",
-									layer0Passes.size(), layer1Passes.size(), savedZWrite.size(), savedDecalFlag.size());
+									layer0Passes.size(), layer1Passes.size(), rawZWrite.size(), rawDecalFlag.size());
 							}
 						}
 					}
@@ -357,11 +401,16 @@ namespace BlendedLayerFix {
 					groupDecalProps.clear();
 					if (IsSurfaceOverlayGroup(g, groupZProps, groupDecalProps)) {
 						layer0.push_back(g);
-						for (BSShaderProperty* sp : groupZProps) savedZWrite.push_back(sp);
-						for (BSShaderProperty* sp : groupDecalProps) savedDecalFlag.push_back(sp);
+						for (BSShaderProperty* sp : groupZProps) rawZWrite.push_back(sp);
+						for (BSShaderProperty* sp : groupDecalProps) rawDecalFlag.push_back(sp);
 					}
 					else {
 						layer1.push_back(g);
+						for (PassNode* gn = g->passHead; gn; gn = gn->next) {
+							if (!gn->pass || !gn->pass->geometry) continue;
+							BSShaderProperty* sp = AsBSShaderProp(gn->pass->geometry->propertyState.m_spShadeProperty);
+							if (sp) nonOverlayProps.push_back(sp);
+						}
 					}
 				}
 				if (layer0.empty()) continue;
@@ -405,27 +454,51 @@ namespace BlendedLayerFix {
 				}
 			}
 
-			// Deduplicate saved ZWrite properties and suppress BSSP_FLAG_ZBUFFER_WRITE (ulFlags[1] & 1) for this RenderBlended call.
-			if (!savedZWrite.empty()) {
-				std::sort(savedZWrite.begin(), savedZWrite.end());
-				savedZWrite.erase(std::unique(savedZWrite.begin(), savedZWrite.end()), savedZWrite.end());
-				for (BSShaderProperty* sp : savedZWrite) sp->ulFlags[1] &= ~1u;
+			if (!nonOverlayProps.empty()) {
+				std::sort(nonOverlayProps.begin(), nonOverlayProps.end());
+				nonOverlayProps.erase(std::unique(nonOverlayProps.begin(), nonOverlayProps.end()), nonOverlayProps.end());
 			}
-			// Deduplicate and set temporary BSSP_DECAL on pure-alpha implicit lit overlays so RenderNextAlpha disables ZWrite cleanly.
-			if (!savedDecalFlag.empty()) {
+			// Deduplicate saved ZWrite properties, skip any BSShaderProperty shared with non-overlay passes, and save exact original bit.
+			if (!rawZWrite.empty()) {
+				std::sort(rawZWrite.begin(), rawZWrite.end());
+				rawZWrite.erase(std::unique(rawZWrite.begin(), rawZWrite.end()), rawZWrite.end());
+				for (BSShaderProperty* sp : rawZWrite) {
+					if (!IsBSShaderProp(sp) || sp->IsLightingProperty()) continue;
+					if (!nonOverlayProps.empty() && std::binary_search(nonOverlayProps.begin(), nonOverlayProps.end(), sp)) continue;
+					const UInt32 bit = sp->ulFlags[1] & 1u;
+					if (bit != 0u) {
+						savedZWrite.push_back({ sp, bit });
+						sp->ulFlags[1] &= ~1u;
+					}
+				}
+			}
+			// Deduplicate and set temporary BSSP_DECAL on pure-alpha implicit lit overlays not shared with non-overlay passes, saving exact bit.
+			if (!rawDecalFlag.empty()) {
 				const UInt32 decalBit = 1u << BSSP_DECAL;
-				std::sort(savedDecalFlag.begin(), savedDecalFlag.end());
-				savedDecalFlag.erase(std::unique(savedDecalFlag.begin(), savedDecalFlag.end()), savedDecalFlag.end());
-				savedDecalFlag.erase(std::remove_if(savedDecalFlag.begin(), savedDecalFlag.end(),
-					[decalBit](const BSShaderProperty* sp) { return (sp->ulFlags[0] & decalBit) != 0; }), savedDecalFlag.end());
-				for (BSShaderProperty* sp : savedDecalFlag) sp->ulFlags[0] |= decalBit;
+				std::sort(rawDecalFlag.begin(), rawDecalFlag.end());
+				rawDecalFlag.erase(std::unique(rawDecalFlag.begin(), rawDecalFlag.end()), rawDecalFlag.end());
+				for (BSShaderProperty* sp : rawDecalFlag) {
+					if (!IsBSShaderProp(sp)) continue;
+					if (!nonOverlayProps.empty() && std::binary_search(nonOverlayProps.begin(), nonOverlayProps.end(), sp)) continue;
+					const UInt32 bit = sp->ulFlags[0] & decalBit;
+					if (bit == 0u) {
+						savedDecalFlag.push_back({ sp, bit });
+						sp->ulFlags[0] |= decalBit;
+					}
+				}
 			}
 		}
 
 		~Scope() {
-			for (BSShaderProperty* sp : savedZWrite) sp->ulFlags[1] |= 1u;
+			for (const SavedFlag& e : savedZWrite) {
+				if (e.bits & 1u) e.sp->ulFlags[1] |= 1u;
+				else e.sp->ulFlags[1] &= ~1u;
+			}
 			const UInt32 decalBit = 1u << BSSP_DECAL;
-			for (BSShaderProperty* sp : savedDecalFlag) sp->ulFlags[0] &= ~decalBit;
+			for (const SavedFlag& e : savedDecalFlag) {
+				if (e.bits & decalBit) e.sp->ulFlags[0] |= decalBit;
+				else e.sp->ulFlags[0] &= ~decalBit;
+			}
 		}
 	};
 }

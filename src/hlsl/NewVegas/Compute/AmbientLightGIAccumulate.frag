@@ -43,8 +43,17 @@ void main() {
     weight *= vec4(lessThan(abs(vec4(t00.g, t10.g, t01.g, t11.g) - last.z), vec4(max(last.z * 0.05, 4.0))));
     float found = dot(weight, vec4(1.0));
     float occlusionHistory = dot(vec4(t00.r, t10.r, t01.r, t11.r), weight) / max(found, 1.0e-4);
-    vec3 bounceHistory = (pointLod(t_bounceHistory, uv00).rgb * weight.x + pointLod(t_bounceHistory, uv10).rgb * weight.y +
-        pointLod(t_bounceHistory, uv01).rgb * weight.z + pointLod(t_bounceHistory, uv11).rgb * weight.w) / max(found, 1.0e-4);
+    const bool singleHistory = (pc.variant & 1u) != 0u;
+    vec3 bounceHistory = current.rgb;
+    if (!singleHistory) {
+        bounceHistory = (pointLod(t_bounceHistory, uv00).rgb * weight.x + pointLod(t_bounceHistory, uv10).rgb * weight.y +
+            pointLod(t_bounceHistory, uv01).rgb * weight.z + pointLod(t_bounceHistory, uv11).rgb * weight.w) / max(found, 1.0e-4);
+    }
+    if (isnan(occlusionHistory) || isinf(occlusionHistory) || (!singleHistory && (any(isnan(bounceHistory)) || any(isinf(bounceHistory))))) {
+        occlusionHistory = current.a;
+        bounceHistory = current.rgb;
+        found = 0.0;
+    }
     float low = current.a, high = current.a;
     vec3 lowC = current.rgb, highC = current.rgb;
     for (int i = 0; i < 4; i++) {
@@ -52,17 +61,23 @@ void main() {
         vec4 n = pointLod(t_buffer, clampToRect(uv + offset, cb.alLayout.zw));
         low = min(low, n.a);
         high = max(high, n.a);
-        lowC = min(lowC, n.rgb);
-        highC = max(highC, n.rgb);
+        if (!singleHistory) {
+            lowC = min(lowC, n.rgb);
+            highC = max(highC, n.rgb);
+        }
     }
     float margin = (high - low) * 0.25;
     occlusionHistory = clamp(occlusionHistory, low, high + margin);
-    vec3 marginC = (highC - lowC) * 0.25;
-    bounceHistory = clamp(bounceHistory, lowC - marginC, highC + marginC);
     float inside = (all(greaterThan(last.xy, vec2(0.0))) && all(lessThan(last.xy, vec2(1.0))) && last.z > NearFade) ? 1.0 : 0.0;
     float moved = length((lastUV - uv) / cb.alLayout.zw);
     float keep = cb.alTemporal.x / (1.0 + moved / cb.alTemporal.y) * saturate(found * 2.0) * inside;
     o_occlusion = vec4(mix(current.a, occlusionHistory, keep), viewZ, 0.0, 1.0);
-    // UNOFFICIAL 2026-11-11 (sungi) GISingleHistory (STUDY F7): variant bit 0 = the GI came through the RT denoiser (own history): keep 0
-    o_bounce = vec4(mix(current.rgb, bounceHistory, (pc.variant & 1u) != 0u ? 0.0 : keep), viewZ);
+    // UNOFFICIAL 2026-11-11 (sungi) GISingleHistory (STUDY F7): variant bit 0 = the GI came through the RT denoiser (own history): skip bounce history
+    if (!singleHistory) {
+        vec3 marginC = (highC - lowC) * 0.25;
+        bounceHistory = clamp(bounceHistory, lowC - marginC, highC + marginC);
+        o_bounce = vec4(mix(current.rgb, bounceHistory, keep), viewZ);
+    } else {
+        o_bounce = vec4(current.rgb, viewZ);
+    }
 }

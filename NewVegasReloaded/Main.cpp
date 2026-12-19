@@ -14,6 +14,7 @@ void HdrOutputNoteDesktop();	// in Render.cpp (UNOFFICIAL 2026-10-29)
 #include "../src/core/DxvkLoader.h"	// UNOFFICIAL 2026-11-04: the DXVK fork's d3d9.dll from a mod manager's mod
 #include "../src/core/LampFixtures.h"	// 2026-12-09: a load lists the lamp fixtures again
 #include "../src/core/FrameGap.h"	// UNOFFICIAL 2026-12-09: the time between frames, split (diagnostic, log only)
+#include "../src/core/FrameWorker.h"
 #include "../src/core/RtCore.h"	// UNOFFICIAL 2026-11-07 (rt-shutdown): RtCore::Shutdown at the game's exit
 #include "../src/core/GunFX.h"	// UNOFFICIAL 2026-11-28: G-buffer Vulkan Compute GunFX
 #include "../src/core/BloodFluid.h"	// UNOFFICIAL 2026-11-28: FP32 Vulkan Compute BloodFluid
@@ -121,6 +122,21 @@ namespace {
 		// every pass of the game's SLS vertex shaders updates the eye position
 		ShadowLightShader::EnableEyePositionForAllPasses();
 	}
+
+	void ResetWorldEffectsState(bool includeWaterLens) {
+		GunFX::ResetState();
+		BloodFluid::RequestReset();
+		RainState::ResetState();
+		PuddleMap::ResetState();
+		if (TheCoverMap) TheCoverMap->ResetState();
+		if (TheShaderManager) {
+			if (includeWaterLens && TheShaderManager->Effects.WaterLens) TheShaderManager->Effects.WaterLens->Reset();
+			if (TheShaderManager->Shaders.Puddles) TheShaderManager->Shaders.Puddles->ResetState();
+			if (TheShaderManager->Shaders.Wetness) TheShaderManager->Shaders.Wetness->ResetState();
+			if (TheShaderManager->Effects.Snow) TheShaderManager->Effects.Snow->ResetState();
+			if (TheShaderManager->Effects.Sandstorm) TheShaderManager->Effects.Sandstorm->ResetState();
+		}
+	}
 }
 
 namespace { typedef NVSEMessagingInterface Msg; }
@@ -148,30 +164,14 @@ extern "C" {
 			return;
 		case Msg::kMessage_PreLoadGame:
 			TheSettingManager->GameLoading = true;
-			GunFX::ResetState();
-			BloodFluid::RequestReset();
-			RainState::ResetState();
-			PuddleMap::ResetState();
-			if (TheCoverMap) TheCoverMap->ResetState();
-			if (TheShaderManager) {
-				if (TheShaderManager->Effects.WaterLens) TheShaderManager->Effects.WaterLens->Reset();
-				if (TheShaderManager->Shaders.Puddles) TheShaderManager->Shaders.Puddles->ResetState();
-				if (TheShaderManager->Shaders.Wetness) TheShaderManager->Shaders.Wetness->ResetState();
-			}
+			ResetWorldEffectsState(true);
 			SessionLog::OnEvent("loading a save");	// UNOFFICIAL 2026-11-01 (SessionLog.h; the save's name and path are never logged)
 			return;
 		case Msg::kMessage_PostLoadGame: {
 			TheSettingManager->GameLoading = false;
 			LampFixtures::ResetAsked = true;	// (2026-12-09 audit, question 3) a load into the same interior keeps the cell pointer
-			BloodFluid::RequestReset();
-			RainState::ResetState();
-			PuddleMap::ResetState();
-			if (TheCoverMap) TheCoverMap->ResetState();
-			if (TheShaderManager) {
-				if (TheShaderManager->Shaders.Puddles) TheShaderManager->Shaders.Puddles->ResetState();
-				if (TheShaderManager->Shaders.Wetness) TheShaderManager->Shaders.Wetness->ResetState();
-			}
-			TheShaderManager->InitializeConstants();
+			ResetWorldEffectsState(false);
+			if (TheShaderManager) TheShaderManager->InitializeConstants();
 			const bool loaded = ((UInt32)message->data & 0xFF) != 0;	// (xNVSE passes the bool as the pointer's value)
 			SessionLog::OnEvent(loaded ? "save loaded" : "save load FAILED");
 			return;
@@ -181,37 +181,24 @@ extern "C" {
 			SessionLog::OnEvent("game saved");
 			return;
 		case Msg::kMessage_NewGame:
-			GunFX::ResetState();
-			BloodFluid::RequestReset();
-			RainState::ResetState();
-			PuddleMap::ResetState();
-			if (TheCoverMap) TheCoverMap->ResetState();
-			if (TheShaderManager) {
-				if (TheShaderManager->Effects.WaterLens) TheShaderManager->Effects.WaterLens->Reset();
-				if (TheShaderManager->Shaders.Puddles) TheShaderManager->Shaders.Puddles->ResetState();
-				if (TheShaderManager->Shaders.Wetness) TheShaderManager->Shaders.Wetness->ResetState();
-			}
+			ResetWorldEffectsState(true);
 			SessionLog::OnEvent("new game");
 			return;
 		case Msg::kMessage_ExitToMainMenu:
-			BloodFluid::RequestReset();
-			RainState::ResetState();
-			PuddleMap::ResetState();
-			if (TheCoverMap) TheCoverMap->ResetState();
-			if (TheShaderManager) {
-				if (TheShaderManager->Effects.WaterLens) TheShaderManager->Effects.WaterLens->Reset();
-				if (TheShaderManager->Shaders.Puddles) TheShaderManager->Shaders.Puddles->ResetState();
-				if (TheShaderManager->Shaders.Wetness) TheShaderManager->Shaders.Wetness->ResetState();
-			}
+			ResetWorldEffectsState(true);
 			SessionLog::OnEvent("exit to the main menu");
 			return;
 		// UNOFFICIAL 2026-11-07 (rt-shutdown): the RT helper's shutdown first (RtCore::Shutdown: no GPU wait left for a value it never
 		// signals; ~5 s at most). The window's close (Alt+F4, the X) goes through ImGuiManager's window procedure.
 		case Msg::kMessage_ExitGame:
+			FrameWorker::Shutdown();
+			GunFX::Shutdown();
 			RtCore::Shutdown("the game is exiting (exit to Windows)");
 			SessionLog::OnExit("exit to Windows");
 			return;
 		case Msg::kMessage_ExitGame_Console:
+			FrameWorker::Shutdown();
+			GunFX::Shutdown();
 			RtCore::Shutdown("the game is exiting (qqq)");
 			SessionLog::OnExit("exit with the qqq console command");
 			return;
@@ -329,6 +316,14 @@ extern "C" {
 		LoadStep = "IOWorker2";
 		IOWorker2::Install();	// UNOFFICIAL 2026-10-20: IOWorker2 = 1 only; must run before the game creates its IOManager
 		return true;
+	}
+
+	BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID reserved) {
+		if (reason == DLL_PROCESS_DETACH && reserved == nullptr) {
+			FrameWorker::Shutdown();
+			GunFX::Shutdown();
+		}
+		return TRUE;
 	}
 
 };

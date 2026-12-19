@@ -20,16 +20,20 @@ void main() {
     float falloff = -0.5 / (sigma * sigma);
     vec2 sum = centre.rg;
     float weights = 1.0;
-    for (int i = 1; i <= 4; i++) {
-        float fi = float(i) * 2.0;
-        if (fi > BlurRadius) break;
-        float gauss = exp(falloff * fi * fi);
-        vec4 a = POINT_LOD(t_source, clamp((vpos + 0.5 + axis * fi) * LowTexel, lo, hi));
-        vec4 b = POINT_LOD(t_source, clamp((vpos + 0.5 - axis * fi) * LowTexel, lo, hi));
-        float wa = gauss / (1.0 + abs(a.b - centre.b) / tolerance);
-        float wb = gauss / (1.0 + abs(b.b - centre.b) / tolerance);
-        sum += a.rg * wa + b.rg * wb;
-        weights += wa + wb;
+    if (BlurRadius > 0.001) {
+        float stepPx = (BlurRadius < 2.0) ? 1.0 : 2.0;
+        float subWeight = clamp(BlurRadius, 0.0, 1.0);
+        for (int i = 1; i <= 4; i++) {
+            float fi = float(i) * stepPx;
+            if (fi > max(BlurRadius, 1.0)) break;
+            float gauss = exp(falloff * fi * fi) * (BlurRadius < 1.0 ? subWeight : 1.0);
+            vec4 a = POINT_LOD(t_source, clamp((vpos + 0.5 + axis * fi) * LowTexel, lo, hi));
+            vec4 b = POINT_LOD(t_source, clamp((vpos + 0.5 - axis * fi) * LowTexel, lo, hi));
+            float wa = gauss / (1.0 + abs(a.b - centre.b) / tolerance);
+            float wb = gauss / (1.0 + abs(b.b - centre.b) / tolerance);
+            sum += a.rg * wa + b.rg * wb;
+            weights += wa + wb;
+        }
     }
     o_color = vec4(sum / weights, centre.b, 1.0);
 }

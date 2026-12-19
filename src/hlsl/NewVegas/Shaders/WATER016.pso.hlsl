@@ -38,8 +38,8 @@ uniform sampler2D TESR_RippleSampler : register(s6) < string ResourceName = "Pre
 #include "Includes/Water.hlsl"
 
 float4 getFresnelBelowWater(float3 surface_normal, float3 eye_direction, float4 reflection_color, float4 pix){
-    float fresnel_coeff = 1 - pow(dot(eye_direction, surface_normal), 5);  // texture based fresnel
-    fresnel_coeff += 0.5 * pows(1 - dot(eye_direction.xyz, float3(0, 0, -1)), 1.5);  // modulate with distance
+    float fresnel_coeff = 1 - pow(saturate(dot(eye_direction, surface_normal)), 5);  // texture based fresnel
+    fresnel_coeff += 0.5 * pows(saturate(1 - dot(eye_direction.xyz, float3(0, 0, -1))), 1.5);  // modulate with distance
     return lerp(pix, reflection_color, pow(saturate(fresnel_coeff), 5));
 }
 
@@ -72,17 +72,18 @@ PS_OUTPUT main(PS_INPUT pa) {
     refraction_pos.y = refraction_pos.w - refraction_pos.y;
 
     float4 sky_rgb = skyColor(eye_direction, lin_sun_color);
-    float eye_range = TESR_WaterSettings.x - TESR_CameraPosition.z;
-    float4 refr_set = linearize(tex2Dproj(RefractionMap, refractionLookup(refraction_pos, TESR_RenderScale, TESR_ReciprocalResolution))) * smoothstep(200, 0, eye_range) + sky_rgb; // mix & fade refraction with depth because vanilla refractions suck
+    float submersion_depth = max(TESR_WaterSettings.x - TESR_CameraPosition.z, 0.0f);
+    float eye_range = length(eye_vector);
+    float4 refr_set = linearize(tex2Dproj(RefractionMap, refractionLookup(refraction_pos, TESR_RenderScale, TESR_ReciprocalResolution))) * smoothstep(200, 0, submersion_depth) + sky_rgb; // mix & fade refraction with depth because vanilla refractions suck
 
     float4 pix = sky_rgb;
     pix = getFresnelBelowWater(surface_normal, eye_direction, lin_shallow_color * sun_luma, pix);
-    pix +=  2 * pow(dot(surface_normal, eye_direction), 2) * (refr_set); // highlight
+    pix +=  2 * pow(saturate(dot(surface_normal, eye_direction)), 2) * (refr_set); // highlight
 
     pix = delinearize(pix); //delinearise
     
     // Standard fog.
-    float fog_strength = pow(1 - saturate((FogParam.x - eye_range) / FogParam.y), FresnelRI.y);
+    float fog_strength = pow(max(1 - saturate((FogParam.x - eye_range) / max(FogParam.y, 1.0e-4f)), 0.0f), max(FresnelRI.y, 1.0e-4f));
     
     pr.color_0.rgb = fog_strength * (FogColor.rgb - pix.rgb) + pix.rgb;
     pr.color_0.a = 1;

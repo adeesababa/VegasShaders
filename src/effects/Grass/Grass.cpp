@@ -414,8 +414,6 @@ static HRESULT STDMETHODCALLTYPE TstgDIPHook(IDirect3DDevice9* device, D3DPRIMIT
 		GrassShaders::PendingTstgRestore = false;
 		if (GrassShaders::BoundGrassVS) {
 			device->SetVertexShaderConstantF(248, (const float*)&TheRenderManager->InvProjMatrix, 2);
-			ClothWind::NonZeroSent = true;
-			ClothWind::GrassInC248 = true;
 		}
 	}
 	return sTstgNextDIP(device, type, base, minIndex, numVertices, start, count);
@@ -446,8 +444,6 @@ static int __fastcall GrassSetupHook(void* Shader, void*, NiGeometry* Geometry, 
 		grass->OnGrassShape(Geometry);
 		if (grass->Enabled && GrassShaders::LastBindNVR) {
 			TheRenderManager->device->SetVertexShaderConstantF(248, (const float*)&TheRenderManager->InvProjMatrix, 2);
-			ClothWind::NonZeroSent = true;
-			ClothWind::GrassInC248 = true;
 			if (GrassShaders::TstgDetected) GrassShaders::PendingTstgRestore = true;
 		}
 	}

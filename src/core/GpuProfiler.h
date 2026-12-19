@@ -48,12 +48,19 @@ public:
 		WarnIfNothingCompletes();
 		for (auto& slot : Slots) {
 			if (slot.Pending) continue;
-			HRESULT hr = slot.Disjoint ? slot.Disjoint->Issue(D3DISSUE_BEGIN) : S_OK;
+#ifndef NVR_GPU_PROFILER_TEST
+			const bool issueDisjoint = slot.Disjoint && !DisjointBroken && Enabled;
+#else
+			const bool issueDisjoint = slot.Disjoint && !DisjointBroken;
+#endif
+			HRESULT hr = issueDisjoint ? slot.Disjoint->Issue(D3DISSUE_BEGIN) : S_OK;
 			if (SUCCEEDED(hr)) hr = slot.Start->Issue(D3DISSUE_END);
 			if (FAILED(hr)) {
 				Disable("could not issue the start timestamp", hr);
 				return false;
 			}
+			slot.DisjointIssued = issueDisjoint;
+			slot.FreqIssued = false;
 			Active = &slot;
 			return true;
 		}
@@ -64,13 +71,19 @@ public:
 		if (!Active) return;
 		Slot* slot = Active;
 		Active = nullptr;
+#ifndef NVR_GPU_PROFILER_TEST
+		const bool issueFreq = slot->Frequency && !FrequencyBroken && (CachedFrequency == 0);
+#else
+		const bool issueFreq = slot->Frequency && !FrequencyBroken;
+#endif
 		HRESULT hr = slot->End->Issue(D3DISSUE_END);
-		if (SUCCEEDED(hr) && slot->Frequency) hr = slot->Frequency->Issue(D3DISSUE_END);
-		if (SUCCEEDED(hr) && slot->Disjoint) hr = slot->Disjoint->Issue(D3DISSUE_END);
+		if (SUCCEEDED(hr) && issueFreq) hr = slot->Frequency->Issue(D3DISSUE_END);
+		if (SUCCEEDED(hr) && slot->DisjointIssued) hr = slot->Disjoint->Issue(D3DISSUE_END);
 		if (FAILED(hr)) {
 			Disable("could not issue the end timestamp", hr);
 			return;
 		}
+		slot->FreqIssued = issueFreq;
 		slot->Pending = true;
 		Issued++;
 	}
@@ -96,6 +109,8 @@ private:
 		IDirect3DQuery9* Frequency = nullptr; // optional
 		IDirect3DQuery9* Disjoint = nullptr;  // optional
 		bool Pending = false;
+		bool DisjointIssued = false;
+		bool FreqIssued = false;
 	};
 
 	static constexpr unsigned RingSize = 12;
@@ -118,6 +133,7 @@ private:
 	bool QueriesCreated = false;
 	bool DisjointBroken = false;   // GetData on the disjoint query failed: stop consulting it
 	bool FrequencyBroken = false;  // GetData on the frequency query failed / missing: use FallbackFrequency
+	UINT64 CachedFrequency = 0;
 	bool WarnedNothing = false;
 	bool WarnedRejected = false;
 
@@ -146,7 +162,10 @@ private:
 			Release(slot.Frequency);
 			Release(slot.Disjoint);
 			slot.Pending = false;
+			slot.DisjointIssued = false;
+			slot.FreqIssued = false;
 		}
+		CachedFrequency = 0;
 		QueriesCreated = false;
 	}
 
@@ -197,7 +216,7 @@ private:
 			if (!slot.Pending) continue;
 
 			BOOL disjoint = FALSE;
-			if (slot.Disjoint && !DisjointBroken) {
+			if (slot.DisjointIssued && slot.Disjoint && !DisjointBroken) {
 				const HRESULT disjointReady = slot.Disjoint->GetData(&disjoint, sizeof(disjoint), 0);
 				if (disjointReady == S_FALSE) continue;
 				if (disjointReady != S_OK) {
@@ -208,11 +227,11 @@ private:
 				}
 			}
 
-			UINT64 start = 0, end = 0, frequency = FallbackFrequency;
+			UINT64 start = 0, end = 0, frequency = CachedFrequency ? CachedFrequency : FallbackFrequency;
 			const HRESULT startReady = slot.Start->GetData(&start, sizeof(start), 0);
 			const HRESULT endReady = slot.End->GetData(&end, sizeof(end), 0);
 			HRESULT frequencyReady = S_OK;
-			if (slot.Frequency && !FrequencyBroken) {
+			if (slot.FreqIssued && slot.Frequency && !FrequencyBroken) {
 				frequency = 0;
 				frequencyReady = slot.Frequency->GetData(&frequency, sizeof(frequency), 0);
 				if (FAILED(frequencyReady)) {
@@ -228,7 +247,12 @@ private:
 				return;
 			}
 			if (!GpuProfileQueriesReady(startReady, endReady, frequencyReady)) continue;
+#ifndef NVR_GPU_PROFILER_TEST
+			if (slot.FreqIssued && frequencyReady == S_OK && frequency != 0) CachedFrequency = frequency;
+#endif
 			slot.Pending = false;
+			slot.DisjointIssued = false;
+			slot.FreqIssued = false;
 			if (disjoint || !frequency || end < start) {
 				if (++Rejected == 50 && !TotalSamples && !WarnedRejected) {
 					WarnedRejected = true;

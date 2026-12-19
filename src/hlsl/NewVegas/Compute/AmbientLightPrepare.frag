@@ -14,6 +14,6 @@ void main() {
     vec2 uv = frameRectUV();
     float viewZ = PositionFromLinear(uv, pointLod(t_depth, uv).x).z;
     if (IsViewModel(t_viewModel, uv)) viewZ = 1.0e6;
-    vec3 normal = normalize(pointLod(t_normals, uv).xyz * 2.0 - 1.0);
+    vec3 normal = safeNormalize3(pointLod(t_normals, uv).xyz * 2.0 - 1.0);
     o_color = vec4(viewZ, Pack2(OctEncode(normal)), 0.0, 0.0);
 }

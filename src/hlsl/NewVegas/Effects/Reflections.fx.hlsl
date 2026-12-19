@@ -285,7 +285,7 @@ float4 GBufferMaterial(float2 uv) {
 	[branch] if (model > 4.5 && model < 9.5) return float4(1.0, 0.0, 0.5, 0.0);
 	float b = m.b < -1.99 && m.b > -3.01 ? -2.0 - m.b : m.b;   // (the path tracer's matte code back to the roughness)
 	[branch] if (b < 0.0) return 0.0;                         // no roughness recorded
-	float metal = saturate(frac(m.r) / 0.49);
+	float metal = abs(model - 4.0) < 0.5 ? 0.0 : saturate((m.r - floor(m.r + 0.004)) / 0.484375);
 	return float4(saturate(b), metal, (spec > 0.5 || metal > 0.02) && (model < 3.5 || model > 10.5) ? 1.0 : 0.5, 0.0);
 }
 // The surface's material: the G-buffer's while TESR_ReflectionsGBuffer.x is 1, else MaterialAware's copy (or none).
@@ -805,7 +805,8 @@ float4 TracePS(VSOUT IN, float2 vpos : VPOS) : COLOR0 {
 	// Spread the reflected direction by the roughness: a GGX half vector round the normal, a new one every frame
 	// (the history and the blur average them into a blurred reflection).
 	float a = roughness * roughness;
-	float u1 = GradientNoise(vpos), u2 = GradientNoise(vpos + float2(37.0, 17.0));
+	// UNOFFICIAL 2026-12-12 (visual audit): u2 decorrelated from u1, as the Vulkan trace (ReflectionsTrace.frag).
+	float u1 = GradientNoise(vpos), u2 = frac(GradientNoise(vpos.yx + float2(37.0, 17.0)) + NoiseFrame * 0.61803398875);
 	float cosTheta = sqrt((1.0 - u1) / (1.0 + (a * a - 1.0) * u1));
 	float sinTheta = sqrt(1.0 - cosTheta * cosTheta);
 	float phi = 6.2831853 * u2;

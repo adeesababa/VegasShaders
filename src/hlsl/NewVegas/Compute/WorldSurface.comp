@@ -6,6 +6,7 @@
 #extension GL_GOOGLE_include_directive : enable
 #extension GL_EXT_samplerless_texture_functions : require
 #include "Common.glsl"
+#include "MaterialPayload.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -17,6 +18,7 @@ layout(set = 1, binding = 4, rgba16f) uniform image2D i_scene;    // Scene HDR R
 layout(set = 1, binding = 5, rgba16f) uniform image2D i_albedo;   // TESR_AlbedoBuffer
 layout(set = 1, binding = 6, rgba16f) uniform image2D i_material; // TESR_MaterialBuffer (GBufferV2)
 layout(set = 1, binding = 7) uniform texture2D t_footShapes;      // UNOFFICIAL 2026-12-09 Footprints: the soles (core/FootPrints.h; a dummy when absent)
+layout(set = 1, binding = 8, rgba8) uniform image2D i_payload;      // MaterialPayload sidecar
 
 layout(push_constant) uniform Push {
     uint pointSampler; // POINT, CLAMP (depth)
@@ -38,23 +40,31 @@ layout(set = 2, binding = 0, std140) uniform Constants {
     vec4  skySH[9];   // 14..22: TESR_SkyIrradianceObjects[0..8]
     // UNOFFICIAL 2026-12-09 Footprints: the player's prints in outdoor land (WorldSurface.h)
     vec4  sunDir;     // 23: toSun.xyz, w = sun weight
-    vec4  sandInfo;   // 24: x = prints, y = the sole image's span, w = 1: prints only
+    vec4  sandInfo;   // 24: x = prints, y = the sole image's span, z = 1: SandDebug (2026-12-12), w = 1: prints only
     vec4  sandBound;  // 25: xy = a circle round the prints (relative to the camera), z = radius
-    vec4  sandPos[32];  // xyz = ankle (relative to the camera), w = heading
-    vec4  sandMeta[32]; // x = foot (0 left), y = strength, z = scale, w = 1: the sole read from the boot
+    vec4  sandPos[64];  // 26..89: xyz = ankle (relative to the camera), w = heading
+    vec4  sandMeta[64]; // 90..153: x = foot (0 left), y = strength in the ground, z = scale, w = 1: the sole read from the boot
+    vec4  sandExtra[64]; // 154..217 (2026-12-12): x = strength in a dust drift (any ground), y = 1: a creature's round paw
+    vec4  waterPlanes[4]; // 218..221 (2026-12-12): the nearest water planes outdoors: xy = centre (relative), z = reach (0 none), w = height (relative)
 } cb;
 
 // UNOFFICIAL 2026-12-09 Footprints: the print's height (units of its depth: -1 pressed, + the pushed-up rim) at lp (units, the ankle's
 // frame: x along the foot, y to its left). The sole read from the worn boot, or a drawn one (an oval centred mid-foot).
-float SandHeight(vec2 lp, float slot, bool shaped, out float contact) {
+float SandHeight(vec2 lp, float slot, bool shaped, bool paw, out float contact) {
     contact = 0.0;
     float d;
-    if (shaped) {
+    if (paw) {	// (2026-12-12) a creature: a round pad 3.5 units across the ball of the foot
+        d = length(lp - vec2(3.0, 0.0)) - 3.5;
+        contact = 1.0 - smoothstep(-1.0, 0.2, d);
+    } else if (shaped) {
         const vec2 uv = (lp - vec2(-14.0, -20.0)) / max(cb.sandInfo.y, 1.0);
         if (uv.x <= 0.0 || uv.y <= 0.0 || uv.x >= 1.0 || uv.y >= 1.0) return 0.0;
-        const vec4 t = textureLod(sampler2D(t_footShapes, NVR_SAMPLER(pc.noiseSampler)), vec2((slot + uv.x) * 0.5, uv.y), 0.0);
-        contact = t.r;
+        const vec2 cuv = clamp(uv, vec2(0.5 / 64.0), vec2(1.0 - 0.5 / 64.0));
+        const vec4 t = textureLod(sampler2D(t_footShapes, NVR_SAMPLER(pc.noiseSampler)), vec2((slot + cuv.x) * 0.5, cuv.y), 0.0);
         d = (0.5 - t.g) * 16.0;
+        // (2026-12-12, owner: the edges "jagged / almost aliased") the wall from the smooth outline distance, slumping over ~1.4
+        // units (2 cm) like loose dirt; the sole's own value only where the sole lifts inside it (the arch, a raised heel)
+        contact = min(saturate(t.r * 1.3), 1.0 - smoothstep(-1.0, 0.4, d));
     } else {
         d = (length((lp - vec2(4.5, 0.0)) / vec2(12.5, 4.6)) - 1.0) * 4.6;
         contact = 1.0 - smoothstep(-1.2, 0.2, d);
@@ -63,16 +73,25 @@ float SandHeight(vec2 lp, float slot, bool shaped, out float contact) {
     return -contact + 0.35 * rim;
 }
 
-// The prints near W (P = relative to the camera): the ground's slope they add (world xy) and how pressed it is (0..1).
-bool SandPrints(vec3 P, out vec2 grad, out float pressed) {
-    grad = vec2(0.0); pressed = 0.0;
+// The prints near W (P = relative to the camera): the ground's slope they add (world xy), how pressed it is (0..1), and (2026-12-12,
+// owner: "some form of faux depth") how much of the sun the print's own wall hides from this point (0..1) and how far down the wall
+// it lies (0..1, for the walls' darker look). The shadow marches 6 steps toward the sun over the print's height at a deeper scale
+// than the normal's (2 cm at strength 1: a 1 cm print casts too short a shadow to see), so a low sun fills the sun-side wall's foot.
+// mode 0: the ground's strengths (sandMeta.y); 1: a dust drift's (sandExtra.x, any ground); 2: a drift on land, the part the ground's
+// own print did not take (sandExtra.x - sandMeta.y: on rock land all of it, on dirt none).
+bool SandPrints(vec3 P, int mode, out vec2 grad, out float pressed, out float shade, out float wall) {
+    grad = vec2(0.0); pressed = 0.0; shade = 0.0; wall = 0.0;
     const vec2 fromAll = P.xy - cb.sandBound.xy;
     if (dot(fromAll, fromAll) > cb.sandBound.z * cb.sandBound.z) return false;
     bool any = false;
-    const int n = min(int(cb.sandInfo.x + 0.5), 32);
+    const int n = min(int(cb.sandInfo.x + 0.5), 64);
     for (int i = 0; i < n; i++) {
         const vec4 sp = cb.sandPos[i];
-        const vec4 sm = cb.sandMeta[i];
+        vec4 sm = cb.sandMeta[i];
+        const bool paw = cb.sandExtra[i].y > 0.5;
+        if (mode == 1) sm.y = cb.sandExtra[i].x;
+        else if (mode == 2) sm.y = cb.sandExtra[i].x - sm.y;
+        if (sm.y <= 0.0) continue;
         const vec2 d = P.xy - sp.xy;
         const float sc = max(sm.z, 0.5);
         if (dot(d, d) > 900.0 * sc * sc || abs(P.z - sp.z) > 24.0) continue;
@@ -82,16 +101,48 @@ bool SandPrints(vec3 P, out vec2 grad, out float pressed) {
         const bool shaped = sm.w > 0.5;
         float c0, c1, c2;
         const float e = 0.6;
-        const float h0 = SandHeight(lp, sm.x, shaped, c0);
-        const float hx = SandHeight(lp + vec2(e, 0.0), sm.x, shaped, c1);
-        const float hy = SandHeight(lp + vec2(0.0, e), sm.x, shaped, c2);
-        const float depth = 0.75 * sm.y;   // ~1 cm deep at strength 1
+        const float h0 = SandHeight(lp, sm.x, shaped, paw, c0);
+        const float hx = SandHeight(lp + vec2(e, 0.0), sm.x, shaped, paw, c1);
+        const float hy = SandHeight(lp + vec2(0.0, e), sm.x, shaped, paw, c2);
+        const float depth = 2.0 * sm.y;    // ~3 cm deep at strength 1 (2026-12-12, owner: "too faint at the default settings": was 0.75)
         const vec2 gl = vec2(hx - h0, hy - h0) / (e * sc) * depth;
         grad += fwd * gl.x + left * gl.y;
         pressed = max(pressed, c0 * saturate(sm.y));
         any = true;
+        const vec3 L = cb.sunDir.xyz;
+        const float lh = length(L.xy);
+        if (c0 > 0.02 && cb.sunDir.w > 0.01 && L.z > 0.02 && lh > 0.05) {
+            const vec2 ls = vec2(dot(L.xy, fwd), dot(L.xy, left)) / lh;   // toward the sun, in the print's frame
+            const float rise = L.z / lh;                                  // the sun ray's climb per unit
+            const float deep = 2.4 * sm.y;                                // units of depth for the shadow (~3.4 cm at strength 1)
+            float occ = 0.0;
+            for (int k = 1; k <= 6; k++) {
+                const float t = float(k) * 1.4;                           // units along the ground (in the print's own scale)
+                float ck;
+                const float hk = SandHeight(lp + ls * t, sm.x, shaped, paw, ck);
+                occ = max(occ, (hk - h0) * deep - t * sc * rise);
+            }
+            shade = max(shade, saturate(occ / 0.5) * saturate(sm.y));
+        }
+        wall = max(wall, saturate(length(gl) * 1.6) * c0 * saturate(sm.y));
     }
+    const float gl2 = length(grad);
+    if (gl2 > 1.2) grad *= 1.2 / gl2;   // (overlapping prints, high strength: the wall's slope at most ~50 degrees)
     return any && (dot(grad, grad) > 1.0e-8 || pressed > 1.0e-3);
+}
+
+// (2026-12-12 SandDebug) the print whose centre (mid-foot) is nearest to P across the ground (any height), in units; -1 = none within r.
+int SandNearest(vec3 P, float r) {
+    int k = -1;
+    float best = r;
+    const int n = min(int(cb.sandInfo.x + 0.5), 64);
+    for (int i = 0; i < n; i++) {
+        const vec4 sp = cb.sandPos[i];
+        const float sc = max(cb.sandMeta[i].z, 0.5);
+        const float d = length(P.xy - (sp.xy + vec2(cos(sp.w), sin(sp.w)) * 4.5 * sc)) / sc;
+        if (d < best) { best = d; k = i; }
+    }
+    return k;
 }
 
 vec3 WSDecode(vec2 e) {
@@ -132,6 +183,42 @@ void main() {
     const ivec2 px = cb.viewport.xy + localPx;
 
     const vec4 albedo = texelFetch(t_albedoCopy, px, 0);
+
+    // (2026-12-12 SandDebug, test only; owner: the prints in the ground show nothing) a 10-unit disc at each print's centre, coloured by
+    // the FIRST gate of the print path the pixel fails, before any of them returns: white not a deferred pixel, red no material
+    // written, orange the print is over 24 units off this surface's height, magenta not ground (an object or another model), blue not
+    // known as outdoors, purple dropped by the ground texture check (kept only in this view), yellow the colour test calls it grass,
+    // cyan the print's height reads nothing here (its sole), green the print is applied. The position from the depth alone.
+    if (cb.sandInfo.z > 0.5 && cb.sandInfo.x > 0.5) {
+        const vec3 rayD = DDRay(vec2(px));
+        float vz = texelFetch(t_normals, px, 0).b * inversesqrt(max(dot(rayD, rayD), 1.0e-8));
+        if (cb.gamma.w > 0.5) {
+            const float raw = textureLod(sampler2D(t_depth, NVR_SAMPLER(pc.pointSampler)), (vec2(px) + 0.5) * cb.cam[5].zw, 0.0).x;
+            vz = cb.gamma.w > 1.5 ? DDViewZ(raw, cb.cam[2].w, cb.cam[4].w) : raw;
+        }
+        const vec3 Pd = rayD * vz;
+        const int k = SandNearest(Pd, 10.0);
+        if (k >= 0) {
+            const vec4 md = imageLoad(i_material, px);
+            const float mdl = floor(md.r + 0.01) - (floor(md.r + 0.01) > 15.5 ? 16.0 : 0.0);
+            vec3 c;
+            if (albedo.a <= 1.0001) c = vec3(1.0);
+            else if (md.r <= 0.5) c = vec3(1.0, 0.0, 0.0);
+            else if (abs(Pd.z - cb.sandPos[k].z) > 24.0) c = vec3(1.0, 0.5, 0.0);
+            else if (abs(mdl - 4.0) >= 0.5) c = vec3(1.0, 0.0, 1.0);
+            else if (cb.world.w <= 0.5) c = vec3(0.0, 0.2, 1.0);
+            else if (cb.sandMeta[k].y <= 0.0) c = vec3(0.5, 0.0, 1.0);
+            else if (1.0 - smoothstep(0.0, 0.05, albedo.g - albedo.r) <= 0.01) c = vec3(1.0, 1.0, 0.0);
+            else {
+                vec2 g0; float p0, s0, w0;
+                c = SandPrints(Pd, 0, g0, p0, s0, w0) ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 1.0, 1.0);
+            }
+            imageStore(i_scene, px, vec4(c * 0.6, imageLoad(i_scene, px).a));
+            if (albedo.a > 1.0001) imageStore(i_albedo, px, vec4(c * 0.6, albedo.a));
+            return;
+        }
+    }
+
     if (albedo.a <= 1.0001) return; // deferred pixels only (forward/sky keep their own lighting)
 
     const vec4 m = imageLoad(i_material, px);
@@ -167,8 +254,9 @@ void main() {
     if (distFade <= 1.0e-4) return;
     const vec3 W = cb.world.xyz + P;
 
-    const float origMetal = saturate((m.r - floor(m.r + 0.004)) / 0.49);
-    const float origRough = m.b < -1.5 ? -2.0 - m.b : (m.b < 0.0 ? 1.0 : m.b);
+    const float origMetal = isLand ? 0.0 : saturate((m.r - floor(m.r + 0.004)) / 0.484375);
+    const bool origMatte = (m.b < -1.5);
+    const float origRough = origMatte ? -2.0 - m.b : (m.b < 0.0 ? 1.0 : m.b);
     const bool hasN = abs(m.g) <= 1.001;
     const vec3 Ns = WSDecode(normals.rg);
     vec3 N = hasN ? WSDecode(m.ga) : Ns;
@@ -182,11 +270,13 @@ void main() {
     // UNOFFICIAL 2026-12-09 Footprints: the player's prints pressed into bare outdoor land (not grass: greener than red, no print). The
     // ground's normal takes the print's slopes (the deferred sun, after this pass, lights them); with no stored normal the sun's change
     // is baked into the colour. Pressed sand is a little darker.
+    float sandPressed = 0.0;	// (2026-12-12) how pressed the ground's print is here: the dust drift is pushed out of it too
+    bool sandTouched = false;
     if (sandHere) {
-        vec2 grad; float pressed;
+        vec2 grad; float pressed, shade, wall;
         const float bare = 1.0 - smoothstep(0.0, 0.05, albedo.g - albedo.r);
-        bool touched = false;
-        if (bare > 0.01 && SandPrints(P, grad, pressed)) {
+        if (bare > 0.01 && SandPrints(P, 0, grad, pressed, shade, wall)) {
+            sandPressed = pressed * bare;
             const vec3 Np = normalize(N - vec3(grad * bare, 0.0));
             if (!hasN && cb.sunDir.w > 0.01) {
                 const vec3 L = normalize(cb.sunDir.xyz);
@@ -194,11 +284,15 @@ void main() {
                 a *= mix(1.0, clamp(ratio, 0.5, 1.6), cb.sunDir.w);
             }
             N = Np;
-            a *= 1.0 - 0.10 * pressed * bare;
-            touched = true;
+            a *= 1.0 - 0.22 * pressed * bare;	// (2026-12-12: was 0.10, too faint)
+            // (2026-12-12) depth: the sun-side wall's shadow (in the colour: the sun pass after this cannot know it; scaled by the sun's
+            // strength so it is gone at night and in overcast), and the walls a little darker than the floor (less sky reaches them)
+            a *= 1.0 - 0.40 * shade * bare * cb.sunDir.w;
+            a *= 1.0 - 0.20 * wall * bare;
+            sandTouched = true;
         }
         if (landLocked || cb.sandInfo.w > 0.5) {
-            if (!touched) return;
+            if (!sandTouched) return;
             const vec4 sc0 = imageLoad(i_scene, px);
             imageStore(i_scene, px, vec4(sc0.rgb * (dot(a, kLumaW) / max(cLuma, 1.0e-4)), sc0.a));
             const vec2 e0 = hasN ? WSEncode(N) : m.ga;
@@ -303,12 +397,22 @@ void main() {
         detailVis = detailAmt;
     }
 
-    // 2. Waterline height-band masks
+    // 2. Waterline height-band masks. (2026-12-12, owner: "appear[s] on roads and different places instead of just by the shoreline":
+    // outdoors only within reach of a water plane, at that plane's height; the plane nearest in height when several reach here.
+    // Indoors (no planes sent) the one level, cb.water.x.)
     float wetBand = 0.0, mudW = 0.0, algaeW = 0.0, splashZone = 0.0;
-    if (cb.water.y > 0.001 && cb.water.x > -50000.0) {
-        const float hWater = P.z - cb.water.x + (nCoarse - 0.5) * 18.0 + (nMidFbm - 0.5) * 7.0;
+    float waterZ = cb.water.x;
+    float waterNear = cb.water.x > -50000.0 ? 1.0 : 0.0;
+    for (int i = 0; i < 4; i++) {
+        const vec4 wp = cb.waterPlanes[i];
+        if (wp.z <= 0.0) continue;
+        const float inside = 1.0 - smoothstep(wp.z - 256.0, wp.z, length(P.xy - wp.xy));
+        if (inside > 0.001 && (waterNear <= 0.001 || abs(P.z - wp.w) < abs(P.z - waterZ))) { waterZ = wp.w; waterNear = inside; }
+    }
+    if (cb.water.y > 0.001 && waterNear > 0.001) {
+        const float hWater = P.z - waterZ + (nCoarse - 0.5) * 18.0 + (nMidFbm - 0.5) * 7.0;
         if (hWater > -25.0 && hWater < 95.0) {
-            const float wScale = saturate(cb.water.y) * distFade;
+            const float wScale = saturate(cb.water.y) * distFade * waterNear;
             wetBand = smoothstep(-25.0, -2.0, hWater) * (1.0 - smoothstep(10.0, 34.0, hWater)) * wScale;
             splashZone = smoothstep(0.0, 18.0, hWater) * (1.0 - smoothstep(40.0, 85.0, hWater)) * wScale;
 
@@ -321,16 +425,63 @@ void main() {
         }
     }
 
-    // 3. Mojave crevice dust & ledge silt
+    // 3. Dust & sand drifts (2026-12-12, owner: "more sporadic instead of how it's somewhat uniform", "a mild amount of depth", "it
+    // shouldn't crawl up the sides of structures"). Was an even film over every face, walls and their grooves included. Now drifts in
+    // patches several metres across with bare ground between (two broad noise reads, ~8 m), each drift a low mound about a metre across
+    // (one smooth read, no fine octave: soft edges); only on faces turned to the sky by the smooth geometric normal, so a wall's bump map
+    // and grooves never take it. The mounds' slopes (four more reads, one noise texel, ~9.8 units, each side along the noise's own axes:
+    // a shorter step shows the linear filter's texel creases) bend the normal: the deferred sun after this pass lights them; with no stored normal the sun's change is baked into the colour (as the footprints do).
     float dustW = 0.0;
+    vec2 dustGrad = vec2(0.0);
     if (cb.weights.y > 0.001) {
-        const float dustEnv = cb.world.w > 0.5 ? (mix(1.0, 0.35, cb.fade.w) * (isLand ? 0.65 : 0.90)) : 0.45;
-        const float dustSeat = isLand ? (allCrevice * 0.95) : (cb.world.w > 0.5 ? max(allCrevice * 1.15, up * 0.70) : (allCrevice * 1.30 + up * 0.25));
-        const float dustBreak = nCoarse * 0.38 + nMidFbm * 0.30 + nFine * 0.20 + g0 * 0.12;
-        const float dustMask = smoothstep(0.46, 0.78, dustBreak + dustSeat * 0.34 - 0.16) * (1.0 - exposedEdge * 0.65);
-        const float metalDustGate = mix(1.0, saturate(0.20 + 0.80 * max(allCrevice, up)), metal);
-        dustW = saturate(cb.weights.y * 0.72) * dustEnv * dustMask * metalDustGate * distFade;
+        const float faceUp = smoothstep(0.45, 0.80, Ns.z);
+        if (faceUp > 0.001) {
+            const float patchN = textureLod(sampler3D(t_noise, NVR_SAMPLER(pc.noiseSampler)), w1 * 0.00016 + vec3(0.37, 0.21, 0.73), 0.0).g * 0.70
+                + textureLod(sampler3D(t_noise, NVR_SAMPLER(pc.noiseSampler)), w1 * 0.00050 + vec3(0.13, 0.59, 0.31), 0.0).b * 0.30;
+            const float patches = smoothstep(0.52, 0.64, patchN);
+            if (patches > 0.001) {
+                const float pBias = (patches - 0.5) * 0.25;
+                const vec3 qm = w1 * 0.0016 + vec3(0.81, 0.47, 0.13);
+                const float m0 = smoothstep(0.40, 0.68, textureLod(sampler3D(t_noise, NVR_SAMPLER(pc.noiseSampler)), qm, 0.0).g + pBias);
+                const vec3 du = vec3(1.0 / 64.0, 0.0, 0.0), dv = vec3(0.0, 1.0 / 64.0, 0.0);	// one texel of the 64^3 noise
+                const float mu1 = smoothstep(0.40, 0.68, textureLod(sampler3D(t_noise, NVR_SAMPLER(pc.noiseSampler)), qm + du, 0.0).g + pBias);
+                const float mu0 = smoothstep(0.40, 0.68, textureLod(sampler3D(t_noise, NVR_SAMPLER(pc.noiseSampler)), qm - du, 0.0).g + pBias);
+                const float mv1 = smoothstep(0.40, 0.68, textureLod(sampler3D(t_noise, NVR_SAMPLER(pc.noiseSampler)), qm + dv, 0.0).g + pBias);
+                const float mv0 = smoothstep(0.40, 0.68, textureLod(sampler3D(t_noise, NVR_SAMPLER(pc.noiseSampler)), qm - dv, 0.0).g + pBias);
+                const float T = 1.0 / (64.0 * 0.0016);	// that texel in units
+                const vec2 gq = vec2(mu1 - mu0, mv1 - mv0) / (2.0 * T);	// the slope along w1's x and y
+                const vec2 gw = vec2(0.8 * gq.x + 0.6 * gq.y, -0.6 * gq.x + 0.8 * gq.y);	// w1 = (0.8x - 0.6y, 0.6x + 0.8y, z): back to world x, y
+                const float dustEnv = cb.world.w > 0.5 ? (mix(1.0, 0.35, cb.fade.w) * (isLand ? 0.65 : 0.90)) : 0.45;
+                const float cover = saturate(smoothstep(0.0, 0.45, m0) * patches + allCrevice * 0.20 * patches);
+                const float metalGate = mix(1.0, 0.60, metal);
+                const float reach = faceUp * distFade * boundaryFeather;
+                dustW = saturate(cb.weights.y * 1.30) * dustEnv * cover * metalGate * (1.0 - exposedEdge * 0.50) * reach;
+                const float pileH = 4.0 * saturate(cb.weights.y * 1.8);	// units (about 6 cm) at full drift
+                dustGrad = gw * (pileH * patches * reach);
+                const float gl = length(dustGrad);
+                dustGrad *= gl > 0.45 ? 0.45 / gl : 1.0;
+            }
+        }
     }
+    // (2026-12-12, owner: "world surface dirt / sand still does not have prints") the prints in a drift on a road, rock or roof: the
+    // sole pushes the dust out (the surface under it shows through the pressed part), the drift's slope takes the print's walls and
+    // rim, and the walls' shadow and darker look as on the ground. Any ground: the drift is the dust, not the land texture under it.
+    float dustPrintShade = 0.0, dustPrintWall = 0.0;
+    // On land the ground's own print (above) already holds the slope and shade where the ground takes prints; the drift adds the rest.
+    if ((isStatic || isLand) && dustW > 0.02 && cb.sandInfo.x > 0.5) {
+        vec2 pg; float pp = 0.0, ps, pw;
+        const bool hit = SandPrints(P, isLand ? 2 : 1, pg, pp, ps, pw);
+        const float held = saturate(dustW * 2.5);	// how much drift there is to press
+        dustW *= 1.0 - 0.75 * max(pp, sandPressed);
+        if (hit) {
+            dustGrad += pg * held;
+            const float gTot = length(dustGrad);
+            if (gTot > 1.2) dustGrad *= 1.2 / gTot;
+            dustPrintShade = ps * held;
+            dustPrintWall = pw * held;
+        }
+    }
+    const float dustW0 = dustW;
 
     // 4. Exposed metal tarnish & pitted rust
     float tarnishW = 0.0, rustW = 0.0;
@@ -362,7 +513,6 @@ void main() {
     mossW *= (1.0 - wetBand * 0.50) * (1.0 - rustW * 0.65);
     rustW *= (1.0 - algaeW * 0.65) * (1.0 - mudW * 0.70);
 
-    dustW *= boundaryFeather;
     tarnishW *= boundaryFeather;
     rustW *= boundaryFeather;
     mossW *= boundaryFeather;
@@ -386,15 +536,26 @@ void main() {
     }
 
     // Composite normalized weathering deposits
-    if (dustW > 1.0e-3) {
+    dustGrad *= dustW0 > 1.0e-5 ? dustW / dustW0 : 0.0;	// what the other layers left of the drift
+    const bool dustBump = dot(dustGrad, dustGrad) > 1.0e-8;
+    if (dustW > 1.0e-3 || dustBump) {
         const vec3 outDustCol = mix(vec3(0.30, 0.23, 0.15), vec3(0.42, 0.33, 0.22), nFine);
         const vec3 rawDustCol = cb.world.w > 0.5 ? outDustCol : vec3(0.22, 0.21, 0.19);
         const vec3 dustCol = WSCoat(rawDustCol, cLuma, 0.45);
-        a = mix(a, dustCol, dustW * 0.42);
+        a = mix(a, dustCol, dustW * 0.62);
         rough = mix(rough, 0.90, dustW * 0.72);
         metal *= 1.0 - dustW * 0.65;
-        if (isStatic) N = normalize(mix(N, Ns, dustW * 0.25));
+        if (isStatic) N = normalize(mix(N, Ns, dustW * 0.45));	// the drift fills the texture's grooves
+        const vec3 Nd = normalize(N - vec3(dustGrad, 0.0));
+        if (!hasN && cb.sunDir.w > 0.01) {
+            const vec3 L = normalize(cb.sunDir.xyz);
+            const float ratio = (0.35 + max(dot(Nd, L), 0.0)) / (0.35 + max(dot(N, L), 0.0));
+            a *= mix(1.0, clamp(ratio, 0.5, 1.6), cb.sunDir.w);
+        }
+        N = Nd;
     }
+    a *= 1.0 - 0.40 * dustPrintShade * cb.sunDir.w;	// (2026-12-12) the drift prints' sun-side wall shadow and walls
+    a *= 1.0 - 0.20 * dustPrintWall;
 
     if (rustW > 1.0e-3) {
         const vec3 rawRustCol = mix(vec3(0.075, 0.030, 0.014), vec3(0.175, 0.068, 0.024), saturate(g0 * 0.50 + nFine * 0.50));
@@ -441,7 +602,7 @@ void main() {
 
     // Ambient re-lighting on i_scene + DebugView
     const float chg = dot(abs(a - albedo.rgb), vec3(1.0)) + abs(metal - origMetal) + abs(rough - origRough);
-    if (chg <= 1.0e-4 && cb.water.w <= 0.5 && !(hasN && detailVis > 1.0e-4) && !(hasN && sandHere)) return;
+    if (chg <= 1.0e-4 && cb.water.w <= 0.5 && !(hasN && detailVis > 1.0e-4) && !(hasN && sandTouched) && !(hasN && dustBump)) return;
 
     vec4 scene = vec4(0.0);
     float outSceneChg = 0.0;
@@ -479,6 +640,16 @@ void main() {
     }
 
     const vec2 e = hasN ? WSEncode(N) : m.ga;
+    const float outMatR = isLand ? m.r : (model + specular + 0.484375 * saturate(metal));
+    const float outMatB = (origMatte && wetBand <= 0.1) ? (-2.0 - saturate(rough)) : saturate(rough);
     imageStore(i_albedo, px, vec4(a, albedo.a));
-    imageStore(i_material, px, vec4(model + specular + 0.49 * saturate(metal), e.x, saturate(rough), e.y));
+    imageStore(i_material, px, vec4(outMatR, e.x, outMatB, e.y));
+    if (pc.pad1 != 0u) {
+        const vec4 curP = imageLoad(i_payload, px);
+        if (HasMaterialPayload(curP)) {
+            float pm, pr, pao, pf0;
+            DecodeMaterialPayload(curP, pm, pr, pao, pf0);
+            imageStore(i_payload, px, EncodeMaterialPayload(metal, rough, pao, pf0));
+        }
+    }
 }

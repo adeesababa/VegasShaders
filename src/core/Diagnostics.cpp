@@ -1065,7 +1065,7 @@ namespace {
 	std::string UpscalingText(unsigned frame) {
 		SettingManager* s = TheSettingManager;
 		TAAEffect* taa = TheShaderManager->Effects.TAA;
-		const char* names[] = { "FSR 3.1", "DLSS" };
+		const char* names[] = { "Fast TSR", "DLSS", "FSR 3.1" };
 		const int up = taa ? taa->FSRSettings.Upscaler : -1;
 		const bool taaOn = taa && taa->Enabled;
 		const bool fsrOn = taaOn && taa->FSRSettings.Enabled;
@@ -1073,7 +1073,7 @@ namespace {
 		if (taa && taa->StatusSlot >= 0 && taa->StatusSlot < SlotCount) taaState = StateText(Slots[taa->StatusSlot], frame);
 		char text[400];
 		_snprintf_s(text, _TRUNCATE, "%s, RenderScale %.2f, DLSS Ray Reconstruction %s, SMAA %s | TAA that frame: %s | temporal resolve %s, history %s",
-			!taaOn ? "none (TAA off)" : !fsrOn ? "TAA" : (up >= 0 && up <= 1 ? names[up] : "FSR / DLSS"), fsrOn ? taa->FSRSettings.RenderScale : 1.0f,
+			!taaOn ? "none (TAA off)" : !fsrOn ? "TAA" : (up >= 0 && up <= 2 ? names[up] : "FSR / DLSS"), fsrOn ? taa->FSRSettings.RenderScale : 1.0f,
 			s->GetSettingI("Shaders.TAA.DLSS", "RayReconstruction") ? "on" : "off", s->GetSettingI("Shaders.SMAA.Status", "Enabled") ? "on" : "off",
 			taaState.c_str(), TemporalBackbone::TemporalResolve() ? "on" : "off", TemporalBackbone::HistoryValid() ? "valid" : "reset this frame");
 		return text;

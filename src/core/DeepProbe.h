@@ -1182,8 +1182,10 @@ namespace DeepProbe {
 
 			if (exclMod >= 0) {
 				d.exclSamples[exclMod][t]++;
-				d.bucketModSamples[exclMod][bucket]++;
-				if (inKernel) d.modKernelSamples[exclMod]++;
+				if (t == 0) {
+					d.bucketModSamples[exclMod][bucket]++;
+					if (inKernel) d.modKernelSamples[exclMod]++;
+				}
 				if (d.modRole[exclMod] == rGame && t == 0 && exclAddr >= d.modBase[exclMod]) {
 					const DWORD rva = exclAddr - d.modBase[exclMod];
 					// key = (bucket << 24) | rva: bucket <= kBucketCount < 128, so the key is positive; rva 0 (the PE header) is never code

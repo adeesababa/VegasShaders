@@ -60,12 +60,20 @@ namespace {
 
 	// UNOFFICIAL 2026-11-17 the cull pass's cloud map (GpuGrassCull.comp t_cloud): the volumetric clouds' shadow map while it is made; otherwise
 	// the depth buffer stands in (bound, never read: the frame block's strength is 0 then), as the strands' flashlight map does
+	IDirect3DBaseTexture9* FallbackTex() {
+		if (TheShaderManager->Effects.CombineDepth && TheShaderManager->Effects.CombineDepth->Textures.CombinedDepthTexture)
+			return TheShaderManager->Effects.CombineDepth->Textures.CombinedDepthTexture;
+		if (TheTextureManager && TheTextureManager->DepthTexture)
+			return TheTextureManager->DepthTexture;
+		std::string depthName = "TESR_DepthBuffer";
+		IDirect3DBaseTexture9** slot = TheTextureManager ? TheTextureManager->GetTextureSlotByName(depthName) : nullptr;
+		return slot ? *slot : nullptr;
+	}
+
 	IDirect3DBaseTexture9* CloudMap() {
 		VolumetricCloudsEffect* clouds = TheShaderManager->Effects.VolumetricClouds;
 		if (clouds && clouds->rtMapValid && clouds->Textures.ShadowTexture) return clouds->Textures.ShadowTexture;
-		std::string depthName = "TESR_DepthBuffer";
-		IDirect3DBaseTexture9** slot = TheTextureManager->GetTextureSlotByName(depthName);
-		return slot ? *slot : nullptr;
+		return FallbackTex();
 	}
 
 	ID3D9NvrExtGeometry*		Geometry = nullptr;
@@ -612,7 +620,9 @@ namespace {
 			if (hizInfo.active) {
 				const auto& pv = hizInfo.prevView;
 				const float w0 = (float)hizInfo.lvl[0].w, h0 = (float)hizInfo.lvl[0].h;
-				const float fu = w0 / (pv.r - pv.l), fv = h0 / (pv.t - pv.b);
+				const float effW = hizInfo.rectW > 0 ? (float)hizInfo.rectW * 0.125f : w0;
+				const float effH = hizInfo.rectH > 0 ? (float)hizInfo.rectH * 0.125f : h0;
+				const float fu = effW / (pv.r - pv.l), fv = effH / (pv.t - pv.b);
 				hizPush.origin[0] = hizInfo.camDelta[0]; hizPush.origin[1] = hizInfo.camDelta[1]; hizPush.origin[2] = hizInfo.camDelta[2]; hizPush.origin[3] = 1.0f;
 				hizPush.side[0] = pv.side[0] * fu; hizPush.side[1] = pv.side[1] * fu; hizPush.side[2] = pv.side[2] * fu; hizPush.side[3] = -pv.l * fu;
 				hizPush.up[0] = pv.up[0] * (-fv); hizPush.up[1] = pv.up[1] * (-fv); hizPush.up[2] = pv.up[2] * (-fv); hizPush.up[3] = pv.t * fv;
@@ -686,7 +696,7 @@ namespace {
 			// UNOFFICIAL 2026-11-04 the flashlight's shadow map for the fragment shader (bound always; read only while the frame block says it is
 			// there); without it at all (no ShadowsExteriors) the depth buffer stands in, never read
 			IDirect3DBaseTexture9* spotShadow = TheShaderManager->Effects.ShadowsExteriors ? TheShaderManager->Effects.ShadowsExteriors->Textures.ShadowSpotlightTexture[0] : nullptr;
-			if (!spotShadow) { std::string depthName = "TESR_DepthBuffer"; IDirect3DBaseTexture9** slot = TheTextureManager->GetTextureSlotByName(depthName); spotShadow = slot ? *slot : nullptr; }
+			if (!spotShadow) spotShadow = FallbackTex();
 			const NVR_EXT_RESOURCE_BINDING drawRes[] = {
 				{ SlotFrame,  NVR_EXT_BIND_UNIFORM_BUFFER, FrameBuf, 0, 0, 0, FALSE },
 				{ SlotDraws,  NVR_EXT_BIND_STORAGE_BUFFER, DrawBuf, 0, 0, 0, FALSE },

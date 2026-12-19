@@ -64,9 +64,10 @@ PS_OUTPUT main(PS_INPUT pa, float2 outerVPos : VPOS) {
     float sun_luma = luma(lin_sun_color) * is_day_time;
 
     float3 surface_normal = getWaveTexture(pa, flat_dist, TESR_WaveParams).xyz;
-    float refraction_coeff = ((saturate(flat_dist * 0.002) * (-4 + VarAmounts.w)) + 4);
+    float refraction_coeff = ((saturate(flat_dist * 0.002) * (-4 + VarAmounts.w)) + 4) * TESR_WaterSettings.w;
     float4 reflection_pos = getReflectionSamplePosition(pa, surface_normal, refraction_coeff);
-    float4 refl_c = getRTWaterReflection(pa, surface_normal, eye_direction, refraction_coeff, linearize(tex2Dproj(ReflectionMap, reflection_pos)), lin_horizon_color);
+    float4 planar_refl = (TESR_RTWaterData.x > 0.5f && TESR_RTWaterData.y > 0.5f) ? float4(0.0f, 0.0f, 0.0f, 1.0f) : linearize(tex2Dproj(ReflectionMap, reflection_pos));
+    float4 refl_c = getRTWaterReflection(pa, surface_normal, eye_direction, refraction_coeff, planar_refl, lin_horizon_color);
 
     float4 pix = linearize(TESR_WaterLODColor) * sun_luma; // UNOFFICIAL LOD seam: same constant as the closeup water's fade target
     // color = getDiffuse(surfaceNormal, TESR_SunDirection.xyz, eyeDirection, distance, linHorizonColor, color);

@@ -211,13 +211,6 @@
     #define SHADOW_CLOUD_IN 1   // UNOFFICIAL 2026-11-04 ForwardCloudShadows (Includes/Shadow.hlsl): the clouds' shadow on the sun term (always compiled in; its strength switches it live)
 #endif
 #include "includes/Shadow.hlsl"	// shared code
-// 2026-11-04 dust on top surfaces ([Shaders.PBR.Dust], Includes/ObjectDust.hlsl): compiled in only when on at startup (DUST_ON).
-#ifndef DUST_ON
-    #define DUST_ON 0
-#endif
-#if defined(PS) && DUST_ON
-#include "includes/ObjectDust.hlsl"
-#endif
 // UNOFFICIAL 2026-11-04 Wetness Effects (Includes/Wetness.hlsl; as ObjectTemplate.hlsl): the sunlit passes of the material get the water
 // layer. c146-c157 (the sun cross-fade's), the cover map on s12 (free outdoors).
 // UNOFFICIAL 2026-11-20 DeferredWetness step 2 (as ObjectTemplate.hlsl OBJ_WET_DEFERRED): the lighting-free record with DEFERRED_WETNESS has no
@@ -810,10 +803,6 @@ PS_OUTPUT main(PS_INPUT pin)
 #else
     float3 sunShadowNormal = GetShadowGeometricNormal(pin.shadowWorldPos.xyz);
 #endif
-#if DUST_ON && !defined(ONLY_LIGHT) && !defined(ONLY_SPECULAR) && !defined(NO_LIGHT)
-    // 2026-11-04 dust on top surfaces (Includes/ObjectDust.hlsl): rocks and cliffs, on the decoded colour, before any lighting
-    albedoPx.rgb = DustCover(albedoPx.rgb, sunShadowNormal, pin.shadowWorldPos.xyz, PAR_WP_PRESENT(pin.shadowWorldPos.w));
-#endif
     float shadowWorldPosValid = PAR_WP_PRESENT(pin.shadowWorldPos.w) ? 1.0f : 0.0f;
 
     #if defined(PAR_LIT) && !defined(PAR_LAMP_FIRST)
@@ -841,6 +830,7 @@ PS_OUTPUT main(PS_INPUT pin)
             BridgeSetup(nmap.a, glossPower);	// UNOFFICIAL 2026-11-05 VanillaBridge (Object.hlsl)
         #endif
         float rough = HudRainRoughness(getRoughness(nmap.a));	// UNOFFICIAL: wet under the rain drops
+        rough = SpecularAA(nmap.xyz, rough);	// match ObjectTemplate geometric specular AA
         SetDiffuseEnergyKeep(nmap.xyz, pin.viewDir.xyz, rough);	// UNOFFICIAL 2026-10-16 EnergySplit (Includes/PBR.hlsl): once per pixel, every lamp reuses it
         #if CAPTURED_NORMALS_ON >= 4 && !defined(DIFFUSE) && !defined(ONLY_SPECULAR)
             // UNOFFICIAL 2026-11-14 GBufferV2 (Includes/CapturedNormals.hlsl): the normal-mapped normal in world axes through the screen-derivative
@@ -940,7 +930,7 @@ PS_OUTPUT main(PS_INPUT pin)
 
     // UNOFFICIAL 2026-11-23 DecoupleGlowMaps: attenuate scene lighting on glowing texels so ambient/light scales don't wash out glow maps.
     #ifdef SI
-        float3 glowRaw = tex2D(GlowMap, pin.texc.xy).rgb * EmittanceColor.rgb;
+        float3 glowRaw = tex2D(GlowMap, offsetUV.xy).rgb * EmittanceColor.rgb;
         float glowDecouple = GlowDecoupleMask(glowRaw);
         litSum = litSum * (1.0f - glowDecouple) + albedoPx.rgb * LinColor(glowRaw) * GlowScaleFactor();
     #endif

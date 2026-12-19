@@ -101,12 +101,28 @@ namespace LampFixtures {
 		return false;
 	}
 
-	// The model file of a placed object's base form, where New Vegas keeps one we know the layout of (statics, lights).
+	// The model file of a placed object's base form across FNV 1.4.0.525 form types that carry a TESModelTextureSwap.
+	// Offsets relative to TESForm* (verified against retail FNV layout):
+	//   STAT (0x20), MSTT (0x22, TESObjectSTAT subobject at TESForm*): +0x30
+	//   LIGH (0x1E), ACTI (0x15), FURN (0x27, derives from ACTI), MISC (0x1F): +0x3C
+	//   CONT (0x1B): +0x48
 	inline const char* ModelPath(TESForm* base) {
 		if (!base) return nullptr;
-		if (base->formType == TESForm::FormType::kFormType_Stat) return static_cast<TESObjectSTAT*>(base)->model.nifPath.m_data;
-		if (base->formType == TESForm::FormType::kFormType_Light) return static_cast<TESObjectLIGH*>(base)->modelSwap.nifPath.m_data;
-		return nullptr;
+		const char* raw = reinterpret_cast<const char*>(base);
+		switch (base->formType) {
+		case TESForm::FormType::kFormType_Stat:
+		case TESForm::FormType::kFormType_MoveableStatic:
+			return reinterpret_cast<const TESModelTextureSwap*>(raw + 0x30)->nifPath.m_data;
+		case TESForm::FormType::kFormType_Light:
+		case TESForm::FormType::kFormType_Activator:
+		case TESForm::FormType::kFormType_Furniture:
+		case TESForm::FormType::kFormType_Misc:
+			return reinterpret_cast<const TESModelTextureSwap*>(raw + 0x3C)->nifPath.m_data;
+		case TESForm::FormType::kFormType_Container:
+			return reinterpret_cast<const TESModelTextureSwap*>(raw + 0x48)->nifPath.m_data;
+		default:
+			return nullptr;
+		}
 	}
 
 	struct Answer { float x, y, z; unsigned generation; float distance; };
@@ -212,7 +228,16 @@ namespace LampFixtures {
 					models.push_back({ rootBound->Center.x, rootBound->Center.y, rootBound->Center.z, rootBound->Radius, root, {}, path && *path ? path : root->m_pcName });
 					hash = (hash ^ (UInt64)(SInt64)(rootBound->Center.x * 8.0f + rootBound->Center.y * 32.0f + rootBound->Center.z * 128.0f)) * 1099511628211ull;
 				}
-				const bool fixtureForm = !exteriorScan && WantFixtures && path && *path && rootBound && rootBound->Radius > 0.0f && rootBound->Radius <= MaxLampModel;
+				// UNOFFICIAL SkipOwnFixture: small placed fixtures (STAT/LIGH/MSTT/ACTI/FURN/MISC/CONT or lamp-named roots),
+				// plus small lamp-named sub-meshes baked into large (> MaxLampModel) room kits.
+				const UInt8 ft = ref->baseForm->formType;
+				const char* label = (path && *path) ? path : root->m_pcName;
+				const bool isStatOrLight = ft == TESForm::FormType::kFormType_Stat || ft == TESForm::FormType::kFormType_Light || ft == TESForm::FormType::kFormType_MoveableStatic;
+				const bool isNamedFixtureType = ft == TESForm::FormType::kFormType_Activator || ft == TESForm::FormType::kFormType_Furniture ||
+					ft == TESForm::FormType::kFormType_Misc || ft == TESForm::FormType::kFormType_Container || ft == TESForm::FormType::kFormType_StaticCollection;
+				const bool fixtureForm = !exteriorScan && WantFixtures && label && *label && rootBound && rootBound->Radius > 0.0f && rootBound->Radius <= MaxLampModel &&
+					(isStatOrLight || (isNamedFixtureType && LampName(label)));
+				const bool scanKitSubFixtures = !exteriorScan && WantFixtures && !fixtureForm && rootBound && rootBound->Radius > MaxLampModel;
 				bool refGlows = false;
 				refGeometries.clear();
 				stack.clear();
@@ -230,6 +255,20 @@ namespace LampFixtures {
 						}
 						const float emit = Emission(geo);
 						if (fixtureForm) { refGeometries.push_back(geo); if (emit >= 0.25f) refGlows = true; }
+						else if (scanKitSubFixtures) {
+							// Small lamp bezel/housing sub-mesh baked into a large room-kit NIF: skip it only for the lamp sitting right at it.
+							if (NiBound* b = geo->GetWorldBound(); b && b->Radius > 0.0f && b->Radius <= 64.0f) {
+								const bool subLampNamed = LampName(geo->m_pcName) || (geo->m_parent && geo->m_parent != root && LampName(geo->m_parent->m_pcName));
+								if (subLampNamed) {
+									const int index = (int)fixtures.size();
+									const char* subName = LampName(geo->m_pcName) ? geo->m_pcName : geo->m_parent->m_pcName;
+									fixtures.push_back({ b->Center.x, b->Center.y, b->Center.z, b->Radius, root, subName, 'S' });
+									fixtureOf[geo] = index;
+									fixtureHash = (fixtureHash ^ (UInt64)(SInt64)(b->Center.x * 8.0f + b->Center.y * 32.0f + b->Center.z * 128.0f) ^
+										(1ull << 48)) * 1099511628211ull;
+								}
+							}
+						}
 						if (emit < 0.25f) continue;
 						NiBound* bound = geo->GetWorldBound();
 						if (!bound || !(bound->Radius > 0.0f) || bound->Radius > MaxLampPart) continue;
@@ -241,11 +280,11 @@ namespace LampFixtures {
 						for (int i = 0; i < node->m_children.end; i++) stack.push_back(node->m_children.data[i]);
 				}
 				if (fixtureForm && !refGeometries.empty()) {
-					const bool named = LampName(path);
-					if (!isLightForm && !named) refGlows = refGlows && rootBound->Radius <= MaxGlowFixture;
+					const bool named = LampName(label);
+					if (!isLightForm && !named) refGlows = isStatOrLight && refGlows && rootBound->Radius <= MaxGlowFixture;
 					if (isLightForm || named || refGlows) {
 						const int index = (int)fixtures.size();
-						fixtures.push_back({ rootBound->Center.x, rootBound->Center.y, rootBound->Center.z, rootBound->Radius, root, path, isLightForm ? 'L' : named ? 'N' : 'G' });
+						fixtures.push_back({ rootBound->Center.x, rootBound->Center.y, rootBound->Center.z, rootBound->Radius, root, label, isLightForm ? 'L' : named ? 'N' : 'G' });
 						fixtureRoots[root] = index;
 						for (NiGeometry* g : refGeometries) fixtureOf[g] = index;
 						fixtureHash = (fixtureHash ^ (UInt64)(SInt64)(rootBound->Center.x * 8.0f + rootBound->Center.y * 32.0f + rootBound->Center.z * 128.0f) ^
@@ -320,6 +359,7 @@ namespace LampFixtures {
 	}
 
 	inline int ModelIndexOf(const NiGeometry* geo) { auto it = ModelOf.find(geo); return it == ModelOf.end() ? -1 : it->second; }
+	inline int FixtureIndexOf(const NiGeometry* geo) { auto it = FixtureOf.find(geo); return it == FixtureOf.end() ? -1 : it->second; }
 
 	// UNOFFICIAL NoShadowLampModels (2026-10-27, [Shaders.ShadowsInteriors.Forward]): lamp models whose file name holds one of these
 	// words (comma separated, any case; default "lantern") cast NO shadow for any light within LampModelDistance of them, their OWN

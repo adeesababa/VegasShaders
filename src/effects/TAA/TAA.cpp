@@ -69,7 +69,19 @@ void TAAEffect::UpdateSettings() {
 	{ SettingManager::Configuration::ConfigNode node; Settings.BackboneReset = !TheSettingManager->Config.FillNode(&node, "Shaders.TAA.Main", "BackboneReset") || node.BoolValue; }
 	// UNOFFICIAL 2026-11-21: 1st-person viewmodel sub-pixel jitter + per-pixel motion vectors (default on; missing key reads as on).
 	{ SettingManager::Configuration::ConfigNode node; Settings.WeaponAA = !TheSettingManager->Config.FillNode(&node, "Shaders.TAA.Main", "WeaponAA") || node.BoolValue; }
-	const bool dlss = TheSettingManager->GetSettingI("Shaders.TAA.DLSS", "Enabled") != 0;
+	const bool dlssKey = TheSettingManager->GetSettingI("Shaders.TAA.DLSS", "Enabled") != 0;
+	const bool fsrKey = TheSettingManager->GetSettingI("Shaders.TAA.FSR", "Enabled") != 0;
+	int upscaler = -1;
+	{
+		SettingManager::Configuration::ConfigNode upNode;
+		if (TheSettingManager->Config.FillNode(&upNode, "Shaders.TAA.Upscale", "Upscaler")) {
+			upscaler = std::clamp(TheSettingManager->GetSettingI("Shaders.TAA.Upscale", "Upscaler"), 0, 2);
+		}
+	}
+	if (upscaler < 0) {
+		upscaler = dlssKey ? 1 : (fsrKey ? 2 : 0);
+	}
+	const bool dlss = (upscaler == 1);
 	if (dlss && !Settings.WeaponAA) {
 		static bool warnedWeaponAa = false;
 		if (!warnedWeaponAa) {
@@ -78,30 +90,39 @@ void TAAEffect::UpdateSettings() {
 		}
 	}
 
-	// UNOFFICIAL 2026-10-26 (NVR DXVK): FSR 2 as the resolve. All three read as 0 (off) when missing.
-	// UNOFFICIAL 2026-10-27 (user: "give dlss its own tab like fsr does ... toggling one disables the other"): [Shaders.TAA.DLSS]
-	// Enabled runs the same upscaler stage with DLSS; FSR and DLSS are either/or (the menu switches the other off; a file with both
-	// on gets DLSS).
-	FSRSettings.Enabled = dlss || TheSettingManager->GetSettingI("Shaders.TAA.FSR", "Enabled") != 0;
-	FSRSettings.Sharpness = std::clamp(TheSettingManager->GetSettingF("Shaders.TAA.FSR", "Sharpness"), 0.0f, 1.0f);
+	// Upscaler = 0: Fast TSR (never hijacked by FSR.Enabled), 1: NVIDIA DLSS, 2: AMD FSR 3.1 (auto-enabled when selected).
+	FSRSettings.Upscaler = upscaler;
+	FSRSettings.Enabled = true;
+	{
+		SettingManager::Configuration::ConfigNode sharpNode;
+		const char* sharpSec = (upscaler == 0 && TheSettingManager->Config.FillNode(&sharpNode, "Shaders.TAA.Upscale", "Sharpness"))
+			? "Shaders.TAA.Upscale" : "Shaders.TAA.FSR";
+		FSRSettings.Sharpness = std::clamp(TheSettingManager->GetSettingF(sharpSec, "Sharpness"), 0.0f, 1.0f);
+	}
 	FSRSettings.WeaponReactive = std::clamp(TheSettingManager->GetSettingF("Shaders.TAA.FSR", "WeaponReactive"), 0.0f, 1.0f);
-	// UNOFFICIAL 2026-10-27 RenderScale (TAAUpscale.cpp). A missing key reads as 0, which means off (1) here, not "nothing".
-	const float scale = TheSettingManager->GetSettingF(dlss ? "Shaders.TAA.DLSS" : "Shaders.TAA.FSR", "RenderScale");
-	// UNOFFICIAL 2026-10-27 (user: "0.1 should look pretty compressed, yet it does not"): down to 0.33, FSR 2's and DLSS's lowest
-	// ("Ultra Performance", 3x per axis); below that neither is made to work. Was 0.5.
+	float scale = 1.0f;
+	{
+		SettingManager::Configuration::ConfigNode scaleNode;
+		if (TheSettingManager->Config.FillNode(&scaleNode, "Shaders.TAA.Upscale", "RenderScale"))
+			scale = TheSettingManager->GetSettingF("Shaders.TAA.Upscale", "RenderScale");
+		else if (upscaler == 1)
+			scale = TheSettingManager->GetSettingF("Shaders.TAA.DLSS", "RenderScale");
+		else if (upscaler == 2)
+			scale = TheSettingManager->GetSettingF("Shaders.TAA.FSR", "RenderScale");
+	}
+	// Down to 0.33, FSR / DLSS / TSR's lowest ("Ultra Performance", 3x per axis).
 	FSRSettings.RenderScale = scale > 0.0f ? std::clamp(scale, 0.33f, 1.0f) : 1.0f;
-	FSRSettings.Upscaler = dlss ? 1 : 0;
-	// UNOFFICIAL 2026-10-29: every change of the upscaler or of its RenderScale says so (the RenderScale lines below only come from the
-	// upscaling path: a switch to a RenderScale of 1 -- native resolution, TAA / FSR as anti-aliasing only -- was silent).
 	{
 		static int loggedUpscaler = -1; static float loggedScale = -1.0f; static bool loggedEnabled = false;
 		if (FSRSettings.Upscaler != loggedUpscaler || FSRSettings.RenderScale != loggedScale || FSRSettings.Enabled != loggedEnabled) {
+			const char* upscalerLabel = !FSRSettings.Enabled ? "TAA's own resolve" :
+				FSRSettings.Upscaler == 1 ? "DLSS (helper; FSR 3.1 while it cannot run)" :
+				FSRSettings.Upscaler == 2 ? "FSR 3.1" : "Fast TSR";
 			if (loggedUpscaler >= 0 || FSRSettings.Enabled)
-				Logger::Log("UNOFFICIAL TAA: %s, RenderScale %.2f (%s)%s", !FSRSettings.Enabled ? "TAA's own resolve" :
-					FSRSettings.Upscaler == 1 ? "DLSS (helper; FSR 3.1 while it cannot run)" : "FSR 3.1",
+				Logger::Log("UNOFFICIAL TAA: %s, RenderScale %.2f (%s)%s", upscalerLabel,
 					FSRSettings.RenderScale, FSRSettings.RenderScale < 1.0f ? "upscaled" : "native resolution, no upscale",
 					FSRSettings.Enabled && FSRSettings.RenderScale >= 1.0f && loggedScale > 0.0f && loggedScale < 1.0f ?
-					" -- was upscaled before: each of [Shaders.TAA.FSR] and [Shaders.TAA.DLSS] has its own RenderScale" : "");
+					" -- was upscaled before: each upscaler mode has its own RenderScale" : "");
 			loggedUpscaler = FSRSettings.Upscaler; loggedScale = FSRSettings.RenderScale; loggedEnabled = FSRSettings.Enabled;
 		}
 	}
@@ -173,7 +194,13 @@ void TAAEffect::UpdateSettings() {
 		// UNOFFICIAL 2026-11-15 (rt-denoise-inputs, docs/next/RT-DENOISE-INPUTS.md) test only, live: PSR motion at flat path-traced mirrors (a missing key: off)
 		RRSettings.MirrorMotion = TheSettingManager->Config.FillNode(&node, "Main.Main.RayTracing", "RRMirrorMotion") && node.BoolValue;
 	}
-	if (!Enabled || !dlss) Upscaler::Dlss()->ReleaseResources();
+	if (!Enabled || FSRSettings.Upscaler != 1) Upscaler::Dlss()->ReleaseResources();
+	if (!Enabled || FSRSettings.Upscaler != 0 || FSRSettings.RenderScale >= 0.999f) TsrReleaseResources();
+	if (!Enabled || FSRSettings.Upscaler == 0) {
+		Upscaler::Fsr31()->ReleaseResources();
+		FSRReleaseResources();
+	}
+	if (!Enabled || FSRSettings.Upscaler != 0 || FSRSettings.RenderScale < 0.999f) NativeTaaReleaseResources();
 }
 
 // Texture mip LOD bias on every sampler while the jittered world draws. Averaging jittered frames
@@ -185,6 +212,7 @@ void TAAEffect::SetMipBias(float bias) {
 	DWORD value = *(DWORD*)&bias;
 	for (DWORD sampler = 0; sampler < 16; sampler++)
 		TheRenderManager->device->SetSamplerState(sampler, D3DSAMP_MIPMAPLODBIAS, value);
+	SharedDrawState::StateEpochBump();
 }
 
 void TAAEffect::UpdateConstants() {
@@ -588,7 +616,7 @@ void TAAEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget
 
 	// UNOFFICIAL 2026-10-26 (NVR DXVK): FSR 2 as the resolve when [Shaders.TAA.FSR] Enabled and the extension is there. Each path
 	// keeps its own history, so switching between them starts from scratch.
-	const bool useFSR = !afterUpscale && !RenderScaleTempSkipped() && FSRWanted();	// (SmoothEffects / temporary RenderScale skip: TAA's own resolve avoids reallocating native FSR buffers)
+	const bool useFSR = !afterUpscale && !RenderScaleTempSkipped() && FSRSettings.Upscaler != 0 && FSRWanted();	// (Fast TSR uses pre-tonemap compute or TAA's resolve; SmoothEffects / temp skip use TAA's resolve)
 	const bool hadHistory = historyValid;	// UNOFFICIAL 2026-11-01 (Diag)
 	if (useFSR != lastPathFSR || lastPathPreTonemap) { if (historyValid) SessionLog::HistoryReset("TAA", "path switch (TAA / FSR)"); historyValid = false; }
 

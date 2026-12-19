@@ -141,6 +141,7 @@ public:
 	UINT				smoothComputeFrames = 0;
 	bool	SmoothCompute(IDirect3DDevice9* Device, IDirect3DSurface9* Target, UINT Width, UINT Height);
 	void	SmoothComputeRelease();
+	void	OnDeviceLost(bool shutdown = false);
 	IDirect3DTexture9*	statsTexture = nullptr;			// per sample: light, the occlusion's darkening, the bounce (luma)
 	IDirect3DSurface9*	statsSurface = nullptr;
 	IDirect3DTexture9*	balanceTexture[2] = {};		// x: the bounce's scale (eased), yzw: the averages
@@ -169,13 +170,14 @@ public:
 	bool				gridScreenValid = false;
 	double				gridScreenOrigin[3] = {};	// the grid corner the memory was stored for
 	bool				gridSunActive = false;		// the sun map feeds the grid now (outdoors, sun up; set by WantsGridSunMap)
-	bool	GridMoveOrDue();						// works the grid's corner out; true when it is time to update
+	bool	GridMoveOrDue(bool isSun, const D3DXVECTOR3* sunDir = nullptr, bool* outNeedSunMap = nullptr);	// works the grid's corner out with hysteresis; true when due
 	IDirect3DTexture9*	gridSunTexture = nullptr;	// R32F depth from the sun
 	IDirect3DSurface9*	gridSunSurface = nullptr;
 	IDirect3DSurface9*	gridSunDepth = nullptr;
 	IDirect3DTexture9*	gridSunColorTexture = nullptr;	// A8R8G8B8: the sunlit surfaces' own colours (ShadowGridColor.pso)
 	IDirect3DSurface9*	gridSunColorSurface = nullptr;
 	bool				gridSunHasColor = false;
+	bool				gridColorReady = false;
 	bool				gridColorValid = false;			// the finished grid carries colours
 	IDirect3DTexture9*	gridWaveColor[2] = {};			// rgb: colour x light, a: light (each step, as gridWave)
 	IDirect3DSurface9*	gridWaveColorSurface[2] = {};
@@ -188,15 +190,26 @@ public:
 	int					gridAccumIndex = 0;			// the one holding the finished grid
 	bool				gridBuffersTried = false;
 	bool				gridSunFresh = false;		// the sun map was drawn this frame: inject and spread again
+	bool				gridSunPropagateDue = false; // inject/spread due this frame without redrawing the 25-cell D3D9 sun map
 	bool				gridValid = false;			// a finished grid exists (for gridOrigin)
 	double				gridOrigin[3] = {};			// the finished grid's corner (absolute world)
 	double				gridPendingOrigin[3] = {};	// the corner of the grid the sun map just drawn is for
 	unsigned			gridFrame = 0;
+	D3DXVECTOR3			gridSunLastDir = D3DXVECTOR3(0.0f, 0.0f, 0.0f);
+	D3DXVECTOR3			gridSunLastColor = D3DXVECTOR3(-1.0f, -1.0f, -1.0f);
+	bool				gridSunLastDirValid = false;
+	bool				gridLastWasSun = false;
+	unsigned			gridFramesSinceUpdate = 0;
+	unsigned			gridSunMapFramesSinceDraw = 0;
 	UINT				gridRenderedFrame = 0;		// UNOFFICIAL 2026-10-19: FrameNumber of the last finished grid (Reflections' GridFallback)
 	float				gridSunTexel = 1.0f;		// world units per sun map texel
 	D3DXMATRIX			gridSunToGrid, gridToSun;
 	ShadowsExteriorEffect::ShadowMapSettings gridSunMap = {};
 	CachedHandle		paramGridOrigin, paramGridData, paramGridLight, paramGridSunToGrid, paramGridToSun;
+
+	int		FillGridLamps(D3DXVECTOR4* outPos, D3DXVECTOR4* outColor);	// collects nearest GridLampsMax lamps in relative space
+	bool	RenderGridExt(bool sun, bool screen, bool fine, bool walls, bool colour, const D3DXVECTOR4& origin, const D3DXVECTOR4& data,
+				const D3DXVECTOR4& light, const D3DXVECTOR4& shift, int& outAccum);	// pure-Vulkan single-UBO grid pass
 
 	void	EnsureGridBuffers();
 	bool	WantsGridSunMap(const D3DXVECTOR3& sunDir);		// ShadowManager: draw the sun map this frame?

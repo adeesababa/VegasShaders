@@ -84,6 +84,9 @@ namespace PbrPop {
 		}
 		// UNOFFICIAL 2026-10-31 MaterialBuffer (Render.cpp MaterialForPass): the draw's class and radius in w, x-z kept as last sent (ForDraw
 		// sends them again when they change; until the frame's first, x 1 = full highlight, y z 0 = as without those switches).
+		inline void SetMaterialPending(float w) {
+			MaterialW = w;
+		}
 		inline void SendMaterial(IDirect3DDevice9* device, float w) {
 			MaterialW = w;
 			if (w == SentW && Sent >= 0.0f) return;

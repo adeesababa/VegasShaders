@@ -151,7 +151,7 @@ void VolumetricFogEffect::UpdateConstants() {
 			scale *= 1.0f + (gameFogFloorNight - 1.0f) * night;
 		}
 		Constants.Sun.z = scale;
-		Constants.Sun.w = (gameFogStart >= 0.0f) ? gameFogStart : Tes->sky->fogNearPlane;
+		Constants.Sun.w = (gameFogStart >= 0.0f) ? gameFogStart : (Tes->sky ? Tes->sky->fogNearPlane : 0.0f);
 	}
 	else {
 		Constants.Sun.z = 0.0f;
@@ -645,6 +645,17 @@ void VolumetricFogEffect::RegisterTextures() {
 	const int height = MaxQuality::Reduced(TheRenderManager->height, fogDiv);
 	TheTextureManager->InitTexture("NVR_FogBuffer0", &fogTexture[0], &fogSurface[0], width, height, D3DFMT_A16B16G16R16F);
 	TheTextureManager->InitTexture("NVR_FogBuffer1", &fogTexture[1], &fogSurface[1], width, height, D3DFMT_A16B16G16R16F);
+}
+
+void VolumetricFogEffect::ReleaseResources() {
+	if (lampTexture) { lampTexture->Release(); lampTexture = nullptr; }
+	lampShadowTexture = nullptr;
+	DxvkCompute::Drop(extEstimate.Pipeline); extEstimate.Tried = false;
+	DxvkCompute::Drop(extApply.Pipeline); extApply.Tried = false;
+	for (auto& kv : extVariants) { DxvkCompute::Drop(kv.second.Pipeline); kv.second.Tried = false; }
+	extVariants.clear();
+	DxvkCompute::Drop(extUniforms.Buffer); extUniforms.Size = 0; extUniforms.Tried = false;
+	sm6Passes.clear();
 }
 
 /*

@@ -9,4 +9,5 @@
 namespace LinearScene {
 	inline std::unordered_set<IDirect3DPixelShader9*> Capable;
 	inline void NoteCapable(IDirect3DPixelShader9* handle) { if (handle) Capable.insert(handle); }
+	inline void Unregister(IDirect3DPixelShader9* handle) { if (handle) Capable.erase(handle); }
 }

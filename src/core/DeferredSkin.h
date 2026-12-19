@@ -190,6 +190,33 @@ namespace DeferredSkin {
 	inline bool ComputeSssTried = false, ComputeSssFailed = false;
 	inline bool ComputeFillTried = false, ComputeFillFailed = false;
 
+	inline void ReleaseResources() {
+		if (FillScatterPS) { FillScatterPS->Release(); FillScatterPS = nullptr; }
+		if (FillAlbedoPS) { FillAlbedoPS->Release(); FillAlbedoPS = nullptr; }
+		if (FillSharePS) { FillSharePS->Release(); FillSharePS = nullptr; }
+		if (FrameCopy) { FrameCopy->Release(); FrameCopy = nullptr; }
+		if (FrameCopyTex) { FrameCopyTex->Release(); FrameCopyTex = nullptr; }
+		FrameCopyDesc = {};
+		if (Spec) { Spec->Release(); Spec = nullptr; }
+		if (SpecTex) { SpecTex->Release(); SpecTex = nullptr; }
+		SpecDesc = {};
+		if (LightSurf) { LightSurf->Release(); LightSurf = nullptr; }
+		if (LightTex) { LightTex->Release(); LightTex = nullptr; }
+		LightDesc = {};
+		DxvkCompute::Drop(ComputePrepPipeline);
+		DxvkCompute::Drop(ComputeBlurPipeline);
+		DxvkCompute::Drop(ComputeFillPipeline);
+		DxvkCompute::Drop(ComputeSssUbo);
+		if (ComputeRt0DummySurf) { ComputeRt0DummySurf->Release(); ComputeRt0DummySurf = nullptr; }
+		if (ComputeRt0DummyTex) { ComputeRt0DummyTex->Release(); ComputeRt0DummyTex = nullptr; }
+		ComputeSssTried = ComputeSssFailed = false;
+		ComputeFillTried = ComputeFillFailed = false;
+		FillFailed = false;
+		SpecThisFrame = false;
+		DrawnThisSpan = false;
+		DeferredLamps::SkinSpecSurface = nullptr;
+	}
+
 	// A render target texture of the frame's size and format (made again when either changes).
 	inline bool EnsureTarget(IDirect3DDevice9* d, const D3DSURFACE_DESC& t, D3DFORMAT format, IDirect3DTexture9*& tex, IDirect3DSurface9*& surf, D3DSURFACE_DESC& made) {
 		if (surf && made.Width == t.Width && made.Height == t.Height && made.Format == format) return true;

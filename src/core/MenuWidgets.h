@@ -7,7 +7,17 @@ namespace MenuWidgets {
 	// An on/off switch: a rounded track with a sliding knob. Returns true on the frame it is clicked (*on is flipped then),
 	// like ImGui::Checkbox. The id is the ImGui label ("##..." to show nothing). Height follows the text size.
 	bool Toggle(const char* id, bool* on);
+	bool InlineToggle(const char* label, const char* id, bool* on);
 	float ToggleWidth();
+
+	// A collapsible card header bar: disclosure chevron + bold title on the left, optional right-aligned badge and Toggle
+	// switch on the right, and a horizontal Separator underneath. Automatically expands when active becomes true and
+	// collapses when active becomes false, while letting clicks on the header bar toggle collapse independently of the switch.
+	bool CardHeader(const char* id, const char* title, bool active, bool marked,
+		bool* toggleVal = nullptr, bool toggleDisabled = false,
+		bool* outToggleClicked = nullptr, bool* outToggleHovered = nullptr,
+		const char* badgeText = nullptr, const ImVec4* badgeColor = nullptr, bool* outBadgeHovered = nullptr,
+		const ImVec4* activeTitleColor = nullptr);
 
 	// A small, dim, upper-case heading for a group of sidebar rows. Clicking it folds the group; returns whether it is open
 	// (open the first time; forceOpen opens it, as SetNextItemOpen would). marked: see "Unsaved marks" below.

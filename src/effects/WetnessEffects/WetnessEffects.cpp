@@ -56,7 +56,7 @@ static float LinearStep(float edge0, float edge1, float x) {
 }
 
 static bool IsRainy(TESWeather* weather) {
-	return weather && weather->GetWeatherType() == TESWeather::WeatherType::kType_Rainy;
+	return weather && (weather->GetWeatherType() & TESWeather::WeatherType::kType_Rainy) != 0;
 }
 
 // UNOFFICIAL 2026-11-21 the one rain clock (core/RainState.h, which calls this once a rendered frame whether or not the collection is

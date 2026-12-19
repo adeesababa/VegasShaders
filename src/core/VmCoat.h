@@ -2,6 +2,7 @@
 #include <d3d9.h>
 #include <d3dx9.h>
 #include <cstring>
+#include "PassSums.h"
 
 // Multi-layer weapon & armor finish capture (<stem>_coat.dds sidecars loaded by RmaosDraw).
 // When an opaque depth-writing draw (world 3rd-person or viewmodel 1st-person) has a loaded _coat.dds,
@@ -15,6 +16,8 @@ namespace VmCoat {
 	inline IDirect3DTexture9* FlakeTex = nullptr;
 	inline IDirect3DSurface9* FlakeSurf = nullptr;
 	inline IDirect3DPixelShader9* WritePS = nullptr;
+	inline IDirect3DStateBlock9* RestoreSB = nullptr;
+	inline IDirect3DStateBlock9* ApplySB = nullptr;
 	inline UINT TexW = 0, TexH = 0;
 	inline bool WorldDrawn = false, VmDrawn = false, ClearedThisFrame = false, Failed = false, LoggedOnce = false;
 	inline UInt32 ValidFrame = 0xFFFFFFFFu;
@@ -57,6 +60,8 @@ namespace VmCoat {
 
 	inline void Release() {
 		ReleaseTargets();
+		if (ApplySB) { ApplySB->Release(); ApplySB = nullptr; }
+		if (RestoreSB) { RestoreSB->Release(); RestoreSB = nullptr; }
 		if (WritePS) { WritePS->Release(); WritePS = nullptr; }
 		WorldDrawn = false;
 		VmDrawn = false;
@@ -186,34 +191,72 @@ namespace VmCoat {
 		D3DVIEWPORT9 vp = {};
 		d->GetViewport(&vp);
 
-		IDirect3DPixelShader9* savedPS = nullptr;
-		d->GetPixelShader(&savedPS);
 		IDirect3DBaseTexture9* savedTex0 = nullptr;
 		IDirect3DBaseTexture9* savedTex1 = nullptr;
 		d->GetTexture(0, &savedTex0);
 		d->GetTexture(1, &savedTex1);
 
-		static const D3DSAMPLERSTATETYPE kSS[] = {
-			D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER,
-			D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_SRGBTEXTURE
-		};
-		DWORD savedSS0[_countof(kSS)] = {};
-		DWORD savedSS1[_countof(kSS)] = {};
-		for (size_t i = 0; i < _countof(kSS); i++) {
-			d->GetSamplerState(0, kSS[i], &savedSS0[i]);
-			d->GetSamplerState(1, kSS[i], &savedSS1[i]);
+		if (!RestoreSB) {
+			if (SUCCEEDED(d->BeginStateBlock())) {
+				d->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+				d->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+				d->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+				d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+				d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+				d->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+				d->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+				d->SetRenderState(D3DRS_COLORWRITEENABLE1, 0xF);
+				d->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+				for (DWORD s = 0; s < 2; s++) {
+					d->SetSamplerState(s, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+					d->SetSamplerState(s, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+					d->SetSamplerState(s, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
+					d->SetSamplerState(s, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
+					d->SetSamplerState(s, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
+					d->SetSamplerState(s, D3DSAMP_SRGBTEXTURE, FALSE);
+				}
+				d->SetPixelShader(nullptr);
+				const float dummy8[8] = {};
+				d->SetPixelShaderConstantF(0, dummy8, 2);
+				if (FAILED(d->EndStateBlock(&RestoreSB))) RestoreSB = nullptr;
+			}
 		}
-
-		float savedC01[8] = {};
-		d->GetPixelShaderConstantF(0, savedC01, 2);
-
-		static const D3DRENDERSTATETYPE kRS[] = {
-			D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ZFUNC,
-			D3DRS_ALPHABLENDENABLE, D3DRS_ALPHATESTENABLE, D3DRS_STENCILENABLE,
-			D3DRS_COLORWRITEENABLE, D3DRS_COLORWRITEENABLE1, D3DRS_SRGBWRITEENABLE
-		};
-		DWORD savedRS[_countof(kRS)] = {};
-		for (size_t i = 0; i < _countof(kRS); i++) d->GetRenderState(kRS[i], &savedRS[i]);
+		if (!ApplySB) {
+			if (SUCCEEDED(d->BeginStateBlock())) {
+				d->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+				d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+				d->SetRenderState(D3DRS_ZFUNC, D3DCMP_EQUAL);
+				d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+				d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+				d->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+				d->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+				d->SetRenderState(D3DRS_COLORWRITEENABLE1, 0xF);
+				d->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+				d->SetPixelShader(WritePS);
+				d->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+				d->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+				d->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
+				d->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
+				d->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
+				d->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
+				d->SetSamplerState(1, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+				d->SetSamplerState(1, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+				d->SetSamplerState(1, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+				d->SetSamplerState(1, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+				d->SetSamplerState(1, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+				d->SetSamplerState(1, D3DSAMP_SRGBTEXTURE, FALSE);
+				if (FAILED(d->EndStateBlock(&ApplySB))) ApplySB = nullptr;
+			}
+		}
+		if (!RestoreSB || !ApplySB) {
+			if (savedTex0) savedTex0->Release();
+			if (savedTex1) savedTex1->Release();
+			for (DWORD i = 0; i < 4; i++) {
+				if (savedRt[i]) savedRt[i]->Release();
+			}
+			return;
+		}
+		RestoreSB->Capture();
 
 		d->SetRenderTarget(0, CoatSurf);
 		d->SetRenderTarget(1, FlakeSurf);
@@ -221,33 +264,10 @@ namespace VmCoat {
 		d->SetRenderTarget(3, nullptr);
 		d->SetViewport(&vp);
 
-		d->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
-		d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
-		d->SetRenderState(D3DRS_ZFUNC, D3DCMP_EQUAL);
-		d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-		d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-		d->SetRenderState(D3DRS_STENCILENABLE, FALSE);
-		d->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
-		d->SetRenderState(D3DRS_COLORWRITEENABLE1, 0xF);
-		d->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
-
-		d->SetPixelShader(WritePS);
+		ApplySB->Apply();
 		d->SetTexture(0, CurrentCoatTex);
-		d->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
-		d->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-		d->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
-		d->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
-		d->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
-		d->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
-
 		const bool useCapNorm = !isVm && capNormTex != nullptr;
 		d->SetTexture(1, useCapNorm ? capNormTex : nullptr);
-		d->SetSamplerState(1, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-		d->SetSamplerState(1, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-		d->SetSamplerState(1, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-		d->SetSamplerState(1, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-		d->SetSamplerState(1, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-		d->SetSamplerState(1, D3DSAMP_SRGBTEXTURE, FALSE);
 
 		const float params[8] = {
 			520.0f, 1150.0f, 0.90f, 0.0f,
@@ -257,23 +277,17 @@ namespace VmCoat {
 
 		drawFn();
 
-		d->SetPixelShaderConstantF(0, savedC01, 2);
-		for (size_t i = 0; i < _countof(kSS); i++) {
-			d->SetSamplerState(0, kSS[i], savedSS0[i]);
-			d->SetSamplerState(1, kSS[i], savedSS1[i]);
-		}
+		RestoreSB->Apply();
 		d->SetTexture(0, savedTex0);
 		if (savedTex0) savedTex0->Release();
 		d->SetTexture(1, savedTex1);
 		if (savedTex1) savedTex1->Release();
-		d->SetPixelShader(savedPS);
-		if (savedPS) savedPS->Release();
-		for (size_t i = 0; i < _countof(kRS); i++) d->SetRenderState(kRS[i], savedRS[i]);
 		for (DWORD i = 0; i < 4; i++) {
 			d->SetRenderTarget(i, savedRt[i]);
 			if (savedRt[i]) savedRt[i]->Release();
 		}
 		d->SetViewport(&vp);
+		if (PassSums::AfterStateBlock) PassSums::AfterStateBlock(d);
 
 		if (isVm) VmDrawn = true;
 		else WorldDrawn = true;

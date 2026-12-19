@@ -69,6 +69,7 @@ static bool BindFaceGenMaps(void* apThis, NiGeometry* Geometry, NiD3DPass* Pass)
 
 void* __fastcall SkinShader__PrepareGeometryForRendering(void* apThis, void*, void* apGeometry, void* apPartition, void* apRendererData, void* apState) {
     void* Result = (void*)ThisCall(kSkinPrepareGeometryDetour.GetOverwrittenAddr(), apThis, apGeometry, apPartition, apRendererData, apState);
+    if (Result == nullptr) return Result;
     if (!TheShaderManager || !TheRenderManager || !TheSettingManager) return Result;
 
     NiD3DPass* Pass = *(NiD3DPass**)0x0126F74C;   // NiD3DShader::m_pCurrentPass
@@ -142,6 +143,12 @@ void* __fastcall SkinShader__PrepareGeometryForRendering(void* apThis, void*, vo
 }
 
 void RestoreSkinHighlightMuteIfLeaked() {
+    if (TheShaderManager && TheShaderManager->Effects.SkinScattering)
+        TheShaderManager->Effects.SkinScattering->Unbind();
+    if (sFaceGenStage2) {
+        *(void**)((UInt8*)sFaceGenStage2 + 0x08) = nullptr;   // NiD3DTextureStage::m_pkTexture
+        sFaceGenStage2 = nullptr;
+    }
     if (!sSkinHighlightMuted) return;
     if (TheRenderManager && TheRenderManager->device)
         TheRenderManager->device->SetRenderState(D3DRS_COLORWRITEENABLE, sSkinSavedWriteMask);
@@ -150,11 +157,6 @@ void RestoreSkinHighlightMuteIfLeaked() {
 
 void __fastcall SkinShader__PostGeometry(void* apThis, void*, void* apProperties) {
     ThisCall(kSkinPostGeometryDetour.GetOverwrittenAddr(), apThis, apProperties);
-    if (TheShaderManager && TheShaderManager->Effects.SkinScattering) TheShaderManager->Effects.SkinScattering->Unbind();
-    if (sFaceGenStage2) {
-        *(void**)((UInt8*)sFaceGenStage2 + 0x08) = nullptr;   // NiD3DTextureStage::m_pkTexture
-        sFaceGenStage2 = nullptr;
-    }
     RestoreSkinHighlightMuteIfLeaked();
 }
 

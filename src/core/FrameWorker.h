@@ -21,12 +21,14 @@ namespace FrameWorker {
 	inline void* PendingArg = nullptr;
 	inline unsigned int ControlX87 = 0, ControlSse = 0;
 	inline volatile LONG Busy = 0;		// 1 from Start until the main thread has seen the job finish (Wait)
+	inline volatile LONG StopFlag = 0;
 	inline bool Failed = false;			// the thread could not be made: Start runs jobs in place
 
 	// ParallelFor's helpers: thread t (1..HelperCount) takes items t, t + stride, ... (the worker takes 0, stride, ...).
 	typedef void (*ItemFn)(void* arg, int item);
 	static const int kMaxHelpers = 2;
 	inline int HelperCount = 0;
+	inline HANDLE HelperThreads[kMaxHelpers] = {};
 	inline HANDLE HelperGo[kMaxHelpers] = {}, HelperDone[kMaxHelpers] = {};
 	inline ItemFn ForFn = nullptr;
 	inline void* ForArg = nullptr;
@@ -42,6 +44,7 @@ namespace FrameWorker {
 		const int t = (int)(intptr_t)index;
 		for (;;) {
 			if (WaitForSingleObject(HelperGo[t - 1], INFINITE) != WAIT_OBJECT_0) return 0;
+			if (InterlockedCompareExchange(&StopFlag, 0, 0) != 0) return 0;
 			UseControlWords();
 			for (int i = t; i < ForCount; i += ForStride) ForFn(ForArg, i);
 			SetEvent(HelperDone[t - 1]);
@@ -60,6 +63,7 @@ namespace FrameWorker {
 	inline DWORD WINAPI Loop(void*) {
 		for (;;) {
 			if (WaitForSingleObject(Go, INFINITE) != WAIT_OBJECT_0) return 0;
+			if (InterlockedCompareExchange(&StopFlag, 0, 0) != 0) return 0;
 			UseControlWords();
 			PendingFn(PendingArg);
 			SetEvent(Done);
@@ -68,10 +72,17 @@ namespace FrameWorker {
 
 	inline bool Ensure() {
 		if (Thread || Failed) return Thread != nullptr;
+		InterlockedExchange(&StopFlag, 0);
 		Go = CreateEventA(nullptr, FALSE, FALSE, nullptr);
 		Done = CreateEventA(nullptr, FALSE, FALSE, nullptr);
 		if (Go && Done) Thread = CreateThread(nullptr, 256 * 1024, &Loop, nullptr, 0, nullptr);
-		if (!Thread) { Failed = true; Logger::Log("[WARNING] FrameWorker: no worker thread (error %lu): its jobs run on the main thread", GetLastError()); return false; }
+		if (!Thread) {
+			if (Go) { CloseHandle(Go); Go = nullptr; }
+			if (Done) { CloseHandle(Done); Done = nullptr; }
+			Failed = true;
+			Logger::Log("[WARNING] FrameWorker: no worker thread (error %lu): its jobs run on the main thread", GetLastError());
+			return false;
+		}
 		// Helpers: as many as leave the game's own thread and the worker a logical processor each, at most two.
 		DWORD_PTR process = 0, system = 0;
 		int logical = 0;
@@ -80,7 +91,13 @@ namespace FrameWorker {
 		for (int h = 0; h < want; h++) {
 			HelperGo[h] = CreateEventA(nullptr, FALSE, FALSE, nullptr);
 			HelperDone[h] = CreateEventA(nullptr, FALSE, FALSE, nullptr);
-			if (!HelperGo[h] || !HelperDone[h] || !CreateThread(nullptr, 256 * 1024, &HelperLoop, (void*)(intptr_t)(h + 1), 0, nullptr)) break;
+			HANDLE th = (HelperGo[h] && HelperDone[h]) ? CreateThread(nullptr, 256 * 1024, &HelperLoop, (void*)(intptr_t)(h + 1), 0, nullptr) : nullptr;
+			if (!th) {
+				if (HelperGo[h]) { CloseHandle(HelperGo[h]); HelperGo[h] = nullptr; }
+				if (HelperDone[h]) { CloseHandle(HelperDone[h]); HelperDone[h] = nullptr; }
+				break;
+			}
+			HelperThreads[h] = th;
 			HelperCount = h + 1;
 		}
 		Logger::Log("UNOFFICIAL FrameWorker: worker thread started, %d helper thread(s) (%d logical processors)", HelperCount, logical);
@@ -92,6 +109,35 @@ namespace FrameWorker {
 		if (!Busy) return;
 		WaitForSingleObject(Done, INFINITE);
 		Busy = 0;
+	}
+
+	inline void Shutdown() {
+		Wait();
+		InterlockedExchange(&StopFlag, 1);
+		for (int h = 0; h < HelperCount; h++) {
+			if (HelperGo[h]) SetEvent(HelperGo[h]);
+		}
+		if (Go) SetEvent(Go);
+		if (Thread) {
+			WaitForSingleObject(Thread, 2000);
+			CloseHandle(Thread);
+			Thread = nullptr;
+		}
+		for (int h = 0; h < HelperCount; h++) {
+			if (HelperThreads[h]) {
+				WaitForSingleObject(HelperThreads[h], 2000);
+				CloseHandle(HelperThreads[h]);
+				HelperThreads[h] = nullptr;
+			}
+			if (HelperGo[h]) { CloseHandle(HelperGo[h]); HelperGo[h] = nullptr; }
+			if (HelperDone[h]) { CloseHandle(HelperDone[h]); HelperDone[h] = nullptr; }
+		}
+		HelperCount = 0;
+		if (Go) { CloseHandle(Go); Go = nullptr; }
+		if (Done) { CloseHandle(Done); Done = nullptr; }
+		PendingFn = nullptr;
+		PendingArg = nullptr;
+		InterlockedExchange(&StopFlag, 0);
 	}
 
 	// Runs fn(arg) on the worker (in place when there is none). arg and what it points to belong to the job until Wait returns.

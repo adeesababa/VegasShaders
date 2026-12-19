@@ -25,6 +25,7 @@ namespace MenuLayout {
 		std::vector<Folder> folders;	// in the list's order
 		bool        custom = false;		// the player's own (read from / written to the file); false: the built-in folders
 		bool        loaded = false;
+		bool        migrated = false;	// dissolved a legacy folder during Load(); caller persists the migrated layout
 		std::string path;				// the file
 	};
 	inline State S;
@@ -68,6 +69,7 @@ namespace MenuLayout {
 	inline bool Load() {
 		S.folders.clear();
 		S.custom = false;
+		S.migrated = false;
 		std::ifstream in(S.path);
 		if (!in) return false;
 		auto quoted = [](const std::string& line, size_t from, std::vector<std::string>& out) {
@@ -95,6 +97,24 @@ namespace MenuLayout {
 					if (!e.empty() && !FolderOf(e)) S.folders.back().entries.push_back(e);	// (an effect is in one folder: the first that names it)
 				}
 			}
+		}
+		// Dissolve any legacy "Under Development" folder so its items get placed into their natural built-in folders.
+		auto isUnderDev = [](const std::string& n) {
+			static const char kTarget[] = "under development";
+			if (n.size() != sizeof(kTarget) - 1) return false;
+			for (size_t i = 0; i < n.size(); i++) {
+				const unsigned char c = (unsigned char)n[i];
+				const char lo = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : (char)c;
+				if (lo != kTarget[i]) return false;
+			}
+			return true;
+		};
+		for (size_t i = 0; i < S.folders.size(); ) {
+			if (isUnderDev(S.folders[i].name)) {
+				S.folders.erase(S.folders.begin() + i);
+				S.migrated = true;
+			}
+			else i++;
 		}
 		// folders without a name, or with one already taken, get one
 		for (size_t i = 0; i < S.folders.size(); i++) {

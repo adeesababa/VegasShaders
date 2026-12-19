@@ -357,6 +357,10 @@ namespace ConstantFilter {
 		ResyncPending = false;
 		PreDecodeResync(self);
 	}
+	// Lightweight draw-time flush for draws that do not upload PS constants after a state-block Apply().
+	__forceinline void FlushDeferredResync(IDirect3DDevice9* d) {
+		if (ResyncPending) DeferredResync(d);
+	}
 
 	// UNOFFICIAL 2026-10-27 ManyLampsOnePass (ManyLamps.h AfterPixelWrite): called after every pixel-constant upload made through this body,
 	// so a block NVR keeps in some registers can be put back when something else wrote over it. Null unless set (Render.cpp).
@@ -486,10 +490,12 @@ namespace ConstantFilter {
 
 	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): today's HookSetPixelShader (LeanHooks off), unchanged.
 	__declspec(noinline) inline HRESULT STDMETHODCALLTYPE HookSetPixelShaderToday(IDirect3DDevice9* self, IDirect3DPixelShader9* shader) {
-		if (GpuTimer::Enabled && LinearPreDecode::Active && !LinearPreDecode::Shaders.empty() && PreDecodeThread()) PreDecodeCheck(self);
+		const DWORD tid = GetCurrentThreadId();
+		if (!Recording && Thread && tid != Thread) InterlockedIncrement(&ForeignTick);
+		if (GpuTimer::Enabled && LinearPreDecode::Active && !LinearPreDecode::Shaders.empty() && FrameThread(tid)) PreDecodeCheck(self);
 		const HRESULT result = OrigSetPixelShader(self, shader);
 		if (SUCCEEDED(result) && PixelShaderObserver) PixelShaderObserver(shader);
-		if (SUCCEEDED(result) && !LinearPreDecode::Shaders.empty() && PreDecodeThread()) {
+		if (SUCCEEDED(result) && !LinearPreDecode::Shaders.empty() && FrameThread(tid)) {
 			ResyncPending = false;	// (2026-10-27) this bind decides Active and refreshes the copies itself
 			LinearPreDecode::Active = LinearPreDecode::Is(shader);
 			if (LinearPreDecode::Active) PreDecodeRefresh(self);
@@ -501,6 +507,7 @@ namespace ConstantFilter {
 	// re-read at each): the same branches and device calls.
 	__declspec(noinline) inline HRESULT STDMETHODCALLTYPE HookSetPixelShaderLean(IDirect3DDevice9* self, IDirect3DPixelShader9* shader) {
 		const DWORD tid = Tid();
+		if (!Recording && Thread && tid != Thread) InterlockedIncrement(&ForeignTick);
 		if (GpuTimer::Enabled && LinearPreDecode::Active && !LinearPreDecode::Shaders.empty() && FrameThread(tid)) PreDecodeCheck(self);
 		const HRESULT result = OrigSetPixelShader(self, shader);
 		if (SUCCEEDED(result) && PixelShaderObserver) PixelShaderObserver(shader);
@@ -518,39 +525,43 @@ namespace ConstantFilter {
 	}
 
 	inline HRESULT STDMETHODCALLTYPE HookReset(IDirect3DDevice9* self, D3DPRESENT_PARAMETERS* parameters) {
-		if (LeanHooks::On) SharedDrawState::StateEpochBump();	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe): bookkeeping only (DrawState.h StateEpoch)
-		if (GetCurrentThreadId() != Thread) { InterlockedIncrement(&ForeignTick); const HRESULT r = OrigReset(self, parameters); if (StateLostObserver) StateLostObserver(); if (LeanHooks::On) SharedDrawState::StateEpochBump(); return r; }
+		SharedDrawState::StateEpochBump();
+		if (TheShaderManager) TheShaderManager->ReleaseDefaultPoolOnReset();
+		if (GetCurrentThreadId() != Thread) { InterlockedIncrement(&ForeignTick); const HRESULT r = OrigReset(self, parameters); if (StateLostObserver) StateLostObserver(); SharedDrawState::StateEpochBump(); return r; }
 		Wipe();
 		const HRESULT result = OrigReset(self, parameters);
 		if (StateLostObserver) StateLostObserver();
 		Wipe();
 		DeferResync();	// UNOFFICIAL LinearPreDecode (2026-10-27: at the next constant or shader call, see DeferResync)
-		if (LeanHooks::On) SharedDrawState::StateEpochBump();	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe)
+		SharedDrawState::StateEpochBump();
 		return result;
 	}
 
 	inline HRESULT STDMETHODCALLTYPE HookBeginStateBlock(IDirect3DDevice9* self) {
 		const HRESULT result = OrigBeginStateBlock(self);
-		if (SUCCEEDED(result)) Recording = true;
-		// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe): bookkeeping only (DrawState.h StateEpoch): Set calls from here on are recorded
-		if (LeanHooks::On) { if (SUCCEEDED(result)) SharedDrawState::StateRecording = true; SharedDrawState::StateEpochBump(); }
+		if (SUCCEEDED(result)) {
+			Recording = true;
+			SharedDrawState::StateRecording = true;
+		}
+		SharedDrawState::StateEpochBump();
 		return result;
 	}
 
 	inline HRESULT STDMETHODCALLTYPE HookEndStateBlock(IDirect3DDevice9* self, IDirect3DStateBlock9** block) {
 		Recording = false;
-		if (LeanHooks::On) { SharedDrawState::StateRecording = false; SharedDrawState::StateEpochBump(); }	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe)
+		SharedDrawState::StateRecording = false;
+		SharedDrawState::StateEpochBump();
 		if (GetCurrentThreadId() == Thread) Wipe();	// in case the runtime applied what it recorded
 		else InterlockedIncrement(&ForeignTick);
 		const HRESULT result = OrigEndStateBlock(self, block);
 		if (StateLostObserver) StateLostObserver();
 		if (GetCurrentThreadId() == Thread) DeferResync();	// UNOFFICIAL LinearPreDecode (2026-10-27: deferred, see DeferResync)
-		if (LeanHooks::On) SharedDrawState::StateEpochBump();	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe)
+		SharedDrawState::StateEpochBump();
 		return result;
 	}
 
 	inline HRESULT STDMETHODCALLTYPE HookApply(IDirect3DStateBlock9* self) {
-		if (LeanHooks::On) SharedDrawState::StateEpochBump();	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe): bookkeeping only (DrawState.h StateEpoch)
+		SharedDrawState::StateEpochBump();
 		if (GetCurrentThreadId() == Thread) Wipe();	// it may set any constant without going through the calls above
 		else InterlockedIncrement(&ForeignTick);
 		const HRESULT result = OrigApply(self);
@@ -558,7 +569,7 @@ namespace ConstantFilter {
 		// UNOFFICIAL LinearPreDecode: it may also have set the pixel shader. 2026-10-27: no device calls in here any more (the native
 		// D3D9 crash): the copies are remade at the next constant or shader call (DeferResync).
 		if (GetCurrentThreadId() == Thread) DeferResync();
-		if (LeanHooks::On) SharedDrawState::StateEpochBump();	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe): the Apply's changes are in
+		SharedDrawState::StateEpochBump();
 		return result;
 	}
 
@@ -612,6 +623,7 @@ namespace ConstantFilter {
 		}
 		Hooked = true;
 		SharedDrawState::StateEpochHooked = true;	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe): the four hooks above move StateEpoch
+		SharedDrawState::FlushDeferredResyncFn = &FlushDeferredResync;
 		Wipe();
 		Logger::Log("UNOFFICIAL SkipRedundantConstants: shader-constant uploads the device already holds are skipped (setting %s).",
 			TheSettingManager->GetSettingI("Main.Main.Performance", "SkipRedundantConstants") ? "on" : "off");

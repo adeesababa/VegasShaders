@@ -37,6 +37,7 @@ void main() {
     weight *= vec4(lessThan(abs(vec4(t00.g, t10.g, t01.g, t11.g) - last.z), vec4(max(last.z * 0.05, 4.0))));
     float found = dot(weight, vec4(1.0));
     float occlusionHistory = dot(vec4(t00.r, t10.r, t01.r, t11.r), weight) / max(found, 1.0e-4);
+    if (isnan(occlusionHistory) || isinf(occlusionHistory)) { occlusionHistory = current.a; found = 0.0; }
     float low = current.a, high = current.a;
     for (int i = 0; i < 4; i++) {
         vec2 offset = (i < 2 ? vec2(float(i * 2 - 1), 0.0) : vec2(0.0, float(i * 2 - 5))) * cb.alLayout.zw;

@@ -17,7 +17,7 @@
 // Water (the camera under water) washes sand, mud and frost off in about 5 s and soaks the gear.
 // All rates x [Main.Main.Quality] GearWeatherSpeed; what the pass gets is the amount x GearWeatherStrength x the layer's own strength
 // (GearWeatherWet / Frost / Sand / Mud, advanced keys). GearWeatherForce (test only, live) holds the amounts for the bench: 0 auto,
-// 1 wet, 2 frost, 3 sand, 4 mud (that layer 1, the others 0), 5 all four at 0.6. GearWeatherDebug 1 paints the covers as colours.
+// 1 wet, 2 frost, 3 sand (that layer 1, the others 0), 5 all three at 0.6 (4 was mud; mud was removed 2026-12-12, 4 is auto). GearWeatherDebug 1 paints the covers as colours.
 //
 // WHY THE PATTERN STICKS (the choice): a gear-local coordinate per pixel is rebuilt in the pass from the draw that drew the pixel, not
 // stored in the G-buffer (no target is free: ps_3_0's four are the v2 layout's, and the object shaders have no constant or define room
@@ -76,10 +76,8 @@ namespace GearWeather {
 		const float dust = out && rain <= 0.01f ? Clamp01((in.wind - 0.5f) * 2.0f) : 0.0f;
 		if (storm > 0.01f || dust > 0.01f) l.sand += t * (storm / 30.0f + dust / 180.0f);
 		else l.sand -= t * (in.underwater ? 1.0f / 5.0f : rain > 0.01f ? 1.0f / 40.0f : !in.exterior ? 1.0f / 600.0f : 1.0f / 300.0f);
-		// mud
-		const float splash = out ? Clamp01(in.ground) * Clamp01(in.moving) : 0.0f;
-		if (splash > 0.01f) l.mud += t * splash / 45.0f;
-		else l.mud -= t * (in.underwater ? 1.0f / 5.0f : !in.exterior ? 1.0f / 360.0f : 1.0f / 600.0f);
+		// mud: removed 2026-12-12 (owner: "remove the mud effect from gear weather"); the amount stays 0
+		l.mud = 0.0f;
 		l.wet = Clamp01(l.wet); l.frost = Clamp01(l.frost); l.sand = Clamp01(l.sand); l.mud = Clamp01(l.mud);
 		return l;
 	}
@@ -161,21 +159,21 @@ namespace GearWeather {
 		Now = Step(Now, in, dt, TheSettingManager->GetSettingF(kSection, "GearWeatherSpeed"));
 		const int force = TheSettingManager->GetSettingI(kSection, "GearWeatherForce");
 		Levels l = Now;
-		if (force >= 1 && force <= 4) { l = Levels(); (force == 1 ? l.wet : force == 2 ? l.frost : force == 3 ? l.sand : l.mud) = 1.0f; }
-		else if (force == 5) { l.wet = l.frost = l.sand = l.mud = 0.6f; }
+		if (force >= 1 && force <= 3) { l = Levels(); (force == 1 ? l.wet : force == 2 ? l.frost : l.sand) = 1.0f; }
+		else if (force == 5) { l.wet = l.frost = l.sand = 0.6f; l.mud = 0.0f; }	// (4 was mud: removed 2026-12-12, it now means auto)
 		const float all = (std::max)(TheSettingManager->GetSettingF(kSection, "GearWeatherStrength"), 0.0f);
 		const float frostMult = TheSettingManager->GetSettingF(kSection, "GearWeatherFrost");
 		const float sandMult = TheSettingManager->GetSettingF(kSection, "GearWeatherSand");
 		Sent[0] = Clamp01(l.wet * all * TheSettingManager->GetSettingF(kSection, "GearWeatherWet"));
 		Sent[1] = Clamp01(l.frost * all * frostMult);
 		Sent[2] = Clamp01(l.sand * all * sandMult);
-		Sent[3] = Clamp01(l.mud * all * TheSettingManager->GetSettingF(kSection, "GearWeatherMud"));
+		Sent[3] = 0.0f;	// (was mud, removed 2026-12-12)
 		float snowNow = (in.exterior && !in.underwater) ? Clamp01(in.snow) : 0.0f;
 		float stormNow = (in.exterior && !in.underwater) ? Clamp01(in.storm) : 0.0f;
 		if (force == 2) { snowNow = 1.0f; stormNow = 0.0f; }
 		else if (force == 3) { snowNow = 0.0f; stormNow = 1.0f; }
 		else if (force == 5) { snowNow = 0.6f; stormNow = 0.6f; }
-		else if (force == 1 || force == 4) { snowNow = 0.0f; stormNow = 0.0f; }
+		else if (force == 1) { snowNow = 0.0f; stormNow = 0.0f; }	// (4, was mud: now auto, the live weather)
 		Anim[0] = (float)fmod(now >= 0.0 ? now : 0.0, 3600.0);
 		Anim[1] = Clamp01(snowNow * all * frostMult);
 		Anim[2] = Clamp01(stormNow * all * sandMult);
@@ -187,7 +185,7 @@ namespace GearWeather {
 		const double f = (double)StatFrames;
 		Logger::Log("GEAR WEATHER %u frames: amounts wet %.2f frost %.2f sand %.2f mud %.2f (sent %.2f %.2f %.2f %.2f%s) | inputs rain %.2f ground %.2f snow %.0f storm %.2f wind %.2f moving %.2f %s | "
 			"passes %.2f a frame, parts %.1f, box pixels %.0f, draws without an id (their own stencil) %.2f, skipped %.2f",
-			(unsigned)StatFrames, Now.wet, Now.frost, Now.sand, Now.mud, Sent[0], Sent[1], Sent[2], Sent[3], force ? ", FORCED" : "", in.rain, in.ground, in.snow, in.storm, in.wind, in.moving,
+			(unsigned)StatFrames, Now.wet, Now.frost, Now.sand, Now.mud, Sent[0], Sent[1], Sent[2], Sent[3], (force >= 1 && force != 4) ? ", FORCED" : "", in.rain, in.ground, in.snow, in.storm, in.wind, in.moving,
 			in.underwater ? "underwater" : in.exterior ? "outdoors" : "indoors", StatPasses / f, StatParts / f, StatPixelsBox / f, StatUntagged / f, StatSkipped / f);
 		StatFrames = 0; StatPasses = StatParts = StatPixelsBox = StatUntagged = StatSkipped = 0;
 	}

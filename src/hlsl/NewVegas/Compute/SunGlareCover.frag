@@ -57,7 +57,7 @@ vec2 sgCover(vec2 sun) {
 void main() {
     vec2 sun = sgSunScreen();
     vec2 edge = min(sun, 1.0 - sun);
-    float onScreen = saturate(min(edge.x, edge.y) / 0.04 + 1.0);
+    float onScreen = saturate(min(edge.x, edge.y) / 0.04);
     onScreen *= (cb.viewSpaceLightDir.z > 0.0) ? 1.0 : 0.0;
     vec2 cover = sgCover(sun);
     if (pc.cloudValid != 0u) {

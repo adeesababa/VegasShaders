@@ -20,10 +20,11 @@ vec3 Fetch(vec2 at) { return texture(sampler2D(t_rendered, NVR_SAMPLER(pc.sample
 void main() {
     vec3 Color = Fetch(uv);
     if (pc.lowHFData.y > 0.0) {
-        Color += Fetch(uv + pc.lowHFData.y);
-        Color += Fetch(uv + pc.lowHFData.y * 2.0);
-        Color += Fetch(uv - pc.lowHFData.y);
-        Color += Fetch(uv - pc.lowHFData.y * 2.0);
+        float r = pc.lowHFData.y;
+        Color += Fetch(uv + vec2(r, 0.0));
+        Color += Fetch(uv + vec2(-r, 0.0));
+        Color += Fetch(uv + vec2(0.0, r));
+        Color += Fetch(uv + vec2(0.0, -r));
         Color = Color / 5.0;
     }
     if (pc.lowHFData.x > 0.0)

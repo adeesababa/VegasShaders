@@ -44,12 +44,33 @@ namespace WeaponMask {
 
 	inline bool ReadyThisFrame() { return Texture && TheFrameRateManager && ReadyFrame == TheFrameRateManager->FrameNumber; }
 
+	// True when any startup consumer (RT weapon reflections or GunFX) needs the MaterialDraw hooks installed.
+	inline bool WantedAtStartup() {
+		if (!TheSettingManager) return false;
+		const bool rtWeapon = TheSettingManager->GetSettingI("Shaders.Reflections.RT", "Enabled") != 0 &&
+			TheSettingManager->GetSettingF("Shaders.Reflections.RT", "Weapon") > 0.0f;
+		const bool gunFx = TheSettingManager->GetSettingI("Shaders.GunFX.Main", "Enabled") != 0 &&
+			(TheSettingManager->GetSettingI("Shaders.GunFX.Main", "BarrelGlow") != 0 ||
+			 TheSettingManager->GetSettingI("Shaders.GunFX.Main", "HeatHaze") != 0 ||
+			 TheSettingManager->GetSettingI("Shaders.GunFX.Main", "MuzzleBlast") != 0);
+		return rtWeapon || gunFx;
+	}
+
 	inline void Release() {
 		if (MaskMS) { MaskMS->Release(); MaskMS = nullptr; }
 		if (TextureSurface) { TextureSurface->Release(); TextureSurface = nullptr; }
 		if (Texture) { Texture->Release(); Texture = nullptr; }
 		Made = D3DSURFACE_DESC();
 		ReadyFrame = 0xFFFFFFFFu;
+	}
+
+	inline void ReleaseResources() {
+		Release();
+		if (WhitePS) { WhitePS->Release(); WhitePS = nullptr; }
+		if (BlackPS) { BlackPS->Release(); BlackPS = nullptr; }
+		if (State) { State->Release(); State = nullptr; }
+		Tagging = false;
+		Failed = false;
 	}
 
 	inline IDirect3DPixelShader9* Compile(IDirect3DDevice9* d, const char* source) {

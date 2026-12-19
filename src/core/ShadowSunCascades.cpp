@@ -1,7 +1,6 @@
 // Sun shadow cascade walk, mover tracking, and stats (extracted from ShadowManager.cpp).
 #include "OuterRingLod.h"
 #include "SkinBones.h"	// 2026-11-18: a skin's bone slots may be stale
-#include "ClothWind.h"	// UNOFFICIAL 2026-11-21: sync c248 tracking across ViewModelShadowMap constant restore
 #include "SunFadeDeferred.h"	// UNOFFICIAL 2026-11-21: static/dynamic split during DeferredFade
 #include "ShadowFaceCull.h"
 #include "PortalVisibility.h"	// UNOFFICIAL 2026-11-24: skip occluded-room refs in interior reflections and spot/fallback shadows
@@ -41,6 +40,9 @@ unsigned ShadowManager::SunCastMask(const NiBound* Bound, unsigned mask) {
 	const ShadowsExteriorEffect::ShadowMapStruct& settings = TheShaderManager->Effects.ShadowsExteriors->Settings.ShadowMaps;
 	const float length = (std::min)((2.0f * r + settings.CasterDrop) * SunCastPerHeight, 200000.0f);
 	const D3DXVECTOR3 end = start + SunCastDir * length;
+	// Use the full conservative CasterDrop sweep for inner-cascade covering so downhill slopes below camera.z
+	// do not truncate the shadow length and prematurely pop casters out of outer cascades.
+	const D3DXVECTOR3 coverEnd = end;
 	for (unsigned rest = mask & SunCastAny, c; rest; ) {
 		rest = ForEachSunCascade(rest, c);
 		bool out = false;
@@ -48,7 +50,7 @@ unsigned ShadowManager::SunCastMask(const NiBound* Bound, unsigned mask) {
 			const D3DXVECTOR3 centre(SunCovering[c][k].x, SunCovering[c][k].y, SunCovering[c][k].z);
 			const float inner = SunCovering[c][k].w - settings.CasterMargin - r;
 			if (inner <= 0.0f) continue;
-			const D3DXVECTOR3 a = start - centre, b = end - centre;
+			const D3DXVECTOR3 a = start - centre, b = coverEnd - centre;
 			if (D3DXVec3LengthSq(&a) <= inner * inner && D3DXVec3LengthSq(&b) <= inner * inner) { SunCastersCovered++; out = true; }
 		}
 		if (!out && (SunCastView & (1u << c))) {
@@ -364,6 +366,24 @@ void ShadowManager::RecalculateBillboardVectors(D3DXVECTOR3* SunDir) {
 /*
 * Renders the different shadow maps: Near, Far, Ortho.
 */
+static int CollectProcessListMovers(Actor** out, int maxActors) {
+	int n = 0;
+	__try {
+		UInt8* lists = (UInt8*)0x11E0E80;	// ProcessLists
+		Actor** data = *(Actor***)(lists + 0x08);
+		for (int level = 0; data && level < 2; level++) {
+			const UInt32 begin = *(UInt32*)(lists + 0x14 + level * 4), end = *(UInt32*)(lists + 0x24 + level * 4);
+			if (end < begin || end - begin > 4096) continue;
+			for (UInt32 i = begin; i < end && n < maxActors; i++) {
+				Actor* actor = data[i];
+				if (!actor || !actor->IsActor() || (TESObjectREFR*)actor == (TESObjectREFR*)Player || (actor->flags & 0x800) != 0) continue;
+				out[n++] = actor;
+			}
+		}
+	} __except (EXCEPTION_EXECUTE_HANDLER) {}
+	return n;
+}
+
 // CachedDistantShadows: the characters (and the player) in the loaded cells, as world bound spheres.
 void ShadowManager::CollectMovers(const D3DXVECTOR3& SunDir) {
 	FrameMovers.clear();
@@ -378,20 +398,12 @@ void ShadowManager::CollectMovers(const D3DXVECTOR3& SunDir) {
 			FrameMovers.push_back(D3DXVECTOR4(ref->pos.x, ref->pos.y, ref->pos.z + 64.0f, 128.0f));
 	};
 	add(Player->GetNode(), Player);
-	if (!Player->GetWorldSpace() || !Tes || !Tes->gridCellArray) return;
-	GridCellArray* CellArray = Tes->gridCellArray;
-	const UInt32 CellArraySize = CellArray->size * CellArray->size;
-	for (UInt32 c = 0; c < CellArraySize; c++) {
-		TESObjectCELL* Cell = CellArray->GetCell(c);
-		if (!Cell || Cell->IsInterior()) continue;
-		for (TList<TESObjectREFR>::Entry* Entry = &Cell->objectList.First; Entry; Entry = Entry->next) {
-			TESObjectREFR* Ref = Entry->item;
-			if (!Ref || !Ref->baseForm) continue;
-			const UInt8 type = Ref->baseForm->formType;
-			if (type == TESForm::FormType::kFormType_NPC || type == TESForm::FormType::kFormType_Creature ||
-				type == TESForm::FormType::kFormType_LeveledCreature)
-				add(Ref->GetNode(), Ref);
-		}
+	if (!Player->GetWorldSpace()) return;
+	Actor* actors[512];
+	const int nActors = CollectProcessListMovers(actors, 512);
+	for (int i = 0; i < nActors; i++) {
+		Actor* actor = actors[i];
+		add(actor->GetNode(), actor);
 	}
 }
 

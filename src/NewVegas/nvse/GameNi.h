@@ -331,9 +331,11 @@ inline NiExtraData* NiObjectNET::ExtraDataNamed(const char* Name) const {
 
 class NiAVObject : public NiObjectNET {	// 0x9C bytes
 public:
-	NVR_VSLOT(35); NVR_VSLOT(36); NVR_VSLOT(37);
-	virtual NiAVObject* GetObjectByName(const char* Name);	// 38
+	NVR_VSLOT(35); NVR_VSLOT(36); NVR_VSLOT(37); NVR_VSLOT(38);
+	// Slot 38 is nullsub_3 (0x00A89AF0); real NiNode::GetObjectByName (0x00A5E560) is slot 39 and takes const NiFixedString& (interned handle).
 	NVR_VSLOT(39); NVR_VSLOT10(4); NVR_VSLOT(50); NVR_VSLOT(51); NVR_VSLOT(52); NVR_VSLOT(53); NVR_VSLOT(54);
+
+	inline NiAVObject* GetObjectByName(const char* Name, int Depth = 0);
 
 	enum NiFlags : UInt32 {	// m_flags
 		APP_CULLED = 0x1,	// not drawn
@@ -361,6 +363,22 @@ public:
 
 	void New(UInt16 Children) { ThisCall(0x00A5ECB0, this, Children); }	// the game's constructor
 };
+
+inline NiAVObject* NiAVObject::GetObjectByName(const char* Name, int Depth) {
+	if (!Name || Depth > 64) return nullptr;
+	if (m_pcName && _stricmp(m_pcName, Name) == 0) return this;
+	if (NiNode* node = IsNiNode()) {
+		if (node->m_children.data) {
+			const UInt16 n = node->m_children.end;
+			for (UInt16 i = 0; i < n; ++i) {
+				if (NiAVObject* child = node->m_children.data[i]) {
+					if (NiAVObject* found = child->GetObjectByName(Name, Depth + 1)) return found;
+				}
+			}
+		}
+	}
+	return nullptr;
+}
 
 class BSMultiBound : public NiObject {	// 0x10 bytes
 public:
@@ -706,7 +724,7 @@ public:
 	UInt32		pad18;
 	NiColor		spec;		// +0x1C
 	NiColor		emit;		// +0x28
-	UInt32		pad34;
+	const NiColor*	pExternalEmittance;	// +0x34
 	float		fShine;		// +0x38
 	float		fAlpha;		// +0x3C
 	float		fEmitMult;	// +0x40

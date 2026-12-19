@@ -218,7 +218,7 @@ float3 getSunLighting(float3 toSun, float3 sunRadiance, float3 toEye, float3 N, 
     }
     else {
         // the game's look: unscaled sun, ungraded colour for the direct part
-        float3 direct = getVanillaLightingAtt(toSun, 1.0, sunRadiance, toEye, N, baseColor, glossAmt, specPower);
+        float3 direct = getVanillaLightingAtt(toSun, 1.0, sunRadiance * selfShadow, toEye, N, baseColor, glossAmt, specPower);	// UNOFFICIAL 2026-12-12 (visual audit): the shadow, as the PBR branch's sunLit; was unshadowed
         return direct + ambient * graded;
     }
 #endif

@@ -621,6 +621,21 @@ void VolumetricCloudsEffect::OnDeviceLost() {
 	for (IDirect3DStateBlock9** sb : { &reflectState, &worldBufState, &worldSkyState }) {
 		if (*sb) { (*sb)->Release(); *sb = nullptr; }
 	}
+	if (probeReadback) { probeReadback->Release(); probeReadback = nullptr; }
+	for (auto& job : probeQueue) {
+		if (job.texture) job.texture->Release();
+	}
+	probeQueue.clear();
+	if (reflectTarget) { reflectTarget->Release(); reflectTarget = nullptr; }
+	if (reflectDepth) { reflectDepth->Release(); reflectDepth = nullptr; }
+	for (auto& ep : extPasses) { DxvkCompute::Drop(ep.Pipeline); ep.Tried = false; }
+	DxvkCompute::Drop(extUniforms.Buffer); extUniforms.Size = 0; extUniforms.Tried = false;
+	shadowMapFrame = UINT_MAX;
+	buffersFrame = UINT_MAX;
+	worldSkyFrame = UINT_MAX;
+	skyProbeFrame = UINT_MAX;
+	skyProbeBands = 0;
+	lastRenderTime = -1.0;
 }
 
 void VolumetricCloudsEffect::RenderMarchAndBuffers(IDirect3DDevice9* Device) {
@@ -694,33 +709,48 @@ void VolumetricCloudsEffect::RenderMarchAndBuffers(IDirect3DDevice9* Device) {
 void VolumetricCloudsEffect::RenderBuffersForWorld(IDirect3DDevice9* Device) {
 	if (!Device || !Enabled || !Effect || !ShouldRender() || !TheSettingManager->SettingsMain.Main.RenderEffects) return;
 	if (buffersFrame == TheFrameRateManager->FrameNumber) return;
-	if (!worldBufState && FAILED(Device->CreateStateBlock(D3DSBT_ALL, &worldBufState))) return;
 	IDirect3DSurface9* oldTarget = nullptr; IDirect3DSurface9* oldDepth = nullptr;
 	D3DVIEWPORT9 oldVP = {};
+	IDirect3DVertexBuffer9* oldVB = nullptr; UINT oldVBOff = 0, oldVBStride = 0;
+	IDirect3DVertexDeclaration9* oldDecl = nullptr; DWORD oldFVF = 0;
+	IDirect3DVertexShader9* oldVS = nullptr; IDirect3DPixelShader9* oldPS = nullptr;
 	Device->GetRenderTarget(0, &oldTarget);
 	Device->GetDepthStencilSurface(&oldDepth);
 	Device->GetViewport(&oldVP);
-	worldBufState->Capture();
+	Device->GetStreamSource(0, &oldVB, &oldVBOff, &oldVBStride);
+	Device->GetVertexDeclaration(&oldDecl);
+	if (!oldDecl) Device->GetFVF(&oldFVF);
+	Device->GetVertexShader(&oldVS);
+	Device->GetPixelShader(&oldPS);
+	static const D3DRENDERSTATETYPE kRS[] = {
+		D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ALPHABLENDENABLE, D3DRS_ALPHATESTENABLE,
+		D3DRS_STENCILENABLE, D3DRS_SCISSORTESTENABLE, D3DRS_SRGBWRITEENABLE, D3DRS_CULLMODE,
+		D3DRS_CLIPPLANEENABLE, D3DRS_COLORWRITEENABLE
+	};
+	const DWORD wantRS[] = { D3DZB_FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, D3DCULL_NONE, 0, 0xFu };
+	DWORD savedRS[_countof(kRS)] = {};
+	for (UINT i = 0; i < _countof(kRS); i++) {
+		if (FAILED(Device->GetRenderState(kRS[i], &savedRS[i]))) savedRS[i] = wantRS[i];
+		if (savedRS[i] != wantRS[i]) Device->SetRenderState(kRS[i], wantRS[i]);
+	}
 	Device->SetDepthStencilSurface(nullptr);
-	Device->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
-	Device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
-	Device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-	Device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-	Device->SetRenderState(D3DRS_STENCILENABLE, FALSE);
-	Device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
-	Device->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
-	Device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-	Device->SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
-	Device->SetRenderState(D3DRS_COLORWRITEENABLE, 0xFu);
 	Device->SetStreamSource(0, TheShaderManager->FrameVertex, 0, 5 * sizeof(float));
 	Device->SetFVF(FrameFVF);
 	RenderMarchAndBuffers(Device);
+	for (UINT i = 0; i < _countof(kRS); i++) {
+		Device->SetRenderState(kRS[i], savedRS[i]);
+	}
+	Device->SetStreamSource(0, oldVB, oldVBOff, oldVBStride);
+	if (oldVB) oldVB->Release();
+	if (oldDecl) { Device->SetVertexDeclaration(oldDecl); oldDecl->Release(); }
+	else Device->SetFVF(oldFVF);
+	Device->SetVertexShader(oldVS); if (oldVS) oldVS->Release();
+	Device->SetPixelShader(oldPS); if (oldPS) oldPS->Release();
 	Device->SetRenderTarget(0, oldTarget);
 	Device->SetDepthStencilSurface(oldDepth);
 	Device->SetViewport(&oldVP);
 	if (oldTarget) oldTarget->Release();
 	if (oldDepth) oldDepth->Release();
-	worldBufState->Apply();
 	SyncSamplerCache(Device);
 }
 
@@ -742,14 +772,28 @@ void VolumetricCloudsEffect::CompositeIntoWorldSky(IDirect3DDevice9* Device) {
 		rtDesc.MultiSampleType == D3DMULTISAMPLE_NONE &&
 		renDesc.Width == rtDesc.Width && renDesc.Height == rtDesc.Height && renDesc.Format == rtDesc.Format &&
 		vp.X == 0 && vp.Y == 0 && vp.Width > 0 && vp.Height > 0 && vp.Width <= rtDesc.Width && vp.Height <= rtDesc.Height;
-	if (!okDesc || (!worldSkyState && FAILED(Device->CreateStateBlock(D3DSBT_ALL, &worldSkyState)))) {
+	if (!okDesc) {
 		rt0->Release(); ds->Release(); return;
 	}
 	const RECT copyRect = { 0, 0, (LONG)vp.Width, (LONG)vp.Height };
 	if (FAILED(Device->StretchRect(rt0, &copyRect, TheTextureManager->RenderedSurface, &copyRect, D3DTEXF_NONE))) {
 		rt0->Release(); ds->Release(); return;
 	}
-	worldSkyState->Capture();
+	IDirect3DVertexBuffer9* oldVB = nullptr; UINT oldVBOff = 0, oldVBStride = 0;
+	IDirect3DVertexDeclaration9* oldDecl = nullptr; DWORD oldFVF = 0;
+	IDirect3DVertexShader9* oldVS = nullptr; IDirect3DPixelShader9* oldPS = nullptr;
+	Device->GetStreamSource(0, &oldVB, &oldVBOff, &oldVBStride);
+	Device->GetVertexDeclaration(&oldDecl);
+	if (!oldDecl) Device->GetFVF(&oldFVF);
+	Device->GetVertexShader(&oldVS);
+	Device->GetPixelShader(&oldPS);
+	static const D3DRENDERSTATETYPE kSkyRS[] = {
+		D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ZFUNC, D3DRS_STENCILENABLE, D3DRS_ALPHATESTENABLE,
+		D3DRS_ALPHABLENDENABLE, D3DRS_CULLMODE, D3DRS_CLIPPLANEENABLE, D3DRS_SCISSORTESTENABLE,
+		D3DRS_SRGBWRITEENABLE, D3DRS_COLORWRITEENABLE
+	};
+	DWORD savedSkyRS[_countof(kSkyRS)] = {};
+	for (UINT i = 0; i < _countof(kSkyRS); i++) Device->GetRenderState(kSkyRS[i], &savedSkyRS[i]);
 	Device->SetRenderTarget(0, rt0);
 	Device->SetDepthStencilSurface(ds);
 	Device->SetViewport(&vp);
@@ -786,10 +830,16 @@ void VolumetricCloudsEffect::CompositeIntoWorldSky(IDirect3DDevice9* Device) {
 	}
 	Constants.ReflectData = savedReflect;
 	Constants.HistoryScale.z = Constants.HistoryScale.w = 0.0f;
+	for (UINT i = 0; i < _countof(kSkyRS); i++) Device->SetRenderState(kSkyRS[i], savedSkyRS[i]);
+	Device->SetStreamSource(0, oldVB, oldVBOff, oldVBStride);
+	if (oldVB) oldVB->Release();
+	if (oldDecl) { Device->SetVertexDeclaration(oldDecl); oldDecl->Release(); }
+	else Device->SetFVF(oldFVF);
+	Device->SetVertexShader(oldVS); if (oldVS) oldVS->Release();
+	Device->SetPixelShader(oldPS); if (oldPS) oldPS->Release();
 	Device->SetRenderTarget(0, rt0);
 	Device->SetDepthStencilSurface(ds);
 	Device->SetViewport(&vp);
-	worldSkyState->Apply();
 	SyncSamplerCache(Device);
 	rt0->Release();
 	ds->Release();
@@ -838,11 +888,12 @@ void VolumetricCloudsEffect::RenderSkyProbe(IDirect3DDevice9* Device) {
 // UNOFFICIAL 2026-10-21: the cloud shadow map, once a frame. SunFar asks first (it runs before the clouds in the frame), so the
 // land shadow and the map's centre are this frame's; otherwise RenderClouds draws it.
 void VolumetricCloudsEffect::RenderShadowMap(IDirect3DDevice9* Device) {
-	if (shadowMapFrame == frame || Constants.Extra.x <= 0.0f || !Textures.ShadowSurface || !Enabled || !Effect || !ShouldRender()) return;
+	const UInt32 curFrame = TheFrameRateManager->FrameNumber;
+	if (shadowMapFrame == curFrame || Constants.Extra.x <= 0.0f || !Textures.ShadowSurface || !Enabled || !Effect || !ShouldRender()) return;
 	static GpuTimer shadowTimer("  Clouds shadow map");
 	GpuProfileScope gpu(shadowTimer, Device);
 	TheShaderManager->RenderEffectToRT(Textures.ShadowSurface, this, false, PrefilterOn(this) ? 11 : TowersOn(this) ? 10 : 4);	// 11: ShadowPrefilter (2026-10-27)
-	shadowMapFrame = frame;
+	shadowMapFrame = curFrame;
 	// UNOFFICIAL 2026-10-30 (RT sun CloudShadows): what this map was drawn with (VolumetricClouds.fx.hlsl ShadowCentre / ShadowLight)
 	rtMapRange = (std::max)(Constants.Extra.y, 1000.0f);
 	rtMapBase = Constants.Shape.x;

@@ -34,8 +34,9 @@ void main() {
         vec4 fromColour = pointLod(t_waveColor, CellUV(neighbour, level));
         colour += vec4(fromColour.rgb / max(fromColour.a, 1e-5), 1.0) * (sent * cb.gridData.y);
     }
+    bool firstStep = ((pc.variant & 1u) != 0u) || (cb.gridStep.x > 0.5);
     o_wave = sh;
-    o_accum = (cb.gridStep.x > 0.5 ? vec4(0.0) : linearLod(t_accum, uvIn)) + sh;
+    o_accum = (firstStep ? vec4(0.0) : linearLod(t_accum, uvIn)) + sh;
     o_waveColor = colour;
     o_accumColor = linearLod(t_accumColor, uvIn) + colour;
 }

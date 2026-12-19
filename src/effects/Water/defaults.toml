@@ -25,6 +25,12 @@ turbidity = 1.0                     # Water murkiness.
 waveSpeed = 0.7                     # Speed multiplier for waves animation.
 waveWidth = 0.8                     # Multiplier for the wave texture size.
 refractionPower = 0.2               # Multiplier for the refraction.
+causticsStrength = 3.0              # [0.0-10.0] Caustic strength underwater. Caustics seen from above water not currently supported
+causticsStrengthS = 0.2             # Godrays intensity underwater.
+inExtCoeff_B = 1.0                  # Underwater fog color tint (blue component).
+inExtCoeff_G = 1.0                  # Underwater fog color tint (green component).
+inExtCoeff_R = 1.0                  # Underwater fog color tint (red component).
+inScattCoeff = 1.0                  # Underwater scattering modifier, higher values lead to less brightness.
 
 [_Shaders.Water.Placed]
 choppiness = 0.5                    # Exponent for the waves normals. A higher value will create more defined wave crests.

@@ -101,8 +101,12 @@ layout(set = 2, binding = 0, std140) uniform Constants {
     vec4 sunDiskColor;          // TESR_SunDiskColor
     vec4 sunsetColor;           // TESR_SunsetColor
     vec4 refl2;                 // UNOFFICIAL 2026-11-30 unified reflections step 2: x BumpStrength, y WetWalls, z ProbeStrength * reflectivity, w TraceAllSurfaces
-    vec4 depthJitter;           // UNOFFICIAL 2026-12-08 TemporalBackbone::DepthJitter() (xy) in screen-rect UV space
+    vec4 worldCubeDelta;        // xyz = camNow - worldCubeFace[face].pos, w = WorldCubeReady()
+    vec4 captureDelta;          // xyz = camNow - cubeCaptureFacePos[face], w = CaptureDepth ready
+    vec4 depthJitter;           // UNOFFICIAL 2026-12-08 TemporalBackbone::DepthJitter() (xy) in screen-rect UV space; zw = PBR RoughnessScale, MetalnessScale
 } cb;
+#define PbrRoughScale (cb.depthJitter.z > 0.01 ? cb.depthJitter.z : 1.0)
+#define PbrMetalScale (cb.depthJitter.z > 0.01 ? max(cb.depthJitter.w, 0.0) : 1.0)
 
 layout(push_constant) uniform Push {
     vec4 cube;                  // 0: TESR_ReflectionsCube (set per draw: the face, its size, the mip level, reset)
@@ -239,8 +243,8 @@ bool WeaponAt(vec2 uv) {
 // UNOFFICIAL 2026-11-20 the smooth normal (the vertex normal before the normal map): TESR_NormalsBuffer, which is t_smoothNormals while
 // t_normals holds the normal-mapped normals (film.z), else t_normals itself.
 vec3 SmoothViewNormal(vec2 uv) {
-    return cb.film.z > 0.5 ? normalize(textureLod(sampler2D(t_smoothNormals, POINT_S), uv, 0.0).xyz * 2.0 - 1.0) :
-        normalize(textureLod(sampler2D(t_normals, POINT_S), uv, 0.0).xyz * 2.0 - 1.0);
+    return cb.film.z > 0.5 ? safeNormalize3(textureLod(sampler2D(t_smoothNormals, POINT_S), uv, 0.0).xyz * 2.0 - 1.0) :
+        safeNormalize3(textureLod(sampler2D(t_normals, POINT_S), uv, 0.0).xyz * 2.0 - 1.0);
 }
 
 // UNOFFICIAL 2026-11-20 how much of the normal map's bump the reflection follows (film.z: the normal-mapped normals), 0-1.
@@ -270,7 +274,7 @@ float FilmStandingShare(float rough) {
 float BumpKeep(vec2 uv) {
     float footprint = readDepthLod(uv) * 2.0 * cb.reciprocalResolution.x * cb.renderScale.z / cb.projectionTransform[0][0];
     float keep = 1.0 - smoothstep(BumpFootNear, BumpFootFar, footprint);
-    if (cb.film.x > 0.5 && keep > 0.0) {
+    if (!IsWeapon(uv) && cb.film.x > 0.5 && keep > 0.0) {
         vec4 f = textureLod(sampler2D(t_film, POINT_S), uv, 0.0);
         float wet = f.g > 0.001 ? saturate(saturate((f.r - floor(f.r)) / 0.99) * cb.film.w) : 0.0;
         // (2026-12-01 PBR puddles) standing water always keeps its G-buffer normal (DeferredWetness already flattened the terrain bump
@@ -289,12 +293,12 @@ float BumpKeep(vec2 uv) {
 // real detail (tile edges, dents, cobbles: 5 degrees and more) keeps bending the ray.
 const float BumpCodecFloor = 0.045, BumpCodecFull = 0.09;
 vec3 ViewNormal(vec2 uv) {
-    vec3 n = normalize(textureLod(sampler2D(t_normals, POINT_S), uv, 0.0).xyz * 2.0 - 1.0);
+    vec3 n = safeNormalize3(textureLod(sampler2D(t_normals, POINT_S), uv, 0.0).xyz * 2.0 - 1.0);
     if (cb.film.z > 0.5) {
         vec3 s = SmoothViewNormal(uv);
         vec3 bend = n - s;
         float keep = BumpKeep(uv) * smoothstep(BumpCodecFloor, BumpCodecFull, length(bend));
-        if (keep < 1.0) n = normalize(s + bend * keep);
+        if (keep < 1.0) n = safeNormalize(s + bend * keep, s);
     }
     return n;
 }
@@ -421,8 +425,8 @@ float FilmWetness(vec2 uv, out float roughness) {
             vec2 px = 2.0 * cb.reciprocalResolution.xy;
             for (int k = 0; k < 5; k++) {
                 vec2 q = uv + (k == 0 ? vec2(0.0) : k == 1 ? vec2(px.x, 0.0) : k == 2 ? vec2(-px.x, 0.0) : k == 3 ? vec2(0.0, px.y) : vec2(0.0, -px.y));
-                vec3 nb = normalize(textureLod(sampler2D(t_normals, POINT_S), q, 0.0).xyz * 2.0 - 1.0);
-                vec3 ns = normalize(textureLod(sampler2D(t_smoothNormals, POINT_S), q, 0.0).xyz * 2.0 - 1.0);
+                vec3 nb = safeNormalize3(textureLod(sampler2D(t_normals, POINT_S), q, 0.0).xyz * 2.0 - 1.0);
+                vec3 ns = safeNormalize3(textureLod(sampler2D(t_smoothNormals, POINT_S), q, 0.0).xyz * 2.0 - 1.0);
                 bend += 1.0 - dot(nb, ns);
             }
             bend *= 0.2;
@@ -526,11 +530,13 @@ vec4 GBufferMaterial(vec2 uv) {
     if (abs(model - 5.0) < 0.5) return vec4(1.0, 0.0, 0.5, 0.0);
     float b = m.b < -1.99 && m.b > -3.01 ? -2.0 - m.b : m.b;   // (the path tracer's matte code back to the roughness)
     if (b < 0.0) return vec4(0.0);                              // no roughness recorded
-    float metal = saturate((m.r - floor(m.r)) / 0.49);
+    const bool objScale = abs(model - 4.0) >= 0.5;
+    float r = objScale ? clamp(saturate(b) * PbrRoughScale, 0.04, 1.0) : saturate(b);
+    float metal = abs(model - 4.0) < 0.5 ? 0.0 : clamp(saturate((m.r - floor(m.r + 0.004)) / 0.484375) * PbrMetalScale, 0.0, 1.0);
     // Terrain (4) uses floor/wet rule (0.5); solid world/gear/cloth/SSS objects (1..3, 11..14) get 1.0 (all-surface) when specular or metal,
     // and 0.6 when diffuse-only (eligible for wet walls & gentle probe tier).
     float kind = abs(model - 4.0) < 0.5 ? 0.5 : (spec > 0.5 || metal > 0.02 ? 1.0 : 0.6);
-    return vec4(saturate(b), metal, kind, 0.0);
+    return vec4(r, metal, kind, 0.0);
 }
 // The surface's material for Reflectivity: the G-buffer's with UnifiedReflections, else MaterialAware's copy.
 vec4 SurfaceMaterialAt(vec2 uv) {
@@ -619,8 +625,31 @@ float MaterialReflectivity(vec2 uv, float depth, float floorShare, vec4 material
 // facing any way (the depth and the rebuilt normal there are the glass's: FNV's glass writes depth). The Fresnel of the composite does the rest.
 
 // How much a surface reflects (before Fresnel) and how rough it is. 0 where it never reflects.
+bool IsWaterSurfaceAt(vec2 uv, float depth, vec3 viewNormal) {
+    if (!WaterRtOn || depth >= farZ * 0.98 || IsWeapon(uv)) return false;
+    float nz = ViewToWorldDir(viewNormal).z;
+    if (nz <= 0.75) return false;
+    float worldZ = cb.cameraPosition.z + toWorld(uv).z * depth;
+    if (abs(worldZ - cb.waterSettings.x) < max(3.0, depth * 0.004)) return true;
+    // Placed water pools/fountains/canals at non-cell elevations: drawn forward after the G-buffer,
+    // so !GBufferRecordAt(uv), not in t_glass, flat horizontal upward plane across adjacent pixels.
+    if (!GBufferOn || depth >= max(DrawDistance, 6144.0) || nz <= 0.94) return false;
+    if (GBufferRecordAt(uv)) return false;
+    if (cb.material.w > 0.0 && textureLod(sampler2D(t_glass, POINT_S), uv, 0.0).r > 0.5) return false;
+    vec2 stepUv = cb.reciprocalResolution.xy * 2.0;
+    vec2 uvR = vec2(uv.x + stepUv.x < cb.renderScale.x ? uv.x + stepUv.x : uv.x - stepUv.x, uv.y);
+    vec2 uvD = vec2(uv.x, uv.y + stepUv.y < cb.renderScale.y ? uv.y + stepUv.y : uv.y - stepUv.y);
+    float dR = readDepthLod(uvR);
+    float dD = readDepthLod(uvD);
+    float zR = cb.cameraPosition.z + toWorld(uvR).z * dR;
+    float zD = cb.cameraPosition.z + toWorld(uvD).z * dD;
+    float tol = max(1.5, depth * 0.002);
+    return abs(zR - worldZ) < tol || abs(zD - worldZ) < tol;
+}
+
 float ReflectivityOwn(vec2 uv, float depth, vec3 viewNormal, out float roughness) {
     roughness = DryRoughness;
+    SurfaceWater = false;
     SurfaceWetGloss = 0.0;
     SurfaceWetRough = 1.0;
     SurfaceRmaos = false;
@@ -628,9 +657,8 @@ float ReflectivityOwn(vec2 uv, float depth, vec3 viewNormal, out float roughness
     SurfaceGlass = false;
     if (MaterialOn || GBufferOn) SurfaceMetal = 0.0;
     SurfaceGBuffer = false;
-    // UNOFFICIAL 2026-10-31 RT water: the water (flat, at the water height) at any distance, before DrawDistance's cut.
-    if (WaterRtOn && depth < farZ * 0.98 && !IsWeapon(uv) && ViewToWorldDir(viewNormal).z > 0.75 &&
-        abs(cb.cameraPosition.z + toWorld(uv).z * depth - cb.waterSettings.x) < max(3.0, depth * 0.004)) return WaterReflectivity(depth, roughness);
+    // UNOFFICIAL 2026-10-31 RT water: the water (flat, at cell water height or placed pools) at any distance, before DrawDistance's cut.
+    if (IsWaterSurfaceAt(uv, depth, viewNormal)) return WaterReflectivity(depth, roughness);
     if (depth >= DrawDistance || depth >= farZ * 0.98) return 0.0;
     if (IsWeapon(uv)) {
         // UNOFFICIAL 2026-10-30 RT weapon reflections (2026-11-20 intuitive tuning):
@@ -657,7 +685,7 @@ float ReflectivityOwn(vec2 uv, float depth, vec3 viewNormal, out float roughness
             float wb = written.b < -1.99 && written.b > -3.01 ? -2.0 - written.b : written.b;
             if (written.r > 0.5 && wb >= 0.0) {
                 partRough = saturate(wb);
-                partMetal = saturate((written.r - floor(written.r + 0.004)) / 0.49);
+                partMetal = saturate((written.r - floor(written.r + 0.004)) / 0.484375);
                 hasPartRough = true;
             }
         }
@@ -668,7 +696,7 @@ float ReflectivityOwn(vec2 uv, float depth, vec3 viewNormal, out float roughness
                 float wb = written.b < -1.99 && written.b > -3.01 ? -2.0 - written.b : written.b;
                 if (written.r > 0.5 && wb >= 0.0) {
                     partRough = saturate(wb);
-                    partMetal = saturate((written.r - floor(written.r + 0.004)) / 0.49);
+                    partMetal = saturate((written.r - floor(written.r + 0.004)) / 0.484375);
                 }
             }
             float baseRough = clamp(partRough * MaterialRoughnessScale, 0.02, 1.0);
@@ -763,9 +791,14 @@ float ReflectivityOwn(vec2 uv, float depth, vec3 viewNormal, out float roughness
         vec4 merged = material;
         if (merged.b > 0.25 && merged.b <= 0.75) { matRough = max(merged.r, 0.02); SurfaceMetal = merged.g; SurfaceRmaos = (merged.a > 0.5); }
     }
-    if (MatBufRoughOn) {
+    if (MatBufRoughOn && (!GBufferOn || SurfaceGBuffer || GBufferRecordAt(uv))) {
         vec4 written = textureLod(sampler2D(t_matbuf, POINT_S), uv, 0.0);
-        if (written.r > 0.5 && written.b >= 0.0) matRough = saturate(written.b);
+        float wb = written.b < -1.99 && written.b > -3.01 ? -2.0 - written.b : written.b;
+        if (written.r > 0.5 && wb >= 0.0) {
+            float wModel = floor(written.r + 0.01);
+            if (wModel >= 15.5) wModel -= 16.0;
+            matRough = abs(wModel - 4.0) >= 0.5 ? clamp(saturate(wb) * PbrRoughScale, 0.04, 1.0) : saturate(wb);
+        }
     }
     if (matRough >= 0.0) {
         dryRoughness = clamp(matRough * MaterialRoughnessScale, 0.02, 1.0);
@@ -836,7 +869,10 @@ vec3 EnvironmentFresnelF0(float roughness, float NdotV, vec3 F0) {
     vec4 r = roughness * c0 + c1;
     float a004 = min(r.x * r.x, exp2(-9.28 * NdotV)) * r.x + r.y;
     vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
-    float f90 = clamp(50.0 * dot(F0, vec3(0.3333)), 0.0, 1.0) * clamp(1.0 - roughness, 0.0, 1.0);
+    float s = clamp(1.0 - roughness, 0.0, 1.0);
+    float f90Base = clamp(50.0 * dot(F0, vec3(0.3333)), 0.0, 1.0);
+    float dielF90 = f90Base * (s * s) * smoothstep(0.92, 0.25, roughness);
+    float f90 = mix(dielF90, f90Base * s, SurfaceMetal);
     vec3 F90 = max(vec3(f90), F0);
     return F0 * ab.x + F90 * ab.y;
 }
@@ -902,6 +938,12 @@ vec3 WorldToViewDir(vec3 w) { return (cb.viewTransform * vec4(w, 0.0)).xyz; }
 float CubeLod(float roughness) {
     float sharpen = 1.0 / max(CubeStrength, 1.0);
     return roughness * CubeLastMip * mix(sharpen, 1.0, saturate((roughness - 0.2) / 0.3));
+}
+
+// Frostbite/UE4 specular dominant direction shift toward N by roughness so rough cubemap reads stay physically grounded.
+vec3 SpecularDominantDir(vec3 N, vec3 R, float roughness) {
+    float s = saturate(1.0 - roughness);
+    return normalize(mix(N, R, s * (sqrt(s) + roughness)));
 }
 
 vec4 EnvAlong(vec3 worldDir, float roughness) {

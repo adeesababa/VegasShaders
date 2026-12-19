@@ -314,7 +314,7 @@ bool CombineDepthEffect::ExtDepthNormals(IDirect3DDevice9* Device, IDirect3DSurf
 	resources[4].Slot = 0; resources[4].Type = NVR_EXT_BIND_SAMPLER; resources[4].pResource = point;
 	IDirect3DSurface9* targets[2] = { Textures.CombinedDepthSurface, NormalsSurface };
 	const RECT vp = { 0, 0, rw, rh };
-	if (!ExtDrawTo(extPassDepthNormals.Pipeline, targets, 2, resources, _countof(resources), &push, sizeof(push), rectOn ? &vp : nullptr, ExtUv::ScreenQuad)) return false;	// FrameVS into a smaller target
+	if (!ExtDrawTo(extPassDepthNormals.Pipeline, targets, 2, resources, _countof(resources), &push, sizeof(push), rectOn ? &vp : nullptr, rectOn ? ExtUv::TexelCentre : ExtUv::ScreenQuad)) return false;	// FrameVS into a smaller target
 	if (hasMerge) {
 		if (outInlineMerged) *outInlineMerged = true;
 		CapturedNormals::NoteExternalMerge((UInt32)rw, (UInt32)rh);

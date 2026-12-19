@@ -73,8 +73,9 @@ float GlowAmount(vec3 c, float threshold) {
 // UNOFFICIAL: the cubic and square-root fits of the display encoding (Bloom.fx.hlsl GlowLinear / GlowEncode).
 vec3 GlowLinear(vec3 c) { return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878); }
 vec3 GlowEncode(vec3 c) {
-    vec3 s1 = sqrt(c), s2 = sqrt(s1), s3 = sqrt(s2);
-    return max(0.662002687 * s1 + 0.684122060 * s2 - 0.323583601 * s3 - 0.0225411470 * c, vec3(0.0));
+    vec3 c0 = max(c, vec3(0.0));
+    vec3 s1 = sqrt(c0), s2 = sqrt(s1), s3 = sqrt(s2);
+    return max(0.662002687 * s1 + 0.684122060 * s2 - 0.323583601 * s3 - 0.0225411470 * min(c0, vec3(1.0)), vec3(0.0));
 }
 vec4 GlowTap(vec4 c, float threshold) {
     vec3 lin = safeHdr3(GlowLinear(safeHdr3(c.rgb)));

@@ -1,8 +1,21 @@
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
 #include "DepthOfField.h"
-#include "../../core/DxvkCompute.h"	// UNOFFICIAL 2026-10-25 (NVR DXVK)
+#include "../../core/DxvkCompute.h"		// UNOFFICIAL 2026-10-25 (NVR DXVK)
+#include "../../core/ObjectMotion.h"	// UNOFFICIAL 2026-12-03 Per-object motion vectors for temporal DoF reprojection
+#include "../../core/RenderRect.h"		// UNOFFICIAL 2026-12-03 RenderScale rect for raw depth textures
 
 void DepthOfFieldEffect::UpdateConstants() {
-	TheShaderManager->avglumaRequired = true;
+	if ((!Enabled || !Modern.Enabled) && (pbrPrefilterTex || pbrUbo || pbrFocusPipe)) {
+		ModernRelease();
+		pbrTried = false;
+	}
+	if ((!Enabled || !Bokeh.Bokeh) && (bokehTexture || bokehScatter)) {
+		BokehRelease();
+		bokehTried = false;
+	}
 
 	// the settings group for the camera that is active: vanity, first person, otherwise third person
 	const ValuesStruct* view = &Settings.FirstPerson;
@@ -12,30 +25,26 @@ void DepthOfFieldEffect::UpdateConstants() {
 		view = &Settings.ThirdPerson;
 
 	const auto& game = TheShaderManager->GameState;
-	const bool dialog = game.isDialog, persuasion = game.isPersuasion;
+	const bool dialog = game.isDialog;
 
 	// the mode can switch the effect off for the current situation
 	bool suppressed = false;
 	switch (view->Mode) {
-	case 1: suppressed = dialog || persuasion; break;
+	case 1: suppressed = dialog; break;
 	case 2: suppressed = !dialog; break;
-	case 3: suppressed = !persuasion; break;
-	case 4: suppressed = !dialog || !persuasion; break;
+	case 3: case 4: suppressed = true; break;	// (2026-11-05) Oblivion's persuasion tests: New Vegas has no persuasion menu, so always off
 	}
 	const int active = suppressed ? 0 : (int)view->Enabled;
 
 	Constants.Enabled = active;
+	if (Enabled && Constants.Enabled && !ModernWanted()) TheShaderManager->avglumaRequired = true;
 
 	const float distantStrength = (view->DistantBlur != 0.0f && view->DistantBlurStrength > 0.0f) ? view->DistantBlurStrength : 0.0f;
 	Constants.Blur = D3DXVECTOR4(distantStrength, view->DistantBlurStartRange, view->DistantBlurEndRange, view->BaseBlurRadius);
 	Constants.Data = D3DXVECTOR4(view->focusDistance * active, view->Radius, view->DiameterRange, view->NearBlurCutOff);
-	// UNOFFICIAL 2026-11-01 JitterFix ([Shaders.DepthOfField.Status]; a tester's report, DLSS / FSR at native size, third person with
-	// DistantBlur: blocks flickering along roofs and the skyline): this effect runs after TAA / FSR / DLSS, whose picture is unjittered,
-	// but TESR_DepthBuffer still holds this frame's jittered depth. Along every edge against the sky the blur amounts moved by a fraction
-	// of a pixel each frame, and the half-size mosaic made that a flickering block. On: the depth is read where the picture's pixel is.
+	// UNOFFICIAL 2026-11-01 JitterFix ([Shaders.DepthOfField.Status])
 	const D3DXVECTOR2 jitter = JitterFix && TheShaderManager->Effects.TAA ? TheShaderManager->Effects.TAA->PostResolveDepthJitterUV() : D3DXVECTOR2(0.0f, 0.0f);
 	Constants.Jitter = D3DXVECTOR4(jitter.x, jitter.y, 0.0f, 0.0f);
-
 }
 
 // One camera group of the settings file. The setting named BlurFallOff feeds focusDistance.
@@ -56,14 +65,77 @@ static void ReadDofView(const char* section, DepthOfFieldEffect::ValuesStruct& o
 	out.Enabled = cfg->GetSettingI(section, "Enabled");
 }
 
+static float ReadOptFloat(const char* section, const char* key, float fallback, float lo, float hi) {
+	SettingManager::Configuration::ConfigNode node;
+	const float v = TheSettingManager->Config.FillNode(&node, section, key) ? node.FloatValue : fallback;
+	return std::clamp(v, lo, hi);
+}
+
+static int ReadOptInt(const char* section, const char* key, int fallback, int lo, int hi) {
+	SettingManager::Configuration::ConfigNode node;
+	const int v = TheSettingManager->Config.FillNode(&node, section, key) ? node.IntValue : fallback;
+	return std::clamp(v, lo, hi);
+}
+
+static bool ReadOptBool(const char* section, const char* key, bool fallback) {
+	SettingManager::Configuration::ConfigNode node;
+	return TheSettingManager->Config.FillNode(&node, section, key) ? node.BoolValue : fallback;
+}
+
 void DepthOfFieldEffect::UpdateSettings() {
-	{	// UNOFFICIAL 2026-11-01 (missing key, an older toml: on)
-		SettingManager::Configuration::ConfigNode node;
-		JitterFix = !TheSettingManager->Config.FillNode(&node, "Shaders.DepthOfField.Status", "JitterFix") || node.BoolValue;
-	}
+	JitterFix = ReadOptBool("Shaders.DepthOfField.Status", "JitterFix", true);
 	ReadDofView("Shaders.DepthOfField.FirstPersonView", Settings.FirstPerson);
 	ReadDofView("Shaders.DepthOfField.ThirdPersonView", Settings.ThirdPerson);
 	ReadDofView("Shaders.DepthOfField.VanityView", Settings.VanityView);
+
+	// UNOFFICIAL 2026-12-03: AAA Physically Based DOF ([Shaders.DepthOfField.Modern]).
+	const char* mod = "Shaders.DepthOfField.Modern";
+	Modern.Enabled = ReadOptBool(mod, "Enabled", true);
+	Modern.Quality = ReadOptInt(mod, "Quality", 1, 0, 2);
+	Modern.DynamicScaling = ReadOptBool(mod, "DynamicScaling", true);
+	Modern.DynamicTargetFps = ReadOptFloat(mod, "DynamicTargetFps", 60.0f, 30.0f, 144.0f);
+
+	Modern.FocalLength = ReadOptFloat(mod, "FocalLength", 50.0f, 18.0f, 200.0f);
+	Modern.Aperture = ReadOptFloat(mod, "Aperture", 2.8f, 1.0f, 16.0f);
+	Modern.SensorSize = ReadOptFloat(mod, "SensorSize", 36.0f, 8.0f, 70.0f);
+	Modern.CropFactor = ReadOptFloat(mod, "CropFactor", 1.0f, 0.5f, 3.0f);
+	Modern.LensBreathing = ReadOptFloat(mod, "LensBreathing", 0.15f, 0.0f, 1.0f);
+	Modern.MaxBlur = ReadOptFloat(mod, "MaxBlur", 16.0f, 4.0f, 40.0f);
+	Modern.FocusSpeed = ReadOptFloat(mod, "FocusSpeed", 0.35f, 0.02f, 2.0f);
+	Modern.FocusDeadband = ReadOptFloat(mod, "FocusDeadband", 0.015f, 0.0f, 0.15f);
+	Modern.ManualFocus = ReadOptFloat(mod, "ManualFocus", 0.0f, 0.0f, 500.0f);
+	Modern.NearBlur = ReadOptFloat(mod, "NearBlur", 0.65f, 0.0f, 2.0f);
+	Modern.FarBlur = ReadOptFloat(mod, "FarBlur", 1.0f, 0.0f, 2.0f);
+
+	const int blades = ReadOptInt(mod, "BokehBlades", 6, 0, 9);
+	Modern.BokehBlades = (blades == 0) ? 0 : std::clamp(blades, 5, 9);
+	Modern.BladeCurvature = ReadOptFloat(mod, "BladeCurvature", 0.25f, 0.0f, 1.0f);
+	Modern.ApertureRotation = ReadOptFloat(mod, "ApertureRotation", 0.0f, -180.0f, 180.0f);
+	Modern.AnamorphicSqueeze = ReadOptFloat(mod, "AnamorphicSqueeze", 1.0f, 1.0f, 2.0f);
+	Modern.CatEye = ReadOptFloat(mod, "CatEye", 0.35f, 0.0f, 1.0f);
+	Modern.PupilClipping = ReadOptFloat(mod, "PupilClipping", 0.35f, 0.0f, 1.0f);
+	Modern.OpticalVignetting = ReadOptFloat(mod, "OpticalVignetting", 0.15f, 0.0f, 1.0f);
+	Modern.SphericalAberration = ReadOptFloat(mod, "SphericalAberration", 0.20f, -1.0f, 1.0f);
+	Modern.ChromaticAberration = ReadOptFloat(mod, "ChromaticAberration", 0.25f, 0.0f, 1.0f);
+	Modern.OnionRing = ReadOptFloat(mod, "OnionRing", 0.20f, 0.0f, 1.0f);
+	Modern.BokehDistortion = ReadOptFloat(mod, "BokehDistortion", 0.0f, -0.5f, 0.5f);
+
+	Modern.BokehHighlight = ReadOptFloat(mod, "BokehHighlight", 0.85f, 0.0f, 2.0f);
+	Modern.ScatterEnabled = ReadOptBool(mod, "ScatterEnabled", true);
+	Modern.ScatterThreshold = ReadOptFloat(mod, "ScatterThreshold", 0.95f, 0.4f, 4.0f);
+	Modern.ScatterIntensity = ReadOptFloat(mod, "ScatterIntensity", 1.0f, 0.0f, 3.0f);
+	Modern.ScatterMaxSprites = ReadOptInt(mod, "ScatterMaxSprites", 8192, 256, 16384);
+	Modern.Diffraction = ReadOptFloat(mod, "Diffraction", 0.20f, 0.0f, 1.0f);
+	Modern.TemporalStability = ReadOptFloat(mod, "TemporalStability", 0.82f, 0.0f, 0.95f);
+
+	Modern.WeaponBlur = ReadOptFloat(mod, "WeaponBlur", 0.0f, 0.0f, 1.0f);
+	Modern.AdsWeaponBlur = ReadOptFloat(mod, "AdsWeaponBlur", 0.55f, 0.0f, 1.0f);
+	Modern.AdsClearRadius = ReadOptFloat(mod, "AdsClearRadius", 0.14f, 0.05f, 0.35f);
+	Modern.AdsApertureScale = ReadOptFloat(mod, "AdsApertureScale", 0.75f, 0.35f, 2.0f);
+	Modern.PipBoyBlur = ReadOptFloat(mod, "PipBoyBlur", 1.0f, 0.0f, 2.0f);
+	Modern.PipBoyFocus = ReadOptFloat(mod, "PipBoyFocus", 0.55f, 0.25f, 2.0f);
+	Modern.DialogueAperture = ReadOptFloat(mod, "DialogueAperture", 2.0f, 1.0f, 16.0f);
+	Modern.DebugView = ReadOptInt(mod, "DebugView", 0, 0, 12);
 
 	// UNOFFICIAL 2026-10-26 (NVR DXVK, fork-only): see DepthOfField.h BokehStruct.
 	Bokeh.Bokeh = TheSettingManager->GetSettingI("Shaders.DepthOfField.Bokeh", "Bokeh") != 0;
@@ -74,13 +146,715 @@ void DepthOfFieldEffect::UpdateSettings() {
 	Bokeh.BokehSize = max(1.0f, min(TheSettingManager->GetSettingF("Shaders.DepthOfField.Bokeh", "BokehSize"), 64.0f));
 	Bokeh.BokehRotation = TheSettingManager->GetSettingF("Shaders.DepthOfField.Bokeh", "BokehRotation");
 	Bokeh.BokehMaxSprites = max(256, min(TheSettingManager->GetSettingI("Shaders.DepthOfField.Bokeh", "BokehMaxSprites"), 16384));
+
+	if (!Enabled || !Modern.Enabled) {
+		ModernRelease();
+		pbrTried = false;
+	}
+	if (!Enabled || !Bokeh.Bokeh) {
+		BokehRelease();
+		bokehTried = false;
+	}
 }
 
-// UNOFFICIAL 2026-10-26 (NVR DXVK, fork-only): with Bokeh on, the autofocus technique goes through ExtRender even when NvrDxvkPasses
-// is off (the sprites only exist on that path). Everything else, and any failure, is the usual EffectRecord::Render.
+bool DepthOfFieldEffect::PipBoyDofActive() const {
+	if (!Modern.Enabled || pbrFailed || Modern.PipBoyBlur <= 0.001f) return false;
+	const bool pipOpen = TheShaderManager->GameState.PipBoyIsOn || (InterfaceManager && InterfaceManager->IsPipBoyOpen());
+	return pipOpen || pbrPipBoyBlend > 0.005f;
+}
+
+bool DepthOfFieldEffect::ModernWanted() const {
+	return Modern.Enabled && !pbrFailed && DxvkCompute::Available() && !DxvkCompute::KeptOnD3D9(Name) &&
+		(Constants.Enabled || PipBoyDofActive());
+}
+
+void DepthOfFieldEffect::ModernRelease() {
+	DxvkCompute::Drop(pbrFocusPipe);
+	DxvkCompute::Drop(pbrPrefilterPipe);
+	DxvkCompute::Drop(pbrTilePipe);
+	DxvkCompute::Drop(pbrScatterPipe);
+	DxvkCompute::Drop(pbrGatherPipe);
+	DxvkCompute::Drop(pbrTemporalPipe);
+	DxvkCompute::Drop(pbrCombinePipe);
+	DxvkCompute::Drop(pbrGeomExt);
+	DxvkCompute::Drop(pbrSceneExt);
+
+	DxvkCompute::Drop(pbrUbo);
+	DxvkCompute::Drop(pbrFocusBuf);
+	DxvkCompute::Drop(pbrIndirectBuf);
+	DxvkCompute::Drop(pbrSpriteBuf);
+
+	DxvkCompute::Drop(pbrPrefilterSurf); DxvkCompute::Drop(pbrPrefilterTex);
+	DxvkCompute::Drop(pbrCoCDepthSurf);  DxvkCompute::Drop(pbrCoCDepthTex);
+	DxvkCompute::Drop(pbrHlMaskSurf);    DxvkCompute::Drop(pbrHlMaskTex);
+	DxvkCompute::Drop(pbrScatterSurf);   DxvkCompute::Drop(pbrScatterTex);
+	DxvkCompute::Drop(pbrGatherFarSurf); DxvkCompute::Drop(pbrGatherFarTex);
+	DxvkCompute::Drop(pbrGatherNearSurf);DxvkCompute::Drop(pbrGatherNearTex);
+	for (int i = 0; i < 2; i++) {
+		DxvkCompute::Drop(pbrTileSurf[i]);     DxvkCompute::Drop(pbrTileTex[i]);
+		DxvkCompute::Drop(pbrHistFarSurf[i]);  DxvkCompute::Drop(pbrHistFarTex[i]);
+		DxvkCompute::Drop(pbrHistNearSurf[i]); DxvkCompute::Drop(pbrHistNearTex[i]);
+		DxvkCompute::Drop(pbrHistMetaSurf[i]); DxvkCompute::Drop(pbrHistMetaTex[i]);
+	}
+	pbrHalfW = pbrHalfH = pbrTileW = pbrTileH = pbrSpriteCap = 0;
+	pbrPrevCamValid = false;
+}
+
+void DepthOfFieldEffect::OnDeviceLost() {
+	ModernRelease();
+	pbrTried = false;
+	pbrLastFrame = 0;
+	pbrLastTime = -1.0;
+	BokehRelease();
+	bokehTried = false;
+}
+
+namespace {
+	// Matches DepthOfFieldPbr.glsl PbrDofUniforms (set = 2, binding = 0, std140) byte-for-byte.
+	struct PbrDofUniforms {
+		D3DXMATRIX  viewTransform;       // 0
+		D3DXMATRIX  projTransform;       // 64
+		D3DXMATRIX  prevViewTransform;   // 128
+		D3DXVECTOR4 prevProjection;      // 192
+		D3DXVECTOR4 cameraDelta;         // 208
+		D3DXVECTOR4 res;                 // 224
+		D3DXVECTOR4 halfRes;             // 240
+		D3DXVECTOR4 tileRes;             // 256
+		D3DXVECTOR4 lens;                // 272
+		D3DXVECTOR4 focus;               // 288
+		D3DXVECTOR4 depthCfg;            // 304
+		D3DXVECTOR4 jitter;              // 320
+		D3DXVECTOR4 weapon;              // 336
+		D3DXVECTOR4 pipboy;              // 352
+		D3DXVECTOR4 aperture;            // 368
+		D3DXVECTOR4 optics;              // 384
+		D3DXVECTOR4 aberrations;         // 400
+		D3DXVECTOR4 hdr;                 // 416
+		D3DXVECTOR4 quality;             // 432
+		D3DXVECTOR4 distant;             // 448
+		D3DXVECTOR4 worldRect;           // 464
+	};
+	static_assert(sizeof(PbrDofUniforms) == 480, "PbrDofUniforms must match DepthOfFieldPbr.glsl (480 bytes)");
+
+	// Compact 32-byte push block matching DepthOfFieldPbr.glsl PbrDofPush.
+	struct PbrDofPush {
+		UInt32 linearIdx;   // 0
+		UInt32 pointIdx;    // 4
+		UInt32 passMode;    // 8
+		UInt32 flags;       // 12
+		UInt32 dimX;        // 16
+		UInt32 dimY;        // 20
+		float  aux0;        // 24
+		float  aux1;        // 28
+	};
+	static_assert(sizeof(PbrDofPush) == 32, "PbrDofPush must match DepthOfFieldPbr.glsl (32 bytes)");
+
+	constexpr UINT kPbrFocusBufBytes  = 32; // PbrFocusData (8 floats)
+	constexpr UINT kPbrSpriteBytes    = 48; // PbrBokehSprite (12 floats)
+	constexpr UINT kPbrIndirectBytes  = 16; // VkDrawIndirectCommand (4 uints)
+
+	// Buffer slot family (shared across UBO + SSBO)
+	constexpr UINT kBufUbo      = 0;
+	constexpr UINT kBufFocus    = 1;
+	constexpr UINT kBufIndirect = 2;
+	constexpr UINT kBufSprites  = 3;
+
+	static bool MakeRT(UINT w, UINT h, D3DFORMAT fmt, IDirect3DTexture9*& tex, IDirect3DSurface9*& surf) {
+		if (FAILED(TheRenderManager->device->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, fmt, D3DPOOL_DEFAULT, &tex, NULL))) {
+			tex = nullptr; surf = nullptr; return false;
+		}
+		if (FAILED(tex->GetSurfaceLevel(0, &surf))) {
+			tex->Release(); tex = nullptr; surf = nullptr; return false;
+		}
+		return true;
+	}
+}
+
+bool DepthOfFieldEffect::ModernReady() {
+	const UINT halfW = (TheRenderManager->width + 1) / 2;
+	const UINT halfH = (TheRenderManager->height + 1) / 2;
+	const UINT tileW = (halfW + 7) / 8;
+	const UINT tileH = (halfH + 7) / 8;
+	if (!halfW || !halfH || !tileW || !tileH) return false;
+
+	// Cinematic preset raises effective sprite capacity up to at least 12288 (bounded to 16384).
+	const UINT wantSprites = (UINT)std::clamp(
+		(Modern.Quality >= 2) ? (std::max)(Modern.ScatterMaxSprites, 12288) : Modern.ScatterMaxSprites,
+		256, 16384);
+
+	auto makeTargets = [&]() -> bool {
+		bool ok = true;
+		ok = ok && MakeRT(halfW, halfH, D3DFMT_A16B16G16R16F, pbrPrefilterTex,  pbrPrefilterSurf);
+		ok = ok && MakeRT(halfW, halfH, D3DFMT_A16B16G16R16F, pbrCoCDepthTex,   pbrCoCDepthSurf);
+		ok = ok && MakeRT(halfW, halfH, D3DFMT_R16F,          pbrHlMaskTex,     pbrHlMaskSurf);
+		ok = ok && MakeRT(halfW, halfH, D3DFMT_A16B16G16R16F, pbrScatterTex,    pbrScatterSurf);
+		ok = ok && MakeRT(halfW, halfH, D3DFMT_A16B16G16R16F, pbrGatherFarTex,  pbrGatherFarSurf);
+		ok = ok && MakeRT(halfW, halfH, D3DFMT_A16B16G16R16F, pbrGatherNearTex, pbrGatherNearSurf);
+		for (int i = 0; i < 2; i++) {
+			ok = ok && MakeRT(tileW, tileH, D3DFMT_A16B16G16R16F, pbrTileTex[i],     pbrTileSurf[i]);
+			ok = ok && MakeRT(halfW, halfH, D3DFMT_A16B16G16R16F, pbrHistFarTex[i],  pbrHistFarSurf[i]);
+			ok = ok && MakeRT(halfW, halfH, D3DFMT_A16B16G16R16F, pbrHistNearTex[i], pbrHistNearSurf[i]);
+			ok = ok && MakeRT(halfW, halfH, D3DFMT_A16B16G16R16F, pbrHistMetaTex[i], pbrHistMetaSurf[i]);
+		}
+		pbrHalfW = halfW; pbrHalfH = halfH; pbrTileW = tileW; pbrTileH = tileH;
+		return ok;
+	};
+
+	auto makeSpriteBuf = [&]() -> bool {
+		DxvkCompute::Drop(pbrSpriteBuf);
+		pbrSpriteBuf = DxvkCompute::CreateBufferNoFail(wantSprites * kPbrSpriteBytes,
+			NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "DoF PBR HDR bokeh sprites");
+		pbrSpriteCap = pbrSpriteBuf ? wantSprites : 0;
+		return pbrSpriteBuf != nullptr;
+	};
+
+	if (pbrFocusPipe && pbrPrefilterPipe && pbrTilePipe && pbrGatherPipe && pbrTemporalPipe && pbrCombinePipe && pbrUbo && pbrPrefilterSurf) {
+		if (wantSprites != pbrSpriteCap) {
+			if (!makeSpriteBuf()) {
+				ModernRelease();
+				pbrFailed = true;
+				return false;
+			}
+		}
+		if (halfW == pbrHalfW && halfH == pbrHalfH) return true;
+		DxvkCompute::Drop(pbrPrefilterSurf); DxvkCompute::Drop(pbrPrefilterTex);
+		DxvkCompute::Drop(pbrCoCDepthSurf);  DxvkCompute::Drop(pbrCoCDepthTex);
+		DxvkCompute::Drop(pbrHlMaskSurf);    DxvkCompute::Drop(pbrHlMaskTex);
+		DxvkCompute::Drop(pbrScatterSurf);   DxvkCompute::Drop(pbrScatterTex);
+		DxvkCompute::Drop(pbrGatherFarSurf); DxvkCompute::Drop(pbrGatherFarTex);
+		DxvkCompute::Drop(pbrGatherNearSurf);DxvkCompute::Drop(pbrGatherNearTex);
+		for (int i = 0; i < 2; i++) {
+			DxvkCompute::Drop(pbrTileSurf[i]);     DxvkCompute::Drop(pbrTileTex[i]);
+			DxvkCompute::Drop(pbrHistFarSurf[i]);  DxvkCompute::Drop(pbrHistFarTex[i]);
+			DxvkCompute::Drop(pbrHistNearSurf[i]); DxvkCompute::Drop(pbrHistNearTex[i]);
+			DxvkCompute::Drop(pbrHistMetaSurf[i]); DxvkCompute::Drop(pbrHistMetaTex[i]);
+		}
+		if (makeTargets()) { pbrLastFrame = 0; pbrPrevCamValid = false; return true; }
+		ModernRelease();
+		pbrFailed = true;
+		Logger::Log("UNOFFICIAL DepthOfField: AAA PBR targets could not be resized (%ux%u); falling back to legacy DoF", halfW, halfH);
+		return false;
+	}
+
+	if (pbrTried) return false;
+	pbrTried = true;
+
+	ID3D9NvrExt* ext = DxvkCompute::Extension();
+	if (!ext) { pbrFailed = true; return false; }
+
+	// Query optional geometry-scene interfaces for GPU-driven indirect HDR bokeh scatter.
+	if (FAILED(ext->QueryInterface(__uuidof(ID3D9NvrExtGeometry), (void**)&pbrGeomExt))) pbrGeomExt = nullptr;
+	if (FAILED(ext->QueryInterface(__uuidof(ID3D9NvrExtGeometryScene), (void**)&pbrSceneExt))) pbrSceneExt = nullptr;
+
+	// Create UBO & SSBOs
+	pbrUbo         = DxvkCompute::CreateBufferNoFail(sizeof(PbrDofUniforms), NVR_EXT_BUFFER_UNIFORM | NVR_EXT_BUFFER_TRANSFER_DST, "DoF PBR UBO");
+	pbrFocusBuf    = DxvkCompute::CreateBufferNoFail(kPbrFocusBufBytes, NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "DoF PBR focus state");
+	pbrIndirectBuf = DxvkCompute::CreateBufferNoFail(kPbrIndirectBytes, NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_INDIRECT | NVR_EXT_BUFFER_TRANSFER_DST, "DoF PBR scatter indirect");
+	if (pbrFocusBuf) ext->ClearBuffer(pbrFocusBuf, 0, kPbrFocusBufBytes, 0);
+	if (pbrIndirectBuf) ext->ClearBuffer(pbrIndirectBuf, 0, kPbrIndirectBytes, 0);
+
+	// Helper macros for clean binding declarations (Image slots = binding; Buffer slots = kBuf*)
+	auto makeComp = [&](const char* name, const NVR_EXT_BINDING_DESC* b, UINT count) -> ID3D9NvrExtPipeline* {
+		std::vector<char> words;
+		if (!DxvkCompute::LoadSpirv(name, words)) return nullptr;
+		NVR_EXT_COMPUTE_PIPELINE_DESC desc = {};
+		desc.pSpirv = words.data();
+		desc.SpirvSize = (UINT)words.size();
+		desc.BindingCount = count;
+		desc.pBindings = b;
+		desc.PushConstantSize = sizeof(PbrDofPush);
+		desc.UsesSamplerHeap = TRUE;
+		desc.SamplerHeapSet = 0;
+		desc.SamplerHeapBinding = 0;
+		desc.pDebugName = name;
+		ID3D9NvrExtPipeline* pipe = nullptr;
+		if (FAILED(ext->CreateComputePipeline(&desc, &pipe))) return nullptr;
+		return pipe;
+	};
+
+	// Pass 0: Focus compute
+	const NVR_EXT_BINDING_DESC focusB[] = {
+		{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE,  0,            NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 1, NVR_EXT_BIND_STORAGE_BUFFER, kBufFocus,    NVR_EXT_VIEW_2D, TRUE,  0 },
+		{ 1, 2, NVR_EXT_BIND_STORAGE_BUFFER, kBufIndirect, NVR_EXT_VIEW_2D, TRUE,  0 },
+		{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, kBufUbo,      NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 0, 0, NVR_EXT_BIND_SAMPLER,        0,            NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 0, 0, NVR_EXT_BIND_SAMPLER,        1,            NVR_EXT_VIEW_2D, FALSE, 4 },
+	};
+	pbrFocusPipe = makeComp("DepthOfFieldPbrFocus", focusB, _countof(focusB));
+
+	// Pass 1: Prefilter + CoC + Highlight Extraction compute
+	const NVR_EXT_BINDING_DESC preB[] = {
+		{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE,  0,            NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 1, NVR_EXT_BIND_SAMPLED_IMAGE,  1,            NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 2, NVR_EXT_BIND_SAMPLED_IMAGE,  2,            NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 3, NVR_EXT_BIND_STORAGE_BUFFER, kBufFocus,    NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 4, NVR_EXT_BIND_STORAGE_IMAGE,  4,            NVR_EXT_VIEW_2D, TRUE,  0 },
+		{ 1, 5, NVR_EXT_BIND_STORAGE_IMAGE,  5,            NVR_EXT_VIEW_2D, TRUE,  0 },
+		{ 1, 6, NVR_EXT_BIND_STORAGE_IMAGE,  6,            NVR_EXT_VIEW_2D, TRUE,  0 },
+		{ 1, 7, NVR_EXT_BIND_STORAGE_BUFFER, kBufIndirect, NVR_EXT_VIEW_2D, TRUE,  0 },
+		{ 1, 8, NVR_EXT_BIND_STORAGE_BUFFER, kBufSprites,  NVR_EXT_VIEW_2D, TRUE,  0 },
+		{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, kBufUbo,      NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 0, 0, NVR_EXT_BIND_SAMPLER,        0,            NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 0, 0, NVR_EXT_BIND_SAMPLER,        1,            NVR_EXT_VIEW_2D, FALSE, 4 },
+	};
+	pbrPrefilterPipe = makeComp("DepthOfFieldPbrPrefilter", preB, _countof(preB));
+
+	// Pass 2: Tile classification & dilation compute
+	const NVR_EXT_BINDING_DESC tileB[] = {
+		{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE,  0,       NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 1, NVR_EXT_BIND_STORAGE_IMAGE,  1,       NVR_EXT_VIEW_2D, TRUE,  0 },
+		{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, kBufUbo, NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 0, 0, NVR_EXT_BIND_SAMPLER,        0,       NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 0, 0, NVR_EXT_BIND_SAMPLER,        1,       NVR_EXT_VIEW_2D, FALSE, 4 },
+	};
+	pbrTilePipe = makeComp("DepthOfFieldPbrTile", tileB, _countof(tileB));
+
+	// Pass 3 (optional if GeometryScene present): GPU-driven indirect HDR scatter geometry pipeline
+	if (pbrGeomExt && pbrSceneExt) {
+		std::vector<char> vs, fs;
+		if (DxvkCompute::LoadSpirv("DepthOfFieldPbrScatterVS", vs) && DxvkCompute::LoadSpirv("DepthOfFieldPbrScatterFS", fs)) {
+			const NVR_EXT_BINDING_DESC vsB[] = {
+				{ 0, 1, NVR_EXT_BIND_STORAGE_BUFFER, kBufSprites, NVR_EXT_VIEW_2D, FALSE, 0 },
+				{ 0, 2, NVR_EXT_BIND_UNIFORM_BUFFER, kBufUbo,     NVR_EXT_VIEW_2D, FALSE, 0 },
+			};
+			const NVR_EXT_BINDING_DESC fsB[] = {
+				{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE,  0,       NVR_EXT_VIEW_2D, FALSE, 0 },
+				{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, kBufUbo, NVR_EXT_VIEW_2D, FALSE, 0 },
+				{ 0, 0, NVR_EXT_BIND_SAMPLER,        0,       NVR_EXT_VIEW_2D, FALSE, 0 },
+				{ 0, 0, NVR_EXT_BIND_SAMPLER,        1,       NVR_EXT_VIEW_2D, FALSE, 4 },
+			};
+			NVR_EXT_GEOMETRY_PIPELINE_DESC gd = {};
+			gd.Graphics.pVertexSpirv = vs.data();
+			gd.Graphics.VertexSpirvSize = (UINT)vs.size();
+			gd.Graphics.pFragmentSpirv = fs.data();
+			gd.Graphics.FragmentSpirvSize = (UINT)fs.size();
+			gd.Graphics.BindingCount = _countof(fsB);
+			gd.Graphics.pBindings = fsB;
+			gd.Graphics.PushConstantSize = sizeof(PbrDofPush);
+			gd.Graphics.UsesSamplerHeap = TRUE;
+			gd.Graphics.SamplerHeapSet = 0;
+			gd.Graphics.SamplerHeapBinding = 0;
+			gd.Graphics.ColorTargetCount = 1;
+			gd.Graphics.Blend = NVR_EXT_BLEND_ADD;
+			gd.Graphics.pDebugName = "DepthOfFieldPbrScatter";
+			gd.VertexBindingCount = _countof(vsB);
+			gd.pVertexBindings = vsB;
+			if (FAILED(pbrGeomExt->CreateGeometryPipeline(&gd, &pbrScatterPipe))) pbrScatterPipe = nullptr;
+		}
+	}
+
+	// Pass 4: Adaptive separated near/far aperture gather compute
+	const NVR_EXT_BINDING_DESC gatherB[] = {
+		{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE,  0,       NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 1, NVR_EXT_BIND_SAMPLED_IMAGE,  1,       NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 2, NVR_EXT_BIND_SAMPLED_IMAGE,  2,       NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 3, NVR_EXT_BIND_STORAGE_IMAGE,  3,       NVR_EXT_VIEW_2D, TRUE,  0 },
+		{ 1, 4, NVR_EXT_BIND_STORAGE_IMAGE,  4,       NVR_EXT_VIEW_2D, TRUE,  0 },
+		{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, kBufUbo, NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 0, 0, NVR_EXT_BIND_SAMPLER,        0,       NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 0, 0, NVR_EXT_BIND_SAMPLER,        1,       NVR_EXT_VIEW_2D, FALSE, 4 },
+	};
+	pbrGatherPipe = makeComp("DepthOfFieldPbrGather", gatherB, _countof(gatherB));
+
+	// Pass 5: Tent flood-fill + motion-reprojected temporal accumulation compute
+	const NVR_EXT_BINDING_DESC tempB[] = {
+		{ 1, 0,  NVR_EXT_BIND_SAMPLED_IMAGE,  0,         NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 1,  NVR_EXT_BIND_SAMPLED_IMAGE,  1,         NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 2,  NVR_EXT_BIND_SAMPLED_IMAGE,  2,         NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 3,  NVR_EXT_BIND_SAMPLED_IMAGE,  3,         NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 4,  NVR_EXT_BIND_SAMPLED_IMAGE,  4,         NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 5,  NVR_EXT_BIND_SAMPLED_IMAGE,  5,         NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 6,  NVR_EXT_BIND_SAMPLED_IMAGE,  6,         NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 7,  NVR_EXT_BIND_SAMPLED_IMAGE,  7,         NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 8,  NVR_EXT_BIND_STORAGE_BUFFER, kBufFocus, NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 9,  NVR_EXT_BIND_STORAGE_IMAGE,  9,         NVR_EXT_VIEW_2D, TRUE,  0 },
+		{ 1, 10, NVR_EXT_BIND_STORAGE_IMAGE,  10,        NVR_EXT_VIEW_2D, TRUE,  0 },
+		{ 1, 11, NVR_EXT_BIND_STORAGE_IMAGE,  11,        NVR_EXT_VIEW_2D, TRUE,  0 },
+		{ 2, 0,  NVR_EXT_BIND_UNIFORM_BUFFER, kBufUbo,   NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 0, 0,  NVR_EXT_BIND_SAMPLER,        0,         NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 0, 0,  NVR_EXT_BIND_SAMPLER,        1,         NVR_EXT_VIEW_2D, FALSE, 4 },
+	};
+	pbrTemporalPipe = makeComp("DepthOfFieldPbrTemporal", tempB, _countof(tempB));
+
+	// Pass 6: Full-resolution hybrid composite + 12 debug visualization modes graphics pass
+	const NVR_EXT_BINDING_DESC combB[] = {
+		{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE,  0,         NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 1, NVR_EXT_BIND_SAMPLED_IMAGE,  1,         NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 2, NVR_EXT_BIND_SAMPLED_IMAGE,  2,         NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 3, NVR_EXT_BIND_SAMPLED_IMAGE,  3,         NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 4, NVR_EXT_BIND_SAMPLED_IMAGE,  4,         NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 5, NVR_EXT_BIND_SAMPLED_IMAGE,  5,         NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 6, NVR_EXT_BIND_SAMPLED_IMAGE,  6,         NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 7, NVR_EXT_BIND_SAMPLED_IMAGE,  7,         NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 8, NVR_EXT_BIND_SAMPLED_IMAGE,  8,         NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 1, 9, NVR_EXT_BIND_STORAGE_BUFFER, kBufFocus, NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, kBufUbo,   NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 0, 0, NVR_EXT_BIND_SAMPLER,        0,         NVR_EXT_VIEW_2D, FALSE, 0 },
+		{ 0, 0, NVR_EXT_BIND_SAMPLER,        1,         NVR_EXT_VIEW_2D, FALSE, 4 },
+	};
+	pbrCombinePipe = DxvkCompute::CreateGraphicsPipeline("DepthOfFieldPbrCombine", combB, _countof(combB), sizeof(PbrDofPush), true, 1, NVR_EXT_BLEND_NONE, false);
+
+	if (!pbrFocusPipe || !pbrPrefilterPipe || !pbrTilePipe || !pbrGatherPipe || !pbrTemporalPipe || !pbrCombinePipe ||
+		!pbrUbo || !pbrFocusBuf || !pbrIndirectBuf || !makeSpriteBuf() || !makeTargets()) {
+		ModernRelease();
+		pbrFailed = true;
+		Logger::Log("UNOFFICIAL DepthOfField: AAA PBR Vulkan pipeline unavailable (missing Compute\\DepthOfFieldPbr*.spv or DXVK fork); using legacy DoF");
+		return false;
+	}
+	return true;
+}
+
+bool DepthOfFieldEffect::RenderModernPbr(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* RenderedSurface) {
+	if (!ModernReady()) return false;
+	ID3D9NvrExt* ext = DxvkCompute::Extension();
+	ID3D9NvrExtSampler* linearS = DxvkCompute::LinearClamp();
+	ID3D9NvrExtSampler* pointS  = DxvkCompute::PointClamp();
+	IDirect3DBaseTexture9* sourceTex     = TheTextureManager->RenderedTexture;
+	IDirect3DBaseTexture9* combinedDepth = TheShaderManager->Effects.CombineDepth ? TheShaderManager->Effects.CombineDepth->Textures.CombinedDepthTexture : nullptr;
+	IDirect3DBaseTexture9* worldDepth    = TheTextureManager->DepthTexture;
+	IDirect3DBaseTexture9* vmDepth       = TheTextureManager->DepthTextureViewModel;
+	if (!ext || !linearS || !pointS || !sourceTex || !combinedDepth || !worldDepth || !vmDepth) return false;
+
+	const UINT nowFrame = TheFrameRateManager->FrameNumber;
+	const double nowTime = TheFrameRateManager->Time;
+	const float dt = (pbrLastTime >= 0.0) ? std::clamp((float)(nowTime - pbrLastTime), 0.001f, 0.25f) : 0.016f;
+	const bool resetFocus = (pbrLastFrame == 0) || (nowFrame - pbrLastFrame > 4) || TheShaderManager->GameState.isCameraCut;
+	pbrLastFrame = nowFrame;
+	pbrLastTime = nowTime;
+
+	// Dynamic quality scaling driven smoothly by measured frame time vs DynamicTargetFps.
+	const float frameMs = std::clamp((float)(TheFrameRateManager->ElapsedTime * 1000.0), 1.0f, 100.0f);
+	pbrSmoothedFrameMs += (frameMs - pbrSmoothedFrameMs) * 0.10f;
+	if (Modern.DynamicScaling) {
+		const float budgetMs = 1000.0f / (std::max)(Modern.DynamicTargetFps, 30.0f);
+		const float targetScale = (pbrSmoothedFrameMs > budgetMs * 1.10f)
+			? std::clamp(budgetMs / pbrSmoothedFrameMs, 0.50f, 1.0f)
+			: 1.0f;
+		pbrDynamicScale += (targetScale - pbrDynamicScale) * 0.06f;
+		pbrDynamicScale = std::clamp(pbrDynamicScale, 0.50f, 1.0f);
+	} else {
+		pbrDynamicScale = 1.0f;
+	}
+
+	// Track ADS blend with recoil hold (so firing while aiming doesn't pop weapon DOF off).
+	const bool firstPerson = TheCameraManager->IsFirstPerson() && !TheCameraManager->IsVanity();
+	const bool rawAiming = firstPerson && Player && Player->process && Player->IsAiming();
+	if (rawAiming) pbrAimHoldUntil = nowTime + 0.18;
+	const bool aiming = rawAiming || (firstPerson && nowTime < pbrAimHoldUntil);
+	const float adsTarget = aiming ? 1.0f : 0.0f;
+	pbrAdsBlend += (adsTarget - pbrAdsBlend) * (1.0f - expf(-dt * 12.0f));
+	if (pbrAdsBlend < 0.001f && !aiming) pbrAdsBlend = 0.0f;
+	if (pbrAdsBlend > 0.999f && aiming)  pbrAdsBlend = 1.0f;
+
+	// Track Pip-Boy blend: snap to 1.0 immediately on open so vanilla paused Pip-Boy background snapshot
+	// captures full background bokeh on frame 0; ease smoothly back to 0 when closing.
+	const float prevPipBlend = pbrPipBoyBlend;
+	const bool pipOpen = (TheShaderManager->GameState.PipBoyIsOn || (InterfaceManager && InterfaceManager->IsPipBoyOpen())) && Modern.PipBoyBlur > 0.001f;
+	if (pipOpen) pbrPipBoyBlend = 1.0f;
+	else {
+		pbrPipBoyBlend *= expf(-dt * 10.0f);
+		if (pbrPipBoyBlend < 0.002f) pbrPipBoyBlend = 0.0f;
+	}
+	const bool pipTransition = fabsf(pbrPipBoyBlend - prevPipBlend) > 0.25f;
+
+	const bool inDialog = TheShaderManager->GameState.isDialog;
+	float effAperture = inDialog ? Modern.DialogueAperture : Modern.Aperture;
+	if (!inDialog && pbrAdsBlend > 0.001f) effAperture *= (1.0f + (Modern.AdsApertureScale - 1.0f) * pbrAdsBlend);
+	effAperture = std::clamp(effAperture, 0.7f, 22.0f);
+
+	const float fullW = (float)TheRenderManager->width;
+	const float fullH = (float)TheRenderManager->height;
+	const float maxCoCScaled = Modern.MaxBlur * (fullH / 1080.0f);
+	const float focusAlpha = 1.0f - expf(-dt / (std::max)(Modern.FocusSpeed, 0.01f));
+	const float vmNearZ = TheShaderManager->Effects.CombineDepth ? TheShaderManager->Effects.CombineDepth->Constants.viewNearZ : 1.0f;
+
+	// Raw DepthTexture / DepthTextureViewModel occupy the top-left sub-rect when RenderScale < 1.0 ran before upscale.
+	float rawScaleX = 1.0f, rawScaleY = 1.0f;
+	UINT rw = 0, rh = 0; D3DXVECTOR2 dummyJitter(0.0f, 0.0f);
+	if (TAAEffect::WorldDrawnSmall(rw, rh, dummyJitter) && rw > 0 && rh > 0 && (rw < TheRenderManager->width || rh < TheRenderManager->height)) {
+		rawScaleX = (float)rw / fullW;
+		rawScaleY = (float)rh / fullH;
+	}
+
+	// Preset scaling: Performance disables scatter & caps temporal; High & Cinematic enable full hybrid pipeline.
+	const bool scatterActive = Modern.ScatterEnabled && Modern.Quality >= 1 && pbrScatterPipe && pbrSceneExt && Modern.ScatterIntensity > 0.005f;
+	const float presetTempCap = (Modern.Quality == 0) ? 0.55f : ((Modern.Quality == 1) ? 0.85f : 0.92f);
+	const float effTemporal = (std::min)(Modern.TemporalStability, presetTempCap);
+	const bool resetTemporal = resetFocus || !pbrPrevCamValid || pipTransition;
+
+	const D3DXVECTOR3 curCamPos(TheRenderManager->CameraPosition.x, TheRenderManager->CameraPosition.y, TheRenderManager->CameraPosition.z);
+	const D3DXVECTOR3 camDelta = pbrPrevCamValid ? (curCamPos - pbrPrevCamPos) : D3DXVECTOR3(0.0f, 0.0f, 0.0f);
+	// ObjectMotion::Texture lives at internal RenderScale resolution when RenderScale < 1 ran; disable sampling it at full-res UVs.
+	const bool worldUpscaled = TAAEffect::UpscaledThisFrame();
+	const bool objMotionOn = ObjectMotion::Ready() && !worldUpscaled && rawScaleX >= 0.999f && rawScaleY >= 0.999f;
+	IDirect3DBaseTexture9* objMotionTex = objMotionOn ? static_cast<IDirect3DBaseTexture9*>(ObjectMotion::Texture) : combinedDepth;
+
+	const bool distantOn = Constants.Blur.x > 0.001f;
+	const UINT flagBits = (firstPerson ? 1u : 0u) | (distantOn ? 2u : 0u) | (resetFocus ? 4u : 0u) |
+		(resetTemporal ? 8u : 0u) | (scatterActive ? 16u : 0u);
+
+	const float effSensorMeters = (Modern.SensorSize / (std::max)(Modern.CropFactor, 0.25f)) * 0.001f;
+	const float rotRad = Modern.ApertureRotation * (float)D3DX_PI / 180.0f;
+
+	// Upload shared std140 UBO
+	PbrDofUniforms ubo = {};
+	ubo.viewTransform     = TheRenderManager->viewMatrix;
+	ubo.projTransform     = TheRenderManager->projMatrix;
+	ubo.prevViewTransform = pbrPrevCamValid ? pbrPrevView : TheRenderManager->viewMatrix;
+	ubo.prevProjection    = D3DXVECTOR4(
+		pbrPrevCamValid ? pbrPrevProj.x : TheRenderManager->projMatrix._11,
+		pbrPrevCamValid ? pbrPrevProj.y : TheRenderManager->projMatrix._22,
+		objMotionOn ? 1.0f : 0.0f,
+		effTemporal);
+	ubo.cameraDelta       = D3DXVECTOR4(camDelta.x, camDelta.y, camDelta.z, pbrDynamicScale);
+	ubo.res               = D3DXVECTOR4(fullW, fullH, 1.0f / fullW, 1.0f / fullH);
+	ubo.halfRes           = D3DXVECTOR4((float)pbrHalfW, (float)pbrHalfH, 1.0f / (float)pbrHalfW, 1.0f / (float)pbrHalfH);
+	ubo.tileRes           = D3DXVECTOR4((float)pbrTileW, (float)pbrTileH, 1.0f / (float)pbrTileW, 1.0f / (float)pbrTileH);
+	ubo.lens              = D3DXVECTOR4(Modern.FocalLength * 0.001f, effAperture, effSensorMeters, maxCoCScaled);
+	ubo.focus             = D3DXVECTOR4(focusAlpha, 0.25f, 250.0f, Modern.ManualFocus);
+	ubo.depthCfg          = D3DXVECTOR4(TheRenderManager->CameraData.x, TheRenderManager->CameraData.y, vmNearZ, TheRenderManager->IsReversedDepth() ? 1.0f : 0.0f);
+	ubo.jitter            = D3DXVECTOR4(Constants.Jitter.x, Constants.Jitter.y, Modern.NearBlur, Modern.FarBlur);
+	ubo.weapon            = D3DXVECTOR4(Modern.WeaponBlur, pbrAdsBlend, Modern.AdsWeaponBlur, Modern.AdsClearRadius);
+	ubo.pipboy            = D3DXVECTOR4(pbrPipBoyBlend, Modern.PipBoyBlur, Modern.PipBoyFocus, (float)flagBits);
+	ubo.aperture          = D3DXVECTOR4((float)Modern.BokehBlades, Modern.BladeCurvature, rotRad, Modern.AnamorphicSqueeze);
+	ubo.optics            = D3DXVECTOR4(Modern.CatEye, Modern.PupilClipping, Modern.OpticalVignetting, Modern.LensBreathing);
+	ubo.aberrations       = D3DXVECTOR4(Modern.SphericalAberration, Modern.ChromaticAberration, Modern.OnionRing, Modern.BokehDistortion);
+	ubo.hdr               = D3DXVECTOR4(Modern.BokehHighlight, Modern.ScatterThreshold, Modern.ScatterIntensity, Modern.Diffraction);
+	ubo.quality           = D3DXVECTOR4((float)Modern.Quality, (float)pbrSpriteCap, Modern.FocusDeadband, (float)(nowFrame & 63u));
+	ubo.distant           = D3DXVECTOR4(Constants.Blur.y, Constants.Blur.z, Constants.Blur.x, fullW / (std::max)(fullH, 1.0f));
+	ubo.worldRect         = D3DXVECTOR4(rawScaleX, rawScaleY, rawScaleX, rawScaleY);
+
+	auto failPbr = [&](const char* stage) -> bool {
+		Logger::Log("[WARNING] UNOFFICIAL DepthOfField: AAA PBR pass '%s' failed; disabling Modern PBR for this session and falling back to legacy DoF", stage);
+		ModernRelease();
+		pbrFailed = true;
+		return false;
+	};
+
+	if (FAILED(ext->UpdateBuffer(pbrUbo, 0, sizeof(ubo), &ubo))) return failPbr("UBO update");
+
+	auto dispatchComp = [&](ID3D9NvrExtPipeline* pipe, const NVR_EXT_RESOURCE_BINDING* bindings, UINT count,
+							UINT gx, UINT gy, const PbrDofPush& push) -> bool {
+		DxvkCompute::PreLoad(bindings, count);
+		NVR_EXT_DISPATCH_DESC d = {};
+		d.pPipeline = pipe;
+		d.BindingCount = count;
+		d.pBindings = bindings;
+		d.pPushData = &push;
+		d.PushDataSize = sizeof(push);
+		d.GroupsX = gx; d.GroupsY = gy; d.GroupsZ = 1;
+		return SUCCEEDED(ext->Dispatch(&d));
+	};
+
+	static GpuTimer pbrTotalTimer("  DoF AAA PBR (Vulkan total)");
+	static GpuTimer pbrFocusTimer("    DoF Focus (compute)");
+	static GpuTimer pbrPreTimer("    DoF Prefilter + HL Extract");
+	static GpuTimer pbrTileTimer("    DoF Tile Classify + Dilate");
+	static GpuTimer pbrScatTimer("    DoF HDR Scatter (indirect)");
+	static GpuTimer pbrGathTimer("    DoF Gather (compute)");
+	static GpuTimer pbrTempTimer("    DoF Temporal + FloodFill");
+	static GpuTimer pbrCombTimer("    DoF Combine");
+
+	GpuProfileScope gpuTotal(pbrTotalTimer, Device);
+
+	// Pass 0: Compute Smooth Diopter Autofocus + Subgroup Reduction + Indirect Reset
+	{
+		GpuProfileScope gpu(pbrFocusTimer, Device);
+		PbrDofPush push = { 0, 0, 0, 0, 1, 1, 0.0f, 0.0f };
+		NVR_EXT_RESOURCE_BINDING res[] = {
+			{ 0,            NVR_EXT_BIND_SAMPLED_IMAGE,  worldDepth,     0, 0, 0, FALSE },
+			{ kBufFocus,    NVR_EXT_BIND_STORAGE_BUFFER, pbrFocusBuf,    0, 0, 0, FALSE },
+			{ kBufIndirect, NVR_EXT_BIND_STORAGE_BUFFER, pbrIndirectBuf, 0, 0, 0, FALSE },
+			{ kBufUbo,      NVR_EXT_BIND_UNIFORM_BUFFER, pbrUbo,         0, 0, sizeof(ubo), FALSE },
+			{ 0,            NVR_EXT_BIND_SAMPLER,        linearS,        0, 0, 0, FALSE },
+			{ 1,            NVR_EXT_BIND_SAMPLER,        pointS,         0, 0, 0, FALSE },
+		};
+		if (!dispatchComp(pbrFocusPipe, res, _countof(res), 1, 1, push)) return failPbr("Focus");
+	}
+
+	// Pass 1: Compute Signed CoC + Karis HDR Prefilter + Energy-Preserving Highlight Extraction
+	{
+		GpuProfileScope gpu(pbrPreTimer, Device);
+		PbrDofPush push = { 0, 0, 0, 0, pbrHalfW, pbrHalfH, 0.0f, 0.0f };
+		NVR_EXT_RESOURCE_BINDING res[] = {
+			{ 0,            NVR_EXT_BIND_SAMPLED_IMAGE,  sourceTex,       0, 0, 0, FALSE },
+			{ 1,            NVR_EXT_BIND_SAMPLED_IMAGE,  combinedDepth,   0, 0, 0, FALSE },
+			{ 2,            NVR_EXT_BIND_SAMPLED_IMAGE,  vmDepth,         0, 0, 0, FALSE },
+			{ kBufFocus,    NVR_EXT_BIND_STORAGE_BUFFER, pbrFocusBuf,     0, 0, 0, FALSE },
+			{ 4,            NVR_EXT_BIND_STORAGE_IMAGE,  pbrPrefilterTex, 0, 0, 0, FALSE },
+			{ 5,            NVR_EXT_BIND_STORAGE_IMAGE,  pbrCoCDepthTex,  0, 0, 0, FALSE },
+			{ 6,            NVR_EXT_BIND_STORAGE_IMAGE,  pbrHlMaskTex,    0, 0, 0, FALSE },
+			{ kBufIndirect, NVR_EXT_BIND_STORAGE_BUFFER, pbrIndirectBuf,  0, 0, 0, FALSE },
+			{ kBufSprites,  NVR_EXT_BIND_STORAGE_BUFFER, pbrSpriteBuf,    0, 0, 0, FALSE },
+			{ kBufUbo,      NVR_EXT_BIND_UNIFORM_BUFFER, pbrUbo,          0, 0, sizeof(ubo), FALSE },
+			{ 0,            NVR_EXT_BIND_SAMPLER,        linearS,         0, 0, 0, FALSE },
+			{ 1,            NVR_EXT_BIND_SAMPLER,        pointS,          0, 0, 0, FALSE },
+		};
+		if (!dispatchComp(pbrPrefilterPipe, res, _countof(res), (pbrHalfW + 7) / 8, (pbrHalfH + 7) / 8, push)) return failPbr("Prefilter");
+	}
+
+	// Pass 2: Compute Tile Classification (subgroup + shared memory) + Separable H/V Dilation
+	{
+		GpuProfileScope gpu(pbrTileTimer, Device);
+		// Phase 0: 8x8 half-res tile reduce & classify
+		PbrDofPush push0 = { 0, 0, 0, 0, pbrTileW, pbrTileH, 0.0f, 0.0f };
+		NVR_EXT_RESOURCE_BINDING res0[] = {
+			{ 0,       NVR_EXT_BIND_SAMPLED_IMAGE,  pbrCoCDepthTex, 0, 0, 0, FALSE },
+			{ 1,       NVR_EXT_BIND_STORAGE_IMAGE,  pbrTileTex[0],  0, 0, 0, FALSE },
+			{ kBufUbo, NVR_EXT_BIND_UNIFORM_BUFFER, pbrUbo,         0, 0, sizeof(ubo), FALSE },
+			{ 0,       NVR_EXT_BIND_SAMPLER,        linearS,        0, 0, 0, FALSE },
+			{ 1,       NVR_EXT_BIND_SAMPLER,        pointS,         0, 0, 0, FALSE },
+		};
+		if (!dispatchComp(pbrTilePipe, res0, _countof(res0), pbrTileW, pbrTileH, push0)) return failPbr("TileReduce");
+
+		// Phase 1: Dilate horizontal
+		PbrDofPush push1 = { 0, 0, 1, 0, pbrTileW, pbrTileH, 0.0f, 0.0f };
+		NVR_EXT_RESOURCE_BINDING res1[] = {
+			{ 0,       NVR_EXT_BIND_SAMPLED_IMAGE,  pbrTileTex[0],  0, 0, 0, FALSE },
+			{ 1,       NVR_EXT_BIND_STORAGE_IMAGE,  pbrTileTex[1],  0, 0, 0, FALSE },
+			{ kBufUbo, NVR_EXT_BIND_UNIFORM_BUFFER, pbrUbo,         0, 0, sizeof(ubo), FALSE },
+			{ 0,       NVR_EXT_BIND_SAMPLER,        linearS,        0, 0, 0, FALSE },
+			{ 1,       NVR_EXT_BIND_SAMPLER,        pointS,         0, 0, 0, FALSE },
+		};
+		if (!dispatchComp(pbrTilePipe, res1, _countof(res1), (pbrTileW + 7) / 8, (pbrTileH + 7) / 8, push1)) return failPbr("TileDilateH");
+
+		// Phase 2: Dilate vertical
+		PbrDofPush push2 = { 0, 0, 2, 0, pbrTileW, pbrTileH, 0.0f, 0.0f };
+		NVR_EXT_RESOURCE_BINDING res2[] = {
+			{ 0,       NVR_EXT_BIND_SAMPLED_IMAGE,  pbrTileTex[1],  0, 0, 0, FALSE },
+			{ 1,       NVR_EXT_BIND_STORAGE_IMAGE,  pbrTileTex[0],  0, 0, 0, FALSE },
+			{ kBufUbo, NVR_EXT_BIND_UNIFORM_BUFFER, pbrUbo,         0, 0, sizeof(ubo), FALSE },
+			{ 0,       NVR_EXT_BIND_SAMPLER,        linearS,        0, 0, 0, FALSE },
+			{ 1,       NVR_EXT_BIND_SAMPLER,        pointS,         0, 0, 0, FALSE },
+		};
+		if (!dispatchComp(pbrTilePipe, res2, _countof(res2), (pbrTileW + 7) / 8, (pbrTileH + 7) / 8, push2)) return failPbr("TileDilateV");
+	}
+
+	// Pass 3: GPU-Driven Indirect Hardware-Rasterized HDR Bokeh Scatter (High & Cinematic)
+	if (scatterActive) {
+		GpuProfileScope gpu(pbrScatTimer, Device);
+		Device->ColorFill(pbrScatterSurf, NULL, D3DCOLOR_ARGB(0, 0, 0, 0));
+		PbrDofPush push = { 0, 0, 0, 0, pbrHalfW, pbrHalfH, 0.0f, 0.0f };
+		NVR_EXT_RESOURCE_BINDING res[] = {
+			{ 0,           NVR_EXT_BIND_SAMPLED_IMAGE,  pbrCoCDepthTex, 0, 0, 0, FALSE },
+			{ kBufSprites, NVR_EXT_BIND_STORAGE_BUFFER, pbrSpriteBuf,   0, 0, 0, FALSE },
+			{ kBufUbo,     NVR_EXT_BIND_UNIFORM_BUFFER, pbrUbo,         0, 0, sizeof(ubo), FALSE },
+			{ 0,           NVR_EXT_BIND_SAMPLER,        linearS,        0, 0, 0, FALSE },
+			{ 1,           NVR_EXT_BIND_SAMPLER,        pointS,         0, 0, 0, FALSE },
+		};
+		DxvkCompute::PreLoad(res, _countof(res));
+		NVR_EXT_GEOMETRY_SCENE_DESC gd = {};
+		gd.Geometry.Draw.pPipeline = pbrScatterPipe;
+		gd.Geometry.Draw.TargetCount = 1;
+		gd.Geometry.Draw.Targets[0].pResource = pbrScatterSurf;
+		gd.Geometry.Draw.BindingCount = _countof(res);
+		gd.Geometry.Draw.pBindings = res;
+		gd.Geometry.Draw.pPushData = &push;
+		gd.Geometry.Draw.PushDataSize = sizeof(push);
+		gd.CullMode = NVR_EXT_CULL_NONE;
+		gd.Multisample = FALSE;
+		gd.pIndirectArgs = pbrIndirectBuf;
+		gd.IndirectOffset = 0;
+		if (FAILED(pbrSceneExt->DrawGeometryScene(&gd))) return failPbr("Scatter");
+	}
+
+	// Pass 4: Compute Adaptive Separated Near & Far Aperture Bokeh Gather
+	{
+		GpuProfileScope gpu(pbrGathTimer, Device);
+		PbrDofPush push = { 0, 0, 0, 0, pbrHalfW, pbrHalfH, 0.0f, 0.0f };
+		NVR_EXT_RESOURCE_BINDING res[] = {
+			{ 0,       NVR_EXT_BIND_SAMPLED_IMAGE,  pbrPrefilterTex,  0, 0, 0, FALSE },
+			{ 1,       NVR_EXT_BIND_SAMPLED_IMAGE,  pbrTileTex[0],    0, 0, 0, FALSE },
+			{ 2,       NVR_EXT_BIND_SAMPLED_IMAGE,  pbrCoCDepthTex,   0, 0, 0, FALSE },
+			{ 3,       NVR_EXT_BIND_STORAGE_IMAGE,  pbrGatherFarTex,  0, 0, 0, FALSE },
+			{ 4,       NVR_EXT_BIND_STORAGE_IMAGE,  pbrGatherNearTex, 0, 0, 0, FALSE },
+			{ kBufUbo, NVR_EXT_BIND_UNIFORM_BUFFER, pbrUbo,           0, 0, sizeof(ubo), FALSE },
+			{ 0,       NVR_EXT_BIND_SAMPLER,        linearS,          0, 0, 0, FALSE },
+			{ 1,       NVR_EXT_BIND_SAMPLER,        pointS,           0, 0, 0, FALSE },
+		};
+		if (!dispatchComp(pbrGatherPipe, res, _countof(res), (pbrHalfW + 7) / 8, (pbrHalfH + 7) / 8, push)) return failPbr("Gather");
+	}
+
+	// Pass 5: Compute Post-Gather 3x3 Tent Flood-Fill + Motion-Reprojected Temporal Stabilization
+	const int prevHist = pbrHistIdx;
+	const int curHist  = 1 - pbrHistIdx;
+	{
+		GpuProfileScope gpu(pbrTempTimer, Device);
+		PbrDofPush push = { 0, 0, 0, 0, pbrHalfW, pbrHalfH, 0.0f, 0.0f };
+		NVR_EXT_RESOURCE_BINDING res[] = {
+			{ 0,         NVR_EXT_BIND_SAMPLED_IMAGE,  pbrGatherFarTex,          0, 0, 0, FALSE },
+			{ 1,         NVR_EXT_BIND_SAMPLED_IMAGE,  pbrGatherNearTex,         0, 0, 0, FALSE },
+			{ 2,         NVR_EXT_BIND_SAMPLED_IMAGE,  pbrHistFarTex[prevHist],  0, 0, 0, FALSE },
+			{ 3,         NVR_EXT_BIND_SAMPLED_IMAGE,  pbrHistNearTex[prevHist], 0, 0, 0, FALSE },
+			{ 4,         NVR_EXT_BIND_SAMPLED_IMAGE,  pbrHistMetaTex[prevHist], 0, 0, 0, FALSE },
+			{ 5,         NVR_EXT_BIND_SAMPLED_IMAGE,  combinedDepth,            0, 0, 0, FALSE },
+			{ 6,         NVR_EXT_BIND_SAMPLED_IMAGE,  vmDepth,                  0, 0, 0, FALSE },
+			{ 7,         NVR_EXT_BIND_SAMPLED_IMAGE,  objMotionTex,             0, 0, 0, FALSE },
+			{ kBufFocus, NVR_EXT_BIND_STORAGE_BUFFER, pbrFocusBuf,              0, 0, 0, FALSE },
+			{ 9,         NVR_EXT_BIND_STORAGE_IMAGE,  pbrHistFarTex[curHist],   0, 0, 0, FALSE },
+			{ 10,        NVR_EXT_BIND_STORAGE_IMAGE,  pbrHistNearTex[curHist],  0, 0, 0, FALSE },
+			{ 11,        NVR_EXT_BIND_STORAGE_IMAGE,  pbrHistMetaTex[curHist],  0, 0, 0, FALSE },
+			{ kBufUbo,   NVR_EXT_BIND_UNIFORM_BUFFER, pbrUbo,                   0, 0, sizeof(ubo), FALSE },
+			{ 0,         NVR_EXT_BIND_SAMPLER,        linearS,                  0, 0, 0, FALSE },
+			{ 1,         NVR_EXT_BIND_SAMPLER,        pointS,                   0, 0, 0, FALSE },
+		};
+		if (!dispatchComp(pbrTemporalPipe, res, _countof(res), (pbrHalfW + 7) / 8, (pbrHalfH + 7) / 8, push)) return failPbr("Temporal");
+		pbrHistIdx = curHist;
+	}
+
+	// Pass 6: Full-Resolution Physically Based Hybrid Composite + 12 Debug Modes into FrameChain
+	{
+		GpuProfileScope gpu(pbrCombTimer, Device);
+		PbrDofPush push = { 0, 0, (UInt32)Modern.DebugView, 0, TheRenderManager->width, TheRenderManager->height, 0.0f, 0.0f };
+		NVR_EXT_RESOURCE_BINDING combRes[] = {
+			{ 0,         NVR_EXT_BIND_SAMPLED_IMAGE,  sourceTex,                0, 0, 0, FALSE },
+			{ 1,         NVR_EXT_BIND_SAMPLED_IMAGE,  pbrHistFarTex[curHist],   0, 0, 0, FALSE },
+			{ 2,         NVR_EXT_BIND_SAMPLED_IMAGE,  pbrHistNearTex[curHist],  0, 0, 0, FALSE },
+			{ 3,         NVR_EXT_BIND_SAMPLED_IMAGE,  pbrScatterTex,            0, 0, 0, FALSE },
+			{ 4,         NVR_EXT_BIND_SAMPLED_IMAGE,  pbrTileTex[0],            0, 0, 0, FALSE },
+			{ 5,         NVR_EXT_BIND_SAMPLED_IMAGE,  pbrHistMetaTex[curHist],  0, 0, 0, FALSE },
+			{ 6,         NVR_EXT_BIND_SAMPLED_IMAGE,  pbrHlMaskTex,             0, 0, 0, FALSE },
+			{ 7,         NVR_EXT_BIND_SAMPLED_IMAGE,  combinedDepth,            0, 0, 0, FALSE },
+			{ 8,         NVR_EXT_BIND_SAMPLED_IMAGE,  vmDepth,                  0, 0, 0, FALSE },
+			{ kBufFocus, NVR_EXT_BIND_STORAGE_BUFFER, pbrFocusBuf,              0, 0, 0, FALSE },
+			{ kBufUbo,   NVR_EXT_BIND_UNIFORM_BUFFER, pbrUbo,                   0, 0, sizeof(ubo), FALSE },
+			{ 0,         NVR_EXT_BIND_SAMPLER,        linearS,                  0, 0, 0, FALSE },
+			{ 1,         NVR_EXT_BIND_SAMPLER,        pointS,                   0, 0, 0, FALSE },
+		};
+		if (!ExtFullScreen(Device, RenderTarget, RenderedSurface, nullptr, pbrCombinePipe, combRes, _countof(combRes), &push, sizeof(push), true))
+			return failPbr("Combine");
+	}
+
+	// Save camera state for next frame's temporal reprojection
+	pbrPrevView = TheRenderManager->viewMatrix;
+	pbrPrevProj = D3DXVECTOR4(TheRenderManager->projMatrix._11, TheRenderManager->projMatrix._22, 0.0f, 0.0f);
+	pbrPrevCamPos = curCamPos;
+	pbrPrevCamValid = true;
+
+	if (!pbrLogged) {
+		pbrLogged = true;
+		const char* presetName = (Modern.Quality == 0) ? "Performance" : ((Modern.Quality == 1) ? "High" : "Cinematic");
+		Logger::Log("UNOFFICIAL DepthOfField: AAA Vulkan PBR DOF active (%ux%u half, %ux%u tiles, %.0fmm f/%.1f, %.1fmm/%.2fx, preset=%s, scatter=%s, temporal=%.2f, blades=%d)",
+			pbrHalfW, pbrHalfH, pbrTileW, pbrTileH, Modern.FocalLength, Modern.Aperture,
+			Modern.SensorSize, Modern.CropFactor, presetName, scatterActive ? "indirect-GPU" : "off", effTemporal, Modern.BokehBlades);
+	}
+	return true;
+}
+
+// UNOFFICIAL 2026-10-26 (NVR DXVK, fork-only) & 2026-12-03 AAA PBR DOF:
+// Route technique 0 to AAA PBR DOF when enabled (or legacy Bokeh Vulkan path), falling back cleanly on failure.
 void DepthOfFieldEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* RenderedSurface, UINT techniqueIndex, bool ClearRenderTarget, IDirect3DSurface9* SourceBuffer) {
+	if (techniqueIndex == 0 && !ClearRenderTarget && Enabled && Effect && ShouldRender() && ModernWanted()) {
+		if (RenderModernPbr(Device, RenderTarget, RenderedSurface)) {
+			EffectStatus::Note(StatusSlot, Name, EffectStatus::Drawn, "Modern PBR (Vulkan)");
+			Device->SetRenderTarget(0, RenderTarget);
+			return;
+		}
+	}
 	if (techniqueIndex == 0 && BokehWanted() && !ExtFailed && !DxvkCompute::PassesOn() && DxvkCompute::Available() &&
 		Enabled && Effect && ShouldRender() && ExtRender(Device, RenderTarget, RenderedSurface, techniqueIndex, ClearRenderTarget, SourceBuffer)) {
+		EffectStatus::Note(StatusSlot, Name, EffectStatus::Drawn, "Bokeh (Vulkan)");
 		Device->SetRenderTarget(0, RenderTarget);
 		return;
 	}
@@ -238,7 +1012,7 @@ void DepthOfFieldEffect::RegisterConstants() {
 }
 
 bool DepthOfFieldEffect::ShouldRender() {
-	if (Constants.Enabled) return true;
+	if (Constants.Enabled || PipBoyDofActive()) return true;
 	if (!Constants.Blur.x) return false;
 	// UNOFFICIAL: distant blur only. Its pass (DistantOnly) leaves every pixel nearer than DistantBlurStartRange unchanged,
 	// and nothing is drawn beyond the camera's far plane, so when the far plane is nearer than the blur start (interiors,
@@ -253,23 +1027,16 @@ bool DepthOfFieldEffect::ShouldRender() {
 	return !skip;
 };
 
-// The push block of every DepthOfField pass (the GLSL declares the same one: DepthOfField.frag for technique 1, DepthOfField.glsl for
-// technique 0). The matrices are the D3DXMATRIX memory the D3D9 constants come from; the sampler's heap index is at 208.
+// The push block of every legacy DepthOfField pass (DepthOfField.frag / DepthOfField.glsl).
 struct DofPush {
 	D3DXMATRIX viewTransform, projectionTransform;
 	D3DXVECTOR4 reciprocalResolution, blur, data, cameraPosition, cameraData;
 	UInt32 samplerIndex;
 	float useBokeh;	// BokehBlur's useBokeh (1 or 0); the other passes ignore it
-	UInt32 pad[2];	// UNOFFICIAL 2026-10-26: DepthOfFieldCombineBokeh reads the bokeh buffer's half-resolution width, height here;
-					// 2026-11-01 the passes that read depth (DepthOfField.frag, DepthOfFieldFocus.frag) read the JitterFix offset here (floats)
+	UInt32 pad[2];
 };
 static_assert(sizeof(DofPush) == 224, "DofPush: DepthOfField.glsl's push block (BokehReady makes the bokeh Combine with 224)");
 
-// UNOFFICIAL 2026-10-25 (NVR DXVK): the two techniques as Vulkan passes. DistantBlurOnly (technique 1, the common gameplay case) is one
-// pass: DepthOfField.frag is DistantOnly line for line. AutofocusBokeh (technique 0) is six passes through the frame chain, as Render
-// runs them: DoF (blur amounts), halfRes (the quadrant mosaic), BokehBlur twice with bokeh and once without, Combine (last, may write the
-// game target). Each GLSL file is its .fx.hlsl pass line for line. Only the first pass copies the image before the effect into
-// TESR_SourceBuffer (ExtFullScreen copies it per call); the others get no SourceBuffer, as the D3D9 passes read it unchanged.
 bool DepthOfFieldEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* RenderedSurface, UINT techniqueIndex, bool ClearRenderTarget, IDirect3DSurface9* SourceBuffer) {
 	if (ClearRenderTarget) return false;
 	DofPush push = {};
@@ -296,8 +1063,6 @@ bool DepthOfFieldEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* 
 	IDirect3DBaseTexture9* avgLuma = TheShaderManager->Effects.AvgLuma ? TheShaderManager->Effects.AvgLuma->Textures.AvgLumaTexture : nullptr;
 	if (!depth || !avgLuma) return false;
 
-	// The four pipelines are made before anything is drawn, so a refused one leaves the frame as the D3D9 technique finds it.
-	// Textures bind in order (set 1, binding i); the LINEAR/CLAMP sampler (slot 0) takes its heap index from the push block at 208.
 	auto make = [](ExtPass& pass, const char* spvName, UINT textureCount) {
 		if (pass.Tried) return;
 		pass.Tried = true;
@@ -315,7 +1080,6 @@ bool DepthOfFieldEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* 
 	ID3D9NvrExtSampler* sampler = DxvkCompute::LinearClamp();
 	if (!extFocus.Pipeline || !extMosaic.Pipeline || !extBokeh.Pipeline || !extCombine.Pipeline || !sampler) return false;
 
-	// One pass through the chain (as ExtFullScreen does it): the textures in binding order, then the sampler at slot 0.
 	auto draw = [&](ExtPass& pass, IDirect3DBaseTexture9* const* textures, UINT textureCount, IDirect3DSurface9* source, bool lastPass, float useBokeh) {
 		push.useBokeh = useBokeh;
 		NVR_EXT_RESOURCE_BINDING resources[3] = {};
@@ -324,30 +1088,20 @@ bool DepthOfFieldEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* 
 		return ExtFullScreen(Device, RenderTarget, TheTextureManager->RenderedSurface, source, pass.Pipeline, resources, textureCount + 1, &push, sizeof(push), lastPass);
 	};
 
-	// The DoF pass reads the depth and the focus and writes the blur amounts into the chain. Nothing is drawn yet if it fails,
-	// so the D3D9 technique runs as before.
 	IDirect3DBaseTexture9* focusTextures[] = { depth, avgLuma };
 	if (!draw(extFocus, focusTextures, 2, SourceBuffer, false, 0.0f)) return false;
 
-	// UNOFFICIAL 2026-10-26 (fork-only): the bokeh sprites, from the sharp image (TESR_SourceBuffer, just copied) and the blur
-	// amounts the DoF pass just drew (the chain's current image); added in the bokeh Combine below. Not done: the plain Combine.
 	const bool bokeh = BokehWanted() && BokehReady() && BokehScatter(Device, depth);
 
-	// From here on the chain holds an image: a pass that fails leaves it as the last pass drew it (ExtFullScreen logs the failure and
-	// the effect's Vulkan path is off from the next frame). The D3D9 passes cannot pick up from there, so the frame keeps what is there.
-	// halfRes: TESR_RenderedBuffer is the blur amounts now, TESR_SourceBuffer the image before the effect.
 	IDirect3DBaseTexture9* mosaicTextures[] = { TheTextureManager->RenderedTexture, TheTextureManager->SourceTexture };
-	if (!draw(extMosaic, mosaicTextures, 2, nullptr, false, 0.0f)) return true;
-	// BokehBlur twice with bokeh, then once as a plain blur; each reads the chain's current image.
+	if (!draw(extMosaic, mosaicTextures, 2, nullptr, false, 0.0f)) { ExtFailed = true; return true; }
 	const float bokehPasses[] = { 1.0f, 1.0f, 0.0f };
 	for (float useBokeh : bokehPasses) {
 		IDirect3DBaseTexture9* bokehTextures[] = { TheTextureManager->RenderedTexture };
-		if (!draw(extBokeh, bokehTextures, 1, nullptr, false, useBokeh)) return true;
+		if (!draw(extBokeh, bokehTextures, 1, nullptr, false, useBokeh)) { ExtFailed = true; return true; }
 	}
-	// Combine writes the frame, straight into the game target when the chain predicts this effect last.
 	IDirect3DBaseTexture9* combineTextures[] = { TheTextureManager->RenderedTexture, TheTextureManager->SourceTexture };
 	if (bokeh) {
-		// DepthOfFieldCombineBokeh: Combine's textures, then the resolved sprites, the sampler.
 		push.useBokeh = 0.0f;
 		push.pad[0] = bokehW; push.pad[1] = bokehH;
 		NVR_EXT_RESOURCE_BINDING resources[] = {
@@ -356,9 +1110,10 @@ bool DepthOfFieldEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* 
 			{ 2, NVR_EXT_BIND_SAMPLED_IMAGE,  bokehTexture,       0, 0, 0, FALSE },
 			{ 0, NVR_EXT_BIND_SAMPLER,        sampler,            0, 0, 0, FALSE },
 		};
-		ExtFullScreen(Device, RenderTarget, TheTextureManager->RenderedSurface, nullptr, bokehCombine, resources, _countof(resources), &push, sizeof(push), true);
+		if (!ExtFullScreen(Device, RenderTarget, TheTextureManager->RenderedSurface, nullptr, bokehCombine, resources, _countof(resources), &push, sizeof(push), true))
+			ExtFailed = true;
 		return true;
 	}
-	draw(extCombine, combineTextures, 2, nullptr, true, 0.0f);
+	if (!draw(extCombine, combineTextures, 2, nullptr, true, 0.0f)) ExtFailed = true;
 	return true;
 }

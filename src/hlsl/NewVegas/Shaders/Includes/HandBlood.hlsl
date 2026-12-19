@@ -125,10 +125,16 @@ float3 HandBloodRunCell(float2 p, float i, float seed, float fill, float2 size, 
 	return float3(c, clamp(slope, -1.0f, 1.0f));
 }
 
+#if (defined(LIGHTS) && LIGHTS >= 5) || (defined(MAX_LIGHTS) && MAX_LIGHTS >= 5)
+	#define HAND_BLOOD_BRANCH [flatten]
+#else
+	#define HAND_BLOOD_BRANCH [branch]
+#endif
+
 // Once per pixel at the TOP LEVEL (it takes derivatives). position: anything that moves with the surface (its derivatives
 // give the size of a texture unit in game units, and which way is down); valid: false when the vertex shader gave no position.
 void HandBlood(float2 uv, float3 position, bool valid) {
-	[branch] if (HandBloodDraw.x > 0.0f) {
+	HAND_BLOOD_BRANCH if (HandBloodDraw.x > 0.0f) {
 		// (The derivatives inside the branch: its condition is the same for every pixel of a draw, and outside it they cost every
 		// object in the game about 5 %.)
 		float2 uvDx = ddx(uv);

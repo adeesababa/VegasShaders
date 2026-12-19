@@ -1747,12 +1747,8 @@ D3DXVECTOR3 ShadowsExteriorEffect::CalculateDeferredSunDir(D3DXVECTOR3 sunDir) {
 
 	static unsigned stepLines = 0, jumpLines = 0;
 	const bool watch = TheSettingManager->GetSettingI("Shaders.CloudShadows.Main", "FlickerWatch") != 0;
-	static uint32_t sFadeOuterGridGen = 0u;
-	const uint32_t curOuterGridGen = OuterRingLod::GetGridMoveGeneration();
-	const bool outerGridMoved = (curOuterGridGen != sFadeOuterGridGen);
-	sFadeOuterGridGen = curOuterGridGen;
 	const bool jump = DeferredSunValid && (angle > jumpLimit || teleported);
-	if (!DeferredSunValid || jump || (noMaps && angle >= stepAngle) || (outerGridMoved && (DeferredFading || DeferredCapturePending))) {
+	if (!DeferredSunValid || jump || (noMaps && angle >= stepAngle)) {
 		if (jump) {
 			DeferredJumps++;
 			if (jumpLines < 40 || watch) {
@@ -2050,9 +2046,10 @@ D3DXMATRIX ShadowsExteriorEffect::GetCascadeViewProj(ShadowMapSettings* ShadowMa
 	radius = std::ceil(radius * 16.0f) / 16.0f;
 
 	// A narrower FOV (aiming, zooming) shrinks the view's slice, so the radius grows back by the FOV's ratio to the default.
+	// Clamp fovFactor >= 1.0 so wide FOVs (> 75 deg) never shrink the cascade sphere smaller than the frustum slice.
 	const float defaultFov = *(float*)(0x120315C + 4);
-	const float currentFov = WorldSceneGraph->cameraFOV;
-	const float fovFactor = tan(defaultFov * 0.5f * (3.1416f / 180.0f)) / tan(currentFov * 0.5f * (3.1416f / 180.0f));
+	const float currentFov = std::clamp(WorldSceneGraph->cameraFOV, 1.0f, 179.0f);
+	const float fovFactor = (std::max)(1.0f, tan(defaultFov * 0.5f * (3.1416f / 180.0f)) / tan(currentFov * 0.5f * (3.1416f / 180.0f)));
 	radius *= fovFactor;
 
 	// UNOFFICIAL 2026-10-23 PlayerInNear ([Shaders.ShadowsExteriors.ShadowMaps], world units, live, 0 = off). In third person the Near

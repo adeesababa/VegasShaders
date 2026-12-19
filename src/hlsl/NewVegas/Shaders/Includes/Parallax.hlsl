@@ -219,7 +219,7 @@ float2 getParallaxCoords(float viewDist, float2 uv0, float2 gx, float2 gy, float
         #ifdef TERRAIN
             float baseW[7];
             landHeightBaseWeights(sharpen, layerN, blendIn, baseW);
-            const float lhbExpo = sharpen * 4.0f;
+            const float lhbExpo = max(sharpen * 4.0f, 1.0e-4f);
             const float lhbInvExpo = rcp(lhbExpo);
             bool anyHeight = false;
             [unroll] for (int ih = 0; ih < layerN; ih++) {

@@ -41,7 +41,7 @@ void main() {
     float dirt = sampleLod(t_dirt, pc.wrapIndex, uv).r;
     dirt = pow(max(dirt, 0.0), max(3.0 - smudginess, 0.0));
 
-    vec3 added = dirt * shapedBloom * strength;
+    vec3 added = dirt * linearize(max(shapedBloom, vec3(0.0))) * strength;
     vec3 linearColor = linearize(source) + added;
     o_color = vec4(delinearize(linearColor), 1.0);
 }

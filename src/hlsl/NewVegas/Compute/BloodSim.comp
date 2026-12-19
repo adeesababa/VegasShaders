@@ -104,7 +104,8 @@ void ComputeEdge(
     }
 
     // Nonlinear Poiseuille thin-film retention + coagulation slowdown as blood ages
-    const float fluidity = pow(1.0 - saturate(fD.g), 2.3);
+    const float dryRem = 1.0 - saturate(fD.g);
+    const float fluidity = dryRem > 1.0e-4 ? pow(dryRem, 2.3) : 0.0;
     const float hD = fD.r;
     const float thinFilm = (hD * hD) / (hD * hD + 0.015);
     const float mobility = cb.simParams.y * fluidity * thinFilm / max(cb.simParams.z, 0.15);

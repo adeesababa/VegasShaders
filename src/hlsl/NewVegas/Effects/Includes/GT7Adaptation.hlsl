@@ -138,18 +138,24 @@ float2 GT7PlanckUV(float T) {
     float v = (0.317398726 + 4.22806245e-5 * T + 4.20481691e-8 * T * T) / (1.0 - 2.89741816e-5 * T + 1.61456053e-7 * T * T);
     return float2(u, v);
 }
-float2 GT7XYtoUV(float2 xy) { float d = -2.0 * xy.x + 12.0 * xy.y + 3.0; return float2(4.0 * xy.x, 6.0 * xy.y) / d; }
-float2 GT7UVtoXY(float2 uv) { float d = 2.0 * uv.x - 8.0 * uv.y + 4.0; return float2(3.0 * uv.x, 2.0 * uv.y) / d; }
+float2 GT7XYtoUV(float2 xy) { float d = -2.0 * xy.x + 12.0 * xy.y + 3.0; if (abs(d) < 1e-5) d = 1e-5; return float2(4.0 * xy.x, 6.0 * xy.y) / d; }
+float2 GT7UVtoXY(float2 uv) { float d = 2.0 * uv.x - 8.0 * uv.y + 4.0; if (abs(d) < 1e-5) d = 1e-5; return float2(3.0 * uv.x, 2.0 * uv.y) / d; }
 
 // Unit normal of the locus at T, pointing toward higher v (the green side): Duv is measured along it.
 float2 GT7LocusNormal(float T) {
     float2 t = GT7PlanckUV(T * 1.01) - GT7PlanckUV(T * 0.99);
-    float2 n = normalize(float2(-t.y, t.x));
+    float len = max(length(t), 1e-6);
+    float2 n = float2(-t.y, t.x) / len;
     return n.y < 0.0 ? -n : n;
 }
 
 // Chromaticity -> colour temperature (McCamy) and Duv.
-float GT7XYtoCCT(float2 xy) { float n = (xy.x - 0.3320) / (0.1858 - xy.y); return ((449.0 * n + 3525.0) * n + 6823.3) * n + 5520.33; }
+float GT7XYtoCCT(float2 xy) {
+    float d = 0.1858 - xy.y;
+    if (abs(d) < 1e-4) d = d >= 0.0 ? 1e-4 : -1e-4;
+    float n = (xy.x - 0.3320) / d;
+    return ((449.0 * n + 3525.0) * n + 6823.3) * n + 5520.33;
+}
 float GT7XYtoDuv(float2 xy, float T) { return dot(GT7XYtoUV(xy) - GT7PlanckUV(T), GT7LocusNormal(T)); }
 float2 GT7WhiteXY(float T, float duv) { return GT7UVtoXY(GT7PlanckUV(T) + duv * GT7LocusNormal(T)); }
 
@@ -175,9 +181,11 @@ float2 GT7LightXY(float3 xyzSum) {
 // Linear sRGB -> linear sRGB matrix adapting light of chromaticity srcXY to D65 (Bradford), applied with strength 0-1.
 float3 GT7WhiteBalance(float3 rgb, float2 srcXY, float strength) {
     srcXY = lerp(GT7_D65, srcXY, saturate(strength));
-    float3 srcLMS = mul(GT7_BRADFORD, float3(srcXY.x / srcXY.y, 1.0, (1.0 - srcXY.x - srcXY.y) / srcXY.y));
+    float sy = max(srcXY.y, 1e-4);
+    float3 srcLMS = mul(GT7_BRADFORD, float3(srcXY.x / sy, 1.0, (1.0 - srcXY.x - srcXY.y) / sy));
     float3 dstLMS = mul(GT7_BRADFORD, float3(GT7_D65.x / GT7_D65.y, 1.0, (1.0 - GT7_D65.x - GT7_D65.y) / GT7_D65.y));
-    float3 lms = mul(GT7_BRADFORD, mul(GT7_RGB2XYZ, rgb)) * (dstLMS / srcLMS);
+    float3 safeSrc = max(abs(srcLMS), 1e-5) * (srcLMS >= 0.0 ? 1.0 : -1.0);
+    float3 lms = mul(GT7_BRADFORD, mul(GT7_RGB2XYZ, rgb)) * (dstLMS / safeSrc);
     return mul(GT7_XYZ2RGB, mul(GT7_BRADFORD_INV, lms));
 }
 

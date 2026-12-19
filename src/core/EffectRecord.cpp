@@ -11,6 +11,7 @@
 #include "Diagnostics.h"	// UNOFFICIAL 2026-11-01 the flash detector's self-test (SelfTestSkip)
 #include "ReflMaterial.h"	// UNOFFICIAL 2026-10-20 MaterialAware reflections (REFL_MATERIAL_ON)
 #include "CapturedNormals.h"	// UNOFFICIAL 2026-11-14 GBufferV2 (GBUFFER_V2)
+#include "FdIndirect.h"	// UNOFFICIAL 2026-11-20 UnifiedReflections (REFL_GBUFFER_ON)
 #include "RegisterClash.h"	// UNOFFICIAL 2026-10-31 register-clash guard (X4500)
 #include "EffectPrecompile.h"	// UNOFFICIAL 2026-10-28 the effects compiled in parallel at startup
 #include "EffectCompiler47.h"	// UNOFFICIAL 2026-10-29 NewEffectCompiler (d3dcompiler_47 for the effects)
@@ -29,6 +30,8 @@ void logMessages(ID3DXBuffer* messages, const char* sourcePath) {
 	Logger::Log("%s", (char*)messages->GetBufferPointer());	// (2026-11-17: as text, not as the format: the messages quote the effect file)
 	RegisterClash::Check(sourcePath, (const char*)messages->GetBufferPointer());
 }
+
+bool sForceD3DXLoad = false;
 }
 
 /*
@@ -80,6 +83,15 @@ bool EffectRecord::LoadEffect() {
 	const std::string compiledPath = cacheDir + Name + ".fx";
 
 	if (!FileExists(sourcePath.c_str())) return false;
+
+	if (!sForceD3DXLoad && EffectPrecompile::CanBypassStartupD3DX(Name)) {
+		usesSourceBuffer = EffectPrecompile::BypassUsesSourceBuffer(Name);
+		needsPrefill = false;
+		passPrefill.clear();
+		Enabled = TheSettingManager->GetMenuShaderEnabled(Name);
+		Logger::Log("Effect %s: bypassed startup D3DX9 compile (pure Vulkan path active).", Name);
+		return true;
+	}
 
 	// Effects get the same compile-time defines the game shaders do. Only the PREPROCESS call
 	// needs them -- D3DXCreateEffectCompiler below is handed the already-preprocessed source.
@@ -231,6 +243,9 @@ int EffectRecord::BuildMacros(D3DXMACRO* EffectMacros) {
 	// UNOFFICIAL 2026-11-14 GBufferV2 (core/CapturedNormals.h; the MaterialBuffer's layout v2): the effects that read TESR_MaterialBuffer
 	// (WetWorld, BloodFlow's surface) read it the v2 way. Only when on at startup: off, the preprocessed sources are exactly as before.
 	if (CapturedNormals::V2CompiledIn()) define("GBUFFER_V2", "1");
+	// UNOFFICIAL 2026-11-20 UnifiedReflections (Reflections.fx.hlsl, core/FdIndirect.h): the D3D9 technique reads the G-buffer's
+	// material so it fits ps_3_0 constants alongside REFL_MATERIAL_ON + REFL_ADD_ON + REFL_SPECOCC_ON.
+	if (FdIndirect::UnifiedCompiledIn()) define("REFL_GBUFFER_ON", "1");
 
 	EffectMacros[count] = { nullptr, nullptr };	// terminator, not counted
 	return count;
@@ -407,6 +422,15 @@ void EffectRecord::SetCT() {
 bool EffectRecord::SwitchEffect() {
 	// Never compile or call InterfaceManager->ShowMessage() synchronously inside ImGuiManager::Render() (BeginScene).
 	if (!Enabled && !IsLoaded()) {
+		if (EffectPrecompile::CanBypassStartupD3DX(Name)) {
+			PendingLazyLoad = false;
+			LazyLoadQueued = false;
+			usesSourceBuffer = EffectPrecompile::BypassUsesSourceBuffer(Name);
+			needsPrefill = false;
+			passPrefill.clear();
+			Enabled = true;
+			return Enabled;
+		}
 		Logger::Log("Effect %s is not loaded; queuing lazy load for end of frame", Name);
 		PendingLazyLoad = true;
 		LazyLoadQueued = true;
@@ -467,16 +491,26 @@ void EffectRecord::RebindSlotTextures() {
 */
 void EffectRecord::Render(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* RenderedSurface, UINT techniqueIndex, bool ClearRenderTarget, IDirect3DSurface9* SourceBuffer) {
 	if (Enabled && !Effect && PendingLazyLoad) {
-		LazyLoadQueued = true;
-		if (TheShaderManager) TheShaderManager->LazyEffectLoadQueued = true;
-		NoteSkip("queued for lazy load");
-		renderTime = 0.0f;
-		return;
+		if (EffectPrecompile::CanBypassStartupD3DX(Name)) {
+			PendingLazyLoad = false;
+			LazyLoadQueued = false;
+			usesSourceBuffer = EffectPrecompile::BypassUsesSourceBuffer(Name);
+			needsPrefill = false;
+			passPrefill.clear();
+		}
+		else {
+			LazyLoadQueued = true;
+			if (TheShaderManager) TheShaderManager->LazyEffectLoadQueued = true;
+			NoteSkip("queued for lazy load");
+			renderTime = 0.0f;
+			return;
+		}
 	}
+	const bool hasBackend = Effect != nullptr || EffectPrecompile::IsPureVulkanBypassName(Name);
 	// Off, not loaded or not wanted this frame: nothing drawn, no time.
-	if (!Enabled || !Effect || !ShouldRender()) {
+	if (!Enabled || !hasBackend || !ShouldRender()) {
 		// UNOFFICIAL 2026-11-01 (core/EffectStatus.h): why it did not draw, for the FLASH / REPORT dumps and the HEARTBEAT counts
-		EffectStatus::Note(StatusSlot, Name, !Enabled ? EffectStatus::Disabled : !Effect ? EffectStatus::NotLoaded : EffectStatus::ShouldRenderFalse);
+		EffectStatus::Note(StatusSlot, Name, !Enabled ? EffectStatus::Disabled : !hasBackend ? EffectStatus::NotLoaded : EffectStatus::ShouldRenderFalse);
 		renderTime = 0.0f;
 		return;
 	}
@@ -529,6 +563,19 @@ void EffectRecord::Render(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTar
 			Logger::Log("[D3-FALLBACK] Effect %s fell back to D3D9 (%s, tech=%u, rect=%d)",
 				Name, why, techniqueIndex, RenderRect::Active() ? 1 : 0);
 		}
+	}
+
+	if (!Effect) {
+		const bool wasEnabled = Enabled;
+		sForceD3DXLoad = true;
+		LoadEffect();
+		sForceD3DXLoad = false;
+		if (!Effect) {
+			EffectStatus::Note(StatusSlot, Name, EffectStatus::NotLoaded);
+			renderTime = 0.0f;
+			return;
+		}
+		Enabled = wasEnabled;
 	}
 
 	ID3DXEffect* const fx = Effect;
@@ -799,7 +846,11 @@ ID3D9NvrExtPipeline* EffectRecord::ExtVariant(std::map<std::string, ExtPass>& Va
 // UNOFFICIAL 2026-10-25 (NVR DXVK): see EffectRecord.h.
 ID3D9NvrExtBuffer* EffectRecord::ExtUniforms(ExtUniformBuffer& Uniforms, const void* Data, UINT Size) {
 	if (!DxvkCompute::Available() || !Data || !Size) return nullptr;
-	if (Uniforms.Buffer && Uniforms.Size != Size) DxvkCompute::Drop(Uniforms.Buffer);
+	if (Uniforms.Buffer && Uniforms.Size != Size) {
+		DxvkCompute::Drop(Uniforms.Buffer);
+		Uniforms.Tried = false;
+		Uniforms.Size = 0;
+	}
 	if (!Uniforms.Buffer) {
 		if (Uniforms.Tried) return nullptr;
 		Uniforms.Tried = true;

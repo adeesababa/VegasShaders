@@ -138,6 +138,7 @@ public:
 	// drawn displaced into the cascades this frame; while there are any, the main view's projectionPosition follows the displaced land
 	// all the way (TerrainDisplace.tese ShadowsHold).
 	static void					NoteLandPixelShader(IDirect3DPixelShader9* Shader, const D3DXMACRO* Defines);
+	static void					ForgetLandPixelShader(IDirect3DPixelShader9* Shader);
 	static int					LandLayersOf(IDirect3DPixelShader9* Shader);
 	static bool					DisplaceShadowsWanted();
 	static unsigned				DisplaceShadowLayers();
@@ -177,6 +178,8 @@ public:
 	// Marks every compute path off for the session (logged once with the reason).
 	static void					Fail(const char* Reason);
 
+	static void					UnregisterPipeline(ID3D9NvrExtPipeline* Pipeline);
+	static void					Drop(ID3D9NvrExtPipeline*& Pipeline) { if (Pipeline) { UnregisterPipeline(Pipeline); Pipeline->Release(); Pipeline = nullptr; } }
 	template<class T> static void Drop(T*& Object) { if (Object) { Object->Release(); Object = nullptr; } }
 
 private:

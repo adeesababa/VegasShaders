@@ -34,6 +34,8 @@ void main() {
     vec3 B = cross(N, T);
 
     uint sampleCount = CubeMip < 2.5 ? 12u : (CubeMip < 4.5 ? 16u : 20u);
+    float baseSize = max(CubeSize * exp2(CubeMip), 1.0);
+    float saTexel = 4.0 * 3.14159265 / (6.0 * baseSize * baseSize);
     vec3 sumRgb = vec3(0.0);
     float sumA = 0.0;
     float totalWeight = 0.0;
@@ -46,7 +48,13 @@ void main() {
         vec3 L = normalize(2.0 * dot(N, H) * H - N);
         float NdotL = dot(N, L);
         if (NdotL > 0.0) {
-            vec4 s = textureLod(samplerCube(t_captureNew, LINEAR_S), L, 0.0);
+            float NdotH = max(cosTheta, 1.0e-4);
+            float dDenom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+            float D = a2 / (3.14159265 * dDenom * dDenom);
+            float pdf = max(D * 0.25, 1.0e-4);
+            float saSample = 1.0 / (float(sampleCount) * pdf);
+            float mipLevel = clamp(0.5 * log2(saSample / saTexel) + 0.5, 0.0, maxMip);
+            vec4 s = textureLod(samplerCube(t_captureNew, MIP_S), L, mipLevel);
             sumRgb += Tame(s.rgb) * NdotL;
             sumA += s.a * NdotL;
             totalWeight += NdotL;

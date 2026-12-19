@@ -537,7 +537,7 @@ vec4 ApplyInteriorShadowDepth(vec2 coord, vec4 color, float shadowSample, float 
 }
 
 vec3 HalfExponent(vec3 a) {
-    vec3 e = floor(log2(a));
+    vec3 e = floor(log2(max(a, vec3(6.1035156e-5))));
     vec3 p = exp2(e);
     e += vec3(greaterThanEqual(a, 2.0 * p));
     e -= vec3(lessThan(a, p));
@@ -625,6 +625,8 @@ float GetFogShadowValue(mat4 lightTransform, vec4 coord, float offsetX, float of
         return GetLightAmountValueEVSM4(moments, LightSpaceCoord.z, bias, 0.2, FormatBits);
 }
 
+// UNOFFICIAL 2026-12-12 (visual audit): positionWS is camera-relative, as the cascade centres and matrices (ShadowsExterior.cpp);
+// the caller passed the absolute world point, which was never inside a cascade, so this fallback never shadowed the fog.
 float GetFogShadowVisibility(vec4 positionWS, vec3 normal) {
     float NdotL = dot(normal, cb.smoothedSunDir.xyz);
     float offsetScale = saturate(1.0 - NdotL);
@@ -636,11 +638,12 @@ float GetFogShadowVisibility(vec4 positionWS, vec3 normal) {
     float bias = (cb.shadowFormatData.x == 0.0 ? 0.00001 : 0.01) * (1.0 + offsetScale);
     const float blend = 0.9;
 
-    vec4 shadows = vec4(
-        GetFogShadowValue(cb.shadowNear,   vec4(positionWS.xyz + offsetDistance.x * normal, 1.0), 0.0, 0.0, bias),
-        GetFogShadowValue(cb.shadowMiddle, vec4(positionWS.xyz + offsetDistance.y * normal, 1.0), 0.5, 0.0, bias),
-        GetFogShadowValue(cb.shadowFar,    vec4(positionWS.xyz + offsetDistance.z * normal, 1.0), 0.0, 0.5, bias),
-        GetFogShadowValue(cb.shadowLod,    vec4(positionWS.xyz + offsetDistance.w * normal, 1.0), 0.5, 0.5, bias));
+    // 2026-12-12 (off-work audit): each cascade is read where it is used (the one the point is in, and the next one inside the blend
+    // band), not all four up front; the same calls, so the same result.
+#define FOG_SHADOW_X GetFogShadowValue(cb.shadowNear,   vec4(positionWS.xyz + offsetDistance.x * normal, 1.0), 0.0, 0.0, bias)
+#define FOG_SHADOW_Y GetFogShadowValue(cb.shadowMiddle, vec4(positionWS.xyz + offsetDistance.y * normal, 1.0), 0.5, 0.0, bias)
+#define FOG_SHADOW_Z GetFogShadowValue(cb.shadowFar,    vec4(positionWS.xyz + offsetDistance.z * normal, 1.0), 0.0, 0.5, bias)
+#define FOG_SHADOW_W GetFogShadowValue(cb.shadowLod,    vec4(positionWS.xyz + offsetDistance.w * normal, 1.0), 0.5, 0.5, bias)
 
     vec4 distances = vec4(
         length(positionWS.xyz - cb.shadowNearCenter.xyz),
@@ -649,22 +652,26 @@ float GetFogShadowVisibility(vec4 positionWS, vec3 normal) {
         length(positionWS.xyz - cb.shadowLodCenter.xyz));
 
     if (distances.x < cb.shadowNearCenter.w) {
-        if (distances.x < cb.shadowNearCenter.w * blend) return shadows.x;
-        return mix(shadows.x, shadows.y, hlslSmoothstep(cb.shadowNearCenter.w * blend, cb.shadowNearCenter.w, distances.x));
+        if (distances.x < cb.shadowNearCenter.w * blend) return FOG_SHADOW_X;
+        return mix(FOG_SHADOW_X, FOG_SHADOW_Y, hlslSmoothstep(cb.shadowNearCenter.w * blend, cb.shadowNearCenter.w, distances.x));
     }
     else if (distances.y < cb.shadowMiddleCenter.w) {
-        if (distances.y < cb.shadowMiddleCenter.w * blend) return shadows.y;
-        return mix(shadows.y, shadows.z, hlslSmoothstep(cb.shadowMiddleCenter.w * blend, cb.shadowMiddleCenter.w, distances.y));
+        if (distances.y < cb.shadowMiddleCenter.w * blend) return FOG_SHADOW_Y;
+        return mix(FOG_SHADOW_Y, FOG_SHADOW_Z, hlslSmoothstep(cb.shadowMiddleCenter.w * blend, cb.shadowMiddleCenter.w, distances.y));
     }
     else if (distances.z < cb.shadowFarCenter.w) {
-        if (distances.z < cb.shadowFarCenter.w * blend) return shadows.z;
-        return mix(shadows.z, shadows.w, hlslSmoothstep(cb.shadowFarCenter.w * blend, cb.shadowFarCenter.w, distances.z));
+        if (distances.z < cb.shadowFarCenter.w * blend) return FOG_SHADOW_Z;
+        return mix(FOG_SHADOW_Z, FOG_SHADOW_W, hlslSmoothstep(cb.shadowFarCenter.w * blend, cb.shadowFarCenter.w, distances.z));
     }
     else if (distances.w < cb.shadowLodCenter.w) {
-        if (distances.w < cb.shadowLodCenter.w * blend) return shadows.w;
-        return mix(shadows.w, 1.0, hlslSmoothstep(cb.shadowLodCenter.w * blend, cb.shadowLodCenter.w, distances.w));
+        if (distances.w < cb.shadowLodCenter.w * blend) return FOG_SHADOW_W;
+        return mix(FOG_SHADOW_W, 1.0, hlslSmoothstep(cb.shadowLodCenter.w * blend, cb.shadowLodCenter.w, distances.w));
     }
     return 1.0;
+#undef FOG_SHADOW_X
+#undef FOG_SHADOW_Y
+#undef FOG_SHADOW_Z
+#undef FOG_SHADOW_W
 }
 
 // The legacy fog (custom build)
@@ -897,7 +904,7 @@ void ModernFogTerms(vec2 coord, out vec3 fogMul, out vec3 fogAdd, out float nigh
         }
         else {
             vec3 worldNormal = GetWorldNormalLod(coord);
-            shadowVisibility = mix(1.0, GetFogShadowVisibility(vec4(worldPos, 1.0), worldNormal), ShadowStrength);
+            shadowVisibility = mix(1.0, GetFogShadowVisibility(vec4(eyeVector, 1.0), worldNormal), ShadowStrength);
         }
     }
 
@@ -960,8 +967,11 @@ void ModernFogTerms(vec2 coord, out vec3 fogMul, out vec3 fogAdd, out float nigh
     vec3 flatExt, flatIns, heightExt, heightIns;
     getFlatFogTerms(fogDepth, vec3(nightExtinction), vec3(nightInscattering), strength, flatExt, flatIns);
     float falloffArg = 1.5 / (fogPower * nightHeightFalloff);
+    // 2026-12-12 (off-work audit): HeightInfluence 0 (the interiors' default) gives mix(flat, height, 0) = flat below, so the height
+    // terms are not worked out (the same result bit for bit). Not in the .fx twin (native D3D9 / SM6 builds, which this would make stale).
+    if (HeightInfluence <= 0.0) { heightExt = flatExt; heightIns = flatIns; }
     // UNOFFICIAL 2026-11-01 HeightLayer (the .fx line for line)
-    if (!classic && cb.fogShape.x < 0.0) {
+    else if (!classic && cb.fogShape.x < 0.0) {
         float layerStartZ = cb.cameraPosition.z + eyeDirection.z * min(dist, FogStartDistance);
         getFlatFogTerms(fogDepth, vec3(nightExtinction), vec3(nightInscattering), strength * FogLayerMean(layerStartZ, worldPos.z), heightExt, heightIns);
     }

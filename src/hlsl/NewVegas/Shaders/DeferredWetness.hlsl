@@ -150,7 +150,7 @@ FB_OUT main(PS_IN IN) {
     const bool byPass = DW_FB.x > 0.5f && (DWNearLand(a, r) > 0.5f || DWObject(a, r) > 0.5f);
     const float viewZ = tex2Dlod(TESR_DepthBuffer, uv4).x * TESR_CameraData.y;
     const float vm = tex2Dlod(TESR_DepthBufferViewModel, uv4).x;
-    const bool viewModel = TESR_DepthConstants.z == 0.0f ? vm < 0.9f : vm > 0.01f;
+    const bool viewModel = TESR_DepthConstants.z == 0.0f ? vm < 0.99999f : vm > 0.0f;
     const bool unwritten = a < 0.5f;
     // (2026-11-21, slot run: wet grass turned into a white-blue mirror) no film on the records the forward shaders never gave a water layer:
     // skin 6, grass 7, eyes 9, unlit 10 (COLOR2's class, read whenever COLOR2 was written: r above 0.5). The Reflections effect reads this
@@ -165,8 +165,8 @@ FB_OUT main(PS_IN IN) {
     const float4 cn = tex2Dlod(TESR_CapturedNormalsBuffer, uv4);
     const float dist = length(DDRay(IN.vpos, DD[0], DD[1], DD[2], DD[3], DD[5]) * viewZ);
     const bool stale = a > 0.5f && !(cn.a > 0.99f && abs(cn.b - dist) <= dist * 0.004f + 2.0f);
-    const bool clearFilm = stale || noLayer;
-    const bool away = viewModel || viewZ >= TESR_CameraData.y * 0.999f || viewZ > DW_FB.y;
+    const bool clearFilm = stale || noLayer || viewModel;
+    const bool away = !viewModel && (viewZ >= TESR_CameraData.y * 0.999f || viewZ > DW_FB.y);
     const bool skip = away || (!clearFilm && (byPass || (a > 1.0001f && a < 4.5f)));
     clip(skip ? -1.0f : 1.0f);
     o.frame = float4(tex2Dlod(DW_Frame, uv4).rgb, 1.0f);
@@ -226,9 +226,10 @@ struct PS_OUT {
 // (dec(lerp(enc(A), F, f)); Includes/DeferredPixel.hlsl FDAddFogged, keep in step).
 float3 DWUnfog(float3 frame, float keep, float fogOn) {
     const float gamma = max(TESR_LinearLighting.x, 1.0f);
-    const float f = fogOn > 0.5f ? 1.0f - keep : 0.0f;
+    const float f = fogOn > 0.5f ? saturate(1.0f - keep) : 0.0f;
     const float3 v = pow(max(frame, 0.0f), 1.0f / gamma);
-    return pow(max(v - f * DW_Fog.rgb, 0.0f) / max(1.0f - f, 1.0e-4f), gamma);
+    const float3 unfogged = min(max(v - f * DW_Fog.rgb, 0.0f) / max(1.0f - f, 0.01f), 64.0f);
+    return pow(unfogged, gamma);
 }
 float3 DWFog(float3 lit, float keep, float fogOn) {
     const float gamma = max(TESR_LinearLighting.x, 1.0f);
@@ -287,7 +288,8 @@ PS_OUT main(PS_IN IN) {
     Wetness wet = GetWetness(P, geoN, land > 0.5f ? Nb : geoN, height);
     // the albedo, as the forward templates darken it before any light sees it: porosity 1 on the land, 1 - sqrt(metal) on objects (metals
     // darken less: ObjectTemplate.hlsl's METAL path; the others wrote metal 0)
-    const float porosity = land > 0.5f ? 1.0f : 1.0f - sqrt(saturate((m.r - floor(m.r)) / 0.49f));
+    const float metalFrac = frac(max(m.r, 0.0f));
+    const float porosity = land > 0.5f ? 1.0f : 1.0f - sqrt(saturate((metalFrac < 0.55f ? metalFrac : 0.0f) / 0.484375f));
     float3 wetAlbedo = WetAlbedo(albedo.rgb, wet.darkening, porosity);
 #ifdef PUDDLES_COMPILED
     // standing water hides the normal map (TerrainTemplate.hlsl: combinedNormal toward the tangent frame's z, the smooth normal)

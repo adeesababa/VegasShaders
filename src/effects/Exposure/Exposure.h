@@ -35,6 +35,7 @@ public:
 	void	UpdateConstants();
 	void	RegisterConstants();
 	void	UpdateSettings();
+	void	OnDeviceLost();
 
 	// UNOFFICIAL GT7 adaptation: Mode 1 on. The technique both AvgLuma and Exposure draw (1 = GT7), and whether the exposure pass
 	// changes nothing this frame (the classic skip at MaxBrightness 0; GT7 with both strengths at 0).

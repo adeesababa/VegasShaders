@@ -195,7 +195,7 @@ void ImGuiManager::TestShowMenu(const char* Section, bool ShowTests) {
 		CopyBugReport();
 	}
 	else if (opening) {
-		gMenu.page = Section;
+		gMenu.page = strcmp(Section, "@UnderDevelopment") == 0 ? "@QuickSettings" : Section;
 	}
 	if (!opening) gMenu.installCheckOpen = false;
 	SetOverlayVisible(opening);
@@ -527,6 +527,9 @@ static void FollowScreenshotMode() {
 	ImGui::GetIO().MouseDrawCursor = !wasOn;
 }
 
+static bool RainWetnessLinked(const std::string& shader);
+static bool ConfirmEffectOn(const std::string& shader);
+
 // Insert on a shader's page switches that shader (not while typing).
 static void PollInsertKey() {
 	if (gMenu.page.compare(0, 8, "Shaders.") != 0) return;
@@ -536,6 +539,10 @@ static void PollInsertKey() {
 	const size_t nameEnd = gMenu.page.find('.', nameStart);
 	if (nameEnd == std::string::npos) return;
 	const std::string shader = gMenu.page.substr(nameStart, nameEnd - nameStart);
+	if (TheSettingManager->GetMenuShaderSwitch(shader.c_str()) == SettingManager::MenuSwitch::None) return;
+	if (TheSettingManager->IsShaderForced(shader.c_str()) || RainWetnessLinked(shader)) return;
+	const bool turningOn = !TheSettingManager->GetMenuShaderEnabled(shader.c_str());
+	if (turningOn && !ConfirmEffectOn(shader)) return;
 	TheShaderManager->SwitchShaderStatus(shader.c_str());
 	TheSettingManager->LoadSettings();
 }

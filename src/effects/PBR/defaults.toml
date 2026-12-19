@@ -138,24 +138,17 @@ ReloadTest = 0                       # TEST (2026-10-18), development builds onl
 BudgetMB = 512                       # UNOFFICIAL (2026-11-12), live: [0-4096] megabytes of material maps kept loaded. They used to stay loaded for the whole session and filled the game's 4 GB of memory on installs with thousands of maps (a freeze after some minutes of walking). Over this, maps that were not drawn for KeepSeconds are released, the longest unseen first; they load again when drawn. 0 = no limit, as before.
 KeepSeconds = 30.0                   # UNOFFICIAL (2026-11-12), live: [5.0-600.0] seconds a material map stays loaded after it was last drawn, once BudgetMB is passed. Time in a pause or a loading screen does not count.
 
-[_Shaders.PBR.Dust]
-Enabled = false                      # UNOFFICIAL (2026-11-04) Dust on top surfaces: a thin sand-coloured coat where things face up -- the tops of rocks and cliffs, car roofs and hoods, ledges, crates -- as sand settles in the desert (Death Stranding, Uncharted 4). Part of the surface's own colour, so the sun and lamps light it and the fog sits in front of it. Not on people, creatures or hair. Needs a restart to turn on or off; off, the object shaders are exactly what they were.
-Amount = 0.25                        # [0.0-1.0] (2026-11-04) How thick the coat is where it is fullest (1: the dust's colour alone; 0.35: the surface still shows clearly through; at 0.55 a flat rock top already read as ground on the bench).
-ColorR = 0.66                        # [0.0-1.0] (2026-11-04) The dust's colour, red (as a colour picker would show it).
-ColorG = 0.56                        # [0.0-1.0] (2026-11-04) green.
-ColorB = 0.43                        # [0.0-1.0] (2026-11-04) blue. The default is Mojave sand.
-Patchiness = 0.8                     # [0.0-1.0] (2026-11-04) 0: an even coat on every upward face; 1: patches with bare spots between.
-Variation = 0.7                      # UNOFFICIAL (2026-11-12) [0.0-1.0], applies immediately: how much the dust differs from place to place. Every upward face got the same patch pattern at the same strength, which read as one even coat. With this a much larger pattern makes whole rocks, roofs and ledges differ: some nearly clean, some well dusted. 0 = as before.
-Size = 600.0                         # [32-20000] (2026-11-04) Game units across one patch (70 = 1 m).
-UpFrom = 0.55                        # [-1.0-1.0] (2026-11-04) How upward a face must be before dust starts (the height of its normal: 1 = facing straight up, 0.55 = about 57 degrees from flat).
-UpFull = 0.85                        # [-1.0-1.0] (2026-11-04) From here up the coat is full.
-Exteriors = true                     # (2026-11-04) Outdoors.
-Interiors = false                    # (2026-11-04) Indoors too (ruins, dusty rooms).
-
 [_Shaders.PBR.MicroShadow]
 Enabled = false                      # UNOFFICIAL (2026-11-04) Micro-shadowing: the bumps of a surface's normal map shadow themselves, so cracks and crevices look deep instead of painted on, more so when the light comes in low (Naughty Dog's technique, Uncharted 4 / The Last of Us Part II). Uses the occlusion in the _rmaos material maps ([Shaders.PBR.Rmaos], needs them on): objects without a map are not changed. Needs a restart to turn on or off; off, the shaders are exactly what they were.
 Strength = 1.0                       # [0.0-3.0] (2026-11-04) How much of it: 0 none, 1 the material maps' occlusion as it is, 2-3 their crevices twice or three times as deep (the effect only shows where the occlusion is fairly dark; [Shaders.PBR.Rmaos] DebugView 3 shows it).
 Bounce = 0.3                         # UNOFFICIAL (2026-11-12) [0.0-1.0], applies immediately: the least light a crevice keeps. Micro-shadowing took the sun and lamp light in a crevice toward nothing, so at Strength 2-3 crevices went pure black. With this the darkened part keeps this share of the light, as if its walls threw some back in: depth instead of black holes. 0 = as before.
+
+[_Shaders.PBR.ShadowDetail]
+Enabled = true                       # UNOFFICIAL (2026-12-01), applies immediately: directional bumped skylight, warm sun-opposite bounce, grazing sky sheen, and normal-divergence micro-cavity in shadows (DeferredSun + indoor DeferredLamps).
+BumpedSkylight = 1.0                 # [0.0-2.0] Directional skylight relief from normal maps in shadow and indoors (1.0 = default).
+WarmBounce = 0.65                    # [0.0-2.0] Warm sunlit ground/opposite-sky bounce fill in outdoor shadows (0.65 = default).
+SkySheen = 0.45                      # [0.0-2.0] Grazing sky sheen in shadow on non-PbrV2 surfaces (0.45 = default).
+MicroCavity = 0.65                   # [0.0-2.0] Screen-space normal-divergence micro-cavity darkening/highlight in crevices (0.65 = default).
 
 [_Shaders.PBR.Linear]
 ExactPassSums = 0                    # UNOFFICIAL TEST (2026-10-16): objects lit in several passes add them up in linear light (the extra lamp passes and the highlight passes were each added in the stored curve: up to 3.7x too bright indoors). 0 off, 1 lamps, 2 highlights, 3 both (the numbers were listed the other way round until 2026-10-25). Test only (a full-screen fold-in per run); LampSums and HighlightSums are the play versions. Applies immediately

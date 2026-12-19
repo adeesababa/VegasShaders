@@ -110,7 +110,7 @@ struct PS_OUTPUT {
 #endif
 
 #ifdef OBJ_LAMP_FIRST
-    float4 TESR_LampPassTrim : register(c196);   // UNOFFICIAL TrimLampPasses: x > 0 = on (pinned clear of the game's own registers)
+    float4 TESR_LampPassTrim : register(c195);   // UNOFFICIAL TrimLampPasses: x > 0 = on (pinned at c195 clear of AlphaHash c196)
 #endif
 #ifdef NVR_FORWARD_PLUS
     #include "includes/ForwardPlus.hlsl"	// UNOFFICIAL 2026-11-15 DeferredTransparents: the froxel's lamps (LAMPS_DEFERRED 4 / 5 only)
@@ -143,15 +143,11 @@ PS_OUTPUT main(PS_INPUT IN) {
     #endif
     PS_OUTPUT pout;
 #if !defined(NVR_SLOT_TIGHT)
-    if (NVR_OuterLodClip.x > 0.0f && SHADOW_VS_PRESENT(IN.shadowWorldPos.w)) {
+    [branch] if (NVR_OuterLodClip.x > 0.0f && SHADOW_VS_PRESENT(IN.shadowWorldPos.w)) {
         float dOuter = (NVR_OuterLodClip.x - length(IN.shadowWorldPos.xy)) * NVR_OuterLodClip.y;
-        if (dOuter >= 1.0f) {
-            clip(-1.0f);
-        } else if (dOuter > 0.0f) {
-            float2 pIgn = floor(OBJ_OUTER_VPOS) + NVR_OuterLodClip.z;
-            float nIgn = frac(52.9829189f * frac(dot(pIgn, float2(0.06711056f, 0.00583715f))));
-            if (nIgn < dOuter) clip(-1.0f);
-        }
+        float2 pIgn = floor(OBJ_OUTER_VPOS) + NVR_OuterLodClip.z;
+        float nIgn = frac(52.9829189f * frac(dot(pIgn, float2(0.06711056f, 0.00583715f))));
+        clip((dOuter >= 1.0f || (dOuter > 0.0f && nIgn < dOuter)) ? -1.0f : 1.0f);
     }
 #endif
 #ifndef NVR_LIGHT_DEFERRED	// (the lighting-free record: no lamp, so no flashlight cone)
@@ -215,18 +211,16 @@ PS_OUTPUT main(PS_INPUT IN) {
         float4 surface = 1;
     #endif
     
-    #if defined(OBJ_TOGGLES) && !defined(ONLY_SPECULAR)
-        OBJ_ALPHA_TEST(surface.a);
-    #endif
-    // (2026-11-16 fd-merged-1116) the alpha this pass writes (OBJ_CUT_OUT: Smooth Cutouts' hash, FarCoverage), taken here, while few values
-    // are live, instead of at the output: there, at the end of the lighting, the hash's fwidth / noise temps ran SLS2027 (SPECULAR SI
-    // PROJ_SHADOW, LIGHTS 2) out of temp registers with MicroShadow on (X4505 on the fork too, PREFER_FLOW_CONTROL as well). surface.a
-    // does not change between here and the output, so the value is the same.
-    #if defined(OBJ_ALPHA_HASH) || defined(OBJ_CUT_COVERAGE)
+    // (2026-11-16 fd-merged-1116) Run OBJ_CUT_OUT (FarCoverage then AlphaHash) once BEFORE OBJ_ALPHA_TEST so coverage scaling
+    // happens before hashing and the hash never runs twice.
+    #if (defined(OBJ_ALPHA_HASH) || defined(OBJ_CUT_COVERAGE)) && defined(OBJ_AMBIENT)
         const float objCutAlpha = OBJ_CUT_OUT(surface.a);
         #define OBJ_CUT_ALPHA objCutAlpha
     #else
-        #define OBJ_CUT_ALPHA OBJ_CUT_OUT(surface.a)
+        #define OBJ_CUT_ALPHA surface.a
+    #endif
+    #if defined(OBJ_TOGGLES) && !defined(ONLY_SPECULAR)
+        OBJ_ALPHA_TEST(OBJ_CUT_ALPHA);
     #endif
     
     float4 normal = HUD_RAIN_TEX(NormalMap, IN.uv.xy);
@@ -383,11 +377,6 @@ PS_OUTPUT main(PS_INPUT IN) {
             #endif
         #endif
         #undef OBJ_VERTEX_NORMAL
-        #if DUST_ON && !defined(HAIR) && !defined(DIFFUSE) && !defined(ONLY_SPECULAR) && !defined(ONLY_LIGHT)
-            // 2026-11-04 dust on top surfaces (Includes/ObjectDust.hlsl): on the decoded colour, before any lighting (skinned meshes are
-            // left out per draw: NVR_DustDraw)
-            surface.rgb = DustCover(surface.rgb, faceNormal, IN.shadowWorldPos.xyz, SHADOW_VS_PRESENT(IN.shadowWorldPos.w));
-        #endif
         // Decline to projShade if a vanilla vertex shader ran: the interpolator is undefined.
         float sunVis = 1.0f;
         #if FORWARD_SHADOWS && !defined(NVR_LIGHT_DEFERRED)	// (the lighting-free record: no sun, no sun shadow)
@@ -456,17 +445,35 @@ PS_OUTPUT main(PS_INPUT IN) {
             float3 foldStored = foldTexture;
         #endif
         foldStored *= NVR_SpecFade.z > 0.5f ? IN.foldColor.rgb : 1.0f;	// the game's TEXTURE_Vc pass multiplies the vertex colour in too
-        const float3 foldAlbedo = LinColor(foldStored);
-        #if CAPTURED_NORMALS_ON >= 3 && (defined(DIFFUSE) || defined(ONLY_LIGHT))
-            capFoldAlbedo = float4(foldAlbedo, 1.0f);	// UNOFFICIAL 2026-10-31 AlbedoBuffer
-        #endif
+        const float3 foldDryAlbedo = LinColor(foldStored);
+        float3 foldAlbedo = foldDryAlbedo;
         const float foldValid = SHADOW_VS_PRESENT(IN.shadowWorldPos.w) ? 1.0f : 0.0f;
         float foldMetal = 0.0f;
         [branch] if (getMetalStrength() > 0.0f)
             foldMetal = getDerivedMetallic(normal.a, foldStored) * (foldValid > 0.0f ? getMetalFade(IN.shadowWorldPos.xyz) : 1.0f);
+        #if defined(OBJECT_WETNESS) && !defined(DIFFUSE)
+            Wetness foldWet = (Wetness)0;
+            foldWet.roughness = 1.0f;
+            foldWet.normal = faceNormal;
+            [branch] if (foldValid > 0.0f) foldWet = GetWetness(IN.shadowWorldPos.xyz, faceNormal, faceNormal OBJ_PUDDLE_HEIGHT(IN.uv.xy, IN.shadowWorldPos.xyz));
+            #ifdef PUDDLES_COMPILED
+                normal.xyz = normalize(lerp(normal.xyz, float3(0.0f, 0.0f, 1.0f), foldWet.flatten));
+            #endif
+            foldAlbedo = ObjectWetAlbedo(foldAlbedo, 1.0f, foldWet, 1.0f - saturate(sqrt(foldMetal)));
+        #endif
+        #if CAPTURED_NORMALS_ON >= 3 && (defined(DIFFUSE) || defined(ONLY_LIGHT))
+            capFoldAlbedo = float4(foldAlbedo, 1.0f);	// UNOFFICIAL 2026-10-31 AlbedoBuffer
+        #endif
         const float foldRough = lerp(rough, foldMetalRoughness, foldMetal);
         #if !defined(DIFFUSE)
-            lighting = getSunLightingFull(IN.lightDir.xyz, PSLightColor[0].rgb * sunAndProj, IN.viewDir.xyz, normal.xyz, foldAlbedo, foldRough, foldMetal);
+            #ifdef NVR_LIGHT_DEFERRED
+                const float foldEffMetal = saturate(foldMetal * max(1.0f + TESR_PBRMath.z, 0.0f));
+                const float foldEffRough = saturate(foldRough * max(1.0f + TESR_PBRMath.w, 0.05f));
+            #else
+                const float foldEffMetal = foldMetal;
+                const float foldEffRough = foldRough;
+            #endif
+            lighting = getSunLightingFull(IN.lightDir.xyz, PSLightColor[0].rgb * sunAndProj, IN.viewDir.xyz, normal.xyz, foldAlbedo, foldEffRough, foldEffMetal);
             float3 foldView = normalize(IN.viewDir.xyz);
             float foldNdotV = saturate(dot(normal.xyz, foldView));
             float foldUnifiedKeep = 1.0f;
@@ -482,22 +489,22 @@ PS_OUTPUT main(PS_INPUT IN) {
                 #ifdef NVR_LIGHT_DEFERRED
                     && TESR_SharpSky.w <= 0.5f
                 #endif
-                ) foldDielKS = getDielectricEnvBRDF(foldRough, foldNdotV) * foldUnifiedKeep;
+                ) foldDielKS = getDielectricEnvBRDF(foldEffRough, foldNdotV) * foldUnifiedKeep;
             #endif
-            lighting += getAmbientLighting(AmbientColor.rgb, foldAlbedo * (1.0f - foldMetal) * (1.0f - foldDielKS), faceNormal, foldValid);
+            lighting += getAmbientLighting(AmbientColor.rgb, foldAlbedo * (1.0f - foldEffMetal) * (1.0f - foldDielKS), faceNormal, foldValid);
             #ifdef NVR_LIGHT_DEFERRED
             [branch] if (TESR_SharpSky.w <= 0.5f)
             #endif
             {
             #if defined(RMAOS) && !defined(NVR_SLOT_TIGHT)
-            [branch] if (foldUnifiedKeep > 0.001f && (foldMetal > 0.0f || RMAOS_ACTIVE))
+            [branch] if (foldUnifiedKeep > 0.001f && (foldEffMetal > 0.0f || RMAOS_ACTIVE))
             #else
-            [branch] if (foldUnifiedKeep > 0.001f && foldMetal > 0.0f)
+            [branch] if (foldUnifiedKeep > 0.001f && foldEffMetal > 0.0f)
             #endif
             {
-                lighting += getSurfaceIBL(AmbientColor.rgb, foldAlbedo, foldRough, foldNdotV,
+                lighting += getSurfaceIBL(AmbientColor.rgb, foldAlbedo, foldEffRough, foldNdotV,
                                           0.0f, 0.0f, IN.shadowWorldPos.xyz, faceNormal, faceNormal, saturate(foldView.z),
-                                          foldMetal, foldDielKS) * foldUnifiedKeep;
+                                          foldEffMetal, foldDielKS) * foldUnifiedKeep;
             }
             }
             float foldReach = 1.0f;
@@ -532,8 +539,12 @@ PS_OUTPUT main(PS_INPUT IN) {
 #endif
             foldReach = max(foldReach, foldAtt3);
         #endif
+        #if defined(OBJECT_WETNESS) && !defined(DIFFUSE)
+            [branch] if (foldWet.gloss > 0.001f)
+                lighting += ObjectWetFilm(foldWet, IN.shadowWorldPos.xyz, faceNormal, PSLightColor[0].rgb * sunAndProj * LIN_SCALE_LIGHT, 1.0f);
+        #endif
         // fp16 target: kept finite where the colour is (almost) black; the texture pass then multiplies it by (almost) nothing.
-        lighting = min(lighting / max(foldAlbedo, 1e-6f), 60000.0f);
+        lighting = min(lighting / max(foldDryAlbedo, 1e-6f), 60000.0f);
         #ifdef DIFFUSE
             clip((TESR_LampPassTrim.x > 0.0f && foldReach <= 0.0f && BarrelHeatMuzzle.w <= 0.0f) ? -1.0f : 0.0f);	// TrimLampPasses, as below
         #endif
@@ -604,6 +615,8 @@ PS_OUTPUT main(PS_INPUT IN) {
         #endif
         lighting = getSunLighting(IN.lightDir.xyz, PSLightColor[0].rgb * sunAndProj, IN.viewDir.xyz, normal.xyz, surface.rgb, metalRoughness, metallic);
 #ifdef NVR_LIGHT_DEFERRED
+        const float effMetallic = saturate(metallic * max(1.0f + TESR_PBRMath.z, 0.0f));
+        const float effMetalRough = saturate(metalRoughness * max(1.0f + TESR_PBRMath.w, 0.05f));
         float dielKS = 0.0f;
         float3 metalIbl = 0.0f;
         [branch] if (TESR_SharpSky.w <= 0.5f)
@@ -618,12 +631,12 @@ PS_OUTPUT main(PS_INPUT IN) {
                 }
             #endif
             #if defined(RMAOS) && !defined(NVR_SLOT_TIGHT)
-                if (RMAOS_ACTIVE) dielKS = getDielectricEnvBRDF(metalRoughness, metalNdotV) * unifiedKeep;
+                if (RMAOS_ACTIVE) dielKS = getDielectricEnvBRDF(effMetalRough, metalNdotV) * unifiedKeep;
             #endif
             #if defined(RMAOS) && !defined(NVR_SLOT_TIGHT)
-            [branch] if (unifiedKeep > 0.001f && (metallic > 0.0f || RMAOS_ACTIVE))
+            [branch] if (unifiedKeep > 0.001f && (effMetallic > 0.0f || RMAOS_ACTIVE))
             #else
-            [branch] if (unifiedKeep > 0.001f && metallic > 0.0f)
+            [branch] if (unifiedKeep > 0.001f && effMetallic > 0.0f)
             #endif
             {
                 #if CAPTURED_NORMALS_ON >= 4 && !defined(ONLY_SPECULAR)
@@ -642,13 +655,13 @@ PS_OUTPUT main(PS_INPUT IN) {
                 bool upKnown = upLength > 0.5f && skyValid > 0.0f;
                 float upReflect = upKnown ? dot(reflect(-metalView, normal.xyz), upTangent / upLength) : 0.0f;
                 #endif
-                metalIbl = getSurfaceIBL(AmbientColor.rgb, surface.rgb, metalRoughness, metalNdotV,
+                metalIbl = getSurfaceIBL(AmbientColor.rgb, surface.rgb, effMetalRough, metalNdotV,
                                          upReflect, upKnown ? 1.0f : 0.0f,
                                          IN.shadowWorldPos.xyz, metalWorldNormal, faceNormal, saturate(metalView.z),
-                                         metallic, dielKS) * unifiedKeep;
+                                         effMetallic, dielKS) * unifiedKeep;
             }
         }
-        lighting += getAmbientLighting(AmbientColor.rgb, surface.rgb * (1.0f - metallic) * (1.0f - dielKS), faceNormal, skyValid) + metalIbl;
+        lighting += getAmbientLighting(AmbientColor.rgb, surface.rgb * (1.0f - effMetallic) * (1.0f - dielKS), faceNormal, skyValid) + metalIbl;
 #else
         float3 metalView = normalize(IN.viewDir.xyz);
         float metalNdotV = saturate(dot(normal.xyz, metalView));
@@ -1025,11 +1038,6 @@ PS_OUTPUT main(PS_INPUT IN) {
             #else
                 float3 capBase = LinColor(capBaseTex * IN.vertexColor.rgb).rgb;
             #endif
-            #if DUST_ON && !defined(HAIR) && !defined(OBJ_LAMP_FIRST)
-                // UNOFFICIAL 2026-11-12: the dust goes on in the game's later TEXTURE pass, which writes no record, so this pass's record had
-                // the bare texture: under path tracing (which reads the record) such objects lost their dust. The same dust as that pass.
-                capBase = DustCover(capBase, faceNormal, IN.shadowWorldPos.xyz, SHADOW_VS_PRESENT(IN.shadowWorldPos.w));
-            #endif
             #ifdef OBJ_AD_GBUFFER
                 // UNOFFICIAL 2026-11-16 fd-batchE (audit item 26): the factor this pass scaled its own light by (surface.rgb is 1 in a light-only
                 // pass, times the wet darkening's ratio, hand blood's and the rain drops'), so the light the deferred passes add is what this
@@ -1065,7 +1073,7 @@ PS_OUTPUT main(PS_INPUT IN) {
     #else
         pout.capturedPad2 = CapturedMaterialOutNoHighlight(rough);	// UNOFFICIAL 2026-10-29 MaterialBuffer (0 without it)
     #endif
-    #if defined(OBJECT_WETNESS) && defined(PUDDLES_COMPILED) && CAPTURED_NORMALS_ON >= 2
+    #if defined(OBJECT_WETNESS) && defined(PUDDLES_COMPILED) && CAPTURED_NORMALS_ON >= 2 && CAPTURED_NORMALS_ON < 4 && !defined(OBJ_LAMP_FIRST) && !defined(ONLY_SPECULAR)
         pout.capturedPad2.a += PuddleStandingOut;	// 2026-11-12 Puddles: the standing water drawn here, for the SSR/RT pass (Reflections.glsl)
     #endif
     #if SHADOW_CONTRAST_ON && defined(DIFFUSE)

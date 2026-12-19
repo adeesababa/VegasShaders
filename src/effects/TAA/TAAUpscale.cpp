@@ -198,7 +198,7 @@ namespace {
 		"float4 Screen : register(c1);\n"
 		"float4 Jitter : register(c2);\n"
 		"struct PSOut { float4 color : COLOR0; float depth : DEPTH; };\n"
-		"float ViewZ(float d) { return Jitter.z * Jitter.w / (Jitter.w - d * (Jitter.w - Jitter.z)); }\n"
+		"float ViewZ(float d) { float span = Jitter.w - Jitter.z; return Screen.z > 0.5 ? (Jitter.z * Jitter.w / max(Jitter.z + d * span, 1e-6)) : (Jitter.z * Jitter.w / max(Jitter.w - d * span, 1e-6)); }\n"
 		"PSOut main(float2 uv : TEXCOORD0) {\n"
 		"  PSOut o;\n"
 		"  float2 lowUv = uv * Scale.xy;\n"		// the low-resolution picture at the mapped position (the stretched fallback, debug views)
@@ -263,13 +263,38 @@ namespace {
 
 	struct CompositeVertex { float x, y, z, rhw, u, v; };
 
+	static const char* UpscalerDisplayName(int upscaler) {
+		if (upscaler == 0) return "Fast TSR";
+		Upscaler::IUpscaler* u = Upscaler::Choose(upscaler);
+		return u ? u->Name() : "Upscaler";
+	}
+
+	static const TESObjectCELL* sLastPlayerCell = nullptr;
+	static UInt32 sCellTransitionFrames = 0u;
+	static UInt32 sCellTransitionSeenFrame = 0xFFFFFFFFu;
+
+	void UpdateCellTransitionGuard() {
+		const UInt32 frame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0u;
+		if (frame == sCellTransitionSeenFrame) return;
+		sCellTransitionSeenFrame = frame;
+		const TESObjectCELL* curCell = Player ? Player->parentCell : nullptr;
+		if (curCell != sLastPlayerCell) {
+			sLastPlayerCell = curCell;
+			sCellTransitionFrames = 5u;
+		} else if (sCellTransitionFrames > 0u) {
+			sCellTransitionFrames--;
+		}
+	}
+
 	bool IsGuardTransientFrame() {
+		UpdateCellTransitionGuard();
 		HWND fg = GetForegroundWindow();
 		DWORD fgPid = 0;
 		if (!fg || (GetWindowThreadProcessId(fg, &fgPid), fgPid != GetCurrentProcessId()) || IsIconic(fg))
 			return true;
 		if (!Player || !Player->parentCell) return true;
-		if (TESMain::IsMenuBackgroundReady()) return true;
+		if (sCellTransitionFrames > 0u) return true;
+		if (TheShaderManager && TheShaderManager->GameState.OverlayIsOn && TESMain::IsMenuBackgroundReady()) return true;
 		if (!InterfaceManager || !InterfaceManager->IsActive(Menu::kMenuType_None)) return true;
 		if (TheShaderManager && TheShaderManager->GameState.OverlayIsOn) return true;
 		return false;
@@ -323,8 +348,7 @@ bool TAAEffect::RenderScaleGuardInfo(UINT& renderW, UINT& renderH, UINT& screenW
 		screenH = up.Height;
 		isV2 = up.Deferred;
 		scale = taa->FSRSettings.RenderScale;
-		Upscaler::IUpscaler* u = Upscaler::Choose(taa->FSRSettings.Upscaler);
-		upscalerName = u ? u->Name() : "Upscaler";
+		upscalerName = UpscalerDisplayName(taa->FSRSettings.Upscaler);
 		return true;
 	}
 	if (TheFrameRateManager->FrameNumber != 0 && up.LastGuardFrame == TheFrameRateManager->FrameNumber &&
@@ -558,8 +582,9 @@ bool TAAEffect::UpscaleBegin(bool firstWorld) {
 		UpscaleSkip(reason);
 		return false;
 	};
+	UpdateCellTransitionGuard();
 	if (!Enabled || !Effect || !ShouldRender()) return skip(SkipTaaOff);
-	if (!TheSettingManager->SettingsMain.Main.RenderEffects || !Player || !Player->parentCell || TheShaderManager->GameState.OverlayIsOn) return skip(SkipGame);
+	if (!TheSettingManager->SettingsMain.Main.RenderEffects || !Player || !Player->parentCell || sCellTransitionFrames > 0u || TheShaderManager->GameState.OverlayIsOn) return skip(SkipGame);
 	if (Up.Failed) return skip(SkipFailed);
 	if (!FSRWanted()) return skip(SkipExtension);
 	if (!TheRenderManager->RESZ) return skip(SkipResz);
@@ -603,6 +628,12 @@ bool TAAEffect::UpscaleBegin(bool firstWorld) {
 	// (2026-11-07 perf-rr: the same maths, now core/RrRectPlan.h's, so tests/rr_rect_plan.cpp checks the sizes RR is given)
 	const UINT renderWidth = RrRect::SnapRenderSize(width, scale);
 	const UINT renderHeight = RrRect::SnapRenderSize(height, scale);
+	if (renderWidth >= width && renderHeight >= height) {
+		target->Release();
+		depth->Release();
+		Up.HistoryValid = false;
+		return false;
+	}
 
 	Up.Width = width;
 	Up.Height = height;
@@ -628,6 +659,7 @@ bool TAAEffect::UpscaleBegin(bool firstWorld) {
 	Up.Camera = camera;
 	Up.PortSet = true;
 	Up.Active = true;
+	if (!Settings.Jitter) TheRenderManager->SetupSceneCamera();
 	if (scopeScissorOn) {	// UNOFFICIAL 2026-11-12 KeepRenderScale: the game's scope scissor, in the render rectangle's pixels
 		const float kx = (float)renderWidth / (float)width, ky = (float)renderHeight / (float)height;
 		RECT r = { (LONG)floorf(scopeScissor.left * kx), (LONG)floorf(scopeScissor.top * ky), (LONG)ceilf(scopeScissor.right * kx), (LONG)ceilf(scopeScissor.bottom * ky) };
@@ -721,7 +753,7 @@ bool TAAEffect::UpscaleComposite(IDirect3DDevice9* Device, IDirect3DTexture9* fs
 		Up.Input.Texture, depthSource ? depthSource : TheTextureManager->DepthTexture, Up.Motion.Texture, Up.Input.Texture };
 	const bool shift = jittered && Up.Jittered;
 	const float constants[12] = { (float)Up.RenderWidth / (float)Up.Width, (float)Up.RenderHeight / (float)Up.Height, (float)FSRSettings.DebugView,
-		fsrOutput ? 1.0f : 0.0f, (float)Up.Width, (float)Up.Height, 0.0f, 0.0f,
+		fsrOutput ? 1.0f : 0.0f, (float)Up.Width, (float)Up.Height, TheRenderManager->IsReversedDepth() ? 1.0f : 0.0f, 0.0f,
 		shift ? -Up.JitterX : 0.0f, shift ? Up.JitterY : 0.0f, TheRenderManager->CameraData.x, TheRenderManager->CameraData.y };
 	SetCompositeStates(Device, Up.CompositePS, textures, constants);
 	if (!colour) Device->SetRenderState(D3DRS_COLORWRITEENABLE, 0);	// UNOFFICIAL 2026-10-27 v2: depth only (the state block puts it back)
@@ -758,10 +790,19 @@ bool TAAEffect::UpscaleCheckDrawn(IDirect3DDevice9* Device) {
 	Device->GetViewport(&drawn);
 	const bool endedFull = drawn.X == 0 && drawn.Y == 0 && drawn.Width == Up.Width && drawn.Height == Up.Height;
 	if ((drawsSmall == 0 && drawsFull > 0) || (drawsSmall == 0 && drawsFull == 0 && drawsOther == 0 && endedFull)) {
-		fail("the world was drawn at full resolution anyway (the game did not use the camera's viewport port)");
 		Up.Whole = true;	// nothing to put back: the picture is whole
+		if (IsGuardTransientFrame()) {
+			Up.FullDrawnInARow = 0u;
+			return false;
+		}
+		if (++Up.FullDrawnInARow >= 30u) {
+			fail("the world was drawn at full resolution for 30 consecutive frames (the game did not use the camera's viewport port)");
+		} else if (Up.FullDrawnInARow == 1u) {
+			Logger::Log("UNOFFICIAL RenderScale: a frame was drawn at full resolution (streak %u/30); keeping RenderScale active.", Up.FullDrawnInARow);
+		}
 		return false;
 	}
+	Up.FullDrawnInARow = 0u;
 	if ((drawsFull > 0 || drawsOther > 0) && !Up.MixedLogged) {
 		Up.MixedLogged = true;
 		Logger::Log("UNOFFICIAL RenderScale: of this world scene's passes %u used the render viewport (0,0 %ux%u), %u the whole screen and %u another "
@@ -804,9 +845,9 @@ bool TAAEffect::UpscaleRun(IDirect3DDevice9* Device, bool resolveDepth, bool has
 	const float deltaTime = Up.LastTime.QuadPart ? (float)(now.QuadPart - Up.LastTime.QuadPart) / (float)frequency.QuadPart : 0.0f;
 	Up.LastTime = now;
 	const bool reset = !Up.HistoryValid || TheShaderManager->GameState.isCameraCut || renderWidth != Up.LastRenderWidth ||
-		renderHeight != Up.LastRenderHeight || deltaTime > 0.5f;
+		renderHeight != Up.LastRenderHeight || Up.LastUpscaler != FSRSettings.Upscaler || deltaTime > 0.5f;
 	if (reset) SessionLog::HistoryReset("RenderScale upscaler", !Up.HistoryValid ? "no history" : TheShaderManager->GameState.isCameraCut ? "camera cut" :
-		deltaTime > 0.5f ? "frame gap over 0.5 s" : "render size");	// UNOFFICIAL 2026-11-01
+		deltaTime > 0.5f ? "frame gap over 0.5 s" : Up.LastUpscaler != FSRSettings.Upscaler ? "upscaler switch" : "render size");	// UNOFFICIAL 2026-11-01
 	if (reset) {
 		Up.PrevView = TheRenderManager->viewMatrix;
 		Up.PrevProjection = D3DXVECTOR4(TheRenderManager->projMatrix._11, TheRenderManager->projMatrix._22, 0.0f, 0.0f);
@@ -831,128 +872,146 @@ bool TAAEffect::UpscaleRun(IDirect3DDevice9* Device, bool resolveDepth, bool has
 			CapturedNormals::MaterialData.x > 0.5f ? CapturedNormals::MaterialTexture : nullptr);	// 2026-12-08: + grass (ReactiveMask.h)
 	}
 
-	// Fast Compute TSR path when Upscaler == 0 (FSR) and DebugView == 0
-	if (FSRSettings.Upscaler == 0 && FSRSettings.DebugView == 0 && Settings.DebugView == 0 && Up.Hdr && TsrEnsure(Device, Up.Width, Up.Height)) {
-		const D3DXVECTOR4 delta = TheRenderManager->CameraPosition - Up.PrevCameraPosition;
-		const bool objectMotion = ObjectMotion::Ready();
-		const bool vmMotion = hasViewModel && ViewModelMotion::Ready();
-		const bool vmJittered = ViewModelMotion::JitteredThisFrame();
-		const bool reactive = ReactiveMask::Ready();
-		const float weaponFallback = FSRSettings.WeaponReactive;
-		const float jx = Up.Jittered ? -Up.JitterX : 0.0f;
-		const float jy = Up.Jittered ? Up.JitterY : 0.0f;
-		const bool sharpen = FSRSettings.Sharpness > 0.0f;
-
-		TsrConstants cb = {};
-		cb.projection = TheRenderManager->projMatrix;
-		cb.view = TheRenderManager->viewMatrix;
-		cb.prevView = Up.PrevView;
-		cb.cameraData = TheRenderManager->CameraData;
-		cb.prevProjection = Up.PrevProjection;
-		cb.cameraDelta = D3DXVECTOR4(delta.x, delta.y, delta.z, objectMotion ? 1.0f : 0.0f);
-		cb.displaySize = D3DXVECTOR4((float)Up.Width, (float)Up.Height, 1.0f / (float)Up.Width, 1.0f / (float)Up.Height);
-		cb.renderSize = D3DXVECTOR4((float)renderWidth, (float)renderHeight, 1.0f / (float)renderWidth, 1.0f / (float)renderHeight);
-		cb.extra = D3DXVECTOR4(reactive ? 1.0f : 0.0f, ReactiveMask::MaxDistance(), vmMotion ? 1.0f : 0.0f, hasViewModel ? weaponFallback : -1.0f);
-		cb.jitter = D3DXVECTOR4(jx, jy, Settings.HistoryWeight, Settings.ClipGamma);
-
-		ID3D9NvrExt* ext = DxvkCompute::Extension();
-		ID3D9NvrExtSampler* pointS = DxvkCompute::PointClamp();
-		ID3D9NvrExtSampler* linearS = DxvkCompute::LinearClamp();
-		if (pointS && linearS && SUCCEEDED(ext->UpdateBuffer(Tsr.Ubo, 0, sizeof(cb), &cb))) {
-			const int srv = Tsr.HistIdx;
-			const int uav = Tsr.HistIdx ^ 1;
-			const bool tsrReset = reset || lastPathFSR;
-			const UINT flags = (sharpen ? 0u : 1u) | (vmJittered ? 2u : 0u) |
-				(TheRenderManager->IsReversedDepth() ? 4u : 0u) | (tsrReset ? 8u : 0u) | (hasViewModel ? 16u : 0u);
-			IDirect3DTexture9* depthTex = TheTextureManager->DepthTexture;
-			IDirect3DTexture9* vmTex = TheTextureManager->DepthTextureViewModel ? TheTextureManager->DepthTextureViewModel : depthTex;
-			NVR_EXT_RESOURCE_BINDING b[] = {
-				Image(0, Up.Input.Texture),
-				Image(1, Tsr.HistoryTex[srv]),
-				Image(2, depthTex),
-				Image(3, vmTex),
-				Image(4, objectMotion ? (IUnknown*)ObjectMotion::Texture : (IUnknown*)depthTex),
-				Image(5, reactive ? (IUnknown*)ReactiveMask::Texture : (IUnknown*)depthTex),
-				Image(6, vmMotion ? (IUnknown*)ViewModelMotion::Texture : (IUnknown*)depthTex),
-				Image(7, Tsr.HistoryTex[uav], true),
-				Image(8, sharpen ? (IUnknown*)Tsr.DummyTex : (IUnknown*)Tsr.OutTex, true),
-				TsrBuffer(Tsr.Ubo),
-				TsrSampler(0, pointS),
-				TsrSampler(1, linearS),
-			};
-			TsrPush push = { 0, 0, flags, 0 };
-			NVR_EXT_DISPATCH_DESC d = {};
-			d.pPipeline = Tsr.Resolve;
-			d.BindingCount = _countof(b);
-			d.pBindings = b;
-			d.pPushData = &push;
-			d.PushDataSize = sizeof(push);
-			d.GroupsX = (Up.Width + 7u) / 8u;
-			d.GroupsY = (Up.Height + 7u) / 8u;
-			d.GroupsZ = 1u;
-
-			bool ok = false;
-			{
-				static GpuTimer resolveTimer("  TSR compute resolve");
-				GpuProfileScope gpu(resolveTimer, Device);
-				DxvkCompute::PreLoad(b, _countof(b));
-				ok = SUCCEEDED(ext->Dispatch(&d));
-			}
-			if (ok && sharpen) {
-				NVR_EXT_RESOURCE_BINDING rb[] = {
-					Image(0, Tsr.HistoryTex[uav]),
-					Image(1, Up.Input.Texture),
-					Image(2, vmTex),
-					Image(3, Tsr.OutTex, true),
-				};
-				const float rcasScale = exp2f(-(-2.0f * FSRSettings.Sharpness + 2.0f));
-				TsrRcasPush rp = { rcasScale, 1u | (TheRenderManager->IsReversedDepth() ? 2u : 0u), Up.Width, Up.Height };
-				NVR_EXT_DISPATCH_DESC rd = {};
-				rd.pPipeline = Tsr.Rcas;
-				rd.BindingCount = _countof(rb);
-				rd.pBindings = rb;
-				rd.pPushData = &rp;
-				rd.PushDataSize = sizeof(rp);
-				rd.GroupsX = d.GroupsX;
-				rd.GroupsY = d.GroupsY;
-				rd.GroupsZ = 1u;
-				static GpuTimer rcasTimer("  TSR compute RCAS");
-				GpuProfileScope gpu(rcasTimer, Device);
-				DxvkCompute::PreLoad(rb, _countof(rb));
-				ok = SUCCEEDED(ext->Dispatch(&rd));
-			}
-			if (ok) {
-				Tsr.HistIdx = uav;
-				{
-					static GpuTimer compositeTimer("  RenderScale composite + depth");
-					GpuProfileScope gpu(compositeTimer, Device);
-					if (!UpscaleComposite(Device, Tsr.OutTex)) { fail("the composite pass failed"); return false; }
-				}
-				Diag.path = resolveDepth ? "RenderScale upscale of the world (v1: before the weapon and the effects)"
-					: (hasViewModel ? "RenderScale upscale after the pre-tonemap effects (v2)" : "RenderScale early mid-frame upscale (before external ImageSpace effect)");
-				Diag.upscaler = "NativeTSR compute";
-				Diag.reset = tsrReset;
-				Diag.sinceReset = tsrReset ? 0 : Diag.sinceReset + 1;
-				Diag.jitter = Up.JitterIndex;
-				Diag.jitterX = jx;
-				Diag.jitterY = jy;
-				Diag.deltaMs = deltaTime * 1000.0f;
-				Diag.inW = renderWidth; Diag.inH = renderHeight; Diag.outW = Up.Width; Diag.outH = Up.Height;
-				Diag.hdr = Up.Hdr;
-				Diag.output = Tsr.OutTex;
-				Diag.frame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0;
-				Up.PrevView = TheRenderManager->viewMatrix;
-				Up.PrevProjection = D3DXVECTOR4(TheRenderManager->projMatrix._11, TheRenderManager->projMatrix._22, 0.0f, 0.0f);
-				Up.PrevCameraPosition = TheRenderManager->CameraPosition;
-				Up.LastRenderWidth = renderWidth;
-				Up.LastRenderHeight = renderHeight;
-				Up.HistoryValid = true;
-				Up.JitterIndex = (Up.JitterIndex + 1) % (std::max)(1, (int)Up.JitterPhases);
-				Up.Upscaled = true;
-				return true;
-			}
-			Tsr.Failed = true;
+	// Fast Compute TSR path when Upscaler == 0 (never hijacked into FSR 3.1)
+	if (FSRSettings.Upscaler == 0) {
+		if ((FSRSettings.DebugView == 1 || FSRSettings.DebugView == 2) && Settings.DebugView == 0) {
+			if (!UpscaleComposite(Device, nullptr)) { fail("the composite pass failed"); return false; }
+			Up.PrevView = TheRenderManager->viewMatrix;
+			Up.PrevProjection = D3DXVECTOR4(TheRenderManager->projMatrix._11, TheRenderManager->projMatrix._22, 0.0f, 0.0f);
+			Up.PrevCameraPosition = TheRenderManager->CameraPosition;
+			Up.LastRenderWidth = renderWidth;
+			Up.LastRenderHeight = renderHeight;
+			Up.LastUpscaler = FSRSettings.Upscaler;
+			Up.HistoryValid = false;
+			Up.JitterIndex = (Up.JitterIndex + 1) % (std::max)(1, (int)Up.JitterPhases);
+			Up.Upscaled = true;
+			return true;
 		}
+		if (FSRSettings.DebugView == 0 && Settings.DebugView == 0 && Up.Hdr && TsrEnsure(Device, Up.Width, Up.Height)) {
+			const D3DXVECTOR4 delta = TheRenderManager->CameraPosition - Up.PrevCameraPosition;
+			const bool objectMotion = ObjectMotion::Ready();
+			const bool vmMotion = hasViewModel && ViewModelMotion::Ready();
+			const bool vmJittered = ViewModelMotion::JitteredThisFrame();
+			const bool reactive = ReactiveMask::Ready();
+			const float weaponFallback = FSRSettings.WeaponReactive;
+			const float jx = Up.Jittered ? -Up.JitterX : 0.0f;
+			const float jy = Up.Jittered ? Up.JitterY : 0.0f;
+			const bool sharpen = FSRSettings.Sharpness > 0.0f;
+
+			TsrConstants cb = {};
+			cb.projection = TheRenderManager->projMatrix;
+			cb.view = TheRenderManager->viewMatrix;
+			cb.prevView = Up.PrevView;
+			cb.cameraData = TheRenderManager->CameraData;
+			cb.prevProjection = Up.PrevProjection;
+			cb.cameraDelta = D3DXVECTOR4(delta.x, delta.y, delta.z, objectMotion ? 1.0f : 0.0f);
+			cb.displaySize = D3DXVECTOR4((float)Up.Width, (float)Up.Height, 1.0f / (float)Up.Width, 1.0f / (float)Up.Height);
+			cb.renderSize = D3DXVECTOR4((float)renderWidth, (float)renderHeight, 1.0f / (float)renderWidth, 1.0f / (float)renderHeight);
+			cb.extra = D3DXVECTOR4(reactive ? 1.0f : 0.0f, ReactiveMask::MaxDistance(), vmMotion ? 1.0f : 0.0f, hasViewModel ? weaponFallback : -1.0f);
+			cb.jitter = D3DXVECTOR4(jx, jy, Settings.HistoryWeight, Settings.ClipGamma);
+
+			ID3D9NvrExt* ext = DxvkCompute::Extension();
+			ID3D9NvrExtSampler* pointS = DxvkCompute::PointClamp();
+			ID3D9NvrExtSampler* linearS = DxvkCompute::LinearClamp();
+			if (pointS && linearS && SUCCEEDED(ext->UpdateBuffer(Tsr.Ubo, 0, sizeof(cb), &cb))) {
+				const int srv = Tsr.HistIdx;
+				const int uav = Tsr.HistIdx ^ 1;
+				const bool tsrReset = reset || lastPathFSR;
+				const UINT flags = (sharpen ? 0u : 1u) | (vmJittered ? 2u : 0u) |
+					(TheRenderManager->IsReversedDepth() ? 4u : 0u) | (tsrReset ? 8u : 0u) | (hasViewModel ? 16u : 0u);
+				IDirect3DTexture9* depthTex = TheTextureManager->DepthTexture;
+				IDirect3DTexture9* vmTex = TheTextureManager->DepthTextureViewModel ? TheTextureManager->DepthTextureViewModel : depthTex;
+				NVR_EXT_RESOURCE_BINDING b[] = {
+					Image(0, Up.Input.Texture),
+					Image(1, Tsr.HistoryTex[srv]),
+					Image(2, depthTex),
+					Image(3, vmTex),
+					Image(4, objectMotion ? (IUnknown*)ObjectMotion::Texture : (IUnknown*)depthTex),
+					Image(5, reactive ? (IUnknown*)ReactiveMask::Texture : (IUnknown*)depthTex),
+					Image(6, vmMotion ? (IUnknown*)ViewModelMotion::Texture : (IUnknown*)depthTex),
+					Image(7, Tsr.HistoryTex[uav], true),
+					Image(8, sharpen ? (IUnknown*)Tsr.DummyTex : (IUnknown*)Tsr.OutTex, true),
+					TsrBuffer(Tsr.Ubo),
+					TsrSampler(0, pointS),
+					TsrSampler(1, linearS),
+				};
+				TsrPush push = { 0, 0, flags, 0 };
+				NVR_EXT_DISPATCH_DESC d = {};
+				d.pPipeline = Tsr.Resolve;
+				d.BindingCount = _countof(b);
+				d.pBindings = b;
+				d.pPushData = &push;
+				d.PushDataSize = sizeof(push);
+				d.GroupsX = (Up.Width + 7u) / 8u;
+				d.GroupsY = (Up.Height + 7u) / 8u;
+				d.GroupsZ = 1u;
+
+				bool ok = false;
+				{
+					static GpuTimer resolveTimer("  TSR compute resolve");
+					GpuProfileScope gpu(resolveTimer, Device);
+					DxvkCompute::PreLoad(b, _countof(b));
+					ok = SUCCEEDED(ext->Dispatch(&d));
+				}
+				if (ok && sharpen) {
+					NVR_EXT_RESOURCE_BINDING rb[] = {
+						Image(0, Tsr.HistoryTex[uav]),
+						Image(1, Up.Input.Texture),
+						Image(2, vmTex),
+						Image(3, Tsr.OutTex, true),
+					};
+					const float rcasScale = exp2f(-(-2.0f * FSRSettings.Sharpness + 2.0f));
+					TsrRcasPush rp = { rcasScale, 1u | (TheRenderManager->IsReversedDepth() ? 2u : 0u), Up.Width, Up.Height };
+					NVR_EXT_DISPATCH_DESC rd = {};
+					rd.pPipeline = Tsr.Rcas;
+					rd.BindingCount = _countof(rb);
+					rd.pBindings = rb;
+					rd.pPushData = &rp;
+					rd.PushDataSize = sizeof(rp);
+					rd.GroupsX = d.GroupsX;
+					rd.GroupsY = d.GroupsY;
+					rd.GroupsZ = 1u;
+					static GpuTimer rcasTimer("  TSR compute RCAS");
+					GpuProfileScope gpu(rcasTimer, Device);
+					DxvkCompute::PreLoad(rb, _countof(rb));
+					ok = SUCCEEDED(ext->Dispatch(&rd));
+				}
+				if (ok) {
+					Tsr.HistIdx = uav;
+					{
+						static GpuTimer compositeTimer("  RenderScale composite + depth");
+						GpuProfileScope gpu(compositeTimer, Device);
+						if (!UpscaleComposite(Device, Tsr.OutTex)) { fail("the composite pass failed"); return false; }
+					}
+					Diag.path = resolveDepth ? "RenderScale upscale of the world (v1: before the weapon and the effects)"
+						: (hasViewModel ? "RenderScale upscale after the pre-tonemap effects (v2)" : "RenderScale early mid-frame upscale (before external ImageSpace effect)");
+					Diag.upscaler = "Fast TSR compute";
+					Diag.reset = tsrReset;
+					Diag.sinceReset = tsrReset ? 0 : Diag.sinceReset + 1;
+					Diag.jitter = Up.JitterIndex;
+					Diag.jitterX = jx;
+					Diag.jitterY = jy;
+					Diag.deltaMs = deltaTime * 1000.0f;
+					Diag.inW = renderWidth; Diag.inH = renderHeight; Diag.outW = Up.Width; Diag.outH = Up.Height;
+					Diag.hdr = Up.Hdr;
+					Diag.output = Tsr.OutTex;
+					Diag.frame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0;
+					Up.PrevView = TheRenderManager->viewMatrix;
+					Up.PrevProjection = D3DXVECTOR4(TheRenderManager->projMatrix._11, TheRenderManager->projMatrix._22, 0.0f, 0.0f);
+					Up.PrevCameraPosition = TheRenderManager->CameraPosition;
+					Up.LastRenderWidth = renderWidth;
+					Up.LastRenderHeight = renderHeight;
+					Up.LastUpscaler = FSRSettings.Upscaler;
+					Up.HistoryValid = true;
+					Up.JitterIndex = (Up.JitterIndex + 1) % (std::max)(1, (int)Up.JitterPhases);
+					Up.Upscaled = true;
+					return true;
+				}
+				Tsr.Failed = true;
+			}
+		}
+		fail("Fast TSR could not run this frame");
+		return false;
 	}
 
 	// 3. FSR's inputs: camera motion vectors and FSR's depth from the world's depth buffer.
@@ -1063,6 +1122,7 @@ bool TAAEffect::UpscaleRun(IDirect3DDevice9* Device, bool resolveDepth, bool has
 	Up.PrevCameraPosition = TheRenderManager->CameraPosition;
 	Up.LastRenderWidth = renderWidth;
 	Up.LastRenderHeight = renderHeight;
+	Up.LastUpscaler = FSRSettings.Upscaler;
 	Up.HistoryValid = true;
 	Up.JitterIndex = (Up.JitterIndex + 1) % (std::max)(1, (int)Up.JitterPhases);
 	Up.Upscaled = true;
@@ -1078,6 +1138,10 @@ void TAAEffect::UpscaleWorld() {
 		static GpuTimer timer("FSR upscale (RenderScale)");
 		GpuProfileScope gpu(timer, device);
 		ok = UpscaleCheckDrawn(device);
+		if (!ok && Up.Whole) {
+			UpscaleRestorePort();
+			Up.HistoryValid = false;
+		}
 		// UNOFFICIAL 2026-10-27 RenderScale v2 (LowResEffects): no upscale here; the weapon and NVR's pre-tonemap effects run in the
 		// same top-left rect and UpscaleAfterEffects upscales after them (the targets stay held until then). Needs the pre-tonemap
 		// chain (RenderPreTonemapping); else, or without its resources, v1 below.
@@ -1197,7 +1261,9 @@ void TAAEffect::UpscaleAfterEffects(IDirect3DSurface9* GameSurface) {
 	bool ok = false;
 	const bool reshade = ReShadeIntegration::KeepDepthBound();
 	const bool needNormals = TheShaderManager->PostTonemapNeedsNormals();
-	const bool needVmDirect = TheShaderManager->PostTonemapNeedsViewModelDepth();
+	DepthOfFieldEffect* dof = TheShaderManager->Effects.DepthOfField;
+	const bool dofNeedsVm = dof && dof->Enabled && dof->Effect && dof->ShouldRender() && dof->Modern.Enabled;
+	const bool needVmDirect = TheShaderManager->PostTonemapNeedsViewModelDepth() || dofNeedsVm;
 	const bool needDepth = TheShaderManager->PostUpscaleNeedsDepth(false);
 	const bool needAnyDepth = needDepth || needNormals || needVmDirect || reshade;
 	const bool onlyCombinedDepth = needDepth && !needNormals && !needVmDirect && !reshade;
@@ -1252,7 +1318,7 @@ void TAAEffect::UpscaleAfterEffects(IDirect3DSurface9* GameSurface) {
 	if (ok && !Up.V2Logged) {
 		Up.V2Logged = true;
 		Logger::Log("UNOFFICIAL RenderScale v2: Vegas Shaders' effects ran at %ux%u, upscaled after them (to %ux%u by %s).", Up.RenderWidth, Up.RenderHeight,
-			Up.Width, Up.Height, Upscaler::Choose(FSRSettings.Upscaler)->Name());
+			Up.Width, Up.Height, UpscalerDisplayName(FSRSettings.Upscaler));
 	}
 	UpscaleFinish(ok, true);
 }
@@ -1272,7 +1338,9 @@ void TAAEffect::UpscaleAfterRayReconstruction(IDirect3DDevice9* Device, IDirect3
 	RenderRect::RescaleGameSurfaces(Device);
 	const bool reshade = ReShadeIntegration::KeepDepthBound();
 	const bool needNormals = TheShaderManager->PostTonemapNeedsNormals();
-	const bool needVmDirect = TheShaderManager->PostTonemapNeedsViewModelDepth();
+	DepthOfFieldEffect* dof = TheShaderManager->Effects.DepthOfField;
+	const bool dofNeedsVm = dof && dof->Enabled && dof->Effect && dof->ShouldRender() && dof->Modern.Enabled;
+	const bool needVmDirect = TheShaderManager->PostTonemapNeedsViewModelDepth() || dofNeedsVm;
 	const bool needDepth = TheShaderManager->PostUpscaleNeedsDepth(true);
 	const bool needAnyDepth = needDepth || needNormals || needVmDirect || reshade;
 	const bool onlyCombinedDepth = needDepth && !needNormals && !needVmDirect && !reshade;
@@ -1322,7 +1390,6 @@ void TAAEffect::UpscaleFinish(bool ok, bool v2) {
 	V1DroppedInARow = 0;
 	RenderScaleConstant = D3DXVECTOR4(1.0f, 1.0f, 1.0f, 1.0f);
 	if (!Up.Whole && Up.RenderWidth > 0 && Up.RenderHeight > 0 && Up.RenderWidth < Up.Width && Up.RenderHeight < Up.Height) {
-		Upscaler::IUpscaler* u = Upscaler::Choose(FSRSettings.Upscaler);
 		Up.LastGuardFrame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0;
 		Up.LastGuardRenderW = Up.RenderWidth;
 		Up.LastGuardRenderH = Up.RenderHeight;
@@ -1330,7 +1397,7 @@ void TAAEffect::UpscaleFinish(bool ok, bool v2) {
 		Up.LastGuardScreenH = Up.Height;
 		Up.LastGuardV2 = v2;
 		Up.LastGuardScale = FSRSettings.RenderScale;
-		Up.LastGuardUpscaler = u ? u->Name() : "Upscaler";
+		Up.LastGuardUpscaler = UpscalerDisplayName(FSRSettings.Upscaler);
 	}
 	UpscaleReleaseTargets();
 	// UNOFFICIAL 2026-10-30 (top-left picture report): [Shaders.TAA.FSR] DebugView is a test view of the upscaled frame for FSR and DLSS alike,
@@ -1353,10 +1420,14 @@ void TAAEffect::UpscaleFinish(bool ok, bool v2) {
 		Logger::Log("UNOFFICIAL Vegas Shaders DXVK: RenderScale %.2f: the world scene is drawn at %ux%u (%.0f%% of the pixels) and upscaled by %s to %ux%u (%s input, jitter %d steps; "
 			"%u world passes drawn at that size this frame, %u at the whole screen).",
 			FSRSettings.RenderScale, Up.RenderWidth, Up.RenderHeight, 100.0 * Up.RenderWidth * Up.RenderHeight / ((double)Up.Width * Up.Height),
-			Upscaler::Choose(FSRSettings.Upscaler)->Name(), Up.Width, Up.Height, Up.Hdr ? "HDR" : "LDR", (int)Up.JitterPhases, Up.DrawsSmall, Up.DrawsFull);
+			UpscalerDisplayName(FSRSettings.Upscaler), Up.Width, Up.Height, Up.Hdr ? "HDR" : "LDR", (int)Up.JitterPhases, Up.DrawsSmall, Up.DrawsFull);
 	}
 	if (GpuTimer::Enabled && (Up.Frames % 240) == 0) {
 		Logger::Log("RENDERSCALE: %u frames upscaled from %ux%u to %ux%u, %u at native resolution (last reason %d); this frame's world passes: %u at the render size, "
 			"%u whole screen, %u other", Up.Frames, Up.RenderWidth, Up.RenderHeight, Up.Width, Up.Height, Up.SkippedFrames, Up.LastSkip, Up.DrawsSmall, Up.DrawsFull, Up.DrawsOther);
 	}
+}
+
+void TAAEffect::TsrReleaseResources() {
+	TsrRelease();
 }

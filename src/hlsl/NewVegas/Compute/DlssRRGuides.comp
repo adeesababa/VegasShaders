@@ -25,6 +25,7 @@
 // roughness (t_ptSpecB.g) instead of the G-buffer's guesses. The sky / the game's frame pixels (a < 0.5) keep the guides above.
 #extension GL_GOOGLE_include_directive : require
 #include "Common.glsl"
+#include "MaterialPayload.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -41,6 +42,7 @@ layout(set = 1, binding = 9) uniform texture2D t_albedo;      // TESR_AlbedoBuff
 layout(set = 1, binding = 10) uniform texture2D t_ptAlbedo;   // (2026-11-07 ptaaa-denoiser) the path tracer's first-surface colour (placeholders while options.w is 0)
 layout(set = 1, binding = 11) uniform texture2D t_ptSpecRG;   // its specular albedo r, g
 layout(set = 1, binding = 12) uniform texture2D t_ptSpecB;    // b, roughness
+layout(set = 1, binding = 15) uniform texture2D t_matPayload; // CapturedNormals::MaterialPayloadTexture (RGBA8)
 
 layout(set = 2, binding = 0, std140) uniform Constants {
     vec4 right;                 // xyz: the camera's right axis in world space (TESR_ViewTransform's first column)
@@ -125,10 +127,19 @@ void main() {
     if (cb.options.x > 1.5 && !sky) {
         vec4 albedo = texelFetch(sampler2D(t_albedo, POINT_S), pixel, 0);
         if (albedo.a > 0.5) {
-            float metal = material.r > 0.5 ? saturate(fract(material.r) / 0.49) : 0.0;
+            float metal = (material.r > 0.5 && abs(floor(material.r + 0.01) - 4.0) >= 0.5 && abs(floor(material.r + 0.01) - 20.0) >= 0.5)
+                ? clamp((material.r - floor(material.r + 0.004)) / 0.484375, 0.0, 1.0) : 0.0;
+            float f0Scalar = 0.04;
+            if (cb.size.z > 0.5) {
+                const vec4 mp = texelFetch(sampler2D(t_matPayload, POINT_S), pixel, 0);
+                if (HasMaterialPayload(mp)) {
+                    float mpRough, mpAo;
+                    DecodeMaterialPayload(mp, metal, mpRough, mpAo, f0Scalar);
+                }
+            }
             vec3 base = saturate(albedo.rgb);
             diffuse = base * (1.0 - metal);
-            f0 = mix(vec3(0.04), base, metal);
+            f0 = mix(vec3(f0Scalar), base, metal);
             albedoWritten = true;
         }
     }

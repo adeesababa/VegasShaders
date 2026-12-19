@@ -1,5 +1,5 @@
-// UNOFFICIAL 2026-11-28 BloodFluid (core/BloodFluid.h): Stage 3 — Deferred G-buffer surface injection
-// inside DeferredSpan right before DeferredSun / DeferredLamps / FlashlightDeferred.
+// UNOFFICIAL 2026-11-28 BloodFluid (core/BloodFluid.h): Stage 3 — Post-lighting surface blood injection
+// running AFTER DeferredSun / DeferredLamps / FlashlightDeferred.
 // Renders surface blood ONLY (floor pools, rock/wall/ceiling splatters + gravity drips, bootprints)
 // in the colour of the game's own blood decal, blended over the ground as the game blends a decal (2026-12-09).
 // (3D arterial geysers, gib bursts, and lens droplets run post-lighting in BloodJets.comp!)
@@ -8,6 +8,7 @@
 #extension GL_GOOGLE_include_directive : enable
 #extension GL_EXT_samplerless_texture_functions : require
 #include "Common.glsl"
+#include "MaterialPayload.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -22,12 +23,13 @@ layout(set = 1, binding = 7, rgba16f) uniform image2D i_material; // TESR_Materi
 layout(set = 1, binding = 9) uniform texture2D t_shadowAtlas;     // TESR_ShadowAtlas (2026-12-09, pool sheen; a dummy when absent)
 layout(set = 1, binding = 8) uniform texture2D t_spatterAtlas;    // Textures\Effects\BloodSpatterAtlas.dds (2x2 organic spatter atlas)
 layout(set = 1, binding = 10) uniform texture2D t_footShapes;     // UNOFFICIAL 2026-12-09 Footprints: the soles (core/FootPrints.h; a dummy when absent)
+layout(set = 1, binding = 11, rgba8) uniform image2D i_payload;     // MaterialPayload sidecar
 
 layout(push_constant) uniform Push {
     uint pointSampler;  // POINT, CLAMP
     uint linearSampler; // LINEAR, CLAMP
     uint noiseSampler;  // LINEAR, MIPMAP_LINEAR, WRAP
-    uint pad0;
+    uint hasPayload;
 } pc;
 
 struct PatchInfo {
@@ -72,6 +74,9 @@ layout(set = 2, binding = 0, std140) uniform ApplyUBO {
     vec4  shadowMiddleCenter;
     vec4  shadowInfo;          // x = 1/atlasW, y = fade, z = active, w = has atlas
     vec4  footShape;           // UNOFFICIAL 2026-12-09 Footprints: x left, y right sole ready, z the image's span (units), w on
+    ivec4 lampCounts;          // UNOFFICIAL 2026-12-12 wet gloss: x = lamp count (0..8), BloodJets' lamps (BloodFluid.h)
+    vec4  lampPosRad[8];       // xyz = world pos, w = reach
+    vec4  lampCol[8];          // rgb = linear light colour
 } cb;
 
 // (2026-12-09, pool sheen) BloodJets' SampleSunShadow, unchanged: the game's near / middle sun shadow maps, 2x2 PCF.
@@ -160,7 +165,7 @@ float Hash21(vec2 p) {
 }
 
 // Evaluate organic 2x2 ground spatter decal atlas (or multi-octave warped procedural fallback) -> vec2(core, mist)
-vec2 EvalFloorSpatter(SplatInfo s, vec3 W, vec3 Ns) {
+vec2 EvalFloorSpatterMain(SplatInfo s, vec3 W, vec3 Ns) {
     if (Ns.z <= 0.40) return vec2(0.0);
     const float dz = abs(W.z - s.originRad.z);
     if (dz > 20.0) return vec2(0.0);
@@ -228,6 +233,63 @@ vec2 EvalFloorSpatter(SplatInfo s, vec3 W, vec3 Ns) {
     return clamp(res * floorGate * s.ageMeta.z, vec2(0.0), vec2(1.0));
 }
 
+// UNOFFICIAL 2026-12-12 droplet crowns (owner: "make some of the little droplets that fly in all directions splat into tiny individual
+// pools instead of as like a big splat ... not all of them though, just some. like how water splatters when it hits a surface").
+// Half of the small floor spatters (a flying drop's or a bouncing chunk's landing, radius under 14: the body's own big spatters and
+// pools are left alone) land as a water-like crown instead: a smaller central splat and 5-9 tiny separate droplets thrown out from it,
+// mostly forward in the direction it was flying (a 150-degree fan, one in three anywhere), each a small round dot 1.4-2.8 units across
+// drawn out a little along its own flight. Worked out here from the splat's seed, so it uses no extra splats from the 256.
+bool IsCrownSplat(SplatInfo s) { return s.originRad.w < 14.0 && Hash11(s.ageMeta.y * 71.3 + 4.1) < 0.5; }
+// how far a floor spatter can reach from its origin (its own shape, or a crown's farthest droplet): the tile culling uses it too
+float FloorSplatReach(SplatInfo s) {
+    const float rad = max(s.originRad.w, 3.0), stretch = max(s.dirReach.w, 1.0);
+    const float own = rad * stretch * 1.45;
+    return IsCrownSplat(s) ? max(own, rad * (1.0 + 0.55 * stretch) * 1.5 + 3.5) : own;
+}
+float EvalCrownDroplets(SplatInfo s, vec3 W, vec3 Ns) {
+    if (Ns.z <= 0.40) return 0.0;
+    const float dz = abs(W.z - s.originRad.z);
+    if (dz > 20.0) return 0.0;
+    const vec2 dxy = W.xy - s.originRad.xy;
+    const float reach = FloorSplatReach(s);
+    if (dot(dxy, dxy) > reach * reach) return 0.0;
+    const float rad = max(s.originRad.w, 3.0), stretch = max(s.dirReach.w, 1.0);
+    const float dirLen = length(s.dirReach.xy);
+    const vec2 fwd = dirLen > 1.0e-4 ? (s.dirReach.xy / dirLen) : vec2(1.0, 0.0);
+    const vec2 side = vec2(-fwd.y, fwd.x);
+    const float seed = s.ageMeta.y;
+    const float flyT = saturate(max(s.ageMeta.x, 0.0) / 0.30);      // the droplets reach their spot in about 0.3 s
+    const float spread = mix(0.55, 1.0, 1.0 - (1.0 - flyT) * (1.0 - flyT));
+    const int n = 5 + int(Hash11(seed * 5.3 + 0.7) * 4.99);
+    float best = 0.0;
+    for (int i = 0; i < 9; i++) {
+        if (i >= n) break;
+        const float fi = float(i);
+        const float h1 = Hash11(seed * 11.1 + fi * 3.7);
+        const float h2 = Hash11(seed * 17.9 + fi * 5.3);
+        const float h3 = Hash11(seed * 23.3 + fi * 7.9);
+        const float h4 = Hash11(seed * 31.7 + fi * 2.3);
+        const float ang = h3 < 0.33 ? h1 * 6.2831853 : (h1 - 0.5) * 2.6;
+        const vec2 dir = fwd * cos(ang) + side * sin(ang);
+        const float dist = rad * mix(0.95, 1.5, h2) * (1.0 + 0.55 * stretch * max(cos(ang), 0.0)) * spread;
+        const float dr = mix(0.7, 1.4, h4 * h4) * clamp(rad / 8.0, 0.75, 1.3);
+        const vec2 q = dxy - dir * dist;
+        const float a = dot(q, dir), b = dot(q, vec2(-dir.y, dir.x));
+        const float d = length(vec2(a / (a > 0.0 ? 1.6 : 1.0), b)) / dr;
+        best = max(best, 1.0 - smoothstep(0.55, 1.0, d));
+    }
+    const float floorGate = smoothstep(0.40, 0.68, Ns.z) * (1.0 - smoothstep(10.0, 20.0, dz));
+    return saturate(best * floorGate * s.ageMeta.z);
+}
+vec2 EvalFloorSpatter(SplatInfo s, vec3 W, vec3 Ns) {
+    if (!IsCrownSplat(s)) return EvalFloorSpatterMain(s, W, Ns);
+    SplatInfo m = s;
+    m.originRad.w *= 0.6;                                // a smaller splat where it hit
+    m.dirReach.w = mix(1.0, max(s.dirReach.w, 1.0), 0.5); // and less smeared: the rest went into the droplets
+    const vec2 r = EvalFloorSpatterMain(m, W, Ns);
+    return vec2(max(r.x, EvalCrownDroplets(s, W, Ns)), r.y * 0.6);
+}
+
 // Compute organic wall/rock/ceiling spatter decal (core, mist) using BloodSpatterAtlas.dds (or warped fallback)
 vec2 EvalWallSplat(SplatInfo s, vec3 pos, vec3 tangent, vec3 bitangent) {
     const vec3 D = pos - s.originRad.xyz;
@@ -278,6 +340,20 @@ vec2 EvalWallSplat(SplatInfo s, vec3 pos, vec3 tangent, vec3 bitangent) {
 shared int  s_minX, s_maxX, s_minY, s_maxY;
 shared uint s_patchMask[2]; // 64 bits for patches 0..63
 shared uint s_splatMask[8]; // 256 bits for splats 0..255
+
+// UNOFFICIAL 2026-12-12 wet gloss: GGX x Smith (height-correlated) x Schlick F0 0.02, N.L included, clamped (as DeferredSun's
+// WetSpecular, the rain film's highlight); a2 = roughness^4.
+float WetGgx(vec3 N, vec3 V, vec3 L, float NdotV, float a2) {
+    const float NdotL = dot(N, L);
+    if (NdotL <= 0.0) return 0.0;
+    const vec3 Hv = normalize(L + V);
+    const float NdotH = saturate(dot(N, Hv));
+    const float dd = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    const float D = a2 / (3.14159265 * dd * dd);
+    const float vis = 0.5 / (NdotL * sqrt(NdotV * NdotV * (1.0 - a2) + a2) + NdotV * sqrt(NdotL * NdotL * (1.0 - a2) + a2));
+    const float F = 0.02 + 0.98 * pow(1.0 - saturate(dot(Hv, V)), 5.0);
+    return min(D * vis * F * NdotL, 16.0);
+}
 
 void main() {
     const ivec2 localPx = ivec2(gl_GlobalInvocationID.xy);
@@ -380,7 +456,7 @@ void main() {
             if (si < splatCount) {
                 const SplatInfo s = cb.splats[si];
                 const float rXY = (s.ageMeta.w < -0.5)
-                    ? (max(s.originRad.w, 3.0) * max(s.dirReach.w, 1.0) * 1.45)
+                    ? FloorSplatReach(s)
                     : (s.dirReach.w + s.originRad.w + s.ageMeta.w);
                 if (tMax.x >= (s.originRad.x - rXY) && tMin.x <= (s.originRad.x + rXY) &&
                     tMax.y >= (s.originRad.y - rXY) && tMin.y <= (s.originRad.y + rXY)) {
@@ -618,9 +694,6 @@ void main() {
     const bool hasN = abs(m.g) <= 1.001;
     vec3 N = hasN ? WSDecode(m.ga) : Ns;
 
-    // Porous rock/dirt modulation: bright mineral peaks hold partial albedo; dark pores/crevices soak crimson
-    const float albLuma0 = dot(albedo.rgb, vec3(0.2126, 0.7152, 0.0722));
-    const float nCrevice = saturate(1.0 - dot(N, Ns));
     // 2026-12-09 round 3 (owner: "make it stop taking the ground's color into account"): the amount no longer follows the ground's
     // brightness or its normal detail (bright stones held less blood, so pools came out patchy and see-through); only noise breaks it up.
     const float poreMask = saturate(0.6 + (nPore.r - 0.5) * 0.42);
@@ -640,7 +713,20 @@ void main() {
     // drips, the footprints, Strength and the distance fade still decide WHERE there is blood and how much (bloodDepth above).
     const vec3 fluidCol = wSum > 1.0e-5 ? fluidColSum / wSum : (spatterW > 1.0e-5 ? spatterColSum / spatterW : vec3(0.0078, 0.0001, 0.0001));
     const vec3 spatCol  = spatterW > 1.0e-5 ? spatterColSum / spatterW : fluidCol;
-    const vec3 decalAlb = clamp((fluidCol * fluidDepth + spatCol * spatterDepth) / max(fluidDepth + spatterDepth, 1.0e-5), vec3(0.0), vec3(1.0));
+    // UNOFFICIAL 2026-12-12 pooling (owner: "give the pools / splats some degree of thickness / pooling like it did before"): blood
+    // reads deeper where it is thicker, as 11-30's Beer-Lambert core did, but only ever darker than the decal colour (no ground
+    // showing through, so the 12-09 colour calibration on wide thin sheets stays as it is). Thickness on a log scale of the flow's
+    // height (0.001 -> 0, 0.012 -> 1: a wide sheet ~0.0015 darkens ~6%, a pool 3x as deep ~20%; the heights near a body were not
+    // measured) and on thick spatter cores; down to 62% at the deepest.
+    const float fluidAge = wSum > 1.0e-5 ? saturate(ageMassSum / wSum) : 0.0;
+    const float spAgeAvg = spatterW > 1.0e-5 ? saturate(spatterAgeSum / spatterW) : 0.0;
+    const float age = (fluidAge * fluidDepth + spAgeAvg * spatterDepth) / max(fluidDepth + spatterDepth, 1.0e-5);
+    // Subtle coagulation darkening as blood dries (strictly <= 1.0, never brighter/paler than DecalAlbedo).
+    const vec3 coagTint = mix(vec3(1.0), vec3(0.68, 0.56, 0.52), smoothstep(0.25, 1.0, age));
+    const float poolThick = saturate(log2(max(hSum, 1.0e-6) / 0.001) / log2(12.0));
+    const float thick = max(poolThick, smoothstep(0.6, 2.4, spatterDepth));
+    const vec3 decalAlb = clamp((fluidCol * fluidDepth + spatCol * spatterDepth) / max(fluidDepth + spatterDepth, 1.0e-5), vec3(0.0), vec3(1.0))
+        * mix(1.0, 0.62, thick) * coagTint;
     // Coverage plays the decal's alpha. 2026-12-09 round 2 (owner: pools "very pale and transparent"; the target is a B-movie, Brutal
     // Doom-like pool): SOLID (1.0) wherever there is a real pool or spatter core, from bloodDepth 0.25. A settled pool's height is held
     // at about BloodSim's edge pin (0.055 x Viscosity x 0.35..1.65; 0.042 in B-movie), so the thinnest settled interior is about
@@ -673,33 +759,115 @@ void main() {
     const vec3 sLin = cb.gamma.z > 0.5 ? max(scene.rgb, vec3(0.0)) : pow(max(scene.rgb, vec3(0.0)), vec3(cb.gamma.x));
     const vec3 ratio = clamp((a + 1.0e-4) / (groundAlb + 1.0e-4), vec3(0.0), vec3(4.0));
     vec3 newLin = sLin * ratio;
-    // (2026-12-09, owner: "a slight sheen like the original blood decals", now that the pass runs after the lights) a soft sun glint
-    // on the pools only (jets, gibs and mist stay matte): Blinn-Phong n 48 with Schlick F0 0.02, on the ground's normal pulled 60%
-    // towards the surface normal (a liquid film), in the sun's shadow, x cover x [Shaders.BloodFluid.Main] Sheen.
-    if (cb.sheen.x > 1.0e-3 && cb.sunDir.w > 0.5 && cover > 1.0e-3) {
-        const vec3 Np = normalize(mix(normalize(N), Ns, 0.6));
-        const vec3 L = normalize(cb.sunDir.xyz);
-        const vec3 V = normalize(cb.world.xyz - W);
-        const float NdotL = saturate(dot(Np, L));
-        if (NdotL > 0.0) {
-            const vec3 Hv = normalize(L + V);
-            const float F = 0.02 + 0.98 * pow(1.0 - saturate(dot(Hv, V)), 5.0);
-            const float spec = pow(saturate(dot(Np, Hv)), 48.0) * (56.0 / 25.1327) * F * NdotL;
-            newLin += max(cb.sunColor.rgb, vec3(0.0)) * (spec * SampleSunShadow(W, Ns) * cover * cb.sheen.x);
+    // UNOFFICIAL 2026-12-12 the pool's surface (shared by the pooling shade and the wet gloss below). 11-30's wet normal: the ground's
+    // detail filled in by the pool (the flow is solid since 12-09 round 4, so the flattening is keyed to the flow being there, more
+    // where it is deep), less as it dries; then a meniscus bulge at the rims and the drips' bulge, x [Shaders.BloodFluid.Main] Meniscus.
+    // 11-30's tilt was the raw height slope (h per unit): with today's heights (a wide pool ~0.0015) that tilted the normal by ~0.0002,
+    // nothing. The slope is now taken relative to the height there (the rim, where the height falls to the floor within a texel or
+    // two, tilts strongly; gentle swells inside the pool a little).
+    const float poolLevel = fluidCover * mix(0.55, 0.85, smoothstep(0.22, 1.8, fluidDepth)) * mix(1.0, 0.32, age);
+    vec3 Nw = normalize(mix(normalize(N), Ns, poolLevel));
+    if (cb.params.y > 1.0e-4 && (wSum > 1.0e-4 || dot(wallNormalBoost, wallNormalBoost) > 1.0e-6)) {
+        vec2 tilt = vec2(0.0);
+        if (wSum > 1.0e-4) {
+            const vec2 relGrad = (gradSum / max(wSum, 1.0e-4)) / max(hSum, 0.0008);
+            tilt = -relGrad * (cb.params.y * visScale * mix(1.6, 0.8, age));
+            // capped by length (the same in every compass direction), and the small slopes of the sim's texel-to-texel noise inside
+            // a sheet (a 20% wobble per texel tilts up to ~0.10) faded out so only the rims bulge.
+            const float tl = length(tilt);
+            tilt *= min(1.0, 0.6 / max(tl, 1.0e-5)) * smoothstep(0.10, 0.28, tl);
+        }
+        // Project horizontal rim tilt onto the surface tangent plane so slopes & walls stay physically oriented.
+        vec3 tilt3 = vec3(tilt.x, tilt.y, 0.0);
+        tilt3 -= Ns * dot(tilt3, Ns);
+        Nw = normalize(Nw + tilt3 + wallNormalBoost * (cb.params.y * 0.45 * mix(1.0, 0.4, age)));
+    }
+    // Pooling shade: the light at this pixel was worked out on the ground's (bumpy) normal; the part that comes from the sun (in its
+    // shadow) and from BloodJets' 8 nearest lamps is moved onto the pool's surface instead: the ground's bumps go flat under the
+    // liquid, and the rims shade like a bulge (at most +25% on the lit side, down to 60% on the far side). One number for all three
+    // channels, so the colour's hue never shifts; the rest of the light (sky, ambient, unlisted lamps) stays as it was. x cover. The
+    // lamps are not shadow-tested here (as for the gloss): a lamp behind a wall can still shade a rim.
+    const bool sunUp = cb.world.w > 0.5 && cb.sunDir.w > 0.5;
+    const float sunShadow = (sunUp && cover > 1.0e-3) ? SampleSunShadow(W, Ns) : 0.0;
+    if (cover > 1.0e-3) {
+        const vec3 E = sLin / max(groundAlb, vec3(0.02));
+        const float eLum = dot(E, vec3(0.2126, 0.7152, 0.0722));
+        float dirG = 0.0, dirP = 0.0;
+        if (sunUp) {
+            const vec3 L = normalize(cb.sunDir.xyz);
+            const float sl = dot(max(cb.sunColor.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)) * sunShadow;
+            dirG += sl * saturate(dot(normalize(N), L));
+            dirP += sl * saturate(dot(Nw, L));
+        }
+        const int nLampsS = min(cb.lampCounts.x, 8);
+        for (int i = 0; i < nLampsS; i++) {
+            const vec4 lp = cb.lampPosRad[i];
+            if (!(lp.w > 1.0)) continue;
+            const vec3 toL = lp.xyz - W;
+            const float dist2 = dot(toL, toL);
+            if (!(dist2 < lp.w * lp.w)) continue;
+            const float dist = sqrt(max(dist2, 1.0e-6));
+            const vec3 L = toL / dist;
+            const float att = saturate(1.0 - dist / lp.w);
+            const float ll = dot(max(cb.lampCol[i].rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)) * att * att;
+            dirG += ll * saturate(dot(normalize(N), L));
+            dirP += ll * saturate(dot(Nw, L));
+        }
+        // the listed lights' share of the light here can be no more than all of it (their units are estimates); scaled down with it
+        const float k = dirG > eLum ? eLum / dirG : 1.0;
+        if (eLum > 1.0e-5) {
+            const float shade = clamp((eLum - dirG * k + dirP * k) / eLum, 0.60, 1.25);
+            newLin *= mix(1.0, shade, cover);
         }
     }
-    // Round 7 (12-09, owner: "the blood fluid does not have a sheen"): the sun glint above shows only by day, outdoors, in the sun's
-    // mirror direction. A wet film also catches whatever light reaches it, indoors and under lamps: the light at this pixel (the lit
-    // scene divided by the ground's albedo, so lamps, sky and sun all count) x a Schlick Fresnel on the view angle, so the pool gleams
-    // as the view grazes it and stays dark from above. Broken up by the pore noise into wet patches; x cover x the Sheen setting.
+    // UNOFFICIAL 2026-12-12 wet gloss (owner: bring back the glossy, thick, wet pools of 11-29/30, keep the 12-09 colour fix). On 11-30
+    // (9d4b710fa) the gloss came from the G-buffer: BloodApply ran before the lights and wrote a wet material (roughness 0.052 fresh to
+    // 0.48 dry, the ground's normal pulled flat by the pool, the meniscus tilt at the rims), and DeferredSun / DeferredLamps lit it. Since
+    // 12-09 the pass runs after the lights (the colour fix), so nothing lit that material any more; the 12-09 soft glint (Blinn n 48 on a
+    // 60%-flattened normal) and the round 7 view-angle gleam (the light at the pixel x Fresnel, a grey veil over the whole pool at grazing
+    // views) replaced it. Here the 11-30 wet surface comes back, lit by the same lights as highlights only: GGX with Schlick F0 0.02 on
+    // the wet normal, from the sun (outdoors, in its shadow) and from BloodJets' 8 nearest lamps (indoors and at night). The pool's own
+    // colour above (newLin = scene x blood / ground) is not touched, and there is no broad sheen term: away from a highlight the pool
+    // reads exactly as with Sheen 0. x cover x [Shaders.BloodFluid.Main] SheenExterior / SheenInterior.
     if (cb.sheen.x > 1.0e-3 && cover > 1.0e-3) {
-        const vec3 Np = normalize(mix(normalize(N), Ns, 0.6));
+        // Wet film: wherever the flow is (its cover), and on spatter once it is thick (11-30's filmMask); mist stays matte.
+        const float film = saturate(max(fluidCover, smoothstep(0.10, 0.72, spatterDepth) * visScale));
+        // 11-30's wet roughness (fresh to dry), floored for the lights' size and so a highlight is not a single flickering pixel. Two
+        // lobes: that sharp core, and a broad dimmer one (roughness 0.40 -> 0.62 as it dries, x 0.35), standing in for 11-30's sun disc
+        // (DeferredSun widened the lobe by the sun's radius) and the pool's ripples. Measured offline on a flat pool from eye height
+        // (sun 30 deg up, facing it): the core alone lights 1.5% of the pool, both 34% - a gleaming patch around the light's
+        // reflection, still nothing elsewhere.
+        const float wetRough = mix(bMovie ? 0.042 : 0.052, bMovie ? 0.38 : 0.48, pow(age, 1.35));
+        const float r0 = max(wetRough, 0.10);
+        const float r1 = mix(0.40, 0.62, age);
+        const float a2c = r0 * r0 * r0 * r0;
+        const float a2b = r1 * r1 * r1 * r1;
         const vec3 V = normalize(cb.world.xyz - W);
-        const float NdotV = saturate(dot(Np, V));
-        const float Fv = 0.02 + 0.98 * pow(1.0 - NdotV, 5.0);
-        const vec3 E = min(sLin / max(groundAlb, vec3(0.04)), vec3(8.0));
-        const float wet = mix(0.55, 1.0, smoothstep(0.35, 0.75, nPore.b));
-        newLin += E * (Fv * 0.10 * wet * cover * cb.sheen.x);
+        const float NdotV = max(dot(Nw, V), 1.0e-3);
+        const float gloss = film * cover * cb.sheen.x * mix(1.0, 0.45, age);
+        vec3 spec = vec3(0.0);
+        if (sunUp) {
+            const vec3 L = normalize(cb.sunDir.xyz);
+            if (dot(Nw, L) > 0.0) {
+                const float s = WetGgx(Nw, V, L, NdotV, a2c) + 0.35 * WetGgx(Nw, V, L, NdotV, a2b);
+                spec += max(cb.sunColor.rgb, vec3(0.0)) * (s * sunShadow);
+            }
+        }
+        const int nLamps = min(cb.lampCounts.x, 8);
+        for (int i = 0; i < nLamps; i++) {
+            const vec4 lp = cb.lampPosRad[i];
+            if (!(lp.w > 1.0)) continue;
+            const vec3 toL = lp.xyz - W;
+            const float dist2 = dot(toL, toL);
+            if (!(dist2 < lp.w * lp.w)) continue;
+            const float dist = sqrt(max(dist2, 1.0e-6));
+            const vec3 L = toL / dist;
+            if (dot(Nw, L) <= 0.0) continue;
+            const float att = saturate(1.0 - dist / lp.w);
+            const float s = WetGgx(Nw, V, L, NdotV, a2c) + 0.35 * WetGgx(Nw, V, L, NdotV, a2b);
+            spec += max(cb.lampCol[i].rgb, vec3(0.0)) * (att * att * s);
+        }
+        newLin += spec * gloss;
     }
     const vec3 outScene = cb.gamma.z > 0.5 ? newLin : pow(max(newLin, vec3(0.0)), vec3(cb.gamma.y));
 
@@ -711,5 +879,13 @@ void main() {
     imageStore(i_albedo, px, vec4(a, albedo.a));
     // Round 3: where the blood covers the ground, the ground's highlight goes too (vanilla decals add no sheen): the specular flag (+16
     // on the lighting model in i_material.r) is cleared, the ground's normal is kept.
-    if (cover > 0.5 && specular > 0.5) imageStore(i_material, px, vec4(m.r - 16.0, m.g, m.b, m.a));
+    // Under solid blood cover (> 0.85), strip underlying metalness/specular (including on steel with specular == 0)
+    // and write dielectric liquid parameters into MaterialPayload so ReflectionsComposite & DLSS-RR never reflect chrome.
+    if (cover > 0.85) {
+        const float bloodRough = mix(0.45, 0.72, age);
+        imageStore(i_material, px, vec4(floor(m.r + 0.01) - specular, m.g, bloodRough, m.a));
+        if (pc.hasPayload != 0u) {
+            imageStore(i_payload, px, EncodeMaterialPayload(0.0, bloodRough, 1.0, 0.02));
+        }
+    }
 }

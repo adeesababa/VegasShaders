@@ -232,3 +232,17 @@ void GpuParticles::Render(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTar
 	chain.Commit();
 	if (++Frames == 1) Logger::Log("UNOFFICIAL GPU particles: running (%s, %u particles%s)", snow ? "snow" : "rain", BufferCount, ortho ? ", ortho map" : ", no ortho map");
 }
+
+void GpuParticles::ReleaseResources() {
+	DxvkCompute::Drop(ParticleBuffer);
+	DxvkCompute::Drop(FrameBuffer);
+	DxvkCompute::Drop(SimPipeline);
+	DxvkCompute::Drop(DrawPipeline);
+	if (Geometry) { Geometry->Release(); Geometry = nullptr; }
+	BufferCount = 0;
+	Tried = false;
+	Off = false;
+	Reset = true;
+	LastFrame = 0;
+	Frames = 0;
+}

@@ -25,7 +25,7 @@ namespace MaterialEditorBridge {
 		uint32_t           assetHeight = 0;
 	};
 
-	bool        QueryRule(const std::string& normPath, const char* meshName, MaterialRules::Rule& outRule, bool& outIsFileRule, bool& outHasLiveOverride);
+	bool        QueryRule(const std::string& normPath, const char* meshName, MaterialRules::Rule& outRule, bool& outIsFileRule, bool& outHasLiveOverride, const MaterialRules::MeshSignals* signals = nullptr);
 	void        SetLiveRuleOverride(const std::string& normPath, const MaterialRules::Rule& rule);
 	void        ClearLiveRuleOverride(const std::string& normPath);
 	void        ClearAllLiveRuleOverrides();
@@ -44,6 +44,7 @@ namespace MaterialEditorBridge {
 namespace MaterialEditor {
 	void DrawPanel();
 	void DrawOverlayAndFloating();
+	void DrawDebugLegend();
 	bool IsPicking();
 	bool IsDetached();
 	void OnDeviceLost();

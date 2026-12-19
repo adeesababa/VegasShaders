@@ -121,10 +121,14 @@ static bool RetiredSetting(const std::string& Name) {
 		"Main.Main.Misc.LinearSceneCensus",
 		"Main.Main.Misc.ForwardLightKill",
 		"Shaders.TAA.FSR.Version",
+		"Main.Main.Quality.GearWeatherMud",	// (2026-12-12: gear weather's mud removed)
 	};
 	for (const char* k : kKeys) if (Name == k) return true;
-	// (2026-11-19: BloodFlow, BloodLens, and dead Blood stub removed; keep old user configs quiet)
-	static const char* const kPrefixes[] = { "Shaders.WetWorld", "Shaders.BloodFlow", "Shaders.BloodLens", "Shaders.Blood" };
+	// (2026-11-19: BloodFlow, BloodLens, and dead Blood stub removed; 2026-12-18: Cloth, PBR.Dust, ShaderCounters retired)
+	static const char* const kPrefixes[] = {
+		"Shaders.WetWorld", "Shaders.BloodFlow", "Shaders.BloodLens", "Shaders.Blood",
+		"Shaders.Cloth", "Shaders.PBR.Dust", "Main.Develop.ShaderCounters",
+	};
 	for (const char* p : kPrefixes) {
 		const size_t n = strlen(p);
 		if (Name.compare(0, n, p) == 0 && (Name.size() == n || Name[n] == '.')) return true;
@@ -801,13 +805,6 @@ bool SettingManager::Configuration::GetSettingRange(const char* section, const c
 		{ "Shaders.GunFX.Main.SmokeDensity", { 0.0f, 3.0f } },
 		{ "Shaders.GunFX.Main.HazeStrength", { 0.0f, 3.0f } },
 		{ "Shaders.GunFX.Main.FlashStrength", { 0.0f, 3.0f } },
-		{ "Shaders.Cloth.Interiors.Strength", { 0.0f, 2.0f } },
-		{ "Shaders.Cloth.Interiors.WindIntensity", { 0.0f, 12.0f } },
-		{ "Shaders.Cloth.Interiors.WindSpeed", { 0.0f, 400.0f } },
-		{ "Shaders.Cloth.Interiors.Wavelength", { 16.0f, 1000.0f } },
-		{ "Shaders.Cloth.Interiors.FlutterSpeed", { 0.0f, 6.0f } },
-		{ "Shaders.Cloth.Interiors.FlutterAmount", { 0.0f, 1.0f } },
-		{ "Shaders.Cloth.Interiors.RippleAmount", { 0.0f, 1.0f } },
 		{ "Shaders.ShadowsExteriors.SSShadows.SurfaceThickness", { 0.005f, 0.05f } },
 		{ "Shaders.ShadowsExteriors.SSShadows.BilinearThreshold", { 0.02f, 1.0f } },
 		{ "Shaders.ShadowsExteriors.SSShadows.ShadowContrast", { 0.0f, 4.0f } },
@@ -1134,18 +1131,29 @@ struct FloatField {
 };
 
 
+// Guards TOML tree mutations (LoadSettings, RevertSettings, SetSetting*, PeekSavedBegin..End, SaveSettings*)
+// and SettingCache reads across loader threads and the frame thread. Recursive because mutators call GetSetting*.
+namespace {
+	struct CachedSetting { bool ok; int i; float f; std::string s; };
+	std::unordered_map<std::string, CachedSetting> SettingCache;
+	std::recursive_mutex SettingCacheLock;
+	UInt32 SettingCacheRevision = 0xFFFFFFFFu;
+	bool SettingCacheOn = false;
+}
+
 void SettingManager::LoadSettings() {
 
-	SettingsRevision++;
 	TimeLogger timer;
-	Config.UpdateOldDefaults();
+	{
+		std::lock_guard<std::recursive_mutex> lock(SettingCacheLock);
+		Config.UpdateOldDefaults();
+		if (Config.configLoaded == false) Config.Init();
+		SettingsRevision++;
 
-	StringList sectionNames;	// sub-section lists: the weathers, the coloring and water sets
-	StringList colorTriples;	// one weather colour's "r,g,b" groups, one per time of day
-	SettingsWeatherStruct SE{};	// one weather's values; kept across the weathers as before (every field is set each time)
-	char text[80];
-
-	if (Config.configLoaded == false) Config.Init();
+		StringList sectionNames;	// sub-section lists: the weathers, the coloring and water sets
+		StringList colorTriples;	// one weather colour's "r,g,b" groups, one per time of day
+		SettingsWeatherStruct SE{};	// one weather's values; kept across the weathers as before (every field is set each time)
+		char text[80];
 
 	{
 		const char* sec = "Main.Main.Water";
@@ -1234,7 +1242,7 @@ void SettingManager::LoadSettings() {
 		NvrGameMultisample.w = (float)SettingsMain.Main.MsaaEdgeDebugView;
 	}
 	SettingsMain.Main.LampMaskScissor = boolSetting(performance, "LampMaskScissor", true);
-	SettingsMain.Main.InteriorShadowFold = boolSetting(performance, "InteriorShadowFold", false);	// off: not bit-exact next to the void (intshadow-LOG.md)
+	SettingsMain.Main.InteriorShadowFold = boolSetting(performance, "InteriorShadowFold", true);	// on since 2026-11-30 (c2fddb362), as the defaults; the few pixels next to the void that differ are invisible (intshadow-LOG.md)
 	{
 		Configuration::ConfigNode node;
 		const int mode = Config.FillNode(&node, performance, "InteriorShadowFoldRound") ? node.IntValue : 0;
@@ -1664,6 +1672,7 @@ void SettingManager::LoadSettings() {
 		for (const auto& f : waterFields) water.*(f.field) = GetSettingF(section.c_str(), f.key);
 		SettingsWater[name] = water;
 	}
+	}
 
 	SettingsChanged = true;
 	timer.LogTime("SettingsManager::LoadSettings");
@@ -1698,16 +1707,19 @@ void SettingManager::SaveSettings() {
 
 	char settingsFile[MAX_PATH];
 	ConfigPathOf(settingsFile, Paths::File::UserSettings, true);
-	WriteTomlFile(settingsFile, Config.TomlConfig);
+	{
+		std::lock_guard<std::recursive_mutex> lock(SettingCacheLock);
+		WriteTomlFile(settingsFile, Config.TomlConfig);
 
-	// UNOFFICIAL 2026-10-15: the user's own changes to Max Quality's values, in their own file
-	if (Config.MaxQualityUserChanged) {
-		char changesFile[MAX_PATH];
-		ConfigPathOf(changesFile, Paths::File::MaxQualityUser, true);
-		WriteTomlFile(changesFile, Config.MaxQualityUser,
-			"# Vegas Shaders: your own changes to Max Quality's values, made in the menu while it was on.\n"
-			"# Read over VegasShaders.maxquality.toml. Delete this file to go back to Max Quality's own values.\n");
-		Config.MaxQualityUserChanged = false;
+		// UNOFFICIAL 2026-10-15: the user's own changes to Max Quality's values, in their own file
+		if (Config.MaxQualityUserChanged) {
+			char changesFile[MAX_PATH];
+			ConfigPathOf(changesFile, Paths::File::MaxQualityUser, true);
+			WriteTomlFile(changesFile, Config.MaxQualityUser,
+				"# Vegas Shaders: your own changes to Max Quality's values, made in the menu while it was on.\n"
+				"# Read over VegasShaders.maxquality.toml. Delete this file to go back to Max Quality's own values.\n");
+			Config.MaxQualityUserChanged = false;
+		}
 	}
 
 	hasUnsavedChanges = false;
@@ -1717,20 +1729,24 @@ void SettingManager::SaveSettings() {
 
 void SettingManager::RevertSettings() {
 	SessionLog::OnEvent("Vegas Shaders settings reverted to the saved toml");	// UNOFFICIAL 2026-11-01
-	Config.Init();	// both files read again
-	LoadSettings();
+	{
+		std::lock_guard<std::recursive_mutex> lock(SettingCacheLock);
+		Config.Init();	// both files read again
+		SettingsRevision++;
+		LoadSettings();
 
-	// The shaders' runtime Enabled flags are only changed by SwitchShaderStatus, not by UpdateSettings(), so after a reload
-	// they are brought back in line with the settings here.
-	StringList names;
-	FillMenuSections(&names, "Shaders");
-	for (const auto& name : names) {
-		const bool want = GetMenuShaderEnabled(name.c_str());
-		if (EffectRecord* effect = TheShaderManager->GetEffectByName(name.c_str())) {
-			effect->Enabled = want;
-			continue;
+		// The shaders' runtime Enabled flags are only changed by SwitchShaderStatus, not by UpdateSettings(), so after a reload
+		// they are brought back in line with the settings here.
+		StringList names;
+		FillMenuSections(&names, "Shaders");
+		for (const auto& name : names) {
+			const bool want = GetMenuShaderEnabled(name.c_str());
+			if (EffectRecord* effect = TheShaderManager->GetEffectByName(name.c_str())) {
+				effect->Enabled = want;
+				continue;
+			}
+			if (ShaderCollection* collection = TheShaderManager->GetShaderCollectionByName(name.c_str())) collection->Enabled = want;
 		}
-		if (ShaderCollection* collection = TheShaderManager->GetShaderCollectionByName(name.c_str())) collection->Enabled = want;
 	}
 
 	hasUnsavedChanges = false;	// what is live is what is on disk again
@@ -1738,6 +1754,7 @@ void SettingManager::RevertSettings() {
 }
 
 void SettingManager::SaveSettingsTo(const char* path) {
+	std::lock_guard<std::recursive_mutex> lock(SettingCacheLock);
 	WriteTomlFile(path, Config.TomlConfig);
 }
 
@@ -1746,15 +1763,7 @@ void SettingManager::SaveSettingsTo(const char* path) {
 // (comments and all) copied and formatted -- about 2 % of the main thread in Goodsprings (CPU sampler, FillNode / SplitString / the toml
 // map). The result of each (section, key) is kept until any setting changes (SettingsRevision: every SetSetting and LoadSettings, so
 // also the menu, Max Quality and the test shots); a read then returns exactly what FillNode would. Off: every read as before. A lock,
-// for the loader threads that read settings too.
-namespace {
-	struct CachedSetting { bool ok; int i; float f; std::string s; };
-	std::unordered_map<std::string, CachedSetting> SettingCache;
-	std::mutex SettingCacheLock;
-	UInt32 SettingCacheRevision = 0xFFFFFFFFu;
-	bool SettingCacheOn = false;
-}
-
+// for the loader threads that read settings too (SettingCacheLock is declared above LoadSettings so mutators share it).
 static const CachedSetting* CachedNode(SettingManager* manager, const char* section, const char* key, CachedSetting& scratch) {
 	auto fill = [&](CachedSetting& c) {
 		SettingNode node;
@@ -1819,7 +1828,7 @@ static __declspec(noinline) void LeanCachedRead(SettingManager* manager, const c
 	UInt32 revision;
 	bool cacheOn;
 	{
-		std::lock_guard<std::mutex> lock(SettingCacheLock);
+		std::lock_guard<std::recursive_mutex> lock(SettingCacheLock);
 		CachedSetting scratch;
 		const CachedSetting* node = CachedNode(manager, section, key, scratch);
 		i = node->i;
@@ -1855,7 +1864,7 @@ int SettingManager::GetSettingI(const char* section, const char* key) {
 		if constexpr (ShelvedEffects::Active) { if (ShelvedEffects::ForcedOff(section, key, i)) return 0; }
 		return i;
 	}
-	std::lock_guard<std::mutex> lock(SettingCacheLock);
+	std::lock_guard<std::recursive_mutex> lock(SettingCacheLock);
 	CachedSetting scratch;
 	const CachedSetting* node = CachedNode(this, section, key, scratch);
 	if constexpr (ShelvedEffects::Active) { if (ShelvedEffects::ForcedOff(section, key, node->i)) return 0; }	// UNOFFICIAL 2026-11-16 (release builds only)
@@ -1870,7 +1879,7 @@ float SettingManager::GetSettingF(const char* section, const char* key) {
 		if constexpr (ShelvedEffects::Active) { if (ShelvedEffects::ForcedOff(section, key, value != 0.0f)) return 0.0f; }
 	}
 	else {
-		std::lock_guard<std::mutex> lock(SettingCacheLock);
+		std::lock_guard<std::recursive_mutex> lock(SettingCacheLock);
 		CachedSetting scratch;
 		value = CachedNode(this, section, key, scratch)->f;
 		if constexpr (ShelvedEffects::Active) { if (ShelvedEffects::ForcedOff(section, key, value != 0.0f)) return 0.0f; }	// UNOFFICIAL 2026-11-16 (release builds only)
@@ -1897,7 +1906,7 @@ float SettingManager::GetSettingF(const char* section, const char* key) {
 }
 
 char* SettingManager::GetSettingS(const char* section, const char* key, char* out) {
-	std::lock_guard<std::mutex> lock(SettingCacheLock);
+	std::lock_guard<std::recursive_mutex> lock(SettingCacheLock);
 	CachedSetting scratch;
 	const CachedSetting* found = CachedNode(this, section, key, scratch);
 	strcpy(out, found->ok ? found->s.c_str() : "\"");	// a setting that does not exist reads as a lone quote
@@ -1971,6 +1980,7 @@ static void IgnoreUnknownSetting(const char* section, const char* key, const cha
 void SettingManager::SetSettingS(const char* section, const char* key, const char* value) {
 
 	using Kind = Configuration::NodeType;
+	std::lock_guard<std::recursive_mutex> lock(SettingCacheLock);
 	SettingNode node;
 	if (!Config.FillNode(&node, section, key)) { IgnoreUnknownSetting(section, key, "SetSettingS"); return; }
 	// bounded copy (Value is 80 bytes; a preset or console string of 80+ characters overflowed it). The whole text of a String
@@ -1996,6 +2006,7 @@ void SettingManager::SetSettingS(const char* section, const char* key, const cha
 void SettingManager::SetSettingF(const char* section, const char* key, float value) {
 
 	using Kind = Configuration::NodeType;
+	std::lock_guard<std::recursive_mutex> lock(SettingCacheLock);
 	SettingNode node;
 	if (!Config.FillNode(&node, section, key)) { IgnoreUnknownSetting(section, key, "SetSetting"); return; }	// the type comes from the defaults
 
@@ -2060,7 +2071,6 @@ static std::string WholeValue(const SettingNode& node) {
 * Stores a node's value in the settings (the user's table, or Max Quality's layer).
 */
 void SettingManager::SetSetting(Configuration::ConfigNode* node) {
-	SettingsRevision++;
 
 	float lo = 0.0f, hi = 0.0f;
 	if (node->Type == Configuration::NodeType::Float) {
@@ -2082,8 +2092,13 @@ void SettingManager::SetSetting(Configuration::ConfigNode* node) {
 
 	// UNOFFICIAL 2026-11-01: every change goes to the log as old -> new (SessionLog: coalesced while a slider is dragged, rate-limited)
 	SettingNode before;
-	const bool known = Config.FillNode(&before, node->Section, node->Key);
-	Config.SetValue(node);
+	bool known = false;
+	{
+		std::lock_guard<std::recursive_mutex> lock(SettingCacheLock);
+		known = Config.FillNode(&before, node->Section, node->Key);
+		Config.SetValue(node);
+		SettingsRevision++;
+	}
 	if (known) SessionLog::OnSettingChanged(node->Section, node->Key, LogValue(before).c_str(), LogValue(*node).c_str());
 	if (known) UnsavedSettings::Changed(node->Section, node->Key, WholeValue(before), WholeValue(*node));	// 2026-11-25 (unsaved marks)
 	else UnsavedSettings::Changed(node->Section, node->Key, UnsavedSettings::kNoValue, WholeValue(*node));	// 2026-11-25: not a setting of this build: unsaved until Save
@@ -2095,8 +2110,10 @@ void SettingManager::SetSetting(Configuration::ConfigNode* node) {
 // 2026-11-26 (unsaved marks): the unsaved settings at their saved values, written straight into the tables (Config.SetValue, as
 // SetSetting does, but with no log, no revision and no unsaved list), so the menu can ask a mode picker what it showed when last
 // saved. Max Quality's two tables and its changed flag are kept as they were (SetValue writes into both while it is on).
+// Holds SettingCacheLock across PeekSavedBegin..PeekSavedEnd so loader threads cannot observe transient saved values or race on TomlConfig.
 std::vector<SettingManager::Configuration::ConfigNode> SettingManager::PeekSavedBegin() {
 	using Kind = Configuration::NodeType;
+	std::unique_lock<std::recursive_mutex> lock(SettingCacheLock);
 	std::vector<SettingNode> live;
 	for (const auto& section : UnsavedSettings::All())
 		for (const auto& key : section.second) {
@@ -2111,7 +2128,6 @@ std::vector<SettingManager::Configuration::ConfigNode> SettingManager::PeekSaved
 		s_peekMaxQualityUser = Config.MaxQualityUser;
 		s_peekMaxQualityChanged = Config.MaxQualityUserChanged;
 	}
-	SettingsRevision++;	// 2026-11-26: GetSetting* keep what they read until this changes (SettingsCache): read the saved values
 	for (const SettingNode& now : live) {
 		SettingNode saved = now;
 		const std::string& text = UnsavedSettings::All()[now.Section][now.Key];
@@ -2122,11 +2138,14 @@ std::vector<SettingManager::Configuration::ConfigNode> SettingManager::PeekSaved
 		else if (saved.Type == Kind::Boolean) saved.BoolValue = text == "true";
 		Config.SetValue(&saved);
 	}
+	SettingsRevision++;	// 2026-11-26: after TOML mutation completes so readers see the saved values
+	lock.release();		// stays held until PeekSavedEnd adopts and releases it
 	return live;
 }
 
 void SettingManager::PeekSavedEnd(const std::vector<Configuration::ConfigNode>& live) {
 	if (live.empty()) return;
+	std::unique_lock<std::recursive_mutex> lock(SettingCacheLock, std::adopt_lock);
 	Configuration::LeanWriteScope leanWrite;	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): Max Quality's tables are put back below
 	for (const SettingNode& now : live) {
 		SettingNode node = now;
@@ -2137,7 +2156,7 @@ void SettingManager::PeekSavedEnd(const std::vector<Configuration::ConfigNode>& 
 		Config.MaxQualityUser = s_peekMaxQualityUser;
 		Config.MaxQualityUserChanged = s_peekMaxQualityChanged;
 	}
-	SettingsRevision++;	// and the live ones again
+	SettingsRevision++;	// after TOML restoration completes
 }
 
 // Increment and Decrement share one step: +1 (Increment) or -1 (Decrement) for the setting's type. A boolean goes only to the side
@@ -2386,10 +2405,10 @@ void SettingManager::CreateNodeS(Configuration::ConfigNode* node, const char* se
 }
 
 
-// UNOFFICIAL 2026-10-19 ('cloth toggle turns on then off immediately'): which setting is a Shaders list entry's on/off switch.
+// UNOFFICIAL 2026-10-19: which setting is a Shaders list entry's on/off switch.
 // Effects and shaders have [Shaders.<Name>.Status] Enabled; a few settings-only entries keep theirs in [Shaders.<Name>.Main]
-// Enabled (Cloth, CloudShadows) and some have none (Foliage: the settings inside decide). The list's checkbox, the page's
-// button and Insert wrote a Status that does not exist for those, so the switch sprang straight back.
+// Enabled (CloudShadows) or [Shaders.Plants.Wind] Enabled (Plants), and some have none (Foliage: the settings inside decide).
+// The list's checkbox, the page's button and Insert wrote a Status that does not exist for those, so the switch sprang straight back.
 SettingManager::MenuSwitch SettingManager::GetMenuShaderSwitch(const char* Name) {
 	static std::unordered_map<std::string, MenuSwitch> fromDefaults;	// the defaults do not change while the game runs
 	MenuSwitch kind;
@@ -2406,7 +2425,8 @@ SettingManager::MenuSwitch SettingManager::GetMenuShaderSwitch(const char* Name)
 			try { section->at("Enabled"); return true; }
 			catch (const std::exception&) { return false; }
 		};
-		kind = hasEnabled("Status") ? MenuSwitch::Status : hasEnabled("Main") ? MenuSwitch::MainEnabled : MenuSwitch::None;
+		kind = hasEnabled("Status") ? MenuSwitch::Status :
+			(hasEnabled("Main") || (!strcmp(Name, "Plants") && hasEnabled("Wind"))) ? MenuSwitch::MainEnabled : MenuSwitch::None;
 		fromDefaults.emplace(Name, kind);
 	}
 	// an effect or shader without a Status in the defaults keeps the old behaviour (SwitchShaderStatus switches its record)
@@ -2423,6 +2443,7 @@ bool SettingManager::RainWetnessOneSwitch() {
 bool SettingManager::GetMenuShaderEnabled(const char* name) {
 	// UNOFFICIAL 2026-11-04 HudRaindrops has no section of its own: it is switched under Wetness Effects (HudRaindropsEffect::UpdateSettings).
 	if (!strcmp(name, "HudRaindrops")) return GetSettingI("Shaders.WetnessEffects.HudRaindrops", "Enabled") != 0;
+	if (!strcmp(name, "Plants")) return GetSettingI("Shaders.Plants.Wind", "Enabled") != 0;
 	// UNOFFICIAL 2026-11-20 one Rain wetness switch: Puddles is on exactly when Wetness Effects is (ApplyRainWetnessSwitch keeps the setting so)
 	if (!strcmp(name, "Puddles") && RainWetnessOneSwitch()) return GetMenuShaderEnabled("WetnessEffects");
 	// UNOFFICIAL 2026-11-12 (sungi p4) SunGI ([Shaders.AmbientLight.Main] SunGI, the one switch for the exterior sun bounce) implies AmbientLight's
@@ -2469,6 +2490,7 @@ bool SettingManager::GetMenuShaderEnabled(const char* name) {
 
 void SettingManager::SetMenuShaderEnabled(const char* name, bool enabled) {
 	if (!strcmp(name, "HudRaindrops")) { SetSetting("Shaders.WetnessEffects.HudRaindrops", "Enabled", enabled); return; }	// UNOFFICIAL 2026-11-04 (above)
+	if (!strcmp(name, "Plants")) { SetSetting("Shaders.Plants.Wind", "Enabled", enabled); return; }
 	// UNOFFICIAL 2026-11-20 one Rain wetness switch (RainWetnessOneSwitch): Wetness Effects' switch sets Puddles' too; Puddles has none of its own
 	if (RainWetnessOneSwitch()) {
 		if (!strcmp(name, "Puddles")) return;

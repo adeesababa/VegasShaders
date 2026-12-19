@@ -1,0 +1,145 @@
+From a9cc5dc0475a9b42c0d47258eeb2072f281bccfc Mon Sep 17 00:00:00 2001
+From: nvr <nvr@localhost>
+Date: Fri, 18 Dec 2026 20:42:32 -0500
+Subject: [PATCH 1/2] NVR extension 1.10: fix bindless retired-slot GPU
+ lifetime and OOM resource registration order
+
+---
+ src/d3d9/d3d9_nvr_bindless.cpp | 3 ++-
+ src/dxvk/dxvk_buffer.cpp       | 3 +--
+ src/dxvk/dxvk_image.cpp        | 6 ++----
+ 3 files changed, 5 insertions(+), 7 deletions(-)
+
+diff --git a/src/d3d9/d3d9_nvr_bindless.cpp b/src/d3d9/d3d9_nvr_bindless.cpp
+index db95fae..cb64e40 100755
+--- a/src/d3d9/d3d9_nvr_bindless.cpp
++++ b/src/d3d9/d3d9_nvr_bindless.cpp
+@@ -848,7 +848,8 @@ namespace dxvk {
+       std::lock_guard<std::mutex> texLock(m_texMutex);
+       m_drawEpoch++;
+       for (size_t i = 0u; i < m_retiredSlots.size(); ) {
+-        if (m_drawEpoch - m_retiredSlots[i].epoch >= 64u) {
++        const uint64_t age = m_drawEpoch - m_retiredSlots[i].epoch;
++        if (age >= 64u && (!m_retiredSlots[i].image || !m_retiredSlots[i].image->isInUse(DxvkAccess::Read) || age >= 256u)) {
+           m_freeSlots.push_back(m_retiredSlots[i].slot);
+           m_retiredSlots[i] = std::move(m_retiredSlots.back());
+           m_retiredSlots.pop_back();
+diff --git a/src/dxvk/dxvk_buffer.cpp b/src/dxvk/dxvk_buffer.cpp
+index 607372b..34aa721 100644
+--- a/src/dxvk/dxvk_buffer.cpp
++++ b/src/dxvk/dxvk_buffer.cpp
+@@ -76,8 +76,6 @@ namespace dxvk {
+     m_sharingMode   (device->getSharingMode()),
+     m_info          (createInfo),
+     m_stableAddress (true) {
+-    m_allocator->registerResource(this);
+-
+     if (device->debugFlags().test(DxvkDebugFlag::Capture)) {
+       m_debugName = createDebugName(createInfo.debugName);
+       m_info.debugName = m_debugName.c_str();
+@@ -105,6 +103,7 @@ namespace dxvk {
+     if (storage == nullptr)
+       throw DxvkError("Failed to import external Win32 buffer");
+ 
++    m_allocator->registerResource(this);
+     assignStorage(std::move(storage));
+   }
+ 
+diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
+index 4892676..b797352 100644
+--- a/src/dxvk/dxvk_image.cpp
++++ b/src/dxvk/dxvk_image.cpp
+@@ -201,8 +201,6 @@ namespace dxvk {
+     m_shared        (true),
+     m_stableAddress (true),
+     m_globalLayout  (createInfo.layout) {
+-    m_allocator->registerResource(this);
+-
+     copyFormatList(createInfo.viewFormatCount, createInfo.viewFormats);
+ 
+     if (device->debugFlags().test(DxvkDebugFlag::Capture)) {
+@@ -233,6 +231,7 @@ namespace dxvk {
+     if (storage == nullptr)
+       throw DxvkError("Failed to import external Win32 image");
+ 
++    m_allocator->registerResource(this);
+     assignStorage(std::move(storage));
+   }
+ 
+@@ -254,8 +253,6 @@ namespace dxvk {
+     m_stableAddress (true),
+     m_globalLayout  (createInfo.layout),
+     m_externalMemory(extMem) {
+-    m_allocator->registerResource(this);
+-
+     copyFormatList(createInfo.viewFormatCount, createInfo.viewFormats);
+ 
+     if (device->debugFlags().test(DxvkDebugFlag::Capture)) {
+@@ -286,6 +283,7 @@ namespace dxvk {
+     if (storage == nullptr)
+       throw DxvkError("Failed to create image on external Win32 memory slab");
+ 
++    m_allocator->registerResource(this);
+     assignStorage(std::move(storage));
+   }
+ 
+-- 
+2.43.0
+
+
+From 86f30401551cbd9f7cd12c4c4943e1ed119b051c Mon Sep 17 00:00:00 2001
+From: nvr <nvr@localhost>
+Date: Fri, 18 Dec 2026 22:19:02 -0500
+Subject: [PATCH 2/2] NVR extension 1.10: fix Vulkan initialLayout VUID on
+ imported external images
+
+---
+ src/d3d9/d3d9_nvr_ext.cpp | 4 ++--
+ src/dxvk/dxvk_image.cpp   | 2 ++
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/d3d9/d3d9_nvr_ext.cpp b/src/d3d9/d3d9_nvr_ext.cpp
+index 820c991..87637f6 100644
+--- a/src/d3d9/d3d9_nvr_ext.cpp
++++ b/src/d3d9/d3d9_nvr_ext.cpp
+@@ -2739,7 +2739,7 @@ namespace dxvk {
+                        | VK_ACCESS_SHADER_READ_BIT;
+     info.tiling        = VK_IMAGE_TILING_OPTIMAL;
+     info.layout        = pDesc->Layout ? VkImageLayout(pDesc->Layout) : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+-    info.initialLayout = info.layout;
++    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+     info.shared        = VK_TRUE;
+     info.debugName     = pDesc->pDebugName ? pDesc->pDebugName : "NVR imported image";
+     if (srgbFmt != VK_FORMAT_UNDEFINED) {
+@@ -2961,7 +2961,7 @@ namespace dxvk {
+                        | VK_ACCESS_SHADER_READ_BIT;
+     info.tiling        = VK_IMAGE_TILING_OPTIMAL;
+     info.layout        = Layout ? VkImageLayout(Layout) : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+-    info.initialLayout = info.layout;
++    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+     info.shared        = VK_TRUE;
+     info.debugName     = pDebugName ? pDebugName : "NVR imported image";
+     if (srgbFmt != VK_FORMAT_UNDEFINED) {
+diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
+index b797352..4aeb6ab 100644
+--- a/src/dxvk/dxvk_image.cpp
++++ b/src/dxvk/dxvk_image.cpp
+@@ -215,6 +215,7 @@ namespace dxvk {
+     allocationInfo.properties = memFlags;
+ 
+     VkImageCreateInfo vkCreateInfo = getImageCreateInfo(DxvkImageUsageInfo());
++    vkCreateInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+     VkImageFormatListCreateInfo formatList = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO };
+     if ((m_info.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && !m_viewFormats.empty()) {
+       formatList.viewFormatCount = m_viewFormats.size();
+@@ -267,6 +268,7 @@ namespace dxvk {
+     allocationInfo.properties = memFlags;
+ 
+     VkImageCreateInfo vkCreateInfo = getImageCreateInfo(DxvkImageUsageInfo());
++    vkCreateInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+     VkImageFormatListCreateInfo formatList = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO };
+     if ((m_info.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && !m_viewFormats.empty()) {
+       formatList.viewFormatCount = m_viewFormats.size();
+-- 
+2.43.0
+

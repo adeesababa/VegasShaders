@@ -314,15 +314,6 @@ void TextureManager::TargetsFrame() {
 	static unsigned long long settingsAt = 0;
 	if (now - settingsAt >= 1000) { settingsAt = now; ReadTargetSettings(); }
 	StartingEffect = nullptr;
-	for (EffectSpan& span : EffectSpans) {
-		if (span.Effect->TargetsWanted()) span.OffSince = 0;
-		else if (!span.OffSince) span.OffSince = now;
-	}
-	for (OwnedTarget& t : Targets) {
-		if (!t.Owner) continue;
-		if (t.Owner->TargetWanted(t.Name.c_str())) t.OffSince = 0;
-		else if (!t.OffSince) t.OffSince = now;
-	}
 	static bool toldStart = false;
 	if (!toldStart) {	// what start-up made, once
 		toldStart = true;
@@ -338,6 +329,24 @@ void TextureManager::TargetsFrame() {
 		Logger::Log("TARGETS at start: %u effect buffers noted, %.0f MB at their sizes; %u of them (%.0f MB) follow their effect's switch; %u (%.0f MB) not made, "
 			"their effect is off: %s ([Main.Main.Performance] TargetReleaseSeconds %.0f; 0 = every buffer made at start and kept, as before)", (unsigned)Targets.size(),
 			all / 1048576.0, followCount, follow / 1048576.0, parkedCount, TargetBytesParked / 1048576.0, off.empty() ? "none" : off.c_str(), TargetReleaseSeconds);
+	}
+	// 2026-12-12 (off-work audit): TargetReleaseSeconds 0 (shipped) and nothing parked: no buffer can be parked or unparked, so the
+	// switches are not read (a virtual call per buffer, several times a frame). The off-since stamps restart once, so a later
+	// TargetReleaseSeconds > 0 counts its grace from then.
+	static bool idle = false;
+	if (TargetReleaseSeconds <= 0.0f && TargetBytesParked == 0) {
+		if (!idle) { idle = true; for (OwnedTarget& t : Targets) t.OffSince = 0; for (EffectSpan& span : EffectSpans) span.OffSince = 0; }
+		return;
+	}
+	idle = false;
+	for (EffectSpan& span : EffectSpans) {
+		if (span.Effect->TargetsWanted()) span.OffSince = 0;
+		else if (!span.OffSince) span.OffSince = now;
+	}
+	for (OwnedTarget& t : Targets) {
+		if (!t.Owner) continue;
+		if (t.Owner->TargetWanted(t.Name.c_str())) t.OffSince = 0;
+		else if (!t.OffSince) t.OffSince = now;
 	}
 	if (now < TargetRetryAt) return;
 	const unsigned long long grace = (unsigned long long)(TargetReleaseSeconds * 1000.0f);

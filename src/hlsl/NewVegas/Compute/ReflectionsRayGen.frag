@@ -63,8 +63,8 @@ void main() {
     // averaging reached the right glossy reflection (the RT host's refldenoise scene: 64-frame mean 0.028 off the exact vs 0.009). From
     // the swapped pixel + NoiseFrame x the golden ratio the pairs fill the square per pixel over 64 frames and across a block.
     if (RtDenoiserOn) u2 = fract(GradientNoise(vpos.yx + vec2(37.0, 17.0)) + NoiseFrame * 0.61803398875);
-    float cosTheta = sqrt((1.0 - u1) / (1.0 + (a * a - 1.0) * u1));
-    float sinTheta = sqrt(1.0 - cosTheta * cosTheta);
+    float cosTheta = sqrt(max(0.0, (1.0 - u1) / max(1.0 + (a * a - 1.0) * u1, 1.0e-6)));
+    float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
     float phi = 6.2831853 * u2;
     vec3 tangent = normalize(abs(N.z) < 0.999 ? cross(N, vec3(0, 0, 1)) : cross(N, vec3(1, 0, 0)));
     vec3 bitangent = cross(N, tangent);
@@ -100,6 +100,7 @@ void main() {
     float hitT = -1.0;
     // (2026-11-07 perf-reflfix) RaysOnly (RT DebugView 3): Resolve drops the march's answer on every pixel, so it is not marched at all
     // (the same picture; the march's steps were the pass's whole cost). Mirrors and every other reflecting pixel take the rays alone.
+    float waterPlaneZ = SurfaceWater ? (cb.cameraPosition.z + toWorld(pixelUV).z * depth) : cb.waterSettings.x;
     bool searching = !weapon && !(RtOn && abs(RtDebugView - 3.0) < 0.5);
     for (float i = 1.0; i <= Steps && searching; i += 1.0) {
         float s = (i - 1.0 + jitter) / Steps;
@@ -111,7 +112,7 @@ void main() {
             float sceneZ = readDepthLod(at);
             float behind = p.z - sceneZ;
             float thickness = (max(abs(p.z - lastZ), 20.0) * 1.5 + t * 0.03) * ThicknessScale;
-            bool isSelfWater = SurfaceWater && abs(cb.cameraPosition.z + toWorld(at).z * sceneZ - cb.waterSettings.x) < max(6.0, sceneZ * 0.004);
+            bool isSelfWater = SurfaceWater && abs(cb.cameraPosition.z + toWorld(at).z * sceneZ - waterPlaneZ) < max(6.0, sceneZ * 0.004);
             if (!isSelfWater && behind > 0.0 && behind < thickness && sceneZ < farZ * 0.98) { hitT = t; searching = false; }
             else { lastT = t; lastZ = p.z; }
         }
@@ -133,7 +134,7 @@ void main() {
         // back-face test on a farther stretch of the same plane (dot < 0.2 at a grazing angle), so the water reflected its own dark colour
         // (a band below the far shore, smears under posts: a tester's shot, og-lake). Such a hit is no hit: the ray goes to the helper.
         float hitDepth = readDepthLod(hit);
-        bool selfWater = SurfaceWater && abs(cb.cameraPosition.z + toWorld(hit).z * hitDepth - cb.waterSettings.x) < max(6.0, hitDepth * 0.004);
+        bool selfWater = SurfaceWater && abs(cb.cameraPosition.z + toWorld(hit).z * hitDepth - waterPlaneZ) < max(6.0, hitDepth * 0.004);
         if (!IsWeapon(hit) && dot(hitNormal, R) < 0.2 && !selfWater) {
             o_marchHit = vec4(hi, 0.0, 0.0, 0.0);   // (2026-11-07)
             colour = linearize(textureLod(sampler2D(t_rendered, LINEAR_S), hit, 0.0).rgb);

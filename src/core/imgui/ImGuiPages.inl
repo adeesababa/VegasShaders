@@ -189,27 +189,6 @@ static const MenuGroup kMenuGroups[] = {
 	{ "Shaders.POM.Displacement", "Test tools", "SameHeight, FixedFactor, DebugView, Winding",
 		FogType::None, false, nullptr, nullptr },
 
-	// UNOFFICIAL 2026-11-01 (user: "group appropriate options together under collapsing menus" on the other pages)
-	// Shaders.Cloth.Main
-	{ "Shaders.Cloth.Main", "Which clothes move", "Keywords, Exclude, ExcludeParts, AutoDetect, AutoShare, ForceOff",
-		FogType::None, false, "Which garments, flags and banners count as cloth, by texture name or by the shape of their mesh.", nullptr },
-	{ "Shaders.Cloth.Main", "Which parts of a garment move",
-		"MaskMode, SkinMask, PinFraction, SkinSpace, HeightTop, HeightBottom, LegCut, HeightFromFeet, UseSkeleton, LimbGap, LimbFade, "
-		"UseWeights, StillWeights",
-		FogType::None, false, "Where a coat is pinned (shoulders, chest) and where it hangs loose (the hem), and what stays still on tents and flags.", nullptr },
-	{ "Shaders.Cloth.Main", "Wind",
-		"UseGameWind, CalmFactor, WindDirX, WindDirY, WindDirZ, WindSpeed, WindIntensity, Wavelength, FlutterSpeed, FlutterAmount, "
-		"RippleAmount, RippleScale",
-		FogType::None, true, "How strongly and which way the wind blows the cloth, and the size of its billows and flutter.", nullptr },
-	{ "Shaders.Cloth.Main", "Coats follow the wearer",
-		"MotionDrag, MotionMax, MotionSpring, MotionDamping, StrideSwing, StrideLength, TurnLag, MotionIndoors",
-		FogType::None, false, "The hem trails behind as you walk, swishes with your steps and flares out when you turn.", nullptr },
-	{ "Shaders.Cloth.Main", "Walking coats",
-		"WalkSim, WalkHang, WalkSpring, WalkDamping, WalkDrag, WalkLegMargin, WalkMaxSwing, WalkMaxAngle, WalkDragCap, WalkHemSmooth",
-		FogType::None, false, "A small walking simulation: the coat hangs from the hips and swings instead of riding your legs.", nullptr },
-	{ "Shaders.Cloth.Main", "Test tools", "LogAuto, LogMatches, TimeOffset",
-		FogType::None, false, nullptr, nullptr },
-
 	// Shaders.VolumetricClouds.Main
 	{ "Shaders.VolumetricClouds.Main", "Cover and weather",
 		"CoveragePleasant, CoverageCloudy, CoverageRainy, CoverageSnow, WeatherSize, FromWeatherTextures, WeatherTint",
@@ -474,6 +453,44 @@ static const MenuGroup kMenuGroups[] = {
 		"CubeFaceCopySkip, CubeFaceCopySkipCheck, CubeFaceViewCull, CubeFaceViewCullCheck",
 		FogType::None, false, "Less work redrawing the lamp shadows indoors.", nullptr },
 
+	// Shaders.Flashlight
+	{ "Shaders.Flashlight.Main", "Weapon mount", "AttachToWeapon, AttachToMuzzle",
+		FogType::None, true, "Attach the flashlight beam to your drawn weapon or barrel muzzle instead of the camera.", nullptr },
+	{ "Shaders.Flashlight.Deferred", "Volumetric beam", "BeamStrength, BeamAnisotropy",
+		FogType::None, true, "Shadowed air-scattering light shaft inside the flashlight cone.", nullptr },
+
+	// Shaders.ShadowsExteriors.Deferred
+	{ "Shaders.ShadowsExteriors.Deferred", "Physical sun & arc",
+		"PhysicalSun, PhysicalSunArc, PhysicalSunStrength, PhysicalSunAmbientBalance, PhysicalSunWeatherCoupling, PhysicalTwilight, "
+		"RealSunPath, SunNoonElevation, SunAzimuthOffset",
+		FogType::None, true, "Physical atmospheric sunlight shaping, twilight, and tilted seasonal solar arc.", nullptr },
+	{ "Shaders.ShadowsExteriors.Deferred", "Physical moon",
+		"PhysicalMoon, PhysicalMoonStrength, PhysicalMoonAmbientBalance, PhysicalMoonSkyGlow",
+		FogType::None, true, "Phase-driven moonlight irradiance, night ambient balance, and lunar sky glow.", nullptr },
+	{ "Shaders.ShadowsExteriors.Deferred", "Surface sheen",
+		"SunSheen, SunSheenRoughness",
+		FogType::None, true, "Energy-conserving EON rough diffuse and Charlie grazing sheen on matte surfaces outdoors.", nullptr },
+
+	// Shaders.ShadowsInteriors.Deferred
+	{ "Shaders.ShadowsInteriors.Deferred", "Physical lamps",
+		"PhysicalLights, PhysicalLightsFalloff, PhysicalLightsAmbientBalance, PhysicalLightsConeShaping, PhysicalLightsFillSpecSuppress, PhysicalLightsFireBlackbody",
+		FogType::None, true, "Physical inverse-square lamp falloff, fixture cones, fill-glint suppression, and fire blackbody flicker.", nullptr },
+
+	// Shaders.DepthOfField.Modern
+	{ "Shaders.DepthOfField.Modern", "Lens & focus",
+		"Enabled, Quality, Aperture, FocalLength, MaxBlur, NearBlur, FarBlur, ManualFocus, FocusSpeed, FocusDeadband, DialogueAperture",
+		FogType::None, true, "Physically based thin-lens depth of field, quality tier, and autofocus response.", nullptr },
+	{ "Shaders.DepthOfField.Modern", "Pip-Boy & weapon",
+		"PipBoyBlur, PipBoyFocus, WeaponBlur, AdsApertureScale, AdsClearRadius, AdsWeaponBlur",
+		FogType::None, false, "Separate focus handling for the Pip-Boy and aiming down sights.", nullptr },
+	{ "Shaders.DepthOfField.Modern", "Bokeh & optics",
+		"BokehBlades, BladeCurvature, ApertureRotation, AnamorphicSqueeze, CatEye, PupilClipping, ChromaticAberration, Diffraction, "
+		"OnionRing, OpticalVignetting, SphericalAberration, BokehDistortion, BokehHighlight, LensBreathing, SensorSize, CropFactor",
+		FogType::None, false, "Physical aperture blades, cat's-eye, diffraction spikes, and optical aberrations.", nullptr },
+	{ "Shaders.DepthOfField.Modern", "Scatter & performance",
+		"ScatterEnabled, ScatterThreshold, ScatterIntensity, ScatterMaxSprites, TemporalStability, DynamicScaling, DynamicTargetFps",
+		FogType::None, false, "GPU indirect HDR bokeh scattering, temporal stability, and dynamic scaling.", nullptr },
+
 	// Main.Main.RayTracing
 	{ "Main.Main.RayTracing", "People", "Actors, ActorUpdateInterval, ActorRadius, ActorStillSkip, ActorStillThreshold, ActorRebuildInterval, FaceMorphs, FaceMorphRadius",
 		FogType::None, true, "NPCs, creatures and your own body in the ray traced scene, and how often they are updated.", nullptr },
@@ -589,10 +606,10 @@ static void RenderShaderHeaderSwitch(const std::string& shaderName) {
 	bool on = TheSettingManager->GetMenuShaderEnabled(shader);
 	const bool forced = TheSettingManager->IsShaderForced(shader);
 
-	// Effects read at start (Main.Enabled or Status.Enabled): show the restart note left of the switch
+	// Effects read at start (Main.Enabled, Wind.Enabled, or Status.Enabled): show the restart note left of the switch
 	RestartNote note;
-	const std::string switchSec = "Shaders." + shaderName + (kind == SettingManager::MenuSwitch::MainEnabled ? ".Main" : ".Status");
-	const bool noted = FindRestartNote(switchSec.c_str(), "Enabled", note);
+	const std::string switchSec = EffectSwitchSection(shaderName);
+	const bool noted = !switchSec.empty() && FindRestartNote(switchSec.c_str(), "Enabled", note);
 	const float gap = ImGui::GetStyle().ItemSpacing.x;
 	const float wanted = MenuWidgets::ToggleWidth() + (noted ? ImGui::CalcTextSize(note.text).x + gap : 0.0f);
 	ImGui::SameLine();
@@ -1030,7 +1047,7 @@ static const char* const kDebugTabId = "@DebugSettings";
 // Test shots (gMenu.revealPage): whether this node leads to the page shown, so the shot's sidebar shows it.
 static bool LeadsToSelected(const std::string& path) {
 	if (gMenu.page.compare(0, path.size() + 1, path + ".") == 0) return true;
-	if ((gMenu.page == kDeferredTabId || gMenu.page == kDebugTabId) && (path == "Main" || path == "Main.Main")) return true;
+	if (gMenu.page == kDeferredTabId && (path == "Main" || path == "Main.Main")) return true;	// (2026-12-12: Debug views moved to the Developer folder)
 	for (const MenuMove& m : kMenuMoves)
 		if (gMenu.page == std::string("Shaders.") + m.name + ".Main" && (path == "Shaders" || path == std::string("Shaders.") + m.under)) return true;
 	return false;
@@ -1482,7 +1499,8 @@ static bool HiddenFromSidebar(const std::string& path, const std::string& name);
 static std::string SimplePageTitle(const std::string& name) {
 	static const char* const kNames[][2] = { { "Main", "General" }, { "Exteriors", "Outdoors" }, { "Exterior", "Outdoors" },
 		{ "Interiors", "Indoors" }, { "Night", "At night" }, { "Rain", "In the rain" }, { "NightRain", "At night in the rain" },
-		{ "Default", "General" }, { "FirstPersonView", "First person" }, { "ThirdPersonView", "Third person" }, { "VanityView", "Idle camera" } };
+		{ "Default", "General" }, { "FirstPersonView", "First person" }, { "ThirdPersonView", "Third person" }, { "VanityView", "Idle camera" },
+		{ "Deferred", "Physical & deferred" }, { "Modern", "Modern PBR" } };
 	for (const auto& n : kNames) if (name == n[0]) return n[1];
 	return name;
 }
@@ -1526,6 +1544,11 @@ static bool RenderSimpleEffectPage() {
 	}
 	ImGui::EndTable();
 	if (effect == "PBR") {
+		if (MenuWidgets::SubHeader("Material subsurface scattering###pbr_sss_simp", true, UnsavedSettings::Key("Main.Main.Quality", "MaterialSSS"))) {
+			SettingManager::Configuration::ConfigNode sssNode;
+			if (TheSettingManager->Config.FillNode(&sssNode, "Main.Main.Quality", "MaterialSSS"))
+				RenderSetting(sssNode, false, "Material subsurface scattering");
+		}
 		if (MenuWidgets::SubHeader("Material & Map Editor (Weapon / Scene)###pbr_matedit_simp", true))
 			MaterialEditor::DrawPanel();
 	}
@@ -1618,8 +1641,8 @@ static void DrawVisualEffectSwitch(const char* shader, const char* label) {
 	ImGui::EndDisabled();
 	if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) || MenuWidgets::RowLabelHovered())
 		WrappedTooltip(forced ? "Locked by a preset." : "The effect's own switch: the same one as its entry in the effects list.");
-	if (kind == SettingManager::MenuSwitch::MainEnabled) RestartBadge(("Shaders." + std::string(shader) + ".Main").c_str(), "Enabled");
-	else RestartBadge(("Shaders." + std::string(shader) + ".Status").c_str(), "Enabled");
+	const std::string switchSec = EffectSwitchSection(shader);
+	if (!switchSec.empty()) RestartBadge(switchSec.c_str(), "Enabled");
 	ImGui::PopID();
 	ImGui::PopID();
 }
@@ -1791,6 +1814,7 @@ static const DebugViewKey kDebugViews[] = {
 	{ "Shaders.ShadowsInteriors.RT", "DenoiserDebugView", "RT lamp denoiser" },
 	{ "Shaders.Reflections.RT", "DenoiserDebugView", "RT reflections denoiser" },
 	{ "Shaders.VolumetricLight.RT", "DebugView", "RT light shafts" },
+	{ "Shaders.DepthOfField.Modern", "DebugView", "Depth of field" },
 };
 
 static float SettingF(const char* section, const char* key) { return TheSettingManager->GetSettingF(section, key); }
@@ -2245,7 +2269,7 @@ static void RenderDeferredRendererPage() {
 	ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.5f));
 	if (MenuWidgets::SubHeader("Deferred features###def_features", true)) {
 		static const char* const kFeatures[] = {
-			"DeferredSkin", "DeferredSkinSSS", "DeferredHair", "DeferredTransparents", "DeferredBumpedNormals"
+			"DeferredSkin", "DeferredSkinSSS", "DeferredHair", "DeferredTransparents", "DeferredBumpedNormals", "MaterialSSS"
 		};
 		for (const char* k : kFeatures) DrawSettingKey("Main.Main.Quality", k);
 	}
@@ -2261,7 +2285,7 @@ static void RenderDeferredRendererPage() {
 	if (MenuWidgets::SubHeader("First-person & GearWeather (Dev)###def_fp", false)) {
 		static const char* const kFpKeys[] = {
 			"DeferredFirstPerson", "GearWeather", "GearWeatherStrength", "GearWeatherWet",
-			"GearWeatherFrost", "GearWeatherSand", "GearWeatherMud", "GearWeatherSpeed",
+			"GearWeatherFrost", "GearWeatherSand", "GearWeatherSpeed",
 			"GearWeatherSkin", "GearWeatherScale", "GearWeatherForce"
 		};
 		for (const char* k : kFpKeys) DrawSettingKey("Main.Main.Quality", k);
@@ -2390,6 +2414,7 @@ static void RenderDebugSettingsPage() {
 		{ "Shaders.DitherBuster.Main", "DebugView", "Dither buster (DebugView)", DbgKind::IntZero },
 		{ "Shaders.HDR.Main", "ShowHudMask", "HDR HUD mask (ShowHudMask)", DbgKind::BoolFalse },
 		{ "Shaders.GunFX.Main", "DebugView", "GunFX (DebugView)", DbgKind::IntZero },
+		{ "Shaders.DepthOfField.Modern", "DebugView", "Depth of field (DebugView)", DbgKind::IntZero },
 	};
 	static const DbgGroup kDbgGroups[] = {
 		{ "Deferred & G-Buffer", kDbgDeferred, _countof(kDbgDeferred) },
@@ -2434,7 +2459,7 @@ static void RenderDebugSettingsPage() {
 	ImGui::SetNextItemWidth(ImMin(ImGui::GetFontSize() * 16.0f, ImGui::GetContentRegionAvail().x * 0.45f));
 	ImGui::InputTextWithHint("##dbgfilter", "Filter debug views...", dbgFilter, sizeof(dbgFilter));
 	ImGui::SameLine();
-	ImGui::Checkbox("Active only##dbgactive", &dbgActiveOnly);
+	MenuWidgets::InlineToggle("Active only", "##dbgactive", &dbgActiveOnly);
 	ImGui::SameLine();
 	if (ImGui::Button("Reset all debug views##dbgreset")) {
 		for (const DbgGroup& g : kDbgGroups) {
@@ -2497,32 +2522,15 @@ static void RenderDebugSettingsPage() {
 		ImGui::TextDisabled(dbgActiveOnly ? "No debug views are currently active." : "No debug views match the current filter.");
 }
 
-// ---- Under Development & First-person Gear Weather pages -------------------------------------------------------------------
-static const char* const kUnderDevTabId = "@UnderDevelopment";
+// ---- First-person Gear Weather page ---------------------------------------------------------------------------------------
 static const char* const kGearWeatherTabId = "@GearWeather";
 static const char* const kScopeGearWeather = "Main.Main.Quality:GearWeather, Main.Main.Quality:GearWeatherStrength, "
 	"Main.Main.Quality:GearWeatherFrost, Main.Main.Quality:GearWeatherSand, Main.Main.Quality:GearWeatherWet, "
-	"Main.Main.Quality:GearWeatherMud, Main.Main.Quality:GearWeatherSpeed, Main.Main.Quality:GearWeatherSkin, "
+	"Main.Main.Quality:GearWeatherSpeed, Main.Main.Quality:GearWeatherSkin, "
 	"Main.Main.Quality:GearWeatherScale, Main.Main.Quality:GearWeatherForce";
-static const char* const kScopeUnderDev = "Main.Main.Quality:GearWeather, Main.Main.Quality:GearWeatherStrength, "
-	"Main.Main.Quality:GearWeatherFrost, Main.Main.Quality:GearWeatherSand, Main.Main.Quality:GearWeatherWet, "
-	"Main.Main.Quality:GearWeatherMud, Main.Main.Quality:GearWeatherSpeed, Main.Main.Quality:GearWeatherSkin, "
-	"Main.Main.Quality:GearWeatherScale, Main.Main.Quality:GearWeatherForce, "
-	"Shaders.WorldSurface.Status:Enabled, Shaders.WorldSurface.Main, Shaders.WorldSurface.Dust, "
-	"Shaders.WorldSurface.Rust, Shaders.WorldSurface.Waterline, Shaders.WorldSurface.Moss, "
-	"Main.Main.Quality:MaterialSSS, "
-	"Shaders.ShadowsExteriors.Deferred:RealSunPath, Shaders.ShadowsExteriors.Deferred:SunNoonElevation, "
-	"Shaders.ShadowsExteriors.Deferred:SunAzimuthOffset, Shaders.ShadowsExteriors.Deferred:PhysicalSun, "
-	"Shaders.ShadowsExteriors.Deferred:PhysicalSunArc, Shaders.ShadowsExteriors.Deferred:PhysicalSunStrength, "
-	"Shaders.ShadowsExteriors.Deferred:PhysicalSunAmbientBalance, Shaders.ShadowsExteriors.Deferred:PhysicalSunWeatherCoupling, Shaders.ShadowsExteriors.Deferred:PhysicalTwilight, "
-	"Shaders.ShadowsExteriors.Deferred:PhysicalMoon, Shaders.ShadowsExteriors.Deferred:PhysicalMoonStrength, Shaders.ShadowsExteriors.Deferred:PhysicalMoonAmbientBalance, "
-	"Shaders.ShadowsExteriors.Deferred:PhysicalMoonSkyGlow, Shaders.ShadowsExteriors.Deferred:SunSheen, Shaders.ShadowsExteriors.Deferred:SunSheenRoughness, "
-	"Shaders.ShadowsInteriors.Deferred:PhysicalLights, Shaders.ShadowsInteriors.Deferred:PhysicalLightsFalloff, Shaders.ShadowsInteriors.Deferred:PhysicalLightsAmbientBalance, "
-	"Shaders.ShadowsInteriors.Deferred:PhysicalLightsConeShaping, Shaders.ShadowsInteriors.Deferred:PhysicalLightsFillSpecSuppress, Shaders.ShadowsInteriors.Deferred:PhysicalLightsFireBlackbody, "
-	"Shaders.Flashlight.Main:AttachToWeapon, Shaders.Flashlight.Main:AttachToMuzzle, Shaders.Flashlight.Deferred:BeamStrength, Shaders.Flashlight.Deferred:BeamAnisotropy";
 
-static void DrawGearWeatherControls() {
-	DrawSettingKey("Main.Main.Quality", "GearWeather", false);
+static void DrawGearWeatherControls(bool includeToggle = true) {
+	if (includeToggle) DrawSettingKey("Main.Main.Quality", "GearWeather", false);
 	{
 		const bool fpOn = TheSettingManager->GetSettingI("Main.Main.Quality", "DeferredFirstPerson") != 0;
 		if (!fpOn) {
@@ -2535,22 +2543,25 @@ static void DrawGearWeatherControls() {
 	if (TheSettingManager->GetSettingI("Main.Main.Quality", "GearWeather") != 0) {
 		static const char* const kGwKeys[] = {
 			"GearWeatherStrength", "GearWeatherFrost", "GearWeatherSand",
-			"GearWeatherWet", "GearWeatherMud", "GearWeatherSpeed",
+			"GearWeatherWet", "GearWeatherSpeed",
 			"GearWeatherSkin", "GearWeatherScale"
 		};
 		for (const char* k : kGwKeys) DrawSettingKey("Main.Main.Quality", k, false);
+		// (2026-12-12: mud removed; the picker's rows are the values 0, 1, 2, 3 and 5, and a saved 4 (was mud) shows as auto)
 		static const char* const kGwPreview[] = {
-			"Auto (live weather)", "Wet (rain)", "Frost & snowflakes", "Sandstorm dust & grit", "Mud splash", "All layers"
+			"Auto (live weather)", "Wet (rain)", "Frost & snowflakes", "Sandstorm dust & grit", "All layers"
 		};
-		const int forceVal = std::clamp(TheSettingManager->GetSettingI("Main.Main.Quality", "GearWeatherForce"), 0, 5);
+		const int savedForce = std::clamp(TheSettingManager->GetSettingI("Main.Main.Quality", "GearWeatherForce"), 0, 5);
+		const int forceVal = savedForce == 5 ? 4 : savedForce == 4 ? 0 : savedForce;
 		ImGui::PushID("gw_preview");
 		const float pw = MenuWidgets::RowBegin("Preview mode", MenuWidgets::ResetSlotWidth(), UnsavedSettings::Key("Main.Main.Quality", "GearWeatherForce"));	// 2026-11-25 (unsaved marks)
 		ImGui::SetNextItemWidth(pw);
-		const int pickedPreview = NamePicker("##gw_prev", kGwPreview[forceVal], kGwPreview, 6, forceVal);
+		const int pickedRow = NamePicker("##gw_prev", kGwPreview[forceVal], kGwPreview, 5, forceVal);
+		const int pickedPreview = pickedRow == 4 ? 5 : pickedRow;
 		if (ImGui::IsItemHovered() || MenuWidgets::RowLabelHovered())
-			WrappedTooltip("Live preview override for inspecting first-person frost/snowflakes, sandstorm grit, rain wetness, or mud in any weather.");
+			WrappedTooltip("Live preview override for inspecting first-person frost/snowflakes, sandstorm grit, or rain wetness in any weather.");
 		ImGui::PopID();
-		if (pickedPreview >= 0 && pickedPreview != forceVal) {
+		if (pickedPreview >= 0 && pickedPreview != savedForce) {
 			TheSettingManager->SetSetting("Main.Main.Quality", "GearWeatherForce", pickedPreview);
 			TheSettingManager->LoadSettings();
 		}
@@ -2558,88 +2569,49 @@ static void DrawGearWeatherControls() {
 }
 
 static void RenderGearWeatherPage() {
-	PageTitle("Gear weather (1st-person)", "Snow/frost rime, sandstorm grit, rain wetness, and mud splashes on first-person weapons, hands, and sleeves.");
+	PageTitle("Gear weather (1st-person)", "Ice and frost, sandstorm grit, and rain wetness on first-person weapons, hands, and sleeves.");
 	ImGui::PushID("gw_page");
-	DrawGearWeatherControls();
+	DrawGearWeatherControls(true);
 	ImGui::PopID();
 }
 
-static void RenderUnderDevelopmentPage() {
-	PageTitle("Under Development", "Experimental features currently in active development. Changes here edit the same settings as their own sections.");
-
-	if (MenuWidgets::SubHeader("First-person gear weather###underdev_gw", true, ScopeMarked(kScopeGearWeather))) {
-		ImGui::PushID("ud_gw");
-		DrawGearWeatherControls();
-		ImGui::PopID();
-		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.35f));
+// ---- Quick Settings & Status landing page --------------------------------------------------------------------------------
+static bool HasUpscalerKey() {
+	SettingManager::Configuration::ConfigNode node;
+	return TheSettingManager->Config.FillNode(&node, "Shaders.TAA.Upscale", "Upscaler");
+}
+// 0 = Fast TSR, 1 = NVIDIA DLSS, 2 = AMD FSR 3.1
+static int CurrentTaaUpscaler() {
+	if (HasUpscalerKey()) {
+		const int u = TheSettingManager->GetSettingI("Shaders.TAA.Upscale", "Upscaler");
+		if (u >= 0 && u <= 2) return u;
 	}
-
-	const bool wsMarked = ScopeMarked("Shaders.WorldSurface.Status:Enabled, Shaders.WorldSurface.Main, Shaders.WorldSurface.Dust, Shaders.WorldSurface.Rust, Shaders.WorldSurface.Waterline, Shaders.WorldSurface.Moss");
-	if (MenuWidgets::SubHeader("World surface detail & weathering###underdev_ws", true, wsMarked)) {
-		DrawVisualEffectSwitch("WorldSurface", "World surface detail & weathering");
-		DrawVisualItem({ "Shaders.WorldSurface.Main", nullptr, nullptr }, false);
-		DrawVisualItem({ "Shaders.WorldSurface.Dust", nullptr, "Crevice & seam dust" }, true);
-		DrawVisualItem({ "Shaders.WorldSurface.Rust", nullptr, "Metal oxidation & rust" }, true);
-		DrawVisualItem({ "Shaders.WorldSurface.Waterline", nullptr, "Waterline dampness" }, true);
-		DrawVisualItem({ "Shaders.WorldSurface.Moss", nullptr, "Shaded stone moss" }, true);
-		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.35f));
+	if (RtOn("Shaders.TAA.DLSS", "Enabled")) return 1;
+	if (RtOn("Shaders.TAA.FSR", "Enabled")) return 2;
+	return 0;
+}
+static void SetTaaUpscaler(int upscaler) {
+	if (HasUpscalerKey()) {
+		TheSettingManager->SetSetting("Shaders.TAA.Upscale", "Upscaler", upscaler);
+		SettingManager::Configuration::ConfigNode scaleNode;
+		if (TheSettingManager->Config.FillNode(&scaleNode, "Shaders.TAA.Upscale", "RenderScale")) {
+			const float sharedScale = TheSettingManager->GetSettingF("Shaders.TAA.Upscale", "RenderScale");
+			if (sharedScale > 0.0f) {
+				TheSettingManager->SetSetting("Shaders.TAA.DLSS", "RenderScale", sharedScale);
+				TheSettingManager->SetSetting("Shaders.TAA.FSR", "RenderScale", sharedScale);
+			}
+		}
 	}
-
-	if (MenuWidgets::SubHeader("Material subsurface scattering (MaterialSSS)###underdev_sss", true, UnsavedSettings::Key("Main.Main.Quality", "MaterialSSS"))) {
-		DrawSettingKey("Main.Main.Quality", "MaterialSSS", false, "Material SSS mode");
-		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.35f));
-	}
-
-	const bool sunMarked = ScopeMarked("Shaders.ShadowsExteriors.Deferred:RealSunPath, Shaders.ShadowsExteriors.Deferred:SunNoonElevation, Shaders.ShadowsExteriors.Deferred:SunAzimuthOffset, Shaders.ShadowsExteriors.Deferred:PhysicalSun, Shaders.ShadowsExteriors.Deferred:PhysicalSunArc, Shaders.ShadowsExteriors.Deferred:PhysicalSunStrength, Shaders.ShadowsExteriors.Deferred:PhysicalSunAmbientBalance, Shaders.ShadowsExteriors.Deferred:PhysicalSunWeatherCoupling, Shaders.ShadowsExteriors.Deferred:PhysicalTwilight, Shaders.ShadowsExteriors.Deferred:SunSheen, Shaders.ShadowsExteriors.Deferred:SunSheenRoughness");
-	if (MenuWidgets::SubHeader("Natural outdoor sunlight (PhysicalSun, RealSunPath & SunSheen)###underdev_sun", true, sunMarked)) {
-		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalSun", false, "Physical sun lighting");
-		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalSunArc", false, "Physical solar arc");
-		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalSunStrength", false, "Physical sun irradiance");
-		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalSunAmbientBalance", false, "Daytime ambient balance");
-		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalSunWeatherCoupling", false, "Overcast & dust coupling");
-		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalTwilight", false, "Physical civil twilight (-6 deg)");
-		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "RealSunPath", false, "Physical sun arc override");
-		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunNoonElevation", false, "Solar noon elevation (deg)");
-		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunAzimuthOffset", false, "Compass azimuth offset (deg)");
-		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunSheen", false, "Rough diffuse & sheen (EON + Charlie)");
-		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunSheenRoughness", false, "Sheen micro-fiber width");
-		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.35f));
-	}
-
-	const bool moonMarked = ScopeMarked("Shaders.ShadowsExteriors.Deferred:PhysicalMoon, Shaders.ShadowsExteriors.Deferred:PhysicalMoonStrength, Shaders.ShadowsExteriors.Deferred:PhysicalMoonAmbientBalance, Shaders.ShadowsExteriors.Deferred:PhysicalMoonSkyGlow");
-	if (MenuWidgets::SubHeader("Physical night moonlight & lunar sky###underdev_moon", true, moonMarked)) {
-		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalMoon", false, "Physical moon lighting");
-		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalMoonStrength", false, "Physical moon irradiance");
-		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalMoonAmbientBalance", false, "Night ambient balance");
-		DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalMoonSkyGlow", false, "Lunar sky aureole glow");
-		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.35f));
-	}
-
-	const bool lightsMarked = ScopeMarked("Shaders.ShadowsInteriors.Deferred:PhysicalLights, Shaders.ShadowsInteriors.Deferred:PhysicalLightsFalloff, Shaders.ShadowsInteriors.Deferred:PhysicalLightsAmbientBalance, Shaders.ShadowsInteriors.Deferred:PhysicalLightsConeShaping, Shaders.ShadowsInteriors.Deferred:PhysicalLightsFillSpecSuppress, Shaders.ShadowsInteriors.Deferred:PhysicalLightsFireBlackbody");
-	if (MenuWidgets::SubHeader("Physical lamps & interior lighting (PhysicalLights)###underdev_lights", true, lightsMarked)) {
-		DrawSettingKey("Shaders.ShadowsInteriors.Deferred", "PhysicalLights", false, "Physical lamp shaping & sizes");
-		DrawSettingKey("Shaders.ShadowsInteriors.Deferred", "PhysicalLightsFalloff", false, "Inverse-square lamp falloff");
-		DrawSettingKey("Shaders.ShadowsInteriors.Deferred", "PhysicalLightsAmbientBalance", false, "Interior ambient balance");
-		DrawSettingKey("Shaders.ShadowsInteriors.Deferred", "PhysicalLightsConeShaping", false, "Fixture downward cone shaping");
-		DrawSettingKey("Shaders.ShadowsInteriors.Deferred", "PhysicalLightsFillSpecSuppress", false, "Suppress invisible fill glints");
-		DrawSettingKey("Shaders.ShadowsInteriors.Deferred", "PhysicalLightsFireBlackbody", false, "Fire & candle blackbody flicker");
-		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.35f));
-	}
-
-	const bool flashMarked = ScopeMarked("Shaders.Flashlight.Main:AttachToWeapon, Shaders.Flashlight.Main:AttachToMuzzle, Shaders.Flashlight.Deferred:BeamStrength, Shaders.Flashlight.Deferred:BeamAnisotropy");
-	if (MenuWidgets::SubHeader("Weapon-mounted flashlight & volumetric beam###underdev_flash", true, flashMarked)) {
-		DrawSettingKey("Shaders.Flashlight.Main", "AttachToWeapon", false, "Follows your weapon");
-		DrawSettingKey("Shaders.Flashlight.Main", "AttachToMuzzle", false, "Attach to gun muzzle");
-		DrawSettingKey("Shaders.Flashlight.Deferred", "BeamStrength", false, "Volumetric beam shaft");
-		DrawSettingKey("Shaders.Flashlight.Deferred", "BeamAnisotropy", false, "Beam forward scatter");
-	}
+	TheSettingManager->SetSetting("Shaders.TAA.DLSS", "Enabled", upscaler == 1);
+	TheSettingManager->SetSetting("Shaders.TAA.FSR", "Enabled", upscaler == 2);
 }
 
-// ---- Quick Settings & Status landing page --------------------------------------------------------------------------------
+// 0=Off, 1=FXAA, 2=SMAA, 3=Fast TSR, 4=NVIDIA DLSS, 5=AMD FSR 3.1
 static int DetectAaUpscalerMode() {
 	if (EffectOn("TAA")) {
-		if (RtOn("Shaders.TAA.DLSS", "Enabled")) return 5;
-		if (RtOn("Shaders.TAA.FSR", "Enabled")) return 4;
+		const int u = CurrentTaaUpscaler();
+		if (u == 1) return 4;
+		if (u == 2) return 5;
 		return 3;
 	}
 	if (EffectOn("SMAA")) return 2;
@@ -2703,9 +2675,9 @@ static void RenderQuickSettingsPage() {
 			"Off",
 			"FXAA (fast)",
 			"SMAA (sharp, low cost)",
-			"TAA (temporal anti-aliasing)",
-			"FSR (AMD upscaler / AA)",
-			"DLSS (NVIDIA upscaler / AA)"
+			"Fast TSR (temporal AA / upscaler)",
+			"NVIDIA DLSS",
+			"AMD FSR 3.1"
 		};
 		const int aaCount = DxvkCompute::Available() ? 6 : 4;
 		const int aaMode = (std::min)(DetectAaUpscalerMode(), aaCount - 1);
@@ -2715,23 +2687,21 @@ static void RenderQuickSettingsPage() {
 		const int pickedAa = NamePicker("##aa", kAaNames[aaMode], kAaNames, aaCount, aaMode);
 		if (ImGui::IsItemHovered() || MenuWidgets::RowLabelHovered())
 			WrappedTooltip(DxvkCompute::Available()
-				? "Picks one anti-aliasing or upscaling method and turns conflicting ones off cleanly."
-				: "Picks one anti-aliasing method. FSR and DLSS are disabled because the Vegas Shaders DXVK fork is not loaded.");
+				? "Picks one anti-aliasing or upscaling method (Fast TSR, NVIDIA DLSS, AMD FSR 3.1, SMAA, FXAA) and turns conflicting ones off cleanly."
+				: "Picks one anti-aliasing method. DLSS and FSR are disabled because the Vegas Shaders DXVK fork is not loaded.");
 		ImGui::PopID();
 		if (pickedAa >= 0 && pickedAa != aaMode) {
 			PickerWrites writes("aa", DetectAaUpscalerMode);	// 2026-11-26 (unsaved marks)
 			TheSettingManager->SetSetting("Main.Main.ReducedQuality", "FXAA", pickedAa == 1);
 			SetShaderEnabled("SMAA", pickedAa == 2);
 			SetShaderEnabled("TAA", pickedAa >= 3);
-			if (DxvkCompute::Available()) {
-				TheSettingManager->SetSetting("Shaders.TAA.FSR", "Enabled", pickedAa == 4);
-				TheSettingManager->SetSetting("Shaders.TAA.DLSS", "Enabled", pickedAa == 5);
-			}
+			if (pickedAa >= 3) SetTaaUpscaler(pickedAa == 4 ? 1 : pickedAa == 5 ? 2 : 0);
 			TheSettingManager->LoadSettings();
 		}
-		if (DxvkCompute::Available()) {
-			if (aaMode == 4) DrawVisualItem({ "Shaders.TAA.FSR", "RenderScale", nullptr }, false);
-			else if (aaMode == 5) DrawVisualItem({ "Shaders.TAA.DLSS", "RenderScale", nullptr }, false);
+		if (DxvkCompute::Available() && aaMode >= 3) {
+			if (HasUpscalerKey()) DrawVisualItem({ "Shaders.TAA.Upscale", "RenderScale", nullptr }, false);
+			else if (aaMode == 4) DrawVisualItem({ "Shaders.TAA.DLSS", "RenderScale", nullptr }, false);
+			else if (aaMode == 5) DrawVisualItem({ "Shaders.TAA.FSR", "RenderScale", nullptr }, false);
 		}
 	}
 
@@ -2793,80 +2763,172 @@ static void RenderQuickSettingsPage() {
 // back the full per-shader folder tree in the sidebar (and expands every card's raw settings if kept open).
 static const char* const kCatPrefix = "@Cat.";
 
+static bool IsLegacySupersededEffect(const std::string& name) {
+	return name == "BloomLegacy" || name == "AmbientOcclusion" || name == "BounceLight" ||
+		name == "Specular" || name == "FXAA" || name == "DitherBuster";
+}
+
 static bool DrawCategoryEffectHeader(const char* shader, const char* title, bool& enabledOut, bool marked = false) {	// marked: 2026-11-25 (unsaved marks)
 	const SettingManager::MenuSwitch kind = TheSettingManager->GetMenuShaderSwitch(shader);
 	const bool hasSwitch = kind != SettingManager::MenuSwitch::None;
 	bool on = hasSwitch ? TheSettingManager->GetMenuShaderEnabled(shader) : true;
 	const bool forced = hasSwitch && TheSettingManager->IsShaderForced(shader);
 
-	ImGui::PushID(shader);
-	ImGui::PushStyleColor(ImGuiCol_Text, on ? MenuSkin::Heading(0.25f) : MenuWidgets::MutedText(0.45f));
-	MenuWidgets::Title(title, 1.08f, marked || EffectSwitchMarked(shader));
-	ImGui::PopStyleColor();
+	RestartNote note;
+	bool noted = false;
 	if (hasSwitch) {
-		RestartNote note;
-		const std::string switchSec = std::string("Shaders.") + shader + (kind == SettingManager::MenuSwitch::MainEnabled ? ".Main" : ".Status");
-		const bool noted = FindRestartNote(switchSec.c_str(), "Enabled", note);
-		const float gap = ImGui::GetStyle().ItemSpacing.x;
-		const float wanted = MenuWidgets::ToggleWidth() + (noted ? ImGui::CalcTextSize(note.text).x + gap : 0.0f);
-		ImGui::SameLine();
-		const float right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - wanted;
-		if (right > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(right);
-		if (noted) { DrawRestartNote(note); ImGui::SameLine(); }
-		ImGui::BeginDisabled(forced);
-		if (MenuWidgets::Toggle("##catfx", &on) && (!on || ConfirmEffectOn(shader))) {
-			TheShaderManager->SwitchShaderStatus(shader);
-			TheSettingManager->LoadSettings();
-		}
-		ImGui::EndDisabled();
-		if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-			ImGui::SetTooltip(forced ? "Locked by a preset." : "Turn %s on or off.", title);
+		const std::string switchSec = EffectSwitchSection(shader);
+		noted = !switchSec.empty() && FindRestartNote(switchSec.c_str(), "Enabled", note);
 	}
-	ImGui::Separator();
-	ImGui::PopID();
-	enabledOut = on;
-	return on;
+	const ImVec4 headingCol = MenuSkin::Heading(0.25f);
+	bool toggleClicked = false, toggleHovered = false, badgeHovered = false;
+	const bool expanded = MenuWidgets::CardHeader(
+		shader, title, on, marked || EffectSwitchMarked(shader),
+		hasSwitch ? &on : nullptr, forced,
+		&toggleClicked, &toggleHovered,
+		noted ? note.text : nullptr,
+		noted && note.pending ? &kRestartOrange : nullptr,
+		&badgeHovered,
+		&headingCol);
+
+	if (toggleClicked && (!on || ConfirmEffectOn(shader))) {
+		TheShaderManager->SwitchShaderStatus(shader);
+		TheSettingManager->LoadSettings();
+	}
+	if (toggleHovered)
+		ImGui::SetTooltip(forced ? "Locked by a preset." : "Turn %s on or off.", title);
+	if (badgeHovered && noted) {
+		const char* explain =
+			note.pending ? "Changed since the game started. Press Save, then restart the game: until then the game keeps what it "
+				"started with."
+			: note.rule == RestartRule::TurnOn ? "This was off when the game started, so it is not built in yet: turn it on, press "
+				"Save and restart the game. (When the game starts with it on, switching it off and on works at once.)"
+			: "Read when the game starts (built into the shaders or the game's setup): change it, press Save, then restart the game.";
+		WrappedTooltip(explain);
+	}
+	enabledOut = hasSwitch ? TheSettingManager->GetMenuShaderEnabled(shader) : true;
+	return expanded;
 }
 
-static void DrawSimpleEffectCard(const char* shader, const char* title, std::initializer_list<const char*> subSections,
+static bool DrawSettingToggleCardHeader(const char* id, const char* title, const char* section, const char* key,
+	const char* scope, bool& onOut, const char* tip = nullptr)
+{
+	bool on = TheSettingManager->GetSettingI(section, key) != 0;
+	const ImVec4 headingCol = MenuSkin::Heading(0.25f);
+	bool toggleClicked = false, toggleHovered = false, badgeHovered = false;
+	RestartNote note;
+	const bool noted = FindRestartNote(section, key, note);
+	const bool expanded = MenuWidgets::CardHeader(
+		id, title, on, ScopeMarked(scope),
+		&on, false,
+		&toggleClicked, &toggleHovered,
+		noted ? note.text : nullptr,
+		noted && note.pending ? &kRestartOrange : nullptr,
+		&badgeHovered,
+		&headingCol);
+
+	if (toggleClicked && ConfirmChange(section, key, on ? "true" : "false")) {
+		TheSettingManager->SetSetting(section, key, on);
+		TheSettingManager->LoadSettings();
+	}
+	if (toggleHovered && tip) WrappedTooltip(tip);
+	if (badgeHovered && noted) {
+		const char* explain =
+			note.pending ? "Changed since the game started. Press Save, then restart the game: until then the game keeps what it "
+				"started with."
+			: note.rule == RestartRule::TurnOn ? "This was off when the game started, so it is not built in yet: turn it on, press "
+				"Save and restart the game. (When the game starts with it on, switching it off and on works at once.)"
+			: "Read when the game starts (built into the shaders or the game's setup): change it, press Save, then restart the game.";
+		WrappedTooltip(explain);
+	}
+	onOut = TheSettingManager->GetSettingI(section, key) != 0;
+	return expanded;
+}
+
+static bool DrawInfoCardHeader(const char* id, const char* title, bool marked = false) {
+	const ImVec4 headingCol = MenuSkin::Heading(0.25f);
+	return MenuWidgets::CardHeader(id, title, true, marked, nullptr, false, nullptr, nullptr, nullptr, nullptr, nullptr, &headingCol);
+}
+
+static void DrawSimpleEffectCardVec(const char* shader, const char* title, const std::vector<std::string>& subSections,
 	const char* noteWhenOff = nullptr, bool embedLut = false)
 {
 	if (ShelvedEffects::Section(std::string("Shaders.") + shader)) return;
 	ImGui::PushID(shader);
 	bool on = false;
 	bool cardMarked = false;	// 2026-11-25 (unsaved marks): the card's title, for any of the sections it shows (its switch: the header's own)
-	for (const char* sub : subSections) cardMarked = cardMarked || UnsavedSettings::Section((std::string("Shaders.") + shader + "." + sub).c_str());
-	DrawCategoryEffectHeader(shader, title, on, cardMarked);
-	if (!strcmp(shader, "HDR")) {
-		ImGui::PushTextWrapPos(0.0f);
-		ImGui::TextColored(kRestartOrange, "Warning: HDR currently causes freezes for some players. A fix is being researched.");
-		ImGui::PopTextWrapPos();
-	}
-	if (on) {
-		DrawPtNote(shader);
-		if (embedLut) RenderLutPage();
-		const bool multi = subSections.size() > 1;
-		s_inCategoryPage = true;
-		for (const char* sub : subSections) {
-			const std::string sec = std::string("Shaders.") + shader + "." + sub;
-			if (ShelvedEffects::Section(sec)) continue;
-			if (multi) {
-				const std::string subTitle = SimplePageTitle(sub) + "###cat_" + shader + "_" + sub;
-				const bool defOpen = !strcmp(sub, "Main") || !strcmp(sub, "Default") || !strcmp(sub, "Exterior") || !strcmp(sub, "Exteriors") ||
-					!strcmp(sub, "Interiors") || !strcmp(sub, "Scattering") || !strcmp(sub, "Forward") || !strcmp(sub, "GPUGrass") ||
-					!strcmp(sub, "Physical") || !strcmp(sub, "Blending") || !strcmp(sub, "FirstPersonView") || !strcmp(sub, "HudRaindrops");
-				if (!MenuWidgets::SubHeader(subTitle.c_str(), defOpen, UnsavedSettings::Section(sec.c_str()))) continue;	// 2026-11-25 (unsaved marks)
-			}
-			if (sec == "Shaders.Terrain.Displacement" || sec == "Shaders.POM.Displacement") TessellationStatus();
-			DrawVisualItem({ sec.c_str(), nullptr, nullptr }, false);
+	for (const std::string& sub : subSections) cardMarked = cardMarked || UnsavedSettings::Section((std::string("Shaders.") + shader + "." + sub).c_str());
+	if (!strcmp(shader, "PBR")) cardMarked = cardMarked || UnsavedSettings::Key("Main.Main.Quality", "MaterialSSS");
+	if (!strcmp(shader, "ShadowsInteriors")) cardMarked = cardMarked || UnsavedSettings::Section("Shaders.ShadowsInteriors.Deferred");
+	const bool expanded = DrawCategoryEffectHeader(shader, title, on, cardMarked);
+	if (expanded) {
+		if (!strcmp(shader, "HDR")) {
+			ImGui::PushTextWrapPos(0.0f);
+			ImGui::TextColored(kRestartOrange, "Warning: HDR currently causes freezes for some players. A fix is being researched.");
+			ImGui::PopTextWrapPos();
 		}
-		s_inCategoryPage = false;
-	}
-	else if (noteWhenOff && noteWhenOff[0]) {
-		ImGui::TextDisabled("%s", noteWhenOff);
+		if (on) {
+			DrawPtNote(shader);
+			if (embedLut) RenderLutPage();
+			if (!strcmp(shader, "Flashlight")) {
+				s_inCategoryPage = true;
+				if (MenuWidgets::SubHeader("General###cat_flash_main", true,
+						ScopeMarked("Shaders.Flashlight.Main:Dimmer, Shaders.Flashlight.Main:Distance"))) {
+					DrawVisualItem({ "Shaders.Flashlight.Main", "-AttachToWeapon, AttachToMuzzle", nullptr }, false);
+				}
+				if (MenuWidgets::SubHeader("Shadows & beam###cat_flash_def", true,
+						ScopeMarked("Shaders.Flashlight.Deferred:Shadows, Shaders.Flashlight.Deferred:ShadowMapSize, Shaders.Flashlight.Deferred:ShadowSoftness, Shaders.Flashlight.Deferred:Falloff, Shaders.Flashlight.Deferred:Cookie"))) {
+					DrawVisualItem({ "Shaders.Flashlight.Deferred", "-BeamStrength, BeamAnisotropy", nullptr }, false);
+				}
+				if (MenuWidgets::SubHeader("Weapon mount & volumetric beam###cat_flash_mount", true,
+						ScopeMarked("Shaders.Flashlight.Main:AttachToWeapon, Shaders.Flashlight.Main:AttachToMuzzle, Shaders.Flashlight.Deferred:BeamStrength, Shaders.Flashlight.Deferred:BeamAnisotropy"))) {
+					DrawSettingKey("Shaders.Flashlight.Main", "AttachToWeapon", false);
+					DrawSettingKey("Shaders.Flashlight.Main", "AttachToMuzzle", false);
+					DrawSettingKey("Shaders.Flashlight.Deferred", "BeamStrength", false);
+					DrawSettingKey("Shaders.Flashlight.Deferred", "BeamAnisotropy", false);
+				}
+				s_inCategoryPage = false;
+			}
+			else {
+				const bool multi = subSections.size() > 1;
+				s_inCategoryPage = true;
+				for (const std::string& sub : subSections) {
+					const std::string sec = std::string("Shaders.") + shader + "." + sub;
+					if (ShelvedEffects::Section(sec)) continue;
+					if (multi) {
+						const std::string subTitle = SimplePageTitle(sub) + "###cat_" + shader + "_" + sub;
+						const bool defOpen = sub == "Main" || sub == "Default" || sub == "Exterior" || sub == "Exteriors" ||
+							sub == "Interiors" || sub == "Scattering" || sub == "Forward" || sub == "GPUGrass" ||
+							sub == "Physical" || sub == "Blending" || sub == "FirstPersonView" || sub == "HudRaindrops" ||
+							sub == "Modern" || sub == "Deferred";
+						if (!MenuWidgets::SubHeader(subTitle.c_str(), defOpen, UnsavedSettings::Section(sec.c_str()))) continue;	// 2026-11-25 (unsaved marks)
+					}
+					if (sec == "Shaders.Terrain.Displacement" || sec == "Shaders.POM.Displacement") TessellationStatus();
+					DrawVisualItem({ sec.c_str(), nullptr, nullptr }, false);
+					if (sec == "Shaders.PBR.Main") {
+						DrawSettingKey("Main.Main.Quality", "MaterialSSS", false, "Material subsurface scattering");
+					}
+				}
+				s_inCategoryPage = false;
+			}
+		}
+		else if (noteWhenOff && noteWhenOff[0]) {
+			ImGui::PushTextWrapPos(0.0f);
+			ImGui::TextDisabled("%s", noteWhenOff);
+			ImGui::PopTextWrapPos();
+		}
 	}
 	ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.9f));
 	ImGui::PopID();
+}
+
+static void DrawSimpleEffectCard(const char* shader, const char* title, std::initializer_list<const char*> subSections,
+	const char* noteWhenOff = nullptr, bool embedLut = false)
+{
+	std::vector<std::string> subs;
+	subs.reserve(subSections.size());
+	for (const char* s : subSections) subs.emplace_back(s);
+	DrawSimpleEffectCardVec(shader, title, subs, noteWhenOff, embedLut);
 }
 
 static bool BeginCategoryColumns() {
@@ -2915,55 +2977,54 @@ static void RenderCatLighting() {
 		const int aoMode = DetectAoMode(), skyMode = DetectSkyOcclusionMode(), giMode = DetectBounceLightMode();
 		s_inCategoryPage = true;
 		if (aoMode == 1) {
-			ImGui::PushStyleColor(ImGuiCol_Text, MenuSkin::Heading(0.25f));
-			MenuWidgets::Title("Ambient Light tuning", 1.08f);
-			ImGui::PopStyleColor(); ImGui::Separator();
-			DrawVisualItem({ "Shaders.AmbientLight.Main", "OcclusionStrength, Radius, DrawDistance, DarkestOcclusion, BrightnessFade", nullptr }, false);
+			if (DrawInfoCardHeader("cat_al_tuning", "Ambient Light tuning",
+					ScopeMarked("Shaders.AmbientLight.Main:OcclusionStrength, Shaders.AmbientLight.Main:Radius, Shaders.AmbientLight.Main:DrawDistance, Shaders.AmbientLight.Main:DarkestOcclusion, Shaders.AmbientLight.Main:BrightnessFade"))) {
+				DrawVisualItem({ "Shaders.AmbientLight.Main", "OcclusionStrength, Radius, DrawDistance, DarkestOcclusion, BrightnessFade", nullptr }, false);
+			}
 			ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.9f));
 		}
 		else if (aoMode == 2 || aoMode == 3) {
 			DrawSimpleEffectCard("AmbientOcclusion", "Ambient occlusion", { "Exteriors", "Interiors", "GTAO" });
 		}
 		else if (aoMode == 4) {
-			ImGui::PushStyleColor(ImGuiCol_Text, MenuSkin::Heading(0.25f));
-			MenuWidgets::Title("Ray-traced Ambient Occlusion", 1.08f);
-			ImGui::PopStyleColor(); ImGui::Separator();
-			DrawVisualItem({ "Shaders.AmbientOcclusion.RT", "RayCount, Distance", nullptr }, false);
-			if (EffectOn("AmbientLight"))
-				DrawVisualItem({ "Shaders.AmbientLight.Main", "OcclusionStrength, DarkestOcclusion, BrightnessFade", nullptr }, false);
-			else if (EffectOn("AmbientOcclusion")) {
-				DrawVisualItem({ "Shaders.AmbientOcclusion.Exteriors", "ClampStrength, LumThreshold", "Outdoors" }, false);
-				DrawVisualItem({ "Shaders.AmbientOcclusion.Interiors", "ClampStrength, LumThreshold", "Indoors" }, false);
+			if (DrawInfoCardHeader("cat_rt_ao", "Ray-traced Ambient Occlusion",
+					ScopeMarked("Shaders.AmbientOcclusion.RT:RayCount, Shaders.AmbientOcclusion.RT:Distance"))) {
+				DrawVisualItem({ "Shaders.AmbientOcclusion.RT", "RayCount, Distance", nullptr }, false);
+				if (EffectOn("AmbientLight"))
+					DrawVisualItem({ "Shaders.AmbientLight.Main", "OcclusionStrength, DarkestOcclusion, BrightnessFade", nullptr }, false);
+				else if (EffectOn("AmbientOcclusion")) {
+					DrawVisualItem({ "Shaders.AmbientOcclusion.Exteriors", "ClampStrength, LumThreshold", "Outdoors" }, false);
+					DrawVisualItem({ "Shaders.AmbientOcclusion.Interiors", "ClampStrength, LumThreshold", "Indoors" }, false);
+				}
 			}
 			ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.9f));
 		}
 		if (skyMode > 0) {
-			ImGui::PushStyleColor(ImGuiCol_Text, MenuSkin::Heading(0.25f));
-			MenuWidgets::Title("Sky occlusion (under roofs)", 1.08f);
-			ImGui::PopStyleColor(); ImGui::Separator();
-			DrawVisualItem({ "Shaders.AmbientOcclusion.Skylighting", "Strength, Distance, Reflections", nullptr }, false);
+			if (DrawInfoCardHeader("cat_sky_occ", "Sky occlusion (under roofs)", ScopeMarked("Shaders.AmbientOcclusion.Skylighting"))) {
+				DrawVisualItem({ "Shaders.AmbientOcclusion.Skylighting", "Strength, Distance, Reflections", nullptr }, false);
+			}
 			ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.9f));
 		}
 		if (giMode == 1) {
-			ImGui::PushStyleColor(ImGuiCol_Text, MenuSkin::Heading(0.25f));
-			MenuWidgets::Title("Screen-space bounce light (ComputeGI)", 1.08f);
-			ImGui::PopStyleColor(); ImGui::Separator();
-			DrawVisualItem({ "Shaders.AmbientLight.Main", "ComputeGIStrength, ComputeGIQuality", nullptr }, false);
+			if (DrawInfoCardHeader("cat_ssgi", "Screen-space bounce light (ComputeGI)",
+					ScopeMarked("Shaders.AmbientLight.Main:ComputeGIStrength, Shaders.AmbientLight.Main:ComputeGIQuality"))) {
+				DrawVisualItem({ "Shaders.AmbientLight.Main", "ComputeGIStrength, ComputeGIQuality", nullptr }, false);
+			}
 			ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.9f));
 		}
 		else if (giMode == 2) {
-			ImGui::PushStyleColor(ImGuiCol_Text, MenuSkin::Heading(0.25f));
-			MenuWidgets::Title("Ray-traced bounce light (GI)", 1.08f);
-			ImGui::PopStyleColor(); ImGui::Separator();
-			DrawVisualItem({ "Shaders.AmbientLight.Main", "SunGI, RoomGI, AmbientReplace, AmbientFloor", nullptr }, false);
-			DrawVisualItem({ "Shaders.AmbientOcclusion.RT", "GIStrength, GIDistance, GISky, SkyMissSH, RadianceCache, GIStrengthInterior, GlowGI", nullptr }, false);
+			if (DrawInfoCardHeader("cat_rtgi", "Ray-traced bounce light (GI)",
+					ScopeMarked("Shaders.AmbientLight.Main:SunGI, Shaders.AmbientLight.Main:RoomGI, Shaders.AmbientLight.Main:AmbientReplace, Shaders.AmbientLight.Main:AmbientFloor, Shaders.AmbientOcclusion.RT:GIStrength, Shaders.AmbientOcclusion.RT:GIDistance, Shaders.AmbientOcclusion.RT:GISky, Shaders.AmbientOcclusion.RT:SkyMissSH, Shaders.AmbientOcclusion.RT:RadianceCache, Shaders.AmbientOcclusion.RT:GIStrengthInterior, Shaders.AmbientOcclusion.RT:GlowGI"))) {
+				DrawVisualItem({ "Shaders.AmbientLight.Main", "SunGI, RoomGI, AmbientReplace, AmbientFloor", nullptr }, false);
+				DrawVisualItem({ "Shaders.AmbientOcclusion.RT", "GIStrength, GIDistance, GISky, SkyMissSH, RadianceCache, GIStrengthInterior, GlowGI", nullptr }, false);
+			}
 			ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.9f));
 		}
 		else if (giMode == 3) {
-			ImGui::PushStyleColor(ImGuiCol_Text, MenuSkin::Heading(0.25f));
-			MenuWidgets::Title("3D Light Grid bounce", 1.08f);
-			ImGui::PopStyleColor(); ImGui::Separator();
-			DrawVisualItem({ "Shaders.AmbientLight.Main", "GridBounce, GridLamps", nullptr }, false);
+			if (DrawInfoCardHeader("cat_gridgi", "3D Light Grid bounce",
+					ScopeMarked("Shaders.AmbientLight.Main:GridBounce, Shaders.AmbientLight.Main:GridLamps"))) {
+				DrawVisualItem({ "Shaders.AmbientLight.Main", "GridBounce, GridLamps", nullptr }, false);
+			}
 			ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.9f));
 		}
 		else if (giMode == 4) {
@@ -2976,72 +3037,105 @@ static void RenderCatLighting() {
 			MaterialEditor::DrawPanel();
 			ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.5f));
 		}
-		DrawSimpleEffectCard("Specular", "Specular highlights", { "Exterior", "Rain" }, "Sun glints and sky sheen on surfaces.");
+		if (DevOptionsShown() || EffectOn("Specular"))
+			DrawSimpleEffectCard("Specular", "Specular highlights", { "Exterior", "Rain" }, "Sun glints and sky sheen on surfaces.");
 
 		ImGui::TableNextColumn();
-		// Reflections mode picker + structured card
+		// Reflections mode picker + structured collapsible card
 		{
 			static const char* const kReflModes[] = { "Off", "Unified (SSR + 3D Cube)", "Unified + Ray-Traced (RTX)" };
 			const int reflMode = ReflectionsMode();	// 2026-11-26 (unsaved marks)
-			ImGui::PushStyleColor(ImGuiCol_Text, MenuSkin::Heading(0.25f));
-			MenuWidgets::Title("Reflections", 1.08f);
-			ImGui::PopStyleColor(); ImGui::Separator();
-			ImGui::PushID("cat_refl_mode");
-			const float rw = MenuWidgets::RowBegin("Mode", MenuWidgets::ResetSlotWidth(), ModeMarked("refl", ReflectionsMode));	// 2026-11-25 (unsaved marks)
-			ImGui::SetNextItemWidth(rw);
-			const int picked = NamePicker("##refl", kReflModes[reflMode], kReflModes, 3, reflMode);
-			ImGui::PopID();
-			if (picked >= 0 && picked != reflMode) {
-				PickerWrites writes("refl", ReflectionsMode);	// 2026-11-26 (unsaved marks)
-				SetShaderEnabled("Reflections", picked > 0);
-				TheSettingManager->SetSetting("Shaders.Reflections.RT", "Enabled", picked == 2);
-				TheSettingManager->LoadSettings();
-			}
-			if (reflMode > 0) {
-				s_inCategoryPage = true;
-				DrawSimpleChoiceNamed("Shaders.Reflections.Main", "Quality");
-				DrawSimpleChoiceNamed("Shaders.Reflections.Main", "Floor style");
+			bool reflOn = false;
+			const bool reflMarked = ModeMarked("refl", ReflectionsMode) || ScopeMarked("Shaders.Reflections.Main, Shaders.Reflections.RT, Shaders.Puddles.Main:Roughness");
+			if (DrawCategoryEffectHeader("Reflections", "Reflections", reflOn, reflMarked)) {
+				if (reflOn) {
+					ImGui::PushID("cat_refl_mode");
+					const float rw = MenuWidgets::RowBegin("Mode", MenuWidgets::ResetSlotWidth(), ModeMarked("refl", ReflectionsMode));	// 2026-11-25 (unsaved marks)
+					ImGui::SetNextItemWidth(rw);
+					const int picked = NamePicker("##refl", kReflModes[reflMode], kReflModes, 3, reflMode);
+					ImGui::PopID();
+					if (picked >= 0 && picked != reflMode) {
+						PickerWrites writes("refl", ReflectionsMode);	// 2026-11-26 (unsaved marks)
+						SetShaderEnabled("Reflections", picked > 0);
+						TheSettingManager->SetSetting("Shaders.Reflections.RT", "Enabled", picked == 2);
+						TheSettingManager->LoadSettings();
+					}
+					if (reflMode > 0) {
+						s_inCategoryPage = true;
+						DrawSimpleChoiceNamed("Shaders.Reflections.Main", "Quality");
+						DrawSimpleChoiceNamed("Shaders.Reflections.Main", "Floor style");
 
-				if (MenuWidgets::SubHeader("Surfaces & materials###cat_refl_surf", true,
-						ScopeMarked("Shaders.Reflections.Main:MaterialReflect, Shaders.Reflections.Main:MaterialRoughnessScale, Shaders.Reflections.Main:ProbeStrength, Shaders.Reflections.Main:BumpStrength, Shaders.Reflections.Main:DrawDistance"))) {
-					DrawVisualItem({ "Shaders.Reflections.Main", "MaterialReflect, MaterialRoughnessScale, ProbeStrength, BumpStrength, DrawDistance", nullptr }, false);
+						if (MenuWidgets::SubHeader("Surfaces & materials###cat_refl_surf", true,
+								ScopeMarked("Shaders.Reflections.Main:MaterialReflect, Shaders.Reflections.Main:MaterialRoughnessScale, Shaders.Reflections.Main:ProbeStrength, Shaders.Reflections.Main:BumpStrength, Shaders.Reflections.Main:DrawDistance"))) {
+							DrawVisualItem({ "Shaders.Reflections.Main", "MaterialReflect, MaterialRoughnessScale, ProbeStrength, BumpStrength, DrawDistance", nullptr }, false);
+						}
+						if (MenuWidgets::SubHeader("Rain & wet surfaces###cat_refl_wet", true,
+								ScopeMarked("Shaders.Reflections.Main:RainWetness, Shaders.Reflections.Main:WetWalls, Shaders.Reflections.Main:WetRoughness, Shaders.Puddles.Main:Roughness"))) {
+							DrawVisualItem({ "Shaders.Reflections.Main", "RainWetness, WetWalls, WetRoughness", nullptr }, false);
+							DrawVisualItem({ "Shaders.Puddles.Main", "Roughness", nullptr }, false);
+						}
+						if (MenuWidgets::SubHeader("Water & glass###cat_refl_water", true,
+								ScopeMarked("Shaders.Reflections.Main:WaterReflect, Shaders.Reflections.Main:WaterSkipPlanar, Shaders.Reflections.RT:WaterRoughness, Shaders.Reflections.Main:GlassReflect, Shaders.Reflections.Main:GlassRoughness"))) {
+							DrawVisualItem({ "Shaders.Reflections.Main", "WaterReflect, WaterSkipPlanar", nullptr }, false);
+							DrawVisualItem({ "Shaders.Reflections.RT", "WaterRoughness", nullptr }, false);
+							DrawVisualItem({ "Shaders.Reflections.Main", "GlassReflect, GlassRoughness", nullptr }, false);
+						}
+						if (MenuWidgets::SubHeader("First-person weapon###cat_refl_weapon", false,
+								ScopeMarked("Shaders.Reflections.RT:Weapon, Shaders.Reflections.RT:WeaponHands, Shaders.Reflections.RT:WeaponMetal, Shaders.Reflections.RT:WeaponRoughness"))) {
+							DrawVisualItem({ "Shaders.Reflections.RT", "Weapon, WeaponMetal, WeaponRoughness, WeaponHands", nullptr }, false);
+						}
+						const bool dryActive = SettingF("Shaders.Reflections.Main", "GroundSheen") > 0.0f ||
+							SettingF("Shaders.Reflections.Main", "InteriorFloors") > 0.0f ||
+							SettingF("Shaders.Reflections.Main", "Mirror") > 0.0f;
+						if (MenuWidgets::SubHeader("Dry floor overrides###cat_refl_dry", dryActive,
+								ScopeMarked("Shaders.Reflections.Main:GroundSheen, Shaders.Reflections.Main:InteriorFloors, Shaders.Reflections.Main:Roughness, Shaders.Reflections.Main:Mirror"))) {
+							DrawVisualItem({ "Shaders.Reflections.Main", "GroundSheen, InteriorFloors, Roughness, Mirror", nullptr }, false);
+						}
+						if (MenuWidgets::SubHeader("360-degree environment cube###cat_refl_cube", false,
+								ScopeMarked("Shaders.Reflections.Main:CubeMode, Shaders.Reflections.Main:CubeStrength, Shaders.Reflections.Main:CubeResolution"))) {
+							DrawVisualItem({ "Shaders.Reflections.Main", "CubeMode, CubeStrength, CubeResolution", nullptr }, false);
+						}
+						if (reflMode == 2 && MenuWidgets::SubHeader("Ray tracing (RTX)###cat_refl_rt", true,
+								ScopeMarked("Shaders.Reflections.RT:MaxRoughness, Shaders.Reflections.RT:Enabled"))) {
+							DrawRtStatusLine("Status", RtReflectionsLine());
+							DrawSimpleChoiceNamed("Shaders.Reflections.RT", "RT ray roughness cutoff");
+						}
+						s_inCategoryPage = false;
+					}
 				}
-				if (MenuWidgets::SubHeader("Rain & wet surfaces###cat_refl_wet", true,
-						ScopeMarked("Shaders.Reflections.Main:RainWetness, Shaders.Reflections.Main:WetWalls, Shaders.Reflections.Main:WetRoughness, Shaders.Puddles.Main:Roughness"))) {
-					DrawVisualItem({ "Shaders.Reflections.Main", "RainWetness, WetWalls, WetRoughness", nullptr }, false);
-					DrawVisualItem({ "Shaders.Puddles.Main", "Roughness", nullptr }, false);
+				else {
+					ImGui::PushTextWrapPos(0.0f);
+					ImGui::TextDisabled("Unified screen-space, 3D cubemap, and ray-traced reflections on water, glass, metals, and wet surfaces.");
+					ImGui::PopTextWrapPos();
 				}
-				if (MenuWidgets::SubHeader("Water & glass###cat_refl_water", true,
-						ScopeMarked("Shaders.Reflections.Main:WaterReflect, Shaders.Reflections.Main:WaterSkipPlanar, Shaders.Reflections.RT:WaterRoughness, Shaders.Reflections.Main:GlassReflect, Shaders.Reflections.Main:GlassRoughness"))) {
-					DrawVisualItem({ "Shaders.Reflections.Main", "WaterReflect, WaterSkipPlanar", nullptr }, false);
-					DrawVisualItem({ "Shaders.Reflections.RT", "WaterRoughness", nullptr }, false);
-					DrawVisualItem({ "Shaders.Reflections.Main", "GlassReflect, GlassRoughness", nullptr }, false);
-				}
-				if (MenuWidgets::SubHeader("First-person weapon###cat_refl_weapon", false,
-						ScopeMarked("Shaders.Reflections.RT:Weapon, Shaders.Reflections.RT:WeaponHands, Shaders.Reflections.RT:WeaponMetal, Shaders.Reflections.RT:WeaponRoughness"))) {
-					DrawVisualItem({ "Shaders.Reflections.RT", "Weapon, WeaponMetal, WeaponRoughness, WeaponHands", nullptr }, false);
-				}
-				const bool dryActive = SettingF("Shaders.Reflections.Main", "GroundSheen") > 0.0f ||
-					SettingF("Shaders.Reflections.Main", "InteriorFloors") > 0.0f ||
-					SettingF("Shaders.Reflections.Main", "Mirror") > 0.0f;
-				if (MenuWidgets::SubHeader("Dry floor overrides###cat_refl_dry", dryActive,
-						ScopeMarked("Shaders.Reflections.Main:GroundSheen, Shaders.Reflections.Main:InteriorFloors, Shaders.Reflections.Main:Roughness, Shaders.Reflections.Main:Mirror"))) {
-					DrawVisualItem({ "Shaders.Reflections.Main", "GroundSheen, InteriorFloors, Roughness, Mirror", nullptr }, false);
-				}
-				if (MenuWidgets::SubHeader("360-degree environment cube###cat_refl_cube", false,
-						ScopeMarked("Shaders.Reflections.Main:CubeMode, Shaders.Reflections.Main:CubeStrength, Shaders.Reflections.Main:CubeResolution"))) {
-					DrawVisualItem({ "Shaders.Reflections.Main", "CubeMode, CubeStrength, CubeResolution", nullptr }, false);
-				}
-				if (reflMode == 2 && MenuWidgets::SubHeader("Ray tracing (RTX)###cat_refl_rt", true,
-						ScopeMarked("Shaders.Reflections.RT:MaxRoughness, Shaders.Reflections.RT:Enabled"))) {
-					DrawRtStatusLine("Status", RtReflectionsLine());
-					DrawSimpleChoiceNamed("Shaders.Reflections.RT", "RT ray roughness cutoff");
-				}
-				s_inCategoryPage = false;
 			}
 			ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.9f));
 		}
-		DrawSimpleEffectCard("Flashlight", "Flashlight / Pip-Boy light", { "Main", "Deferred" }, "Real shadow-casting flashlight beam.");
+		DrawSimpleEffectCard("Flashlight", "Flashlight / Pip-Boy light", { "Main", "Deferred" }, "Real shadow-casting flashlight beam, weapon mount, and volumetric shaft.");
+		{
+			static const char* const kPhysLightsScope = "Shaders.ShadowsInteriors.Deferred:PhysicalLights, "
+				"Shaders.ShadowsInteriors.Deferred:PhysicalLightsFalloff, Shaders.ShadowsInteriors.Deferred:PhysicalLightsAmbientBalance, "
+				"Shaders.ShadowsInteriors.Deferred:PhysicalLightsConeShaping, Shaders.ShadowsInteriors.Deferred:PhysicalLightsFillSpecSuppress, "
+				"Shaders.ShadowsInteriors.Deferred:PhysicalLightsFireBlackbody";
+			bool plOn = false;
+			if (DrawSettingToggleCardHeader("cat_physlights", "Physical lamp falloff & units",
+					"Shaders.ShadowsInteriors.Deferred", "PhysicalLights", kPhysLightsScope, plOn,
+					"Fixture-aware bulb sizes, inverse-square falloff, downward cones, and blackbody fire flicker.")) {
+				if (plOn) {
+					DrawSettingKey("Shaders.ShadowsInteriors.Deferred", "PhysicalLightsFalloff", false);
+					DrawSettingKey("Shaders.ShadowsInteriors.Deferred", "PhysicalLightsAmbientBalance", false);
+					DrawSettingKey("Shaders.ShadowsInteriors.Deferred", "PhysicalLightsConeShaping", false);
+					DrawSettingKey("Shaders.ShadowsInteriors.Deferred", "PhysicalLightsFillSpecSuppress", false);
+					DrawSettingKey("Shaders.ShadowsInteriors.Deferred", "PhysicalLightsFireBlackbody", false);
+				}
+				else {
+					ImGui::PushTextWrapPos(0.0f);
+					ImGui::TextDisabled("Physical inverse-square lamp falloff, hooded fixture cones, and warm fire flicker.");
+					ImGui::PopTextWrapPos();
+				}
+			}
+			ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.9f));
+		}
 		ImGui::EndTable();
 	}
 	CategoryFooter();
@@ -3123,7 +3217,7 @@ static void RenderCatShadows() {
 		DrawSimpleEffectCard("ShadowsExteriors", "Sun shadows (outdoors)", { "Main", "ScreenSpace", "SSShadows", "TerrainShadows" }, "Sun shadow maps, contact shadows and mountain shadows.");
 		if (RtOn("Shaders.ShadowsExteriors.RT", "Enabled")) {
 			s_inCategoryPage = true;
-			if (MenuWidgets::SubHeader("Ray-traced sun shadows###cat_sun_rt", true, UnsavedSettings::Section("Shaders.ShadowsExteriors.RT"))) {
+			if (DrawInfoCardHeader("cat_sun_rt", "Ray-traced sun shadows", UnsavedSettings::Section("Shaders.ShadowsExteriors.RT"))) {
 				DrawRtStatusLine("Status", RtSunLine());
 				DrawVisualItem({ "Shaders.ShadowsExteriors.RT", nullptr, nullptr }, false);
 			}
@@ -3135,14 +3229,15 @@ static void RenderCatShadows() {
 			DrawSimpleEffectCard("CloudShadows", "Flat cloud shadows", { "Main" });
 
 		ImGui::TableNextColumn();
-		DrawSimpleEffectCard("ShadowsInteriors", "Lamp shadows (indoors & night)", { "Main", "Forward", "Atlas" }, "Real-time shadows cast by lamps, fires and lights.");
+		DrawSimpleEffectCard("ShadowsInteriors", "Lamp shadows (indoors & night)", { "Main", "Forward", "Atlas", "Deferred" }, "Real-time shadows cast by lamps, fires and lights.");
 		if (RtOn("Shaders.ShadowsInteriors.RT", "Enabled")) {
 			s_inCategoryPage = true;
-			if (MenuWidgets::SubHeader("Ray-traced lamp shadows###cat_lamp_rt", true, UnsavedSettings::Section("Shaders.ShadowsInteriors.RT"))) {
+			if (DrawInfoCardHeader("cat_lamp_rt", "Ray-traced lamp shadows", UnsavedSettings::Section("Shaders.ShadowsInteriors.RT"))) {
 				DrawRtStatusLine("Status", RtLampLine());
 				DrawVisualItem({ "Shaders.ShadowsInteriors.RT", nullptr, nullptr }, false);
 			}
 			s_inCategoryPage = false;
+			ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.9f));
 		}
 		ImGui::EndTable();
 	}
@@ -3174,6 +3269,45 @@ static void RenderCatSky() {
 	if (BeginCategoryColumns()) {
 		ImGui::TableNextColumn();
 		DrawSimpleEffectCard("Sky", "Sky & realistic atmosphere", { "Main", "Physical", "Clouds" }, "Sky tinting, stars, moon, and physically simulated sky.");
+		{
+			static const char* const kPhysSunScope = "Shaders.ShadowsExteriors.Deferred:PhysicalSun, "
+				"Shaders.ShadowsExteriors.Deferred:PhysicalSunArc, Shaders.ShadowsExteriors.Deferred:PhysicalSunStrength, "
+				"Shaders.ShadowsExteriors.Deferred:PhysicalSunAmbientBalance, Shaders.ShadowsExteriors.Deferred:PhysicalSunWeatherCoupling, "
+				"Shaders.ShadowsExteriors.Deferred:PhysicalTwilight, Shaders.ShadowsExteriors.Deferred:RealSunPath, "
+				"Shaders.ShadowsExteriors.Deferred:SunNoonElevation, "
+				"Shaders.ShadowsExteriors.Deferred:SunAzimuthOffset, Shaders.ShadowsExteriors.Deferred:SunSheen, "
+				"Shaders.ShadowsExteriors.Deferred:SunSheenRoughness, Shaders.ShadowsExteriors.Deferred:PhysicalMoon, "
+				"Shaders.ShadowsExteriors.Deferred:PhysicalMoonStrength, Shaders.ShadowsExteriors.Deferred:PhysicalMoonAmbientBalance, "
+				"Shaders.ShadowsExteriors.Deferred:PhysicalMoonSkyGlow";
+			bool physSunOn = false;
+			if (DrawSettingToggleCardHeader("cat_physsun", "Physical sun & moon",
+					"Shaders.ShadowsExteriors.Deferred", "PhysicalSun", kPhysSunScope, physSunOn,
+					"Atmospheric sunlight transmittance, tilted seasonal sun path, rough surface sheen, and physical moonlight.")) {
+				if (physSunOn) {
+					DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalSunArc", false);
+					DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalSunStrength", false);
+					DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalSunAmbientBalance", false);
+					DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalSunWeatherCoupling", false);
+					DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalTwilight", false);
+				}
+				DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "RealSunPath", false);
+				if (TheSettingManager->GetSettingI("Shaders.ShadowsExteriors.Deferred", "RealSunPath") > 0) {
+					DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunNoonElevation", false);
+					DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunAzimuthOffset", false);
+				}
+				DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunSheen", false);
+				if (TheSettingManager->GetSettingF("Shaders.ShadowsExteriors.Deferred", "SunSheen") > 0.0f) {
+					DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "SunSheenRoughness", false);
+				}
+				DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalMoon", false);
+				if (TheSettingManager->GetSettingI("Shaders.ShadowsExteriors.Deferred", "PhysicalMoon") != 0) {
+					DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalMoonStrength", false);
+					DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalMoonAmbientBalance", false);
+					DrawSettingKey("Shaders.ShadowsExteriors.Deferred", "PhysicalMoonSkyGlow", false);
+				}
+			}
+			ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.9f));
+		}
 		DrawSimpleEffectCard("VolumetricClouds", "Volumetric clouds", { "Main" }, "3D drifting volumetric clouds and cloud shadows.");
 		DrawSimpleEffectCard("VolumetricFog", "Volumetric fog", { "Main", "Night", "Interiors" }, "Atmospheric distance haze and indoor fog.");
 
@@ -3195,22 +3329,21 @@ static int WetnessMode() { return EffectOn("WetnessEffects") ? 1 : 0; }	// 2026-
 static void RenderCatWeather() {
 	PageTitle("Weather & water", "Rain, snow, surface wetness, puddles, and water shaders.");
 
-	// Competing wetness picker
+	// Rain wetness toggle (WetnessEffects + Puddles)
 	if (MenuWidgets::SubHeader("Wetness system###cat_wet_mode", true, ModeMarked("wet", WetnessMode))) {	// 2026-11-25 (unsaved marks)
-		// (2026-11-22 upstream 1.1.3 merge: no "Legacy WetWorld" choice; WetWorld was removed 2026-11-21)
-		static const char* const kWetModes[] = { "Off", "WetnessEffects + Puddles (recommended)" };
-		const int wetMode = WetnessMode();	// 2026-11-26 (unsaved marks)
+		bool rainWet = EffectOn("WetnessEffects");
 		ImGui::PushID("cat_wet");
-		const float ww = MenuWidgets::RowBegin("Rain wetness", MenuWidgets::ResetSlotWidth(), ModeMarked("wet", WetnessMode));
-		ImGui::SetNextItemWidth(ww);
-		const int picked = NamePicker("##wet", kWetModes[wetMode], kWetModes, 2, wetMode);
-		ImGui::PopID();
-		if (picked >= 0 && picked != wetMode) {
+		MenuWidgets::RowBegin("Rain wetness (WetnessEffects + Puddles)", MenuWidgets::ResetSlotWidth(), ModeMarked("wet", WetnessMode));
+		if (MenuWidgets::Toggle("##wet", &rainWet)) {
 			PickerWrites writes("wet", WetnessMode);	// 2026-11-26 (unsaved marks)
-			SetShaderEnabled("WetnessEffects", picked == 1);
+			SetShaderEnabled("WetnessEffects", rainWet);
+			SetShaderEnabled("Puddles", rainWet);
 			TheSettingManager->LoadSettings();
 		}
+		if (ImGui::IsItemHovered() || MenuWidgets::RowLabelHovered())
+			WrappedTooltip("Dynamic rain wetness on ground, walls, and puddles (needs restart to toggle).");
 		RestartBadge("Shaders.WetnessEffects.Status", "Enabled");
+		ImGui::PopID();
 		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.5f));
 	}
 
@@ -3229,14 +3362,28 @@ static void RenderCatWeather() {
 		DrawSimpleEffectCard("Underwater", "Underwater", {}, "Underwater depth tint and distortion.");
 		DrawSimpleEffectCard("WaterLens", "Water drops on screen", { "Main" }, "Dripping water on the camera when leaving water.");
 
-		ImGui::PushID("GearWeatherCard");
-		ImGui::PushStyleColor(ImGuiCol_Text, MenuSkin::Heading(0.25f));
-		MenuWidgets::Title("First-person gear weather", 1.08f, ScopeMarked(kScopeGearWeather));
-		ImGui::PopStyleColor();
-		ImGui::Separator();
-		DrawGearWeatherControls();
-		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.9f));
-		ImGui::PopID();
+		{
+			bool gwOn = false;
+			if (DrawSettingToggleCardHeader("GearWeatherCard", "First-person gear weather",
+					"Main.Main.Quality", "GearWeather", kScopeGearWeather, gwOn,
+					"Accumulates snow/frost, animated melting snowflakes, sandstorm dust/grit, and rain wetness on your 1st-person weapon, hands, and sleeves.")) {
+				if (gwOn) {
+					DrawGearWeatherControls(false);
+				}
+				else {
+					const bool fpOn = TheSettingManager->GetSettingI("Main.Main.Quality", "DeferredFirstPerson") != 0;
+					if (!fpOn) {
+						DrawGearWeatherControls(false);
+					}
+					else {
+						ImGui::PushTextWrapPos(0.0f);
+						ImGui::TextDisabled("Frost, snowflakes, sandstorm grit, and rain wetness on 1st-person hands and weapons.");
+						ImGui::PopTextWrapPos();
+					}
+				}
+			}
+			ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.9f));
+		}
 
 		ImGui::EndTable();
 	}
@@ -3245,11 +3392,21 @@ static void RenderCatWeather() {
 
 // 5. Ground & plants
 static void RenderCatGround() {
-	PageTitle("Ground & plants", "Terrain blending, tessellation, parallax occlusion, strand grass, and wind in plants.");
+	PageTitle("Ground & plants", "Terrain blending, world surface weathering, footprints, tessellation, parallax occlusion, strand grass, and wind in plants.");
 	if (BeginCategoryColumns()) {
 		ImGui::TableNextColumn();
 		DrawSimpleEffectCard("Terrain", "Terrain", { "Blending", "Variation", "Macro", "Parallax", "Displacement" }, "Ground blending, anti-tiling and tessellation.");
 		DrawSimpleEffectCard("WorldSurface", "World surface detail & weathering", { "Main", "Dust", "Rust", "Waterline", "Moss" }, "World-space micro-detail grain, crevice dust, metal rust, waterline dampness, and moss.");
+		{
+			StringList fpSubs;
+			TheSettingManager->FillMenuSections(&fpSubs, "Shaders.Footprints");
+			if (!fpSubs.empty()) {
+				std::vector<std::string> subs;
+				for (const std::string& s : fpSubs) if (s == "Main") subs.push_back(s);
+				for (const std::string& s : fpSubs) if (s != "Main" && s != "Status") subs.push_back(s);
+				DrawSimpleEffectCardVec("Footprints", "Footprints", subs, "Dynamic footprints in sand, dust, mud, and snow.");
+			}
+		}
 		DrawSimpleEffectCard("POM", "Parallax occlusion & rock tessellation", { "Main", "Displacement" }, "3D depth on stone, brick and cliff textures.");
 
 		ImGui::TableNextColumn();
@@ -3263,13 +3420,12 @@ static void RenderCatGround() {
 
 // 6. Characters
 static void RenderCatCharacters() {
-	PageTitle("Characters", "Skin shading (outdoors and indoors), moving cloth, Pip-Boy sleeve fitting, and blood on hands/weapons.");
+	PageTitle("Characters", "Skin shading (outdoors and indoors), Pip-Boy sleeve fitting, and blood on hands/weapons.");
 	if (BeginCategoryColumns()) {
 		ImGui::TableNextColumn();
 		DrawSimpleEffectCard("Skin", "Skin shading & subsurface scattering", { "Main", "Scattering", "Interiors" }, "Realistic skin highlights, softness and backlit glow.");
 
 		ImGui::TableNextColumn();
-		DrawSimpleEffectCard("Cloth", "Moving cloth & coats", { "Main", "Interiors" }, "Swinging coats, capes, flags and banners (needs restart to enable).");
 		DrawSimpleEffectCard("PipboyFit", "Pip-Boy sleeve fit", { "Main" }, "Pulls armour sleeves under the Pip-Boy (needs restart).");
 		DrawSimpleEffectCard("HandBlood", "Blood on weapon & hands", { "Main" }, "Close-range blood spatter on your weapon and gloves (needs restart).");
 		DrawSimpleEffectCard("BloodFluid", "Blood fluid simulation", { "Main" }, "Viscous 3D-lit blood pools, drag smears, and severed stump spurts around fallen enemies.");
@@ -3309,17 +3465,30 @@ static void RenderCatCamera() {
 		DrawSimpleEffectCard("LocalExposure", "Local exposure", { "Main" }, "Keeps bright skies and dark corners balanced together.");
 		if (DxvkCompute::Available())
 			DrawSimpleEffectCard("HDR", "HDR output (freeze warning)", { "Main" }, "High dynamic range output settings.");
-		else if (MenuWidgets::SubHeader("HDR output (requires Vegas Shaders DXVK)###cat_hdr_nodxvk", false))
+		else if (DrawInfoCardHeader("cat_hdr_nodxvk", "HDR output (requires Vegas Shaders DXVK)")) {
+			ImGui::PushTextWrapPos(0.0f);
 			ImGui::TextDisabled("HDR output is inactive on native D3D9 / stock DXVK (Windows Auto HDR is controlled in Windows Display settings).");
+			ImGui::PopTextWrapPos();
+			ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.9f));
+		}
 		DrawSimpleEffectCard("Bloom", "Bloom", { "Main", "Night", "Interiors" }, "Soft glow around bright lights and skies.");
-		DrawSimpleEffectCard("BloomLegacy", "Legacy bloom", { "Exteriors", "Interiors" }, "Older bloom for legacy presets.");
+		if (DevOptionsShown() || EffectOn("BloomLegacy"))
+			DrawSimpleEffectCard("BloomLegacy", "Legacy bloom", { "Exteriors", "Interiors" }, "Older bloom for legacy presets.");
 		DrawSimpleEffectCard("LUT", "Colour lookup table (LUT)", { "Main" }, "Custom colour grading LUT files.", true);
 
 		ImGui::TableNextColumn();
 		DrawSimpleEffectCard("Coloring", "Colour grading", { "Default" }, "Saturation, contrast, gamma and RGB tint.");
 		DrawSimpleEffectCard("ImageAdjust", "Image adjust", { "Main", "Night", "Interiors" }, "Fine brightness, contrast and colour adjustments.");
 		DrawSimpleEffectCard("Lens", "Lens flare & dirt", { "Main", "Night", "Interiors" }, "Anamorphic flare and lens dust.");
-		DrawSimpleEffectCard("DepthOfField", "Depth of field", { "FirstPersonView", "ThirdPersonView" }, "Background focus blur.");
+		{
+			std::vector<std::string> dofSubs;
+			SettingManager::Configuration::ConfigNode modNode;
+			if (TheSettingManager->Config.FillNode(&modNode, "Shaders.DepthOfField.Modern", "Enabled"))
+				dofSubs.push_back("Modern");
+			dofSubs.push_back("FirstPersonView");
+			dofSubs.push_back("ThirdPersonView");
+			DrawSimpleEffectCardVec("DepthOfField", "Depth of field", dofSubs, "Background focus blur.");
+		}
 		DrawSimpleEffectCard("MotionBlur", "Motion blur", { "FirstPersonView", "ThirdPersonView" }, "Camera turning blur.");
 		DrawSimpleEffectCard("Cinema", "Cinema bars & grain", { "Main" }, "Letterbox bars, vignette and film grain.");
 		DrawSimpleEffectCard("Bodycam", "Bodycam look", { "Main", "Night", "Interiors" }, "Body-worn camera lens and video look.");
@@ -3332,13 +3501,13 @@ static void RenderCatCamera() {
 
 // 8. Anti-aliasing & sharpening
 static void RenderCatAA() {
-	PageTitle("Anti-aliasing & sharpening", "Pick one anti-aliasing or upscaling method (FSR / DLSS / TAA / SMAA / FXAA), plus sharpening and de-banding.");
+	PageTitle("Anti-aliasing & sharpening", "Pick one anti-aliasing or upscaling method (Fast TSR / NVIDIA DLSS / AMD FSR 3.1 / SMAA / FXAA), plus sharpening and de-banding.");
 
 	if (MenuWidgets::SubHeader("Anti-aliasing / Upscaler###cat_aa_mode", true,
-			ModeMarked("aa", DetectAaUpscalerMode) || ScopeMarked("Shaders.TAA.FSR:RenderScale, Shaders.TAA.DLSS:RenderScale"))) {	// 2026-11-25 (unsaved marks)
+			ModeMarked("aa", DetectAaUpscalerMode) || ScopeMarked("Shaders.TAA.Upscale:RenderScale, Shaders.TAA.FSR:RenderScale, Shaders.TAA.DLSS:RenderScale"))) {	// 2026-11-25 (unsaved marks)
 		static const char* const kAaNames[] = {
 			"Off", "FXAA (fast)", "SMAA (sharp, low cost)",
-			"TAA (temporal anti-aliasing)", "FSR (AMD upscaler / AA)", "DLSS (NVIDIA upscaler / AA)"
+			"Fast TSR (temporal AA / upscaler)", "NVIDIA DLSS", "AMD FSR 3.1"
 		};
 		const int aaCount = DxvkCompute::Available() ? 6 : 4;
 		const int aaMode = (std::min)(DetectAaUpscalerMode(), aaCount - 1);
@@ -3352,18 +3521,16 @@ static void RenderCatAA() {
 			TheSettingManager->SetSetting("Main.Main.ReducedQuality", "FXAA", picked == 1);
 			SetShaderEnabled("SMAA", picked == 2);
 			SetShaderEnabled("TAA", picked >= 3);
-			if (DxvkCompute::Available()) {
-				TheSettingManager->SetSetting("Shaders.TAA.FSR", "Enabled", picked == 4);
-				TheSettingManager->SetSetting("Shaders.TAA.DLSS", "Enabled", picked == 5);
-			}
+			if (picked >= 3) SetTaaUpscaler(picked == 4 ? 1 : picked == 5 ? 2 : 0);
 			TheSettingManager->LoadSettings();
 		}
 		if (!DxvkCompute::Available())
-			ImGui::TextDisabled("FSR and DLSS are disabled automatically when the Vegas Shaders DXVK fork is not loaded.");
+			ImGui::TextDisabled("NVIDIA DLSS and AMD FSR 3.1 are disabled automatically when the Vegas Shaders DXVK fork is not loaded.");
 		s_inCategoryPage = true;
-		if (DxvkCompute::Available()) {
-			if (aaMode == 4) DrawVisualItem({ "Shaders.TAA.FSR", "RenderScale", nullptr }, false);
-			else if (aaMode == 5) DrawVisualItem({ "Shaders.TAA.DLSS", "RenderScale", nullptr }, false);
+		if (DxvkCompute::Available() && aaMode >= 3) {
+			if (HasUpscalerKey()) DrawVisualItem({ "Shaders.TAA.Upscale", "RenderScale", nullptr }, false);
+			else if (aaMode == 4) DrawVisualItem({ "Shaders.TAA.DLSS", "RenderScale", nullptr }, false);
+			else if (aaMode == 5) DrawVisualItem({ "Shaders.TAA.FSR", "RenderScale", nullptr }, false);
 		}
 		s_inCategoryPage = false;
 		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.5f));
@@ -3371,32 +3538,51 @@ static void RenderCatAA() {
 
 	if (BeginCategoryColumns()) {
 		ImGui::TableNextColumn();
-		const int aaMode = DetectAaUpscalerMode();
-		s_inCategoryPage = true;
-		if (aaMode >= 3) {
-			ImGui::PushStyleColor(ImGuiCol_Text, MenuSkin::Heading(0.25f));
-			MenuWidgets::Title(aaMode == 5 ? "DLSS & TAA" : aaMode == 4 ? "FSR & TAA" : "TAA", 1.08f);
-			ImGui::PopStyleColor(); ImGui::Separator();
-			if (aaMode == 4) DrawVisualItem({ "Shaders.TAA.FSR", "-Enabled, RenderScale", nullptr }, false);
-			else if (aaMode == 5) DrawVisualItem({ "Shaders.TAA.DLSS", "-Enabled, RenderScale", nullptr }, false);
-			DrawVisualItem({ "Shaders.TAA.Main", nullptr, nullptr }, false);
-			if (MenuWidgets::SubHeader("Smooth foliage & fence cutouts###cat_aa_cut", false, UnsavedSettings::Section("Shaders.TAA.Cutouts")))
-				DrawVisualItem({ "Shaders.TAA.Cutouts", nullptr, nullptr }, false);
+		{
+			bool taaOn = false;
+			const bool taaMarked = ScopeMarked("@TAA, Shaders.TAA.Upscale, Shaders.TAA.Main, Shaders.TAA.Cutouts, Shaders.TAA.FSR, Shaders.TAA.DLSS");
+			if (DrawCategoryEffectHeader("TAA", "TAA / Anti-aliasing & upscaling", taaOn, taaMarked)) {
+				if (taaOn) {
+					s_inCategoryPage = true;
+					static const char* const kUpscalers[] = { "Fast TSR", "NVIDIA DLSS", "AMD FSR 3.1" };
+					const int maxUp = DxvkCompute::Available() ? 3 : 1;
+					const int u = (std::min)(CurrentTaaUpscaler(), maxUp - 1);
+					ImGui::PushID("cat_upscaler");
+					const float uw = MenuWidgets::RowBegin("Upscaler", MenuWidgets::ResetSlotWidth(),
+						ScopeMarked("Shaders.TAA.Upscale:Upscaler, Shaders.TAA.DLSS:Enabled, Shaders.TAA.FSR:Enabled"));
+					ImGui::SetNextItemWidth(uw);
+					const int pickedU = NamePicker("##upscaler", kUpscalers[u], kUpscalers, maxUp, u);
+					if (ImGui::IsItemHovered() || MenuWidgets::RowLabelHovered())
+						WrappedTooltip("Select temporal upscaling & anti-aliasing: Fast TSR (built-in), NVIDIA DLSS (RTX cards), or AMD FSR 3.1.");
+					ImGui::PopID();
+					if (pickedU >= 0 && pickedU != u) {
+						PickerWrites writes("aa", DetectAaUpscalerMode);
+						SetTaaUpscaler(pickedU);
+						TheSettingManager->LoadSettings();
+					}
+					const int activeU = CurrentTaaUpscaler();
+					if (activeU == 2) DrawVisualItem({ "Shaders.TAA.FSR", "-Enabled, RenderScale", nullptr }, false);
+					else if (activeU == 1) DrawVisualItem({ "Shaders.TAA.DLSS", "-Enabled, RenderScale", nullptr }, false);
+					else if (HasUpscalerKey()) DrawVisualItem({ "Shaders.TAA.Upscale", "-Upscaler, RenderScale", nullptr }, false);
+					DrawVisualItem({ "Shaders.TAA.Main", nullptr, nullptr }, false);
+					if (MenuWidgets::SubHeader("Smooth foliage & fence cutouts###cat_aa_cut", false, UnsavedSettings::Section("Shaders.TAA.Cutouts")))
+						DrawVisualItem({ "Shaders.TAA.Cutouts", nullptr, nullptr }, false);
+					s_inCategoryPage = false;
+				}
+				else {
+					ImGui::PushTextWrapPos(0.0f);
+					ImGui::TextDisabled("Temporal anti-aliasing and upscaling (Fast TSR, NVIDIA DLSS, AMD FSR 3.1).");
+					ImGui::PopTextWrapPos();
+				}
+			}
+			ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.9f));
 		}
-		else if (aaMode == 2) {
-			ImGui::PushStyleColor(ImGuiCol_Text, MenuSkin::Heading(0.25f));
-			MenuWidgets::Title("SMAA", 1.08f);
-			ImGui::PopStyleColor(); ImGui::Separator();
-			DrawVisualItem({ "Shaders.SMAA.Main", nullptr, nullptr }, false);
-		}
-		else {
-			ImGui::TextDisabled(aaMode == 1 ? "FXAA is active (no extra settings)." : "No anti-aliasing is active. Pick a method above.");
-		}
-		s_inCategoryPage = false;
+		DrawSimpleEffectCard("SMAA", "SMAA", { "Main" }, "Fast post-process edge anti-aliasing.");
 
 		ImGui::TableNextColumn();
 		DrawSimpleEffectCard("Sharpening", "Sharpening", { "Main", "Interiors" }, "Post-process image sharpening.");
-		DrawSimpleEffectCard("DitherBuster", "Dither buster", { "Main" }, "Smooths dithered transparency patterns.");
+		if (DevOptionsShown() || EffectOn("DitherBuster"))
+			DrawSimpleEffectCard("DitherBuster", "Dither buster", { "Main" }, "Smooths dithered transparency patterns.");
 		DrawSimpleEffectCard("SkyDither", "Sky de-banding", { "Main" }, "Removes colour banding in smooth sky gradients.");
 		ImGui::EndTable();
 	}
@@ -3426,16 +3612,16 @@ struct SimpleCategory {
 	const char* CountEffects;	// comma-separated shader names for the "X of Y on" badge (nullptr = special)
 };
 static const SimpleCategory kSimpleCategories[] = {
-	{ "@Cat.Lighting",   "Lighting & AO",              "AO, sky occlusion, bounce light (GI), PBR, specular, reflections, flashlight.", RenderCatLighting,  "AmbientLight, Specular, PBR, Reflections, Flashlight" },
-	{ "@Cat.Shadows",    "Shadows",                    "Sun shadows, contact hardening, cloud shadows, and lamp shadows.",              RenderCatShadows,   "ShadowsExteriors, ShadowsInteriors, ContactHardening" },
+	{ "@Cat.Lighting",   "Lighting & AO",              "AO, sky occlusion, bounce light (GI), PBR, specular, reflections, flashlight.", RenderCatLighting,  "AmbientLight, BounceLight, Specular, PBR, Reflections, Flashlight" },
+	{ "@Cat.Shadows",    "Shadows",                    "Sun shadows, contact hardening, cloud shadows, and lamp shadows.",              RenderCatShadows,   "ShadowsExteriors, ShadowsInteriors, ContactHardening, CloudShadows" },
 	{ kRtTabId,          "Ray tracing",                "Every ray-traced effect and path tracing in one place.",                        nullptr,            nullptr },
-	{ "@Cat.Sky",        "Sky & atmosphere",           "Sky, volumetric clouds, fog, light shafts, god rays, sandstorms, heat haze.",   RenderCatSky,       "Sky, VolumetricClouds, VolumetricFog, VolumetricLight, GodRays, SunGlare, Sandstorm, HeatHaze" },
+	{ "@Cat.Sky",        "Sky & atmosphere",           "Sky, volumetric clouds, fog, light shafts, god rays, sandstorms, heat haze, dust motes.", RenderCatSky, "Sky, VolumetricClouds, VolumetricFog, VolumetricLight, GodRays, SunGlare, Sandstorm, HeatHaze, DustMotes" },
 	{ "@Cat.Weather",    "Weather & water",            "Rain, snow, wetness, puddles, and water.",                                      RenderCatWeather,   "Precipitations, Snow, SnowAccumulation, WetnessEffects, Puddles, Water, Underwater, WaterLens" },
-	{ "@Cat.Ground",     "Ground & plants",            "Terrain blending, tessellation, POM, strand grass, plants.",                    RenderCatGround,    "Terrain, POM, Grass, Plants" },
-	{ "@Cat.Characters", "Characters",                 "Skin shading, moving cloth, Pip-Boy sleeve fit, hand blood.",                   RenderCatCharacters,"Skin, Cloth, PipboyFit, HandBlood" },
-	{ "@Cat.Camera",     "Camera & colour",            "Tonemapping, exposure, HDR, bloom, LUTs, grading, DoF, motion blur, looks.",    RenderCatCamera,    "Tonemapping, Exposure, HDR, Bloom, Lens, LUT, Coloring, ImageAdjust, Cinema, Bodycam, DepthOfField, MotionBlur, LowHF" },
-	{ "@Cat.AA",         "Anti-aliasing & sharpening", "FSR, DLSS, TAA, SMAA, FXAA, sharpening, de-banding.",                           RenderCatAA,        "TAA, SMAA, Sharpening, DitherBuster, SkyDither" },
-	{ "@Cat.Particles",  "Particles & gun effects",    "Particle lighting, GPU particles, and GunFX smoke/barrel glow.",                RenderCatParticles, "Particles, GPUParticles" },
+	{ "@Cat.Ground",     "Ground & plants",            "Terrain blending, world surface weathering, footprints, tessellation, POM, strand grass, plants.", RenderCatGround, "Terrain, WorldSurface, Footprints, POM, Grass, Plants" },
+	{ "@Cat.Characters", "Characters",                 "Skin shading, Pip-Boy sleeve fit, hand blood, blood fluid.", RenderCatCharacters, "Skin, PipboyFit, HandBlood, BloodFluid" },
+	{ "@Cat.Camera",     "Camera & colour",            "Tonemapping, exposure, local exposure, HDR, bloom, LUTs, grading, DoF, motion blur, looks.", RenderCatCamera, "Tonemapping, Exposure, LocalExposure, HDR, Bloom, Lens, LUT, Coloring, ImageAdjust, Cinema, Bodycam, DepthOfField, MotionBlur, LowHF, Dream" },
+	{ "@Cat.AA",         "Anti-aliasing & sharpening", "Fast TSR, NVIDIA DLSS, AMD FSR 3.1, SMAA, FXAA, sharpening, de-banding.", RenderCatAA, "TAA, SMAA, Sharpening, DitherBuster, SkyDither" },
+	{ "@Cat.Particles",  "Particles & gun effects",    "Particle lighting, GPU particles, and GunFX smoke/barrel glow.",                RenderCatParticles, "Particles, GPUParticles, GunFX" },
 };
 
 static bool RenderSimpleCategoryPage() {
@@ -3472,7 +3658,9 @@ static void DrawSimpleCategoriesSidebar() {
 				while (*end && *end != ',') end++;
 				if (end > p) {
 					const std::string name(p, end);
-					if (!ShelvedEffects::Section("Shaders." + name) && TheSettingManager->GetMenuShaderSwitch(name.c_str()) != SettingManager::MenuSwitch::None) {
+					if (!ShelvedEffects::Section("Shaders." + name) &&
+						!(IsLegacySupersededEffect(name) && !DevOptionsShown() && !TheSettingManager->GetMenuShaderEnabled(name.c_str())) &&
+						TheSettingManager->GetMenuShaderSwitch(name.c_str()) != SettingManager::MenuSwitch::None) {
 						total++;
 						if (TheSettingManager->GetMenuShaderEnabled(name.c_str())) on++;
 					}

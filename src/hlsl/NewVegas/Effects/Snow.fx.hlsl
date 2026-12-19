@@ -268,7 +268,7 @@ float4 SnowWorld(VSOUT IN) : COLOR0 {
     // Clouds evaluate density at world + offset. Use the same sign here.
     // A complete cloud wrap becomes an integer number of repeating grid cells.
     if (WS_UseCloudWind && WS_CloudWindStrength > 0.0f)
-        scroll.xy = TESR_CloudsWind.yx * (cellSize * WS_CloudRepeatCells / 900000.0f);
+        scroll.xy = TESR_CloudsWind.xy * (cellSize * WS_CloudRepeatCells / 900000.0f);	// UNOFFICIAL 2026-12-12 (visual audit): .xy as the clouds (VolumetricClouds.fx.hlsl wind); .yx drifted the snow at an angle to them
     float3 origin = TESR_CameraPosition.xyz + scroll;
     float entry = WS_NearFadeStart;
     float3 cell = floor((origin + ray * entry) / cellSize);

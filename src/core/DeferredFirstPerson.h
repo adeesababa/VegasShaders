@@ -50,6 +50,8 @@
 #include "GearWeather.h"
 #include "RtLightUnits.h"
 #include "ScopeOverlay.h"
+#include "ReflMaterial.h"
+#include "MaterialPayload.h"
 
 namespace DeferredFirstPerson {
 	inline const char* kSection = "Main.Main.Quality";
@@ -120,8 +122,8 @@ namespace DeferredFirstPerson {
 			"  [branch] if (G.w > 0.5 && uv.x >= B.x && uv.y >= B.y && uv.x <= B.z && uv.y <= B.w) {"
 			"    float4 oa = tex2Dlod(OA, u); float4 om = tex2Dlod(OM, u);"
 			"    float4 na = tex2Dlod(NA, u); float4 nm = tex2Dlod(NM, u);"
-			"    float oMet = saturate((om.r - floor(om.r + 0.004)) / 0.49);"
-			"    float nMet = saturate((nm.r - floor(nm.r + 0.004)) / 0.49);"
+			"    float oMet = saturate((om.r - floor(om.r + 0.004)) / 0.484375);"
+			"    float nMet = saturate((nm.r - floor(nm.r + 0.004)) / 0.484375);"
 			"    float oRgh = om.b < -1.5 ? -2.0 - om.b : (om.b < 0.0 ? 1.0 : om.b);"
 			"    float nRgh = nm.b < -1.5 ? -2.0 - nm.b : (nm.b < 0.0 ? 1.0 : nm.b);"
 			"    float chg = dot(abs(na.rgb - oa.rgb), 1.0) + abs(nMet - oMet) + abs(nRgh - oRgh);"
@@ -329,6 +331,7 @@ namespace DeferredFirstPerson {
 
 	// The first-person camera's frame (DD layout), its projection's depth terms, and the passes' constants. Non-null: an unusable frustum.
 	inline const char* MakeFrame(const D3DVIEWPORT9& vp, UINT w, UINT h, float proj[2]) {
+		if (vp.Width == 0 || vp.Height == 0 || w == 0 || h == 0) return "empty first-person viewport";
 		const NiFrustum& f = Camera->Frustum;
 		if (const char* why = FrustumWhy(f)) return why;
 		const NiPoint3& curEye = Camera->m_worldTransform.pos;
@@ -453,7 +456,7 @@ namespace DeferredFirstPerson {
 			const LONG vpT = (std::max)(0L, (LONG)vp.Y);
 			const LONG vpR = (std::min)((LONG)t.Width, (LONG)(vp.X + vp.Width));
 			const LONG vpB = (std::min)((LONG)t.Height, (LONG)(vp.Y + vp.Height));
-			Spheres(Player->firstPersonNiNode, box, any, 0);
+			if (GearWeather::Live) Spheres(Player->firstPersonNiNode, box, any, 0);	// (2026-12-12: only GearWeather::Apply reads the box; off, it is the viewport)
 			box.left = (std::max)(box.left, vpL); box.top = (std::max)(box.top, vpT);
 			box.right = (std::min)(box.right, vpR); box.bottom = (std::min)(box.bottom, vpB);
 			if (!any || box.right <= box.left || box.bottom <= box.top) box = { vpL, vpT, vpR, vpB };
@@ -511,6 +514,7 @@ namespace DeferredFirstPerson {
 		// 2. the weather on the gear (its own targets: the G-buffer's albedo and material)
 		const bool gwApplied = GearWeather::Apply(d, Frame, Eye, box);
 		d->SetRenderTarget(1, nullptr);
+		MaterialPayload::RefreshViewModel(d, target, vmDepth, reversed, !ReflMaterial::FirstPersonLive);
 		// 3. the light passes into the light target, at the mark only. The target is cleared at the mark (a stencil-tested quad, not the box:
 		// a marked pixel outside the parts' bounds must not keep an old frame's light)
 		d->SetRenderTarget(0, LightSurf);
@@ -593,8 +597,9 @@ namespace DeferredFirstPerson {
 			}
 			Quad(d, screen, t.Width, t.Height, 0.0f, D3DCMP_ALWAYS, D3DCMP_EQUAL, GearWeather::kMark, GearWeather::kMark, 0, D3DSTENCILOP_KEEP, D3DSTENCILOP_KEEP, 0x7, ResolvePS);
 		}
-		// 5. our stencil bits back to 0 (0x80 is WeaponMask's)
-		Quad(d, screen, t.Width, t.Height, 0.0f, D3DCMP_ALWAYS, D3DCMP_ALWAYS, 0, 0xFF, GearWeather::kMark | GearWeather::kIdMask, D3DSTENCILOP_REPLACE, D3DSTENCILOP_REPLACE, 0, NullPS);
+		// 5. our stencil bits back to 0 (0x80 is WeaponMask's). (2026-12-12) Tested NOTEQUAL 0 on our bits: only pixels that hold one are
+		// written (the view model's mark, GearWeather's ids); the rest already hold 0 there, so the result is the same as the untested quad.
+		Quad(d, screen, t.Width, t.Height, 0.0f, D3DCMP_ALWAYS, D3DCMP_NOTEQUAL, 0, GearWeather::kMark | GearWeather::kIdMask, GearWeather::kMark | GearWeather::kIdMask, D3DSTENCILOP_REPLACE, D3DSTENCILOP_REPLACE, 0, NullPS);
 		d->SetRenderTarget(0, target);
 		for (DWORD i = 1; i < 4; i++) if (extra[i - 1]) { d->SetRenderTarget(i, extra[i - 1]); extra[i - 1]->Release(); }
 		d->SetDepthStencilSurface(depth);
@@ -603,5 +608,18 @@ namespace DeferredFirstPerson {
 		if (PassSums::AfterStateBlock) PassSums::AfterStateBlock(d);	// (the lean hooks re-read the device's state, as WeaponMask / SkyCoverage)
 		target->Release(); depth->Release();
 		DeferredLamps::DeferredBindsThisSpan = 0; DeferredSun::LightFreeBindsThisSpan = DeferredSun::OlderBindsThisSpan = 0;
+	}
+
+	inline void ReleaseResources() {
+		if (LightSurf) { LightSurf->Release(); LightSurf = nullptr; }
+		if (LightTex) { LightTex->Release(); LightTex = nullptr; }
+		LightMade = {};
+		if (FrameSurf) { FrameSurf->Release(); FrameSurf = nullptr; }
+		if (FrameTex) { FrameTex->Release(); FrameTex = nullptr; }
+		FrameMade = {};
+		if (State) { State->Release(); State = nullptr; }
+		if (ResolvePS) { ResolvePS->Release(); ResolvePS = nullptr; }
+		if (NullPS) { NullPS->Release(); NullPS = nullptr; }
+		Failed = false;
 	}
 }

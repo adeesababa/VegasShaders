@@ -191,10 +191,6 @@ void RmaosRead(float2 uv) {
     float2 dx = ddx(uv), dy = ddy(uv);
     [branch] if (RMAOS_ACTIVE) {
         RmaosValue = tex2Dgrad(NVR_RmaosMap, uv, dx, dy);
-        #if !defined(NVR_LIGHT_DEFERRED)
-            // Deferred compute passes apply RoughnessScale / MetalnessScale uniformly across all surfaces; keep G-buffer unscaled.
-            RmaosValue.rg = saturate(RmaosValue.rg + RmaosValue.rg * TESR_PBRMath.wz);
-        #endif
         #if defined(MATERIAL_RULES) && !defined(NVR_SLOT_TIGHT)
             if (TESR_MaterialRule.x > 0.0f && TESR_MaterialRule.y <= 0.0f) {
                 if (RmaosValue.g > 0.10f && RmaosValue.g < 0.62f && TESR_MaterialRough.x > 0.0f)
@@ -218,9 +214,11 @@ void RmaosRead(float2 uv) {
     #endif
 }
 
-// The ambient light's share the map's occlusion leaves (1 without a map).
+// The ambient light's share the map's occlusion leaves (1 without a map). Supports AOScale > 1.0 cleanly via power curve.
 float RmaosAmbient() {
-    return RMAOS_ACTIVE ? lerp(1.0f, RmaosValue.b, RMAOS_FADING ? saturate(NVR_Rmaos.y) * NVR_Rmaos.x : saturate(NVR_Rmaos.y)) : 1.0f;
+    if (!RMAOS_ACTIVE) return 1.0f;
+    const float aoStr = max(NVR_Rmaos.y, 0.0f) * (RMAOS_FADING ? NVR_Rmaos.x : 1.0f);
+    return aoStr <= 1.0f ? lerp(1.0f, RmaosValue.b, aoStr) : pow(max(RmaosValue.b, 0.001f), aoStr);
 }
 
 // DebugView: the map's roughness, metal or occlusion in grey; 4: objects with a map in green, others dim grey.
@@ -285,8 +283,12 @@ float3 RmaosDebug(float3 color, float3 albedo) { return color; }
 // (REFL_MATERIAL_ON, with RMAOS_ON); otherwise the shaders are exactly what they were. Kept to a few instructions: the 6-lamp
 // interior shader (SLS2035) is near the slot count the driver refuses.
 #if (defined(RMAOS) || defined(MATERIAL_RULES)) && defined(REFL_MATERIAL_ON) && REFL_MATERIAL_ON
-float4 NVR_ReflMaterial : register(c212); // yz: the reflections' roughness = the map's/rule's x y + z (RoughnessOverrides: 1, 0 = material's) // x: 1 = this pass leaves its material in the alpha (pinned clear of every other object-shader constant; NVR_, not TESR_: ShaderRecord re-uploads every TESR_ constant when the shader binds, after the pass hook set it)
+float4 NVR_ReflMaterial : register(c212); // yz: the reflections' roughness = the map's/rule's x y + z (RoughnessOverrides: 1, 0 = material's) // x: 0 normal, 1 MaterialAware alpha, 2 RMAOS AO payload (4 + RmaosAmbient)
 float ReflMaterialAlpha(float alpha, float surfRough, float surfMetal) {
+    #if defined(RMAOS) && !defined(NVR_SLOT_TIGHT) && defined(LAMPS_DEFERRED) && LAMPS_DEFERRED == 2
+        if (NVR_ReflMaterial.x > 1.5f)
+            return (alpha >= 0.999f && RMAOS_ACTIVE) ? (4.0f + saturate(RmaosAmbient())) : alpha;
+    #endif
     #ifdef RMAOS
         const bool hasRmaos = RMAOS_ACTIVE;
     #else
@@ -309,19 +311,26 @@ float ReflMaterialAlpha(float alpha, float surfRough, float surfMetal) {
     #endif
     float roughness = saturate(rawRough * NVR_ReflMaterial.y + NVR_ReflMaterial.z);
     float encoded = 2.0f + metal * 0.25f + roughness * 0.24f;
-    return lerp(alpha, encoded, NVR_ReflMaterial.x * (alpha >= 0.999f ? 1.0f : 0.0f));
+    return lerp(alpha, encoded, saturate(NVR_ReflMaterial.x) * (alpha >= 0.999f ? 1.0f : 0.0f));
+}
+#elif defined(RMAOS) && !defined(NVR_SLOT_TIGHT) && defined(LAMPS_DEFERRED) && LAMPS_DEFERRED == 2
+float4 NVR_ReflMaterial : register(c212);
+float ReflMaterialAlpha(float alpha, float surfRough, float surfMetal) {
+    return (NVR_ReflMaterial.x > 1.5f && alpha >= 0.999f && RMAOS_ACTIVE) ? (4.0f + saturate(RmaosAmbient())) : alpha;
 }
 #else
 #define ReflMaterialAlpha(alpha, surfRough, surfMetal) (alpha)
 #endif
 
-// MaterialRules / _rmaos surfaces marked reflective (glossy rule with rough <= 0.50 & reflections >= 0.50, or _rmaos) promote GBufferV2 specular bit even on non-SPECULAR meshes.
+// MaterialRules / _rmaos surfaces marked reflective (genuinely glossy rough <= 0.30 or metal > 0, or _rmaos) promote GBufferV2 specular bit even on non-SPECULAR meshes.
 float ObjectRuleSpecBit() {
     #ifdef RMAOS
         if (RMAOS_ACTIVE) return 16.0f;
     #endif
     #ifdef MATERIAL_RULES
-        if (TESR_MaterialRule.x > 0.5f && TESR_MaterialRule.w >= 0.50f && TESR_MaterialRough.x >= 0.0f && TESR_MaterialRough.x <= 0.50f) return 16.0f;
+        if (TESR_MaterialRule.x > 0.5f && TESR_MaterialRule.w >= 0.50f &&
+            (TESR_MaterialRule.y > 0.0f || (TESR_MaterialRough.x >= 0.0f && TESR_MaterialRough.x <= 0.30f)))
+            return 16.0f;
     #endif
     return 0.0f;
 }
@@ -361,29 +370,43 @@ void BridgeSetup(float mask, float shine) {
 // Roughness from the normal map's gloss (alpha), scaled by [Shaders.PBR] Roughness; a material rule or an _rmaos map overrides it.
 // UNOFFICIAL 2026-11-05 VanillaBridge: where BridgeT > 0, towards the authored highlight's roughness (the rule fills only the gap).
 float getRoughness(float glossAmt) {
+    float r;
     #ifdef RMAOS
-        if (RMAOS_ACTIVE && !RMAOS_FADING) return BRIDGE_OVER_MAP(max(RmaosValue.r, 0.02f));
+        if (RMAOS_ACTIVE && !RMAOS_FADING) {
+            r = BRIDGE_OVER_MAP(max(RmaosValue.r, 0.02f));
+        } else
     #endif
-    float r = saturate(max(0.043, 1 - glossAmt) * TESR_PBRData.y);
-    #ifdef MATERIAL_RULES
-        [flatten] if (TESR_MaterialRule.x > 0.0f && TESR_MaterialRough.x >= 0.0f)
-            r = lerp(TESR_MaterialRough.x, TESR_MaterialRough.y, saturate(1.0f - glossAmt));
-    #endif
-    #ifdef NVR_VANILLA_BRIDGE
-        #ifdef VANILLA_BRIDGE_DIELECTRIC_MAX
-            #ifdef MATERIAL_RULES
-                const float rSafe = (TESR_MaterialRule.x > 0.0f && TESR_MaterialRough.x >= 0.0f) ? r : max(r, min(BridgeRough, 0.40f));
-            #else
-                const float rSafe = max(r, min(BridgeRough, 0.40f));
-            #endif
-            r = lerp(rSafe, BridgeRough, BridgeRoughW);
-        #else
-            r = lerp(r, BridgeRough, BridgeT);
+    {
+        r = saturate(max(0.043, 1 - glossAmt) * TESR_PBRData.y);
+        #ifdef MATERIAL_RULES
+            [flatten] if (TESR_MaterialRule.x > 0.0f && TESR_MaterialRough.x >= 0.0f)
+                r = lerp(TESR_MaterialRough.x, TESR_MaterialRough.y, saturate(1.0f - glossAmt));
         #endif
-    #endif
-    #ifdef RMAOS
-        if (RMAOS_ACTIVE) r = RMAOS_FADING ? lerp(r, max(RmaosValue.r, 0.02f), NVR_Rmaos.x) : max(RmaosValue.r, 0.02f);	// FadeIn
-        r = BRIDGE_OVER_MAP(r);	// UNOFFICIAL 2026-11-05 VanillaBridgeOverMaps (0 weight otherwise)
+        #ifdef NVR_VANILLA_BRIDGE
+            #ifdef MATERIAL_RULES
+                const bool hasDielRule = TESR_MaterialRule.x > 0.0f && TESR_MaterialRough.x >= 0.0f && TESR_MaterialRule.y <= 0.0f;
+                const float bridgeR = hasDielRule ? clamp(BridgeRough, TESR_MaterialRough.x, max(TESR_MaterialRough.y, TESR_MaterialRough.x)) : BridgeRough;
+            #else
+                const float bridgeR = BridgeRough;
+            #endif
+            #ifdef VANILLA_BRIDGE_DIELECTRIC_MAX
+                #ifdef MATERIAL_RULES
+                    const float rSafe = (TESR_MaterialRule.x > 0.0f && TESR_MaterialRough.x >= 0.0f) ? r : max(r, min(bridgeR, 0.40f));
+                #else
+                    const float rSafe = max(r, min(bridgeR, 0.40f));
+                #endif
+                r = lerp(rSafe, bridgeR, BridgeRoughW);
+            #else
+                r = lerp(r, bridgeR, BridgeT);
+            #endif
+        #endif
+        #ifdef RMAOS
+            if (RMAOS_ACTIVE) r = RMAOS_FADING ? lerp(r, max(RmaosValue.r, 0.02f), NVR_Rmaos.x) : max(RmaosValue.r, 0.02f);	// FadeIn
+            r = BRIDGE_OVER_MAP(r);	// UNOFFICIAL 2026-11-05 VanillaBridgeOverMaps (0 weight otherwise)
+        #endif
+    }
+    #if !defined(NVR_LIGHT_DEFERRED)
+        r = saturate(r * max(1.0f + TESR_PBRMath.w, 0.05f));
     #endif
     return r;
 }
@@ -589,9 +612,11 @@ float getMetalStrength() {
 
 float getDerivedMetallicGuess(float specMask, float greyness) {
     #ifdef MATERIAL_RULES
-        // A rule's "full" metal (chrome, brass) is metal whatever its colour; otherwise the guess at the rule's strength.
+        // A rule's "full" metal (2.0) is metal whatever its colour; "mask" metal (1.0) follows the gloss mask without chroma gate; else guess.
         [branch] if (TESR_MaterialRule.x > 0.0f)
-            return TESR_MaterialRule.z > 1.5f ? TESR_MaterialRule.y : saturate(greyness * lerp(TESR_PBRMetal.y, 1.0f, getMetalMask(specMask)) * TESR_MaterialRule.y);
+            return TESR_MaterialRule.z > 1.5f ? TESR_MaterialRule.y
+                : TESR_MaterialRule.z > 0.5f ? saturate(getMetalMask(specMask) * TESR_MaterialRule.y)
+                : saturate(greyness * lerp(TESR_PBRMetal.y, 1.0f, getMetalMask(specMask)) * TESR_MaterialRule.y);
     #endif
     return saturate(greyness * lerp(TESR_PBRMetal.y, 1.0f, getMetalMask(specMask)) * TESR_PBRMetal.x);
 }
@@ -600,25 +625,36 @@ float getDerivedMetallic(float specMask, float3 albedo) {
     float peak = max(max(albedo.r, albedo.g), albedo.b);
     float chroma = (peak - min(min(albedo.r, albedo.g), albedo.b)) / max(peak, 0.001f);
     float greyness = 1.0f - smoothstep(TESR_PBRMetal.z, max(TESR_PBRMetal.w, TESR_PBRMetal.z + 0.001f), chroma);
+    float m = 0.0f;
     #ifdef RMAOS
         // UNOFFICIAL 2026-10-28 MetalFromMap (c220 w): only then the map's metal. a tester: "metal in pbr doesn't seem to do anything anymore" --
         // NVR's generated maps carry the metal guess baked at World 0.5, so on every object with a map the Metal sliders did nothing.
-        [branch] if (RMAOS_ACTIVE && NVR_Rmaos.w > 0.5f) return RMAOS_FADING ? lerp(getDerivedMetallicGuess(specMask, greyness), RmaosValue.g, NVR_Rmaos.x) : RmaosValue.g;
+        [branch] if (RMAOS_ACTIVE && NVR_Rmaos.w > 0.5f) {
+            m = RMAOS_FADING ? lerp(getDerivedMetallicGuess(specMask, greyness), RmaosValue.g, NVR_Rmaos.x) : RmaosValue.g;
+        } else
     #endif
-    #if defined(ENV_FROM_DATA) && defined(NVR_SLOT_TIGHT)
-        // the 6-lamp OPT shader (SLS2035) sits at the slot count a driver refused (+7 slots, 2026-10-21): there the game's data REPLACES the
-        // guess while FromGameData is compiled in (the live switch off = no metal on its objects; restart for the guess there)
-        const float envMetal = saturate(NVR_EnvData.y * (ENV_HAS_MASK ? RmaosValue.g : lerp(specMask, 1.0f, NVR_EnvData.w))) * TESR_PBRMetal.x;
-        return RMAOS_ACTIVE ? (RMAOS_FADING ? lerp(envMetal, RmaosValue.g, NVR_Rmaos.x) : RmaosValue.g) : envMetal;
-    #endif
-    #ifdef ENV_FROM_DATA
-        // UNOFFICIAL 2026-11-09 FromGameData (see NVR_EnvData): the game's env-map data, the colour not looked at; a map's metal over it
-        [branch] if (NVR_EnvData.x > 0.5f) {
+    {
+        #if defined(ENV_FROM_DATA) && defined(NVR_SLOT_TIGHT)
+            // the 6-lamp OPT shader (SLS2035) sits at the slot count a driver refused (+7 slots, 2026-10-21): there the game's data REPLACES the
+            // guess while FromGameData is compiled in (the live switch off = no metal on its objects; restart for the guess there)
             const float envMetal = saturate(NVR_EnvData.y * (ENV_HAS_MASK ? RmaosValue.g : lerp(specMask, 1.0f, NVR_EnvData.w))) * TESR_PBRMetal.x;
-            return RMAOS_ACTIVE ? (RMAOS_FADING ? lerp(envMetal, RmaosValue.g, NVR_Rmaos.x) : RmaosValue.g) : envMetal;
-        }
+            m = RMAOS_ACTIVE ? (RMAOS_FADING ? lerp(envMetal, RmaosValue.g, NVR_Rmaos.x) : RmaosValue.g) : envMetal;
+        #elif defined(ENV_FROM_DATA)
+            // UNOFFICIAL 2026-11-09 FromGameData (see NVR_EnvData): the game's env-map data, the colour not looked at; a map's metal over it
+            [branch] if (NVR_EnvData.x > 0.5f) {
+                const float envMetal = saturate(NVR_EnvData.y * (ENV_HAS_MASK ? RmaosValue.g : lerp(specMask, 1.0f, NVR_EnvData.w))) * TESR_PBRMetal.x;
+                m = RMAOS_ACTIVE ? (RMAOS_FADING ? lerp(envMetal, RmaosValue.g, NVR_Rmaos.x) : RmaosValue.g) : envMetal;
+            } else {
+                m = getDerivedMetallicGuess(specMask, greyness);
+            }
+        #else
+            m = getDerivedMetallicGuess(specMask, greyness);
+        #endif
+    }
+    #if !defined(NVR_LIGHT_DEFERRED)
+        m = saturate(m * max(1.0f + TESR_PBRMath.z, 0.0f));
     #endif
-    return getDerivedMetallicGuess(specMask, greyness);
+    return m;
 }
 
 // The metal fades out with distance, from 60% of TESR_PBRExtraData.w to all of it (w 0: never). PBRShaders keeps w short of
@@ -629,21 +665,29 @@ float getMetalFade(float3 cameraRelativePos) {
 
 // Metal's roughness: satin where the mask is bare, polished where it is painted (the mask is no gloss map, see above).
 float getMetalRoughness(float specMask) {
+    float roughness;
     #ifdef RMAOS
-        if (RMAOS_ACTIVE && !RMAOS_FADING) return BRIDGE_OVER_MAP(max(RmaosValue.r, 0.02f));
+        if (RMAOS_ACTIVE && !RMAOS_FADING) {
+            roughness = BRIDGE_OVER_MAP(max(RmaosValue.r, 0.02f));
+        } else
     #endif
-    float roughness = lerp(TESR_PBRMetalLook.x, TESR_PBRMetalLook.y, getMetalMask(specMask));
-    #ifdef MATERIAL_RULES
-        // A rule's roughness range: its bare end where the mask is bare, its polished end where the mask is painted.
-        [flatten] if (TESR_MaterialRule.x > 0.0f && TESR_MaterialRough.x >= 0.0f)
-            roughness = lerp(TESR_MaterialRough.y, TESR_MaterialRough.x, getMetalMask(specMask));
-    #endif
-    #ifdef NVR_VANILLA_BRIDGE
-        roughness = lerp(roughness, min(roughness, BridgeRough), BridgeT * getMetalMask(specMask));	// UNOFFICIAL 2026-11-05 VanillaBridge: sharpen polished metal without flattening matte rust
-    #endif
-    #ifdef RMAOS
-        if (RMAOS_ACTIVE) roughness = RMAOS_FADING ? lerp(roughness, max(RmaosValue.r, 0.02f), NVR_Rmaos.x) : max(RmaosValue.r, 0.02f);	// FadeIn
-        roughness = BRIDGE_OVER_MAP(roughness);	// UNOFFICIAL 2026-11-05 VanillaBridgeOverMaps (0 weight otherwise)
+    {
+        roughness = lerp(TESR_PBRMetalLook.x, TESR_PBRMetalLook.y, getMetalMask(specMask));
+        #ifdef MATERIAL_RULES
+            // A rule's roughness range: its bare end where the mask is bare, its polished end where the mask is painted.
+            [flatten] if (TESR_MaterialRule.x > 0.0f && TESR_MaterialRough.x >= 0.0f)
+                roughness = lerp(TESR_MaterialRough.y, TESR_MaterialRough.x, getMetalMask(specMask));
+        #endif
+        #ifdef NVR_VANILLA_BRIDGE
+            roughness = lerp(roughness, min(roughness, BridgeRough), BridgeT * getMetalMask(specMask));	// UNOFFICIAL 2026-11-05 VanillaBridge: sharpen polished metal without flattening matte rust
+        #endif
+        #ifdef RMAOS
+            if (RMAOS_ACTIVE) roughness = RMAOS_FADING ? lerp(roughness, max(RmaosValue.r, 0.02f), NVR_Rmaos.x) : max(RmaosValue.r, 0.02f);	// FadeIn
+            roughness = BRIDGE_OVER_MAP(roughness);	// UNOFFICIAL 2026-11-05 VanillaBridgeOverMaps (0 weight otherwise)
+        #endif
+    }
+    #if !defined(NVR_LIGHT_DEFERRED)
+        roughness = saturate(roughness * max(1.0f + TESR_PBRMath.w, 0.05f));
     #endif
     return roughness;
 }
@@ -764,7 +808,7 @@ float3 getSurfaceIBL(float3 ambient, float3 f0, float roughness, float NdotV, fl
     }
     float3 env = localEnv;
     #ifdef NVR_LIVE_CUBE
-    [branch] if (TESR_EnvCube.x > 0.0f && skyValid > 0.0f && metallic > 0.20f) {
+    [branch] if (TESR_EnvCube.x > 0.0f && skyValid > 0.0f && metallic > 0.02f) {
         float4 live = LiveCube(getMetalSkyDirection(worldPos, worldNormal, upReflect), metalRough);
         float3 liveLin = LinSky(live.rgb);
         liveLin /= 1.0f + max(liveLin.r, max(liveLin.g, liveLin.b)) * 0.25f;
@@ -775,7 +819,7 @@ float3 getSurfaceIBL(float3 ambient, float3 f0, float roughness, float NdotV, fl
         const bool isIndoorIbl = TESR_PBRExtraData.y <= 1.0e-4f;
         float occW = isIndoorIbl ? lerp(1.0f, 0.88f, smoothstep(0.40f, 0.85f, metallic)) : 0.88f;
         float occ = lerp(1.0f, saturate((localLum * (isIndoorIbl ? 1.4f : 2.5f)) / max(liveLum * TESR_EnvCube.w, 1.0e-4f)), occW);
-        env = lerp(localEnv, liveLin * occ, TESR_EnvCube.x * live.a);
+        env = lerp(localEnv, liveLin * occ, TESR_EnvCube.x * live.a * smoothstep(0.05f, 0.35f, metallic));
     }
     #endif
     float3 iblOut = (1.0f - metallic) * dielKS * env;

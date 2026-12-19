@@ -57,7 +57,8 @@ float3 ACESFitted(float3 color)
 // Reinhard on luminance, blended toward per-channel Reinhard as the channels saturate (Jodie's variant).
 float3 tmReinhardJodie(float3 c)
 {
-    float y = luma(c);
+    c = max(c, 0.0f);
+    float y = max(luma(c), 0.0f);
     float3 squeezed = c / (1.0f + c);
     return lerp(c / (1.0f + y), squeezed, squeezed);
 }
@@ -123,7 +124,7 @@ float3 agxEotf(float3 c)
 {
     // UNOFFICIAL 2026-10-18: row vector times matrix. The GLSL original fills its matrices column by column, so mul(M, v) was the
     // transpose and tinted everything pink. Fix by Conor (testbed).
-    float3 outset = mul(c, agx_mat_inv);
+    float3 outset = max(mul(c, agx_mat_inv), 0.0f);
     return pows(outset, 2.2);
 }
 
@@ -167,6 +168,8 @@ float3 agx(float3 c)
 // Tone-maps the brightest channel; the colour ratios get a crosstalk transform that desaturates toward white as it brightens.
 float3 VTLottes(float3 c, float contrast, float b, float d, float shoulder, float crosstalk)
 {
+    c = max(c, 0.0f);
+    contrast = max(contrast, 1e-4f);
     float3 top = max(c.r, max(c.g, c.b));
     top = min(CMAX, max(EPS, top));
     float3 hue = min(CMAX, c / top);
@@ -175,16 +178,17 @@ float3 VTLottes(float3 c, float contrast, float b, float d, float shoulder, floa
     float floorCh = max(0.0, min(c.r, min(c.g, c.b)));
     top += min(top, floorCh);
     top *= 0.5;
-    top *= 1.0 + 1.666 * max(0, (top - weighted) / top);
+    top *= 1.0 + 1.666 * max(0, (top - weighted) / max(top, EPS));
 
     float3 zc = pows(top, contrast);
-    top = zc / (pows(zc, shoulder) * b + d);
+    top = zc / max(pows(zc, shoulder) * b + d, EPS);
 
     float xtalk = max(1.0, crosstalk);
     float sat = contrast;
-    float crossSat = contrast * (64.0 / xtalk);
+    float crossSat = max(contrast * (64.0 / xtalk), 1e-4f);
     hue = pows(abs(hue + 0.11) * 0.90909, sat / crossSat);
-    hue = lerp(hue, 1.0, pows(top, max(float3(1.0, 1.0, 1.0), float3(4.0, 3.0, 3.0) * xtalk) * 1.0 / top));
+    float3 safeTop = max(top, EPS);
+    hue = lerp(hue, 1.0, pows(saturate(safeTop), min(max(float3(1.0, 1.0, 1.0), float3(4.0, 3.0, 3.0) * xtalk) / safeTop, 80.0)));
     hue = pows(min(1.0, hue), crossSat);
     return top * hue;
 }
@@ -192,29 +196,34 @@ float3 VTLottes(float3 c, float contrast, float b, float d, float shoulder, floa
 // Lottes curve x^a / ((x^a)^d * b + c): the b and c that put midIn on midOut and hdrMax on 1.
 float ColToneB(float peakIn, float a, float d, float mIn, float mOut)
 {
-    return -((-pow(mIn, a) + (mOut * (pow(peakIn, a * d) * pow(mIn, a) - pow(peakIn, a) * pow(mIn, a * d) * mOut))
-              / (pow(peakIn, a * d) * mOut - pow(mIn, a * d) * mOut))
-             / (pow(mIn, a * d) * mOut));
+    float pAd = pow(peakIn, a * d);
+    float mAd = pow(mIn, a * d);
+    float denom1 = max(pAd * mOut - mAd * mOut, EPS);
+    float denom2 = max(mAd * mOut, EPS);
+    return -((-pow(mIn, a) + (mOut * (pAd * pow(mIn, a) - pow(peakIn, a) * mAd * mOut)) / denom1) / denom2);
 }
 float ColToneC(float peakIn, float a, float d, float mIn, float mOut)
 {
-    return (pow(peakIn, a * d) * pow(mIn, a) - pow(peakIn, a) * pow(mIn, a * d) * mOut)
-         / (pow(peakIn, a * d) * mOut - pow(mIn, a * d) * mOut);
+    float pAd = pow(peakIn, a * d);
+    float mAd = pow(mIn, a * d);
+    float denom = max(pAd * mOut - mAd * mOut, EPS);
+    return (pAd * pow(mIn, a) - pow(peakIn, a) * mAd * mOut) / denom;
 }
 // q = (a, d, b, c)
 float ColTone(float v, float4 q)
 {
-    float va = pow(v, q.x);
-    return va / (pow(va, q.y) * q.z + q.w);
+    float va = pow(max(v, 0.0), q.x);
+    return va / max(pow(va, q.y) * q.z + q.w, EPS);
 }
 
 float3 Lottes(float3 c, float contrast, float midOut, float midIn, float hdrMax, float shoulder)
 {
-    float peakIn = max(1.0, hdrMax * 50.0);
+    c = max(c, 0.0f);
     float a = max(0.01, contrast * 1.25);
-    float d = saturate(shoulder * 0.993);	// must stay under 1
+    float d = clamp(shoulder * 0.993, 0.01, 0.993);	// must stay under 1, and above 0 (UNOFFICIAL 2026-12-12 visual audit: ColToneB divides by 0 at d = 0)
     float mIn = max(0.01, midIn * 0.18);
     float mOut = max(0.01, midOut * 0.1818);
+    float peakIn = max(max(1.0, hdrMax * 50.0), mIn + 0.05);
 
     float b = ColToneB(peakIn, a, d, mIn, mOut);
     float k = ColToneC(peakIn, a, d, mIn, mOut);
@@ -227,15 +236,16 @@ float3 Lottes(float3 c, float contrast, float midOut, float midIn, float hdrMax,
     float floorCh = max(0.0, min(c.r, min(c.g, c.b)));
     top += min(top, floorCh);
     top *= 0.5;
-    top *= 1.0 + 1.666 * max(0, (top - weighted) / top);
+    top *= 1.0 + 1.666 * max(0, (top - weighted) / max(top, EPS));
 
     top = ColTone(top.x, float4(a, d, b, k));	// (.x: what the implicit truncation passed; top is grey, x = y = z; ends warning X3206)
 
     float sat = a;
-    float crossSat = a * 64.0;
+    float crossSat = max(a * 64.0, 1e-4f);
     float3 one = 1.0;
     hue = pows(abs(hue + 0.11) * 0.90909, sat / crossSat);
-    hue = lerp(hue, one, pow(abs(top), float3(4.0, 1.5, 1.5) * 1.0/top));	// (abs: free, top >= EPS here; ends warning X3571)
+    float3 safeTop = max(abs(top), EPS);
+    hue = lerp(hue, one, pow(saturate(safeTop), min(float3(4.0, 1.5, 1.5) / safeTop, 80.0)));
     hue = pows(min(1.0, hue), crossSat);
     return top * hue;
 }
@@ -243,27 +253,31 @@ float3 Lottes(float3 c, float contrast, float midOut, float midIn, float hdrMax,
 // Uchimura's GT curve for one channel: power toe, linear middle, exponential shoulder, joined with weights.
 float uchimuraCurve(float v, float maxOut, float slope, float start, float len, float toePow, float pedestal)
 {
+    maxOut = max(maxOut, 1e-4f);
+    slope = max(slope, 1e-4f);
+    start = clamp(start, 1e-4f, maxOut * 0.98f);
+    len = clamp(len, 1e-4f, 0.99f);
     float lenOut = ((maxOut - start) * len) / slope;
     float linEndIn = start + lenOut;
     float linEndOut = start + slope * lenOut;
-    float rate = (slope * maxOut) / (maxOut - linEndOut);
+    float rate = (slope * maxOut) / max(maxOut - linEndOut, 1e-4f);
 
     float lin = start + slope * (v - start);
-    float toe = start * pow(abs(v / start), toePow);	// (abs: free; was NaN below 0 and that part is faded out there; ends warning X3571)
-    float sh = maxOut - (maxOut - linEndOut) * exp(-rate * (v - linEndIn) / maxOut);
-    float toeW = 1 - smoothstep(0.0f, start, v);
-    float shW = (v < start + lenOut) ? 0 : 1;
-    float linW = 1 - toeW - shW;
+    float toe = start * pow(max(v / start, 0.0f), toePow);
+    float sh = maxOut - (maxOut - linEndOut) * exp(clamp(-rate * (v - linEndIn) / maxOut, -80.0f, 0.0f));
+    float toeW = 1.0f - smoothstep(0.0f, start, v);
+    float shW = (v < start + lenOut) ? 0.0f : 1.0f;
+    float linW = 1.0f - toeW - shW;
     return (float) (toe * toeW + lin * linW + sh * shW);
 }
 
 float3 tmUchimura(float3 c, float contrast, float brightness, float midIn, float hdrMax, float shoulder)
 {
-    float maxOut = 1.0 * brightness;
-    float slope = 1.0 * contrast;
-    float start = 0.22 * midIn;
-    float len = 0.4 * hdrMax;
-    float toePow = 1.0 + (0.333 * shoulder);
+    float maxOut = max(1.0 * brightness, 1e-4f);
+    float slope = max(1.0 * contrast, 1e-4f);
+    float start = clamp(0.22 * midIn, 1e-4f, maxOut * 0.98f);
+    float len = clamp(0.4 * hdrMax, 1e-4f, 0.99f);
+    float toePow = max(1.0 + (0.333 * shoulder), 1e-4f);
     float pedestal = 0.0;
     return float3(uchimuraCurve(c.r, maxOut, slope, start, len, toePow, pedestal),
                   uchimuraCurve(c.g, maxOut, slope, start, len, toePow, pedestal),
@@ -273,27 +287,29 @@ float3 tmUchimura(float3 c, float contrast, float brightness, float midIn, float
 // 1 - e^(-x p): the DICE shoulder's approach to its maximum.
 float tmRangePow(float x, float p)
 {
-    return 1.0 - pow(exp(-x), p);
+    return 1.0 - exp(-max(x, 0.0) * max(p, 1e-4));
 }
 
 float tmShoulder(float v, float top, float knee, float p)
 {
-    float rolled = knee + (top - knee) * tmRangePow((v - knee) / (top - knee), p);
+    float span = max(top - knee, 1e-4);
+    float rolled = knee + span * tmRangePow((v - knee) / span, p);
     return v <= knee ? v : rolled;
 }
 
 // DICE: a shoulder on luminance only, from shoulder% of the output maximum upward.
 float3 tmDice(float3 c, float contrast, float brightness, float hdrMax, float shoulder)
 {
-    float knee01 = shoulder * 0.01;
-    float p = contrast;
-    float nits = brightness;
+    c = max(c, 0.0f);
+    float knee01 = clamp(shoulder * 0.01, 0.0, 0.999);
+    float p = max(contrast, 1e-4);
+    float nits = max(brightness, 1e-4);
 
     float y = luma(c);
-    float top = hdrMax / nits;
+    float top = max(hdrMax / nits, 1e-4);
     float knee = knee01 * top;
     float yOut = tmShoulder(y, top, knee, p);
-    return c * (y != 0.0 ? yOut / y : 1.0);	// UNOFFICIAL 2026-10-22: black was 0/0 = NaN
+    return c * (abs(y) > 1e-8 ? yOut / y : 1.0);	// UNOFFICIAL 2026-10-22: black was 0/0 = NaN
 }
 
 

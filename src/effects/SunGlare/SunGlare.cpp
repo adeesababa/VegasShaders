@@ -81,8 +81,10 @@ bool SunGlareEffect::RunCover(IDirect3DDevice9* Device) {
 
 	IDirect3DSurface9* target = nullptr;
 	D3DVIEWPORT9 viewport = {};
+	DWORD savedScissor = FALSE;
 	Device->GetRenderTarget(0, &target);
 	Device->GetViewport(&viewport);
+	Device->GetRenderState(D3DRS_SCISSORTESTENABLE, &savedScissor);
 	SetCT();
 	Device->SetTexture(2, nullptr);	// the cover texture itself (the picture pass's s2) is the target here
 	UINT passes = 0;
@@ -101,6 +103,7 @@ bool SunGlareEffect::RunCover(IDirect3DDevice9* Device) {
 		}
 		Effect->End();
 	}
+	Device->SetRenderState(D3DRS_SCISSORTESTENABLE, savedScissor);
 	if (target) { Device->SetRenderTarget(0, target); target->Release(); }
 	Device->SetViewport(&viewport);
 	return SUCCEEDED(result);

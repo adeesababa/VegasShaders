@@ -53,15 +53,15 @@ vec3 colorGrade(vec3 color) {
     luminance.r = coloringCurve(luminance.r, pc.colorCurve.y);
     luminance.g = coloringCurve(luminance.g, pc.colorCurve.z);
     luminance.b = coloringCurve(luminance.b, pc.colorCurve.w);
-    luminance = pow(max(luminance, vec3(0.0)), vec3(1.0 / pc.effectGamma.x));
+    luminance = pow(max(luminance, vec3(0.0)), vec3(1.0 / max(pc.effectGamma.x, 1.0e-4)));
 
     vec3 luminancei = 1.0 - luminance;
     luminance = mix(luminance, luminancei, pc.coloringValues.y);
-    luminance.r = pow(abs(luminance.r), 1.0 / pc.effectGamma.y);
-    luminance.g = pow(abs(luminance.g), 1.0 / pc.effectGamma.z);
-    luminance.b = pow(abs(luminance.b), 1.0 / pc.effectGamma.w);
+    luminance.r = pow(abs(luminance.r), 1.0 / max(pc.effectGamma.y, 1.0e-4));
+    luminance.g = pow(abs(luminance.g), 1.0 / max(pc.effectGamma.z, 1.0e-4));
+    luminance.b = pow(abs(luminance.b), 1.0 / max(pc.effectGamma.w, 1.0e-4));
 
-    color = pows(color, 1.0 / pc.coloringData.y);
+    color = pows(color, 1.0 / max(pc.coloringData.y, 1.0e-4));
     vec3 color2 = color;
 
     if (luminance.r < 0.5)
@@ -107,7 +107,7 @@ vec3 colorGrade(vec3 color) {
     else
         color4 = (2.0 * luminance2 - 1.0) * (sqrt(max(color3, vec3(0.0))) - color3) + color3;
 
-    color4 = pows(color4, 1.0 / pc.coloringValues.w);
+    color4 = pows(color4, 1.0 / max(pc.coloringValues.w, 1.0e-4));
 
     return mix(color, color4, pc.coloringData.x);
 }
@@ -115,17 +115,18 @@ vec3 colorGrade(vec3 color) {
 // Sample a horizontal-strip LUT texture (LUT.frag's SampleLUT). N below 2: the colour passes through.
 vec3 sampleLUT(texture2D lut, vec3 color, float slotN) {
     if (slotN < 2.0) return color;
-    float b = color.b * (slotN - 1.0);
-    float bCell = floor(b);
-    float bFrac = fract(b);
+    vec3 c = clamp(color, vec3(0.0), vec3(1.0));
+    float b = c.b * (slotN - 1.0);
+    float bCell = min(floor(b), slotN - 2.0);
+    float bFrac = clamp(b - bCell, 0.0, 1.0);
 
     float invW = 1.0 / (slotN * slotN);
     float invH = 1.0 / slotN;
 
     vec2 uv1, uv2;
-    uv1.x = (bCell * slotN + color.r * (slotN - 1.0) + 0.5) * invW;
-    uv1.y = (color.g * (slotN - 1.0) + 0.5) * invH;
-    uv2.x = ((bCell + 1.0) * slotN + color.r * (slotN - 1.0) + 0.5) * invW;
+    uv1.x = (bCell * slotN + c.r * (slotN - 1.0) + 0.5) * invW;
+    uv1.y = (c.g * (slotN - 1.0) + 0.5) * invH;
+    uv2.x = ((bCell + 1.0) * slotN + c.r * (slotN - 1.0) + 0.5) * invW;
     uv2.y = uv1.y;
 
     return mix(textureLod(sampler2D(lut, NVR_SAMPLER(pc.samplerIndex)), uv1, 0.0).rgb,

@@ -60,5 +60,5 @@ float4 main(PS_INPUT IN) : COLOR0 {
     float fogT = saturate((IN.worldN_dist.w - ReflSunColor.w) * ReflAmbient.w);
     lit = lerp(lit, ReflSkyHorizon.rgb, fogT * 0.85f);
     lit = min(max(lit, 0.0f), 16.0f);
-    return float4(lit, 1.0f);
+    return float4(lit, clamp(IN.worldN_dist.w, 16.0f, 16384.0f));
 }

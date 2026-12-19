@@ -1,5 +1,4 @@
 #include "SkinBones.h"	// 2026-11-18: a skin's bone slots may be stale
-#include "ClothWind.h"	// UNOFFICIAL 2026-11-21: sync c248 tracking across ViewModelShadowMap constant restore
 #include "SunFadeDeferred.h"	// UNOFFICIAL 2026-11-21: static/dynamic split during DeferredFade
 #include "ShadowFaceCull.h"
 #include "Occlusion.h"	// UNOFFICIAL 2026-11-29 Occlusion: the grid prepared before the shadow maps
@@ -252,25 +251,13 @@ static bool RecentlyMoved(NiGeometry* geo, CasterMotion** out = nullptr) {
 	return motion.changed && SkinnedBoundFrame - motion.changed < MovingSettleFrames;
 }
 
-static bool IsWindClothCaster(NiGeometry* geo, NiShadeProperty* shade) {
-	if (!ClothWind::S.On || !ClothWind::Exterior || !geo || !shade) return false;
-	const UInt32 vtable = *(UInt32*)shade;
-	if (vtable != 0x10AE0D0 && vtable != 0x10B9910) return false;	// BSShaderPPLightingProperty, Lighting30ShaderProperty
-	NiSourceTexture** textures = ((BSShaderPPLightingProperty*)shade)->ppTextures[0];
-	const NiSourceTexture* diffuse = textures ? *textures : nullptr;
-	if (!diffuse || !diffuse->ddsPath1) return false;
-	auto it = ClothWind::ByTexture.find(diffuse);
-	if (it != ClothWind::ByTexture.end() && it->second.first == diffuse->ddsPath1) return it->second.second;
-	return ClothWind::IsClothTexture(diffuse->ddsPath1);
-}
-
 // A caster that moves: skinned geometry (people, creatures), controller-driven vertex animation (NiGeomMorpherController on
-// billowing tents/flags), ClothWind static cloth (tents/flags/banners), wind-blown SpeedTree leaves (all move without their transform
-// changing), and rigid geometry that moved lately (RecentlyMoved). RedrawActorsOnly draws them apart from the rest (RenderShadowCubeMap).
+// billowing tents/flags), wind-blown SpeedTree leaves (all move without their transform changing), and rigid geometry that
+// moved lately (RecentlyMoved). RedrawActorsOnly draws them apart from the rest (RenderShadowCubeMap).
 static bool IsMovingCaster(NiGeometry* geo, NiShadeProperty* shade, CasterMotion** motion = nullptr) {
 	if (motion) *motion = nullptr;
 	if (!geo) return false;
-	if (geo->skinInstance || geo->m_controller || IsWindClothCaster(geo, shade) || (shade && shade->m_eShaderType == NiShadeProperty::kProp_SpeedTreeLeaf)) return true;
+	if (geo->skinInstance || geo->m_controller || (shade && shade->m_eShaderType == NiShadeProperty::kProp_SpeedTreeLeaf)) return true;
 	return RecentlyMoved(geo, motion);
 }
 
@@ -329,7 +316,7 @@ static void CasterInputsKeep(NiGeometry* geo, NiShadeProperty* shade, NiMaterial
 	m.inHashOk = m.inGen == LeanGen && !memcmp(&geo->m_worldTransform, m.inWorld, sizeof(m.inWorld));
 }
 static bool AlwaysMovingCaster(NiGeometry* geo, NiShadeProperty* shade) {	// IsMovingCaster's first test (no CasterMotions entry), as there
-	return geo->skinInstance || geo->m_controller || IsWindClothCaster(geo, shade) || (shade && shade->m_eShaderType == NiShadeProperty::kProp_SpeedTreeLeaf);
+	return geo->skinInstance || geo->m_controller || (shade && shade->m_eShaderType == NiShadeProperty::kProp_SpeedTreeLeaf);
 }
 
 // UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, lamp-caster-check-compare-not-hash (b) + (c)): each lamp's list, by place in its geometry
@@ -495,7 +482,7 @@ static void PointShadowCasterState(ShadowSceneLight* light, UInt64& hash, bool& 
 		CasterMotion* motion = nullptr;
 		bool moving;
 		if (kept && geo) {	// CasterListCache: this lamp's entry for the caster at this place in its list, looked up only when it changed
-			const bool alwaysMoving = geo->skinInstance || geo->m_controller || IsWindClothCaster(geo, shade) || (shade && shade->m_eShaderType == NiShadeProperty::kProp_SpeedTreeLeaf);	// as IsMovingCaster: no entry
+			const bool alwaysMoving = geo->skinInstance || geo->m_controller || (shade && shade->m_eShaderType == NiShadeProperty::kProp_SpeedTreeLeaf);	// as IsMovingCaster: no entry
 			if (keptAt < kept->casters.size() && kept->casters[keptAt].first == geo) motion = kept->casters[keptAt].second;
 			else {
 				motion = alwaysMoving ? nullptr : &CasterMotions[geo];
@@ -713,6 +700,7 @@ static int CubeSkipModel = -1;
 static bool CubeCullAllowed = false;	// set by RenderShadowMaps around one lamp's draws
 static bool ForwardWasActive = false;	// PointShadowForward::Active as Publish left it last frame (Begin clears it before the loop)
 static bool CubeCulledAny = false;		// RenderShadowCubeMap left a face out
+static uint8_t CubeLastDirtyFaces = 63;
 static unsigned statFacesCulled[3] = {};
 
 // UNOFFICIAL 2026-10-18 diagnostic (intshadow): a lamp cube face that no on-screen pixel can look up -- its pyramid (the lamp and
@@ -965,7 +953,7 @@ NiNode* ShadowManager::GetRefNode(TESObjectREFR* Ref, ShadowsExteriorEffect::For
 	// The form filter runs before GetNode() and the extra-data walk below, both of which are the
 	// expensive part of this function. Called once per reference per cascade, so a reference the
 	// filter rejects should cost only the flag test and the switch.
-	if (!FormKindCastsShadows(Ref->baseForm->formType, Forms)) return nullptr;
+	if (!Ref->baseForm || !FormKindCastsShadows(Ref->baseForm->formType, Forms)) return nullptr;
 
 	// GetNode() is a plain pointer read, so it stays here. The refraction test is NOT: it calls
 	// into the engine to walk the reference's extra-data list. Callers apply IsRefracting()
@@ -1111,10 +1099,11 @@ void ShadowManager::AccumChildren(NiAVObject* Root, ShadowsExteriorEffect::Forms
 			if (Planes) {
 				if (isLand || isLOD) {
 					BSMultiBoundNode* mbNode = child->IsMultiBoundNode();
+					const bool hasMultiBound = mbNode && mbNode->spMultiBound && mbNode->spMultiBound->spShape;
 #if NVR_TEST_TOOLS
-					if (OrthoProbe::Recording && isLand && !isLOD) { if (mbNode) OP_LAND(8); if (mbNode && !mbNode->spMultiBound->spShape->WithinFrustum(*Planes)) OP_LAND(9); }	// 8 multibound, 9 outside
+					if (OrthoProbe::Recording && isLand && !isLOD) { if (mbNode) OP_LAND(8); if (hasMultiBound && !mbNode->spMultiBound->spShape->WithinFrustum(*Planes)) OP_LAND(9); }	// 8 multibound, 9 outside
 #endif
-					const bool outside = mbNode && !mbNode->spMultiBound->spShape->WithinFrustum(*Planes);
+					const bool outside = hasMultiBound && !mbNode->spMultiBound->spShape->WithinFrustum(*Planes);
 					if (outside) continue;
 				}
 				else if (!child->WithinFrustum(Planes)) {
@@ -1156,7 +1145,7 @@ void ShadowManager::RenderAccums() {
 			SunShadowMinRadius);
 	}
 	else if (CubeShadowUseGpu && !SuppressGpuSunShadows &&
-		!RenderPass::BindDiffuse && !RenderPass::BindGlow && !RenderPass::FlipCull && RenderPass::LayerMode == 0 &&
+		!RenderPass::BindDiffuse && !RenderPass::BindGlow && RenderPass::LayerMode == 0 &&
 		TheShaderManager && TheShaderManager->Effects.ShadowsExteriors) {
 		GpuDrivenWorld::RenderCubeShadowPass(
 			TheRenderManager->device,
@@ -1616,6 +1605,7 @@ bool ShadowManager::RenderShadowCubeMap(ShadowSceneLight** Lights, UInt32 LightI
 	const bool cullFaces = CubeCullAllowed && Layer != CubeLayer::StaticOnly;	// UNOFFICIAL CubeFaceViewCull (above)
 	const bool faceSkip = Layer == CubeLayer::MovingOnto && (TheSettingManager->SettingsMain.Main.CubeFaceCopySkip || cullFaces);
 	const bool copySkip = TheSettingManager->SettingsMain.Main.CubeFaceCopySkip;
+	CubeLastDirtyFaces = 63u;
 	if (Layer == CubeLayer::StaticOnly)
 		StaticCubeSerials[fx->Textures.ShadowCubeMapStaticTexture[LightIndex]] = ++StaticCubeSerialNext;	// its contents change now
 	if (!faceSkip) ForgetLiveFaces(LightIndex);	// a whole redraw, or the copies and draws below without the records
@@ -1644,8 +1634,11 @@ bool ShadowManager::RenderShadowCubeMap(ShadowSceneLight** Lights, UInt32 LightI
 	fx->Constants.Data.z = cubeRange;
 	D3DXMATRIX faceView, faceProj;
 	D3DXVECTOR3 lookAt, upDir, camDir;
-	// UNOFFICIAL: clip geometry touching an embedded outdoor light origin (<= 8 units) without clipping burn barrels or nearby props.
-	const float cubeNear = TheShaderManager->GameState.isExterior ? (std::min)(8.0f, cubeRange * 0.05f) : 0.1f;
+	// UNOFFICIAL: clip geometry touching an embedded light origin (<= 8 units) without clipping nearby props;
+	// also gives indoor cube maps ~80x better depth precision than 0.1f.
+	const float cubeNear = TheShaderManager->GameState.isExterior
+		? (std::min)(8.0f, cubeRange * 0.05f)
+		: (std::min)(8.0f, cubeRange * 0.04f);
 	D3DXMatrixPerspectiveFovRH(&faceProj, D3DXToRadian(90.0f), 1.0f, cubeNear, cubeRange);
 	// UNOFFICIAL CubeFaceViewCull: the faces that can be seen this frame (all six unless culling applies to this draw)
 	unsigned char viewFaces = 63;
@@ -1665,15 +1658,23 @@ bool ShadowManager::RenderShadowCubeMap(ShadowSceneLight** Lights, UInt32 LightI
 	static const CubeState blendStates[] = { { D3DRS_ALPHABLENDENABLE, FALSE }, { D3DRS_ALPHATESTENABLE, FALSE }, { D3DRS_ALPHAREF, 0 }, { D3DRS_ALPHAFUNC, D3DCMP_ALWAYS } };
 	for (const CubeState& s : depthStates)
 		rs->SetRenderState(s.type, s.value, RenderStateArgs);
-	// UNOFFICIAL 2026-10-29 [Shaders.ShadowsInteriors.Main] TwoSidedCasters (live; user: lamp shadows "that seem to trace the inside
-	// of a mesh", rings under cups and glasses): each caster drew with its own cull mode (RenderPass::RenderGeometry), and the cube
-	// faces are mirrored (lookup (1, 1, -1), ShadowCubeMap.vso), so the side kept was the one turned AWAY from the lamp: the map held
-	// a cup's inner walls and the underside of its bottom (at the table's height, lost in the bias), and the shadow came out as a ring.
-	// Double-sided, as the sun's maps (TwoSidedCasters there): the face nearest the lamp wins the depth test. Off: as before.
-	struct TwoSidedScope {
-		explicit TwoSidedScope(bool on) { RenderPass::TwoSided = on; }
-		~TwoSidedScope() { RenderPass::TwoSided = false; }
-	} twoSidedScope(ShadowLean ? TwoSidedCastersOnce() : TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Main", "TwoSidedCasters") != 0);	// (2026-11-30 LeanHooks: TwoSidedCastersOnce)
+	// UNOFFICIAL 2026-10-29 [Shaders.ShadowsInteriors.Main] TwoSidedCasters; 2026-12-18 RH cubemap cull fix:
+	// Cube faces use D3DXMatrixLookAtRH + D3DXMatrixPerspectiveFovRH (mirrored X vs FNV's LH world; sampled with (1, 1, -1)),
+	// which reverses screen-space triangle winding. With TwoSidedCasters false, flipping single-sided cull (RenderPass::FlipCull
+	// on D3D9 fallback passes and NVR_EXT_CULL_FRONT in GpuDrivenWorld) keeps front faces facing the lamp (solid walls/cups) while
+	// culling inner backfaces (so single-sided lamp domes/globes let light out instead of casting solid spheres).
+	struct CubeCullScope {
+		bool prevTwoSided, prevFlipCull;
+		explicit CubeCullScope(bool twoSided)
+			: prevTwoSided(RenderPass::TwoSided), prevFlipCull(RenderPass::FlipCull) {
+			RenderPass::TwoSided = twoSided;
+			RenderPass::FlipCull = !twoSided;
+		}
+		~CubeCullScope() {
+			RenderPass::TwoSided = prevTwoSided;
+			RenderPass::FlipCull = prevFlipCull;
+		}
+	} cubeCullScope(ShadowLean ? TwoSidedCastersOnce() : TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Main", "TwoSidedCasters") != 0);	// (2026-11-30 LeanHooks: TwoSidedCastersOnce)
 	for (const CubeState& s : blendStates)
 		rs->SetRenderState(s.type, s.value, RenderStateArgs);
 
@@ -1867,6 +1868,7 @@ bool ShadowManager::RenderShadowCubeMap(ShadowSceneLight** Lights, UInt32 LightI
 	// hold the copy (above). A failed copy draws nothing more; the caller redraws the lamp whole (which forgets the records).
 	unsigned char drawFaces = 63;
 	if (faceSkip) {
+		CubeLastDirtyFaces = 0;
 		drawFaces = 0;
 		for (const CubeCaster& caster : cubeCasters) drawFaces |= caster.faces;
 		const void* liveTex = fx->Textures.ShadowCubeMapTexture[LightIndex];
@@ -1889,10 +1891,11 @@ bool ShadowManager::RenderShadowCubeMap(ShadowSceneLight** Lights, UInt32 LightI
 #endif
 				continue;
 			}
+			CubeLastDirtyFaces |= (uint8_t)(1u << Face);
 			IDirect3DSurface9* from = fx->Textures.ShadowCubeMapStaticSurface[LightIndex][Face];
 			IDirect3DSurface9* to = fx->Textures.ShadowCubeMapSurface[LightIndex][Face];
 			record.pure = false;
-			if (!from || !to || !staticSerial || FAILED(dev->StretchRect(from, NULL, to, NULL, D3DTEXF_NONE))) { ForgetLiveFaces(LightIndex); return false; }
+			if (!from || !to || !staticSerial || FAILED(dev->StretchRect(from, NULL, to, NULL, D3DTEXF_NONE))) { ForgetLiveFaces(LightIndex); CubeLastDirtyFaces = (uint8_t)viewFaces; return false; }
 			if (draws) statFacesDrawn++;
 			else {
 				statFacesCopied++;
@@ -1904,6 +1907,7 @@ bool ShadowManager::RenderShadowCubeMap(ShadowSceneLight** Lights, UInt32 LightI
 	else if (Layer == CubeLayer::MovingOnto) statFacesOldPath += 6;
 	if (cullFaces) {
 		drawFaces &= viewFaces;
+		if (!faceSkip) CubeLastDirtyFaces = (uint8_t)drawFaces;
 		const int kind = Layer == CubeLayer::All ? 0 : 2;
 		for (int face = 0; face < 6; face++) if (!((viewFaces >> face) & 1)) statFacesCulled[kind]++;
 #if NVR_TEST_TOOLS
@@ -2139,6 +2143,14 @@ namespace SunLayers {
 		if (layer.texture) { layer.texture->Release(); layer.texture = nullptr; }
 		layer.size = 0;
 		layer.valid = false;
+	}
+
+	static void OnDeviceLost() {
+		for (int i = 0; i < 4; i++) Release(Layers[i]);
+		if (Depth) { Depth->Release(); Depth = nullptr; }
+		DepthSize = 0;
+		if (Composite) { Composite->Release(); Composite = nullptr; }
+		CompileFailed = false;
 	}
 
 	static bool Ensure(IDirect3DDevice9* Device, Layer& layer, UINT size) {
@@ -2514,7 +2526,12 @@ void ShadowManager::RenderShadowMaps() {
 	}
 	// early out in case shadow rendering is not required
 	const bool reflWorldCubeOn = TheShaderManager->Effects.Reflections && TheShaderManager->Effects.Reflections->WorldCubeWanted() && ReflCubeVertex && ReflCubePixel;
-	if (!sunShadowsOn && !lampShadowsOn && !flashlightMapOn && !TheShaderManager->orthoRequired && !TheShaderManager->orthoSkyRequired || !ShadowShadersLoaded) {
+	// UNOFFICIAL 2026-12-12 (visual audit): outdoor lamp shadows are a reason to stay too. With the sun shadows off on a dry night nothing
+	// else wanted a map, so this left before the lamp section and outdoor lamps cast no shadows (they came back in rain, which wants the
+	// ortho map). Same test as the lamp section below.
+	const bool extLampMapsOn = exteriorCell && fx->Enabled && !RtLampShadows::ExteriorReplacing() &&
+		((TheShaderManager->GameState.isDayTime > 0.5) ? extCfg->UsePointShadowsDay : extCfg->UsePointShadowsNight);
+	if (!sunShadowsOn && !lampShadowsOn && !extLampMapsOn && !flashlightMapOn && !TheShaderManager->orthoRequired && !TheShaderManager->orthoSkyRequired || !ShadowShadersLoaded) {
 		// (2026-11-24 review) No shadow map is wanted this frame: the reflection world cubemap alone, through its own small setup,
 		// instead of running this whole pass's setup (scene, stencil, player flags, the lamp section) for one cube face.
 		if (reflWorldCubeOn && ShadowShadersLoaded && Player->parentCell) RenderReflectionCubeAlone(castLamps, nearLamps);
@@ -2923,57 +2940,73 @@ void ShadowManager::RenderShadowMaps() {
 					static const char* const reasonNames[] = { "max age", "sun moved", "camera moved" };
 					if (update) cascadeWhy[i] = reasonNames[reason];
 				}
-				else if (cachedCascade && !byChange && !ForceAllCascades && !update && D3DXVec3LengthSq(&CascadeRefreshForward[i]) > 0.25f) {
-					const D3DXVECTOR3 camera = WorldSceneGraph->camera->m_worldTransform.pos.toD3DXVEC3();
-					const D3DXVECTOR3 forward(TheRenderManager->CameraForward.x, TheRenderManager->CameraForward.y, TheRenderManager->CameraForward.z);
-					const D3DXVECTOR4& sphere = sm->ShadowMapCascadeCenterRadius;
-					const D3DXVECTOR3 moved = camera - CascadeRefreshCamera[i], turned = forward - CascadeRefreshForward[i];
-					const float moveDist = D3DXVec3Length(&moved);
-					const float drift = moveDist + D3DXVec3Length(&turned) * sqrtf(sphere.x * sphere.x + sphere.y * sphere.y + sphere.z * sphere.z);
-					const float turnDot = D3DXVec3Dot(&forward, &CascadeRefreshForward[i]);
-					if (drift > 0.14f * sphere.w || (i >= MapFar && moveDist > 512.0f) || turnDot < 0.96f) {
-						update = true;
-						cascadeWhy[i] = "camera move";
+				static UInt32 sLastCachedFrame[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+				static UInt32 sCachedReasonCounts[4][7] = {};
+				static UInt32 sCachedReasonFrames = 0;
+				const UInt32 curFrameNum = TheFrameRateManager ? TheFrameRateManager->FrameNumber : FrameCounter;
+				const UInt32 framesSinceCached = (sLastCachedFrame[i] == 0xFFFFFFFFu) ? 9999u : (curFrameNum - sLastCachedFrame[i]);
+				const bool alreadyDrawnThisFrame = cachedCascade && !ForceAllCascades && sLastCachedFrame[i] == curFrameNum;
+				int cachedReason = -1; // 0=sched, 1=forced, 2=camMove, 3=outerGrid, 4=outerCasters, 5=outerStream, 6=character
+				if (alreadyDrawnThisFrame) {
+					update = false;
+				} else if (update) {
+					cachedReason = ForceAllCascades ? 1 : 0;
+				}
+				if (!alreadyDrawnThisFrame && cachedCascade && !byChange && !ForceAllCascades && !update && D3DXVec3LengthSq(&CascadeRefreshForward[i]) > 0.25f) {
+					const UInt32 camCooldown = (i >= MapLod) ? 8u : ((i == MapFar) ? 4u : 2u);
+					if (framesSinceCached >= camCooldown) {
+						const D3DXVECTOR3 camera = WorldSceneGraph->camera->m_worldTransform.pos.toD3DXVEC3();
+						const D3DXVECTOR3 forward(TheRenderManager->CameraForward.x, TheRenderManager->CameraForward.y, TheRenderManager->CameraForward.z);
+						const D3DXVECTOR4& sphere = sm->ShadowMapCascadeCenterRadius;
+						const D3DXVECTOR3 moved = camera - CascadeRefreshCamera[i], turned = forward - CascadeRefreshForward[i];
+						const float moveDist = D3DXVec3Length(&moved);
+						const float drift = moveDist + D3DXVec3Length(&turned) * sqrtf(sphere.x * sphere.x + sphere.y * sphere.y + sphere.z * sphere.z);
+						const float turnDot = D3DXVec3Dot(&forward, &CascadeRefreshForward[i]);
+						if (drift > 0.14f * sphere.w || (i >= MapFar && moveDist > 512.0f) || turnDot < 0.96f) {
+							update = true;
+							cascadeWhy[i] = "camera move";
+							cachedReason = 2;
+						}
 					}
 				}
 				static uint32_t sOuterShadowGen[4] = {};
-				static uint32_t sOuterGridGen[4] = {};
-				static uint32_t sOuterCasterGen[4] = {};
 				static UInt32 sOuterShadowFrame[4] = {};
 				static bool sPrevOuterActive[4] = {};
 				const bool outerActiveNow = OuterRingLod::IsObjClipActive();
-				if (cachedCascade && !update && i >= MapMiddle) {
+				if (!alreadyDrawnThisFrame && cachedCascade && !update && i >= MapMiddle) {
 					const uint32_t outerGen = OuterRingLod::GetShadowGeneration();
-					const uint32_t gridGen = OuterRingLod::GetGridMoveGeneration();
-					const uint32_t casterGen = OuterRingLod::GetCasterGeneration();
 					const bool toggled = (outerActiveNow != sPrevOuterActive[i]);
-					if (i <= MapFar && gridGen != sOuterGridGen[i]) {
-						update = true;
-						cascadeWhy[i] = "outer grid";
-					} else if (i <= MapFar && casterGen != sOuterCasterGen[i]) {
-						update = true;
-						cascadeWhy[i] = "outer casters";
-					} else if (toggled || (outerGen != sOuterShadowGen[i] && (UInt32)(FrameCounter - sOuterShadowFrame[i]) >= 4u)) {
+					const UInt32 streamCooldown = (i >= MapFar) ? 8u : 4u;
+					if (toggled || (outerGen != sOuterShadowGen[i] && (UInt32)(FrameCounter - sOuterShadowFrame[i]) >= streamCooldown)) {
 						update = true;
 						cascadeWhy[i] = "outer stream";
+						cachedReason = 5;
 					}
 				}
 				if (update) {
 					sOuterShadowGen[i] = OuterRingLod::GetShadowGeneration();
-					sOuterGridGen[i] = OuterRingLod::GetGridMoveGeneration();
-					sOuterCasterGen[i] = OuterRingLod::GetCasterGeneration();
 					sOuterShadowFrame[i] = FrameCounter;
 					sPrevOuterActive[i] = outerActiveNow;
 					SunStats.Scheduled[i]++;
 				}
-				else if (cachedCascade && (CascadeHadMover[i] || MoversInCascade(i, sm, innerDepth))) {
-					update = true;
-					SunStats.ForCharacters[i]++;
-					cascadeWhy[i] = "character";
-					if (byChange) SunCacheReasons[i][3]++;
+				else if (!alreadyDrawnThisFrame && cachedCascade) {
+					// Throttle mover-triggered redraws on distant cascades (MapFar: >=4 frames, MapLod: >=16 frames)
+					// so wandering distant NPCs/creatures cannot trigger 60 Hz full-map redraw storms.
+					const UInt32 moverCooldown = (i >= MapLod) ? 16u : ((i == MapFar) ? 4u : 1u);
+					if (framesSinceCached >= moverCooldown && (CascadeHadMover[i] || MoversInCascade(i, sm, innerDepth))) {
+						update = true;
+						SunStats.ForCharacters[i]++;
+						cascadeWhy[i] = "character";
+						cachedReason = 6;
+						if (byChange) SunCacheReasons[i][3]++;
+					}
 				}
 				if (byChange && cachedCascade) { if (update) CascadeAge[i] = 0; else { CascadeAge[i]++; SunCacheReasons[i][4]++; } }
 				if (update) {
+					if (cachedCascade) {
+						sLastCachedFrame[i] = curFrameNum;
+						if (cachedReason >= 0 && cachedReason < 7) sCachedReasonCounts[i][cachedReason]++;
+					}
 					updatedCascades |= 1u << i;
 					if (updatePeriod == 1 && !cachedCascade) freshCascades |= 1u << i;
 					if (!strcmp(cascadeWhy[i], "kept")) cascadeWhy[i] = ForceAllCascades ? "forced" : "schedule";
@@ -3000,12 +3033,23 @@ void ShadowManager::RenderShadowMaps() {
 						sm->ShadowMapCascadeCenterRadius.y -= difference.y;
 						sm->ShadowMapCascadeCenterRadius.z -= difference.z;
 					}
-
+				}
+				if (GpuTimer::Enabled && i == MapLod && ++sCachedReasonFrames >= 240) {
+					Logger::Log("SUN CACHE REASONS (240f) M[sch=%u frc=%u cam=%u grd=%u cst=%u stm=%u chr=%u] F[sch=%u frc=%u cam=%u grd=%u cst=%u stm=%u chr=%u] L[sch=%u frc=%u cam=%u grd=%u cst=%u stm=%u chr=%u]",
+						sCachedReasonCounts[1][0], sCachedReasonCounts[1][1], sCachedReasonCounts[1][2], sCachedReasonCounts[1][3], sCachedReasonCounts[1][4], sCachedReasonCounts[1][5], sCachedReasonCounts[1][6],
+						sCachedReasonCounts[2][0], sCachedReasonCounts[2][1], sCachedReasonCounts[2][2], sCachedReasonCounts[2][3], sCachedReasonCounts[2][4], sCachedReasonCounts[2][5], sCachedReasonCounts[2][6],
+						sCachedReasonCounts[3][0], sCachedReasonCounts[3][1], sCachedReasonCounts[3][2], sCachedReasonCounts[3][3], sCachedReasonCounts[3][4], sCachedReasonCounts[3][5], sCachedReasonCounts[3][6]);
+					memset(sCachedReasonCounts, 0, sizeof(sCachedReasonCounts));
+					sCachedReasonFrames = 0;
 				}
 
-				std::string message = "ShadowManager::RenderShadowMap ";
-				message += std::to_string(i);
-				shadowMapTimer.LogTime(message.c_str());
+				static const char* const kCascadeNames[4] = {
+					"ShadowManager::RenderShadowMap 0",
+					"ShadowManager::RenderShadowMap 1",
+					"ShadowManager::RenderShadowMap 2",
+					"ShadowManager::RenderShadowMap 3",
+				};
+				shadowMapTimer.LogTime(i < 4 ? kCascadeNames[i] : "ShadowManager::RenderShadowMap ?");
 			}
 			// UNOFFICIAL 2026-11-01 frame journal: the cached / staggered cascades' redraws (the near one, drawn every frame, only when not)
 			if ((updatedCascades & ~1u) || !(updatedCascades & 1u))	// (2026-11-01: always, for the in-memory ring of the FLASH / REPORT dumps)
@@ -3352,7 +3396,7 @@ void ShadowManager::RenderShadowMaps() {
 			dataConst->z = 1; // plain depth, as the ortho map
 			fx->Constants.ShadowViewProj = ambientLight->GridSunViewProj(sunDir);
 			// With the colour shader: every pass draws depth + the caster's colour (its diffuse texture) into two targets.
-			const bool colour = ShadowGridColorPixel && ambientLight->gridSunColorSurface;
+			const bool colour = ShadowGridColorPixel && ambientLight->gridColorReady && ambientLight->gridSunColorSurface;
 			RenderPass* passes[] = { geometryPass, alphaPass, skinnedGeoPass, speedTreePass, terrainLODPass };
 			ShaderRecordPixel* saved[5] = {};
 			ShaderRecordPixel* savedSkinnedAlpha = nullptr;
@@ -3577,12 +3621,12 @@ void ShadowManager::RenderShadowMaps() {
 			now.partial = CubeCulledAny;	// UNOFFICIAL CubeFaceViewCull: redrawn next frame whatever happens
 			slots[i] = now;
 			BeatSeries::Add(BeatSeries::LiveCubeDraws);	// UNOFFICIAL 2026-11-11
-			if (i < 64) ShadowAtlas::LiveRedrawn[i] = true;	// UNOFFICIAL 2026-10-30 ShadowAtlas: its tile is converted again
+			if (i < 64 && CubeLastDirtyFaces != 0) ShadowAtlas::LiveRedrawn[i] = true;	// UNOFFICIAL 2026-10-30 ShadowAtlas: its tile is converted again
 			if (GpuTimer::Enabled) { statRedrawn++; statReasons[(int)why]++; }
 
-			std::string message = "ShadowManager::RenderShadowCubeMap ";
-			message += std::to_string(i);
-			shadowMapTimer.LogTime(message.c_str());
+			char cubeMsg[48];
+			snprintf(cubeMsg, sizeof(cubeMsg), "ShadowManager::RenderShadowCubeMap %u", i);
+			shadowMapTimer.LogTime(cubeMsg);
 		}
 		scheduleFrame++;
 		// UNOFFICIAL 2026-10-29 ShadowPool (core/ShadowPool.h): static cube maps for the next lamps of the ranking, drawn a few a frame.
@@ -3593,14 +3637,21 @@ void ShadowManager::RenderShadowMaps() {
 			const int spare = ShadowCubeMapsMax - 1;	// its static entries hold each pool cube while it is drawn
 			static bool spareWarned = false;
 			if (!want || exteriorCell || !PointShadowForward::UsesAllSlots(exteriorCell)) {
-				if (!want && !ShadowPool::Cubes.empty()) ShadowPool::Release();
+				if (!want && !ShadowPool::Cubes.empty()) {
+					for (const ShadowPool::Cube& c : ShadowPool::Cubes) StaticCubeSerials.erase(c.texture);
+					ShadowPool::Release();
+				}
 			}
 			else if (shadowedSlots >= spare) {
 				if (!spareWarned) { spareWarned = true; Logger::Log("[WARNING] UNOFFICIAL ShadowPool: needs [Shaders.ShadowsInteriors.Main] LightPoints below %d (it draws through the last slot): off", spare); }
 			}
 			else if (fx->CubeMapSizeCreated && fx->EnsureStaticCubeMap(spare)) {
 				ShadowPool::Frame++;
-				if (ShadowPool::MadeSize != fx->CubeMapSizeCreated) { ShadowPool::Release(); ShadowPool::MadeSize = fx->CubeMapSizeCreated; }
+				if (ShadowPool::MadeSize != fx->CubeMapSizeCreated) {
+					for (const ShadowPool::Cube& c : ShadowPool::Cubes) StaticCubeSerials.erase(c.texture);
+					ShadowPool::Release();
+					ShadowPool::MadeSize = fx->CubeMapSizeCreated;
+				}
 				// UNOFFICIAL 2026-11-11 SkipOwnFixture: the pool's still maps were keyed by lamp position and reach only; the switch, its
 				// distance and the cell's fixture list are part of the key now, so a change redraws them (with ShadowHold each is shown
 				// until its redraw). Off: the key is 0 for every map, as before.
@@ -3637,6 +3688,11 @@ void ShadowManager::RenderShadowMaps() {
 					if (!source) continue;
 					const float radius = source->Spec.r * intCfg->LightRadiusMult;	// as the slot loop
 					const NiPoint3& at = source->m_worldTransform.pos;
+					// Check draw budget before calling EntryFor so an uncached light cannot evict a valid cached interior cube map when budget == 0.
+					if (budget <= 0 && ShadowPool::ByLight.find(light) == ShadowPool::ByLight.end()) {
+						if (GpuTimer::Enabled) ShadowPool::StatWaiting++;
+						continue;
+					}
 					const int index = ShadowPool::EntryFor(light, fx->CubeMapSizeCreated, want);
 					if (index < 0) continue;
 					ShadowPool::Cube& cube = ShadowPool::Cubes[index];
@@ -3965,6 +4021,13 @@ void ShadowManager::BlurShadowAtlas(unsigned cascadeMask) {
 	state->SetRenderState(D3DRS_SCISSORTESTENABLE, oldScissorEnabled, RenderStateArgs);
 	state->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE, RenderStateArgs);
 	state->SetRenderState(D3DRS_ZWRITEENABLE, D3DZB_TRUE, RenderStateArgs);
+}
+
+void ShadowManager::OnDeviceLost() {
+	SunLayers::OnDeviceLost();
+	for (const ShadowPool::Cube& c : ShadowPool::Cubes) StaticCubeSerials.erase(c.texture);
+	ShadowPool::Release();
+	ShadowPool::Failed = false;
 }
 
 // RenderReflectionCubeAlone / RenderReflectionCubeFace -> ShadowCharacterAndRefl.cpp

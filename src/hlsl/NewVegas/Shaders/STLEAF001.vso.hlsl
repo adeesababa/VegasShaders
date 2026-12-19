@@ -8,8 +8,9 @@
 // UNOFFICIAL 2026-11-16 fd-fwdgroups DeferredFoliageLamps (Includes/Leaf.hlsl LEAF_FORWARD_PLUS): with G-buffer v2 compiled in (the deferred
 // renderer on), two more interpolators for the deferred leaf record that lights the leaf with every lamp of its froxel: the bent normal in
 // the world (TEXCOORD5) and this shader's own point lamp's light apart (TEXCOORD6, so the record takes it out before adding the table's).
-// The forward records read neither. Without v2: as before, byte for byte.
-#if defined(CAPTURED_NORMALS_ON) && CAPTURED_NORMALS_ON >= 4
+// The forward records read neither. Without v2: as before, byte for byte. (2026-12-12) Only with LEAF_VS_LAMPS_ON, which ShaderRecord
+// defines when DeferredFoliageLamps is on at startup (the only time the lamp twin that reads them is compiled).
+#if defined(CAPTURED_NORMALS_ON) && CAPTURED_NORMALS_ON >= 4 && defined(LEAF_VS_LAMPS_ON)
     #define LEAF_VS_LAMPS 1
 #else
     #define LEAF_VS_LAMPS 0

@@ -87,7 +87,8 @@ PS_OUTPUT main(PS_INPUT pa, float2 pixel_pos : VPOS) {
         water_depth_x = unbent_depth.x;
     }
     float4 reflection_pos = getReflectionSamplePosition(pa, surface_normal, refraction_coeff * exterior_refraction_modifier);
-    float4 refl_c = getRTWaterReflection(pa, surface_normal, eye_direction, refraction_coeff * exterior_refraction_modifier, linearize(tex2Dproj(ReflectionMap, reflection_pos)), lin_horizon_color);
+    float4 planar_refl = (TESR_RTWaterData.x > 0.5f && TESR_RTWaterData.y > 0.5f) ? float4(0.0f, 0.0f, 0.0f, 1.0f) : linearize(tex2Dproj(ReflectionMap, reflection_pos));
+    float4 refl_c = getRTWaterReflection(pa, surface_normal, eye_direction, refraction_coeff * exterior_refraction_modifier, planar_refl, lin_horizon_color);
 
     float4 pix = linearize(TESR_WaterLODColor) * sun_luma;
     float fresnel_w = 1.0f;

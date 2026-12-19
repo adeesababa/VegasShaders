@@ -57,21 +57,35 @@ namespace FdIndirectShaders {
 	//  - plants, skin, grass, hair, eyes (models 5-9): rough (roughness 1, metal 0, b 0.5): their b is not a roughness for every record
 	//    (the foliage records keep their sun weight there) and none of them is a mirror;
 	//  - everything else written (the land, matte objects, unlit): b 0.5 with its roughness and metal, as the old merge (none: clipped).
-	// s0 COLOR2; s1 TESR_DepthBufferViewModel (read only when c0.x > 0.5: viewmodel not captured this frame -> clip viewmodel pixels).
+	// s0 COLOR2; s1 TESR_DepthBufferViewModel; s2 COLOR3 (RT3 smooth normal + camera distance); s3 TESR_DepthBuffer.
 	inline const char* kReflMaterialPS =
-		"sampler2D M : register(s0); sampler2D VM : register(s1); float4 Q : register(c0);"
+		"sampler2D M : register(s0); sampler2D VM : register(s1); sampler2D C : register(s2); sampler2D D : register(s3);"
+		"float4 Q : register(c0); float4 P : register(c1); float4 R : register(c2);"
 		"float4 main(float2 uv : TEXCOORD0) : COLOR0 {"
 		"  if (Q.x > 0.5f) { float r = tex2Dlod(VM, float4(uv, 0.0f, 0.0f)).x; if (Q.y > 0.5f ? r > 0.0f : r < 0.99999f) clip(-1.0f); }"
 		"  float4 m = tex2D(M, uv); clip(m.r - 0.5f);"
+		"  if (R.w > 0.5f) {"
+		"    float4 c3 = tex2D(C, uv);"
+		"    float z = tex2D(D, uv).x * P.w;"
+		"    float vmRaw = abs(P.z) > 1.0e-5f ? tex2Dlod(VM, float4(uv, 0.0f, 0.0f)).x : (Q.y > 0.5f ? 0.0f : 1.0f);"
+		"    bool vm = abs(P.z) > 1.0e-5f && (Q.y > 0.5f ? vmRaw > 0.0f : vmRaw < 0.99999f);"
+		"    if (vm && P.z < 0.0f) clip(-1.0f);"
+		"    float2 s = uv * R.xy;"
+		"    float3 vp = float3((s.x * 2.0f - 1.0f) * P.x, (1.0f - s.y * 2.0f) * P.y, 1.0f) * z;"
+		"    if (vm) vp.xy *= P.z;"
+		"    float d = length(vp);"
+		"    float distTol = vm ? (d * max(Q.z, 0.12f) + max(Q.w, 4.0f)) : (c3.b > d ? (d * 0.003f + 0.15f) : (d * 0.006f + 0.30f));"
+		"    if (c3.a <= 0.99f || abs(c3.b - d) > distTol || z >= P.w * 0.99f) clip(-1.0f);"
+		"  }"
 		"  float c = floor(m.r + 0.01f); float spec = c >= 16.0f ? 1.0f : 0.0f; float model = c - 16.0f * spec;"
-		"  float metal = saturate(frac(m.r) / 0.49f);"
+		"  float metal = abs(model - 4.0f) < 0.5f ? 0.0f : saturate((m.r - floor(m.r + 0.004f)) / 0.484375f);"
 		"  if (model > 4.5f && model < 9.5f) return float4(1.0f, 0.0f, 0.5f, 0.0f);"
 		"  float b = m.b < -1.99f && m.b > -3.01f ? -2.0f - m.b : m.b; clip(b);"
 		"  return float4(saturate(b), metal, (spec > 0.5f || metal > 0.02f) && (model < 3.5f || model > 10.5f) ? 1.0f : 0.5f, 0.0f); }";
 
 	// AmbientLight's albedo (NVR_ALAlbedo, s12 of its Apply and balance passes): validates COLOR1 against TESR_DepthBuffer
 	// (via COLOR3.b camera distance and COLOR3.a written flag) so non-recording foreground geometry (corn stalks, foliage,
-	// hair, transparent overlays) never inherits background terrain/building albedo, and splits diffuse by (1 - metal) * gain when requested.
+	// hair, transparent overlays, blended helmets/armor) never inherits background terrain/building albedo, and splits diffuse by (1 - metal) * gain when requested.
 	// s0 COLOR1, s1 COLOR2, s2 COLOR3, s3 TESR_DepthBuffer, s4 TESR_DepthBufferViewModel.
 	inline const char* kALAlbedoPS =
 		"sampler2D A : register(s0); sampler2D M : register(s1); sampler2D C : register(s2); sampler2D D : register(s3); sampler2D VM : register(s4);"
@@ -89,14 +103,15 @@ namespace FdIndirectShaders {
 		"    float3 vp = float3((s.x * 2.0f - 1.0f) * P.x, (1.0f - s.y * 2.0f) * P.y, 1.0f) * z;"
 		"    if (vm) vp.xy *= P.z;"
 		"    float d = length(vp);"
-		"    float distTol = vm ? (d * max(G.z, 0.12f) + max(G.w, 4.0f)) : (d * max(G.z, 0.04f) + max(G.w, 4.0f));"
-		"    if (c.a <= 0.99f || abs(c.b - d) > distTol || z >= P.w * 0.99f)"
+		"    float distTol = vm ? (d * max(G.z, 0.12f) + max(G.w, 4.0f)) : (c.b > d ? (d * 0.003f + 0.15f) : (d * 0.006f + 0.30f));"
+		"    if (z >= P.w * 0.99f || c.a <= 0.99f || abs(c.b - d) > distTol)"
 		"      return float4(0.0f, 0.0f, 0.0f, 0.0f);"
 		"  }"
 		"  float metal = 0.0f;"
 		"  if (G.y > 0.5f) {"
 		"    float4 m = tex2D(M, uv);"
-		"    metal = m.r > 0.5f ? saturate(frac(m.r) / 0.49f) : 0.0f;"
+		"    float mc = floor(m.r + 0.01f); float model = mc >= 15.5f ? mc - 16.0f : mc;"
+		"    metal = (m.r > 0.5f && abs(model - 4.0f) >= 0.5f) ? saturate((m.r - floor(m.r + 0.004f)) / 0.484375f) : 0.0f;"
 		"  }"
 		"  float gain = G.y > 0.5f ? G.x : 1.0f;"
 		"  return float4(max(a.rgb, 0.0f) * (1.0f - metal) * gain, a.a); }";

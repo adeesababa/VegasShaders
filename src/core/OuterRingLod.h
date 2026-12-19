@@ -292,6 +292,7 @@ namespace detail {
 	}
 
 	inline int ReadOuterGrassGridSetting() {
+		if (ReadOuterGridSetting() < 7) return 0;	// UNOFFICIAL 2026-12-12 (visual audit): the master ring off turns the outer grass off too, as the terrain reader
 		SettingManager::Configuration::ConfigNode node;
 		if (!TheSettingManager || !TheSettingManager->Config.FillNode(&node, "Main.Main.Performance", "GpuDrivenWorldOuterGrassRing"))
 			return 7;

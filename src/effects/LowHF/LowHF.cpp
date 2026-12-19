@@ -2,8 +2,10 @@
 #include "../../core/DxvkCompute.h"	// UNOFFICIAL 2026-10-23 (NVR DXVK)
 
 void LowHFEffect::UpdateConstants() {
-	const float health = (float)Player->GetActorValue(Actor::ActorVal::kActorVal_Health) / (float)Player->GetBaseActorValue(Actor::ActorVal::kActorVal_Health);
-	const float fatigue = (float)Player->GetActorValue(Actor::ActorVal::kActorVal_Stamina) / (float)Player->GetBaseActorValue(Actor::ActorVal::kActorVal_Stamina);
+	const float baseHealth = (float)Player->GetBaseActorValue(Actor::ActorVal::kActorVal_Health);
+	const float baseStamina = (float)Player->GetBaseActorValue(Actor::ActorVal::kActorVal_Stamina);
+	const float health = baseHealth > 0.0f ? (float)Player->GetActorValue(Actor::ActorVal::kActorVal_Health) / baseHealth : 1.0f;
+	const float fatigue = baseStamina > 0.0f ? (float)Player->GetActorValue(Actor::ActorVal::kActorVal_Stamina) / baseStamina : 1.0f;
 
 	Constants.Data.x = Constants.Data.y = Constants.Data.z = Constants.Data.w = 0.0f;
 
@@ -11,8 +13,8 @@ void LowHFEffect::UpdateConstants() {
 	const float limit = TheSettingManager->GetSettingF("Shaders.LowHF.Main", "HealthLimit");
 	if (!Player->IsAlive()) return;
 
-	Constants.HealthCoeff = 1.0f - health / limit;
-	Constants.FatigueCoeff = 1.0f - fatigue / Settings.FatigueLimit;
+	Constants.HealthCoeff = limit > 1.0e-5f ? (1.0f - health / limit) : 0.0f;
+	Constants.FatigueCoeff = Settings.FatigueLimit > 1.0e-5f ? (1.0f - fatigue / Settings.FatigueLimit) : 0.0f;
 	if (health < limit) {
 		const float k = Constants.HealthCoeff;
 		Constants.Data.x = k * Settings.LumaMultiplier;
@@ -41,7 +43,7 @@ void LowHFEffect::RegisterConstants() {
 }
 
 bool LowHFEffect::ShouldRender() {
-	return Constants.Data.x != 0.0f;
+	return Constants.Data.x != 0.0f || Constants.Data.y != 0.0f || Constants.Data.z != 0.0f;
 };
 
 // UNOFFICIAL 2026-10-23 (NVR DXVK): LowHF.frag; the textures and constants the technique reads (EffectRecord::ExtTexturePass).

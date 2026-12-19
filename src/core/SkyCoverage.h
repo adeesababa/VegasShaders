@@ -39,6 +39,17 @@ namespace SkyCoverage {
 		if (ObjectTexture) { ObjectTexture->Release(); ObjectTexture = nullptr; }
 	}
 
+	inline void ReleaseResources() {
+		Release();
+		if (WhitePS) { WhitePS->Release(); WhitePS = nullptr; }
+		if (BlackPS) { BlackPS->Release(); BlackPS = nullptr; }
+		if (PartialPS) { PartialPS->Release(); PartialPS = nullptr; }
+		if (State) { State->Release(); State = nullptr; }
+		Made = {};
+		Failed = false;
+		Drawn = false;
+	}
+
 	inline IDirect3DPixelShader9* Compile(IDirect3DDevice9* d, const char* source) {
 		IDirect3DPixelShader9* shader = nullptr;
 		ID3DXBuffer* code = nullptr; ID3DXBuffer* errors = nullptr;
@@ -81,10 +92,20 @@ namespace SkyCoverage {
 		return true;
 	}
 
-	// The device state round the passes below, put back as it was (a state block; the targets and viewport by hand).
+	// The device state round the passes below, saved/restored explicitly (no D3DSBT_ALL overhead).
 	struct Scope {
+		static constexpr D3DRENDERSTATETYPE kStates[] = { D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ZFUNC, D3DRS_STENCILENABLE, D3DRS_ALPHATESTENABLE,
+			D3DRS_ALPHABLENDENABLE, D3DRS_CULLMODE, D3DRS_COLORWRITEENABLE, D3DRS_SCISSORTESTENABLE, D3DRS_CLIPPLANEENABLE, D3DRS_FOGENABLE,
+			D3DRS_SRGBWRITEENABLE, D3DRS_MULTISAMPLEANTIALIAS, D3DRS_MULTISAMPLEMASK, D3DRS_DEPTHBIAS, D3DRS_SLOPESCALEDEPTHBIAS, D3DRS_FILLMODE };
+		static constexpr D3DSAMPLERSTATETYPE kSampStates[] = { D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER, D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV };
 		IDirect3DDevice9* d;
 		IDirect3DSurface9* target = nullptr; IDirect3DSurface9* depth = nullptr; IDirect3DSurface9* extra[3] = {};
+		IDirect3DVertexShader9* vs = nullptr; IDirect3DPixelShader9* ps = nullptr;
+		IDirect3DVertexDeclaration9* decl = nullptr; DWORD fvf = 0;
+		IDirect3DVertexBuffer9* vb = nullptr; UINT vbOffset = 0, vbStride = 0;
+		IDirect3DBaseTexture9* tex0 = nullptr;
+		DWORD savedRS[sizeof(kStates) / sizeof(kStates[0])] = {};
+		DWORD savedSS[sizeof(kSampStates) / sizeof(kSampStates[0])] = {};
 		D3DVIEWPORT9 viewport = {};
 		D3DSURFACE_DESC t = {};
 		bool ok = false;
@@ -94,9 +115,13 @@ namespace SkyCoverage {
 			d->GetDepthStencilSurface(&depth);
 			D3DSURFACE_DESC z = {};
 			if (!target || !depth || FAILED(target->GetDesc(&t)) || FAILED(depth->GetDesc(&z)) || t.MultiSampleType == D3DMULTISAMPLE_NONE ||
-				z.MultiSampleType != t.MultiSampleType || z.Width < t.Width || z.Height < t.Height || !Ensure(d, t) ||
-				(!State && FAILED(d->CreateStateBlock(D3DSBT_ALL, &State)))) return;
-			State->Capture();
+				z.MultiSampleType != t.MultiSampleType || z.Width < t.Width || z.Height < t.Height || !Ensure(d, t)) return;
+			for (unsigned i = 0; i < sizeof(kStates) / sizeof(kStates[0]); i++) d->GetRenderState(kStates[i], &savedRS[i]);
+			for (unsigned i = 0; i < sizeof(kSampStates) / sizeof(kSampStates[0]); i++) d->GetSamplerState(0, kSampStates[i], &savedSS[i]);
+			d->GetVertexShader(&vs); d->GetPixelShader(&ps); d->GetVertexDeclaration(&decl);
+			if (!decl) d->GetFVF(&fvf);
+			d->GetStreamSource(0, &vb, &vbOffset, &vbStride);
+			d->GetTexture(0, &tex0);
 			d->GetViewport(&viewport);
 			for (DWORD i = 1; i < 4; i++) if (SUCCEEDED(d->GetRenderTarget(i, &extra[i - 1])) && extra[i - 1]) d->SetRenderTarget(i, nullptr);
 			ok = true;
@@ -106,27 +131,28 @@ namespace SkyCoverage {
 				d->SetRenderTarget(0, target);
 				for (DWORD i = 1; i < 4; i++) if (extra[i - 1]) { d->SetRenderTarget(i, extra[i - 1]); extra[i - 1]->Release(); }
 				d->SetDepthStencilSurface(depth);
-				State->Apply();
-				d->SetViewport(&viewport);	// (State->Apply / SetRenderTarget can reset it)
-				// 2026-11-04: CapturedNormals' lean hook re-reads the state: the block put COLORWRITEENABLE back without a Set call, so after
-				// FixBlendDepth's quads every land draw read as depth-only and the land never reached the G-buffer (terrain blending on)
+				for (unsigned i = 0; i < sizeof(kStates) / sizeof(kStates[0]); i++) d->SetRenderState(kStates[i], savedRS[i]);
+				for (unsigned i = 0; i < sizeof(kSampStates) / sizeof(kSampStates[0]); i++) d->SetSamplerState(0, kSampStates[i], savedSS[i]);
+				d->SetTexture(0, tex0); if (tex0) tex0->Release();
+				d->SetStreamSource(0, vb, vbOffset, vbStride); if (vb) vb->Release();
+				if (decl) { d->SetVertexDeclaration(decl); decl->Release(); } else d->SetFVF(fvf);
+				d->SetVertexShader(vs); if (vs) vs->Release();
+				d->SetPixelShader(ps); if (ps) ps->Release();
+				d->SetViewport(&viewport);
 				if (PassSums::AfterStateBlock) PassSums::AfterStateBlock(d);
 			}
 			if (target) target->Release();
 			if (depth) depth->Release();
 		}
 		// A full-screen quad at the far plane into the bound target, against the bound depth buffer with zFunc.
-		void Quad(DWORD zFunc, BOOL zWrite, DWORD colourWrite, IDirect3DPixelShader9* ps) {
+		void Quad(DWORD zFunc, BOOL zWrite, DWORD colourWrite, IDirect3DPixelShader9* psNew) {
 			const bool reversed = TheRenderManager->IsReversedDepth();
-			static const D3DRENDERSTATETYPE kStates[] = { D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ZFUNC, D3DRS_STENCILENABLE, D3DRS_ALPHATESTENABLE,
-				D3DRS_ALPHABLENDENABLE, D3DRS_CULLMODE, D3DRS_COLORWRITEENABLE, D3DRS_SCISSORTESTENABLE, D3DRS_CLIPPLANEENABLE, D3DRS_FOGENABLE,
-				D3DRS_SRGBWRITEENABLE, D3DRS_MULTISAMPLEANTIALIAS, D3DRS_MULTISAMPLEMASK, D3DRS_DEPTHBIAS, D3DRS_SLOPESCALEDEPTHBIAS, D3DRS_FILLMODE };
 			const DWORD want[] = { D3DZB_TRUE, (DWORD)zWrite, zFunc, FALSE, FALSE, FALSE, D3DCULL_NONE, colourWrite, FALSE, 0, FALSE, FALSE, TRUE, 0xFFFFFFFF, 0, 0, D3DFILL_SOLID };
 			for (unsigned i = 0; i < sizeof(kStates) / sizeof(kStates[0]); i++) d->SetRenderState(kStates[i], want[i]);
 			const D3DVIEWPORT9 full = { 0, 0, t.Width, t.Height, 0.0f, 1.0f };
 			d->SetViewport(&full);
 			d->SetVertexShader(nullptr);
-			d->SetPixelShader(ps);
+			d->SetPixelShader(psNew);
 			d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
 			const float z = reversed ? 0.0f : 1.0f;
 			const float x0 = -0.5f, y0 = -0.5f, x1 = (float)t.Width - 0.5f, y1 = (float)t.Height - 0.5f;

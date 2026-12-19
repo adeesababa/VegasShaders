@@ -67,9 +67,6 @@ VS_OUTPUT main(VS_INPUT vin) {
     
     #ifndef SKIN
         float3x3 toTangent = float3x3(vin.tangent.xyz, vin.binormal.xyz, vin.normal.xyz);
-        #ifdef CLOTH_WIND
-            ClothWindTBN(pos.xyz, toTangent, vin.vertexColor, vin.position.xyz, vin.clothWeight.x, float3(vin.clothWeight.y, 0.0f, 0.0f), 0.0f, 0.0f, 0.0f);	// UNOFFICIAL cloth wind (2026-10-20: still cloth's mask 6 from stream 1)
-        #endif
         #ifdef PLANT_WIND
             [branch] if (PlantA.x < -0.5f) pos.xyz += PlantWindMove(pos.xyz);	// UNOFFICIAL 2026-10-20 plant wind (static plants)
         #endif
@@ -84,37 +81,6 @@ VS_OUTPUT main(VS_INPUT vin) {
         pos.w = 1;
         pos.xyz = BonesTransformPosition(Bones, boneOff, boneW, pos);
         pos.xyz = PipboyFitPosition(pos.xyz, boneOff, boneW);	// UNOFFICIAL 2026-11-03 PipboyFit (includes/PipboyFit.hlsl)
-        #ifdef CLOTH_WIND
-            float3 clothOut = 0.0f;	// mask 5's billow direction, carried by the same bones
-            float4 clothLegL = 0.0f, clothLegR = 0.0f;	// mask 5 (round 8): each leg (ClothLegBind), carried by the same bones
-            float3 clothUp = 0.0f;	// ...and the bind pose's up (the legs' direction)
-            [branch] if (ClothIsMask5()) {
-                [branch] if (ClothWalk.x > 0.5f) {	// 2026-10-20 round 9: hangs from the hips, the hem ring, the current legs
-                    const float hw = saturate(vin.clothWeight.x) * ClothWalk.y;
-                    pos.xyz = lerp(pos.xyz, ClothPelvisPoint(vin.position.xyz), hw);
-                    toTangent = float3x3(normalize(lerp(toTangent[0], normalize(ClothPelvisVector(vin.tangent)), hw)),
-                                   normalize(lerp(toTangent[1], normalize(ClothPelvisVector(vin.binormal)), hw)),
-                                   normalize(lerp(toTangent[2], normalize(ClothPelvisVector(vin.normal)), hw)));
-                    clothOut = ClothPelvisVector(ClothOutwardBind(vin.position.xyz));
-                    clothUp = ClothPelvisVector(float3(0.0f, 0.0f, 1.0f));
-                    clothLegL = ClothLegBind(pos.xyz, ClothLegNow[0], ClothLegNow[1], ClothLegNow[2]);
-                    clothLegR = ClothLegBind(pos.xyz, ClothLegNow[3], ClothLegNow[4], ClothLegNow[5]);
-                }
-                else {
-                    clothOut = BonesTransformVector(Bones, boneOff, boneW, ClothOutwardBind(vin.position.xyz));
-                    const float4 legL = ClothLegBind(vin.position.xyz, ClothLimb[0], ClothLimb[1], ClothLimb[2]);
-                    const float4 legR = ClothLegBind(vin.position.xyz, ClothLimb[4], ClothLimb[5], ClothLimb[6]);
-                    clothLegL = float4(BonesTransformVector(Bones, boneOff, boneW, legL.xyz), legL.w);
-                    clothLegR = float4(BonesTransformVector(Bones, boneOff, boneW, legR.xyz), legR.w);
-                    clothUp = BonesTransformVector(Bones, boneOff, boneW, float3(0.0f, 0.0f, 1.0f));
-                }
-            }
-            ClothWindTBN(pos.xyz, toTangent, vin.vertexColor, vin.position.xyz, vin.clothWeight.x, clothOut, clothLegL, clothLegR, clothUp);	// UNOFFICIAL cloth wind
-            [branch] if (ClothIsMask5() && ClothWalk.x > 0.5f) {	// round 9: the hem ring by the pendulum share, then out of the current legs
-                pos.xyz += ClothRingAt(vin.clothWeight.y) * vin.clothWeight.z;
-                pos.xyz += ClothLegPush(pos.xyz, clothOut);
-            }
-        #endif
     
         vout.sPosition.xyzw = mul(SkinModelViewProj, pos.xyzw);
     #endif
@@ -176,9 +142,8 @@ VS_OUTPUT main(VS_INPUT vin) {
             fogEye.z = vout.sPosition.w - fogEye.z;
         #endif
     
-        float fogT = 1 - saturate((FogParam.x - length(fogEye)) / FogParam.y);
-        fogT = log2(fogT);
-        vout.fogColor.a = exp2(fogT * FogParam.z);
+        float fogT = 1 - saturate((FogParam.x - length(fogEye)) / max(FogParam.y, 1.0e-6f));
+        vout.fogColor.a = (FogParam.y > 0.0f && fogT > 0.0f) ? exp2(log2(fogT) * FogParam.z) : 0.0f;
         vout.fogColor.rgb = FogColor.rgb;
     #endif
     
@@ -257,9 +222,6 @@ VS_OUTPUT main(VS_INPUT vin) {
     
     #ifndef SKIN
     float3x3 toTangent = float3x3(vin.tangent.xyz, vin.binormal.xyz, vin.normal.xyz);
-    #ifdef CLOTH_WIND
-        ClothWindTBN(pos.xyz, toTangent, vin.vertexColor, vin.position.xyz, vin.clothWeight.x, float3(vin.clothWeight.y, 0.0f, 0.0f), 0.0f, 0.0f, 0.0f);	// UNOFFICIAL cloth wind (2026-10-20: still cloth's mask 6 from stream 1)
-    #endif
     #ifdef PLANT_WIND
         [branch] if (PlantA.x < -0.5f) pos.xyz += PlantWindMove(pos.xyz);	// UNOFFICIAL 2026-10-20 plant wind (static plants)
     #endif
@@ -274,37 +236,6 @@ VS_OUTPUT main(VS_INPUT vin) {
         pos.w = 1;
         pos.xyz = BonesTransformPosition(Bones, boneOff, boneW, pos);
         pos.xyz = PipboyFitPosition(pos.xyz, boneOff, boneW);	// UNOFFICIAL 2026-11-03 PipboyFit (includes/PipboyFit.hlsl)
-        #ifdef CLOTH_WIND
-            float3 clothOut = 0.0f;	// mask 5's billow direction, carried by the same bones
-            float4 clothLegL = 0.0f, clothLegR = 0.0f;	// mask 5 (round 8): each leg (ClothLegBind), carried by the same bones
-            float3 clothUp = 0.0f;	// ...and the bind pose's up (the legs' direction)
-            [branch] if (ClothIsMask5()) {
-                [branch] if (ClothWalk.x > 0.5f) {	// 2026-10-20 round 9: hangs from the hips, the hem ring, the current legs
-                    const float hw = saturate(vin.clothWeight.x) * ClothWalk.y;
-                    pos.xyz = lerp(pos.xyz, ClothPelvisPoint(vin.position.xyz), hw);
-                    toTangent = float3x3(normalize(lerp(toTangent[0], normalize(ClothPelvisVector(vin.tangent)), hw)),
-                                   normalize(lerp(toTangent[1], normalize(ClothPelvisVector(vin.binormal)), hw)),
-                                   normalize(lerp(toTangent[2], normalize(ClothPelvisVector(vin.normal)), hw)));
-                    clothOut = ClothPelvisVector(ClothOutwardBind(vin.position.xyz));
-                    clothUp = ClothPelvisVector(float3(0.0f, 0.0f, 1.0f));
-                    clothLegL = ClothLegBind(pos.xyz, ClothLegNow[0], ClothLegNow[1], ClothLegNow[2]);
-                    clothLegR = ClothLegBind(pos.xyz, ClothLegNow[3], ClothLegNow[4], ClothLegNow[5]);
-                }
-                else {
-                    clothOut = BonesTransformVector(Bones, boneOff, boneW, ClothOutwardBind(vin.position.xyz));
-                    const float4 legL = ClothLegBind(vin.position.xyz, ClothLimb[0], ClothLimb[1], ClothLimb[2]);
-                    const float4 legR = ClothLegBind(vin.position.xyz, ClothLimb[4], ClothLimb[5], ClothLimb[6]);
-                    clothLegL = float4(BonesTransformVector(Bones, boneOff, boneW, legL.xyz), legL.w);
-                    clothLegR = float4(BonesTransformVector(Bones, boneOff, boneW, legR.xyz), legR.w);
-                    clothUp = BonesTransformVector(Bones, boneOff, boneW, float3(0.0f, 0.0f, 1.0f));
-                }
-            }
-            ClothWindTBN(pos.xyz, toTangent, vin.vertexColor, vin.position.xyz, vin.clothWeight.x, clothOut, clothLegL, clothLegR, clothUp);	// UNOFFICIAL cloth wind
-            [branch] if (ClothIsMask5() && ClothWalk.x > 0.5f) {	// round 9: the hem ring by the pendulum share, then out of the current legs
-                pos.xyz += ClothRingAt(vin.clothWeight.y) * vin.clothWeight.z;
-                pos.xyz += ClothLegPush(pos.xyz, clothOut);
-            }
-        #endif
         vout.sPosition.xyzw = mul(SkinModelViewProj, pos.xyzw);
     #endif
     
@@ -370,9 +301,8 @@ VS_OUTPUT main(VS_INPUT vin) {
     #ifdef REVERSED_DEPTH
         fogEye.z = vout.sPosition.w - fogEye.z;
     #endif
-    float fogT = 1 - saturate((FogParam.x - length(fogEye)) / FogParam.y);
-    fogT = log2(fogT);
-    vout.fogColor.a = exp2(fogT * FogParam.z);
+    float fogT = 1 - saturate((FogParam.x - length(fogEye)) / max(FogParam.y, 1.0e-6f));
+    vout.fogColor.a = (FogParam.y > 0.0f && fogT > 0.0f) ? exp2(log2(fogT) * FogParam.z) : 0.0f;
     vout.fogColor.rgb = FogColor.rgb;
 
     // Through SHADOW_WP_STORE: at MAX_LIGHTS 6 this overwrites light4/5/6's .w, which the PS

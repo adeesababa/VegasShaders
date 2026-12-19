@@ -92,6 +92,104 @@ bool Toggle(const char* id, bool* on) {
 	return clicked;
 }
 
+bool InlineToggle(const char* label, const char* id, bool* on) {
+	ImGui::AlignTextToFramePadding();
+	ImGui::TextUnformatted(label);
+	ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
+	return Toggle(id, on);
+}
+
+bool CardHeader(const char* id, const char* title, bool active, bool marked,
+	bool* toggleVal, bool toggleDisabled, bool* outToggleClicked, bool* outToggleHovered,
+	const char* badgeText, const ImVec4* badgeColor, bool* outBadgeHovered, const ImVec4* activeTitleColor)
+{
+	ImGui::PushID(id);
+	ImGuiStorage* storage = ImGui::GetStateStorage();
+	const ImGuiID openKey = ImGui::GetID("##card_open");
+	const ImGuiID prevKey = ImGui::GetID("##card_prev");
+	const int nowActive = active ? 1 : 0;
+	const int prevActive = storage->GetInt(prevKey, -1);
+	bool open;
+	if (prevActive != nowActive) {
+		open = active;
+		storage->SetInt(openKey, open ? 1 : 0);
+		storage->SetInt(prevKey, nowActive);
+	}
+	else {
+		open = storage->GetInt(openKey, active ? 1 : 0) != 0;
+	}
+
+	const float startX = ImGui::GetCursorPosX();
+	const float availW = ImGui::GetContentRegionAvail().x;
+	const float lineH = ImGui::GetFrameHeight();
+	const ImGuiStyle& style = ImGui::GetStyle();
+	const float gap = style.ItemSpacing.x;
+	const float toggleW = toggleVal ? ToggleWidth() : 0.0f;
+	const float badgeW = (badgeText && badgeText[0]) ? ImGui::CalcTextSize(badgeText).x : 0.0f;
+	const float rightReserve = (toggleVal ? (toggleW + gap) : 0.0f) + (badgeW > 0.0f ? (badgeW + gap) : 0.0f);
+	const float headerBtnW = ImMax(availW - rightReserve, ImGui::GetFontSize() * 4.0f);
+
+	const ImVec2 origin = ImGui::GetCursorScreenPos();
+	if (ImGui::InvisibleButton("##card_hdr", ImVec2(headerBtnW, lineH))) {
+		open = !open;
+		storage->SetInt(openKey, open ? 1 : 0);
+	}
+	const bool hdrHot = ImGui::IsItemHovered();
+
+	ImDrawList* draw = ImGui::GetWindowDrawList();
+	if (hdrHot) {
+		draw->AddRectFilled(origin, ImVec2(origin.x + headerBtnW, origin.y + lineH),
+			ImGui::GetColorU32(ImGuiCol_HeaderHovered, 0.35f), style.FrameRounding);
+	}
+	const ImVec4 baseCol = active ? (activeTitleColor ? *activeTitleColor : style.Colors[ImGuiCol_Text]) : MutedText(0.45f);
+	const ImU32 textCol = ImGui::GetColorU32(hdrHot ? style.Colors[ImGuiCol_Text] : baseCol);
+	const float arrowScale = 0.85f;
+	const float arrowSize = ImGui::GetFontSize() * arrowScale;
+	ImGui::RenderArrow(draw, ImVec2(origin.x + 2.0f, origin.y + (lineH - arrowSize) * 0.5f), textCol, open ? ImGuiDir_Down : ImGuiDir_Right, arrowScale);
+
+	ImGui::SetWindowFontScale(1.08f);
+	const char* shownEnd = ImGui::FindRenderedTextEnd(title);
+	const float textX = origin.x + arrowSize + style.ItemInnerSpacing.x + 4.0f;
+	const float mark = marked ? MarkWidth() : 0.0f;
+	const float textRight = ImMax(textX + 8.0f, origin.x + headerBtnW - 4.0f - mark);
+	const float textY = origin.y + (lineH - ImGui::GetFontSize()) * 0.5f;
+	ImVec2 textSize = ImGui::CalcTextSize(title, shownEnd);
+	const bool clipped = textSize.x > (textRight - textX);
+	ImGui::PushStyleColor(ImGuiCol_Text, textCol);
+	ImGui::RenderTextEllipsis(draw, ImVec2(textX, textY), ImVec2(textRight, origin.y + lineH), textRight, title, shownEnd, &textSize);
+	const float bold = BoldShift();
+	ImGui::RenderTextEllipsis(draw, ImVec2(textX + bold, textY), ImVec2(textRight + bold, origin.y + lineH), textRight + bold, title, shownEnd, &textSize);
+	if (marked) DrawStar(draw, ImVec2(clipped ? textRight : textX + textSize.x, textY), textCol);
+	ImGui::PopStyleColor();
+	ImGui::SetWindowFontScale(1.0f);
+
+	if (outToggleClicked) *outToggleClicked = false;
+	if (outToggleHovered) *outToggleHovered = false;
+	if (outBadgeHovered) *outBadgeHovered = false;
+	if (badgeW > 0.0f) {
+		ImGui::SameLine(0.0f, 0.0f);
+		const float bx = startX + availW - (toggleVal ? (toggleW + gap) : 0.0f) - badgeW;
+		if (bx > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(bx);
+		ImGui::AlignTextToFramePadding();
+		if (badgeColor) ImGui::TextColored(*badgeColor, "%s", badgeText);
+		else ImGui::TextDisabled("%s", badgeText);
+		if (outBadgeHovered) *outBadgeHovered = ImGui::IsItemHovered();
+	}
+	if (toggleVal) {
+		ImGui::SameLine(0.0f, 0.0f);
+		const float tx = startX + availW - toggleW;
+		if (tx > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(tx);
+		ImGui::BeginDisabled(toggleDisabled);
+		const bool clicked = Toggle("##toggle", toggleVal);
+		ImGui::EndDisabled();
+		if (outToggleClicked) *outToggleClicked = clicked;
+		if (outToggleHovered) *outToggleHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
+	}
+	ImGui::Separator();
+	ImGui::PopID();
+	return open;
+}
+
 bool GroupLabel(const char* text, bool forceOpen, bool marked) {
 	ImGuiStorage* storage = ImGui::GetStateStorage();
 	const ImGuiID key = ImGui::GetID(text);
@@ -119,15 +217,14 @@ bool GroupLabel(const char* text, bool forceOpen, bool marked) {
 	ImDrawList* draw = ImGui::GetWindowDrawList();
 	draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(at.x + 2.0f, at.y + 1.0f), col, upper);
 	if (marked) DrawMark(draw, ImVec2(at.x + 2.0f, at.y + 1.0f), upper, upper + n, col);	// 2026-11-25 (unsaved marks)
-	if (!open || hot)	// a hint only where it helps: folded, or under the mouse
-		ImGui::RenderArrow(draw, ImVec2(at.x + width - textSize.y, at.y + 1.0f), col, open ? ImGuiDir_Down : ImGuiDir_Right, 0.7f);
+	ImGui::RenderArrow(draw, ImVec2(at.x + width - textSize.y, at.y + 1.0f), col, open ? ImGuiDir_Down : ImGuiDir_Right, 0.7f);
 	ImGui::SetWindowFontScale(1.0f);
 	return open;
 }
 
 bool SubHeader(const char* label, bool defaultOpen, bool marked) {
 	ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.5f));
-	ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_SpanAvailWidth;
+	ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_FramePadding;
 	if (defaultOpen) flags |= ImGuiTreeNodeFlags_DefaultOpen;
 	ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_Text));
 	const bool open = ImGui::TreeNodeEx(label, flags);

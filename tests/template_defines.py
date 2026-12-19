@@ -119,7 +119,6 @@ def build(settings, template_pairs, overrides, opt):
     d.append("MATERIAL_RULES_ON", on("Shaders.PBR.MaterialRules", "Enabled"))
     d.append("RMAOS_ON", on("Shaders.PBR.Rmaos", "Enabled"))
     # 2026-11-14 (fd-records): the defines BuildDefines gained after 10-31, in its order
-    if s.i("Shaders.PBR.Dust", "Enabled"): d.append("DUST_ON", "1")
     if s.i("Shaders.PBR.MicroShadow", "Enabled"): d.append("MICRO_SHADOW_ON", "1")
     if s.i("Shaders.PBR.EnvMaps", "FromGameData"): d.append("ENV_FROM_DATA_ON", "1")
     if s.i("Shaders.PBR.Main", "VanillaBridge"):
@@ -179,7 +178,6 @@ def build(settings, template_pairs, overrides, opt):
     d.append("TERRAIN_VARIATION_LAYERS", str(min(max(s.i("Shaders.Terrain.Variation", "Layers"), 1), 7)))
     d.append("TERRAIN_MACRO", on("Shaders.Terrain.Macro", "Enabled"))
     d.append("HAND_BLOOD", on("Shaders.HandBlood.Status", "Enabled"))
-    d.append("CLOTH_WIND_ON", on("Shaders.Cloth.Main", "Enabled"))
     d.append("PIPBOY_FIT_ON", on("Shaders.PipboyFit.Main", "Enabled"))
     d.append("PLANT_WIND_ON", on("Shaders.Plants.Wind", "Enabled"))
     if s.i("Shaders.TAA.Cutouts", "Enabled"): d.append("ALPHA_HASH_ON", "1")	# (AlphaHash::CompiledIn)

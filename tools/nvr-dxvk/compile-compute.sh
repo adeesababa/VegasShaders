@@ -1,51 +1,89 @@
 #!/usr/bin/env bash
-# compile-compute.sh [frag name ...]  (UNOFFICIAL 2026-10-26): the Vulkan pass shaders in src/hlsl/NewVegas/Compute as SPIR-V.
-# Each <name>.frag/.comp -> <name>.spv (glslangValidator, Vulkan 1.1, as before), and each line of Compute/variants.txt ->
-# <frag>-<suffix>.spv with its -D defines, run through spirv-opt -O (dead paths of the fixed switches removed; exact: no
-# floating-point reassociation). Every result is checked with spirv-val. Names given: only those (and their variants).
-# Needs glslangValidator, spirv-opt and spirv-val on PATH (Linux/WSL: apt install glslang-tools spirv-tools).
+# compile-compute.sh [name ...]  (UNOFFICIAL 2026-10-26, updated 2026-12-05):
+# Compiles the Vulkan pass shaders in src/hlsl/NewVegas/Compute as SPIR-V:
+#   - <stem>.{frag,comp} -> <stem>.spv (generic passes)
+#   - Gpu* .vert/.frag stage-named passes -> <file>.spv (e.g. GpuReflCube.vert.spv, GpuReflCubeOpaque.frag.spv)
+#   - Rt/*.comp + RT_VARIANTS -> Rt/<out>.spv (Vulkan 1.2)
+#   - CUSTOM_VARIANTS -> multi-pass / renamed .spv outputs (GpuWorldCull*, GpuWorldHiz*, GpuGrass*, GpuParticles*, DepthOfFieldPbrScatter*)
+#   - variants.txt -> <frag>-<suffix>.spv (spirv-opt -O + spirv-val)
+# Needs glslangValidator, spirv-opt and spirv-val on PATH. Names given: only those matching outputs/sources.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../../src/hlsl/NewVegas/Compute"
-want() { [ $# -eq 0 ] && return 0; local n; for n in "${NAMES[@]}"; do [ "$n" = "$1" ] && return 0; done; return 1; }
+want() { [ ${#NAMES[@]} -eq 0 ] && return 0; local n; for n in "${NAMES[@]}"; do [ "$n" = "$1" ] && return 0; done; return 1; }
 NAMES=("$@")
 n=0
+
+# 1. Generic single-output *.frag / *.comp -> <stem>.spv
 for f in *.frag *.comp; do
   [ -e "$f" ] || continue
   b="${f%.*}"
-  [ ${#NAMES[@]} -eq 0 ] || want "$b" || continue
-  # (glslang prints its errors on stdout: shown, and the run stops, when a shader does not compile)
-  # UNOFFICIAL 2026-10-28 (fork RT): ray-query shaders need SPIR-V 1.5 (Vulkan 1.2); the others stay Vulkan 1.1 (same bytes as before).
+  case "$f" in
+    GpuWorld.frag|GpuShadowOpaque.frag|GpuShadowAlpha.frag|GpuCubeShadowOpaque.frag|GpuCubeShadowAlpha.frag|GpuReflCubeOpaque.frag|GpuReflCubeAlpha.frag|GpuGrassCard.frag|GpuGrassCardShadow.frag|GpuWorldCull.comp|GpuWorldHizBuild.comp|DepthOfFieldPbrScatterFS.frag)
+      continue ;;
+  esac
+  want "$b" || continue
   env=vulkan1.1
-  grep -q "GL_EXT_ray_query" "$f" && env=vulkan1.2
+  if grep -qE "GL_EXT_ray_query|GL_EXT_nonuniform_qualifier" "$f"; then env=vulkan1.2; fi
   if ! log=$(glslangValidator -V --target-env $env -o "$b.spv" "$f" 2>&1); then echo "$log" >&2; echo "FAILED: $f" >&2; exit 1; fi
   spirv-val --target-env $env "$b.spv"
   n=$((n+1))
 done
-for b in GpuWorld GpuShadow; do
-  [ -e "$b.vert" ] || continue
-  [ ${#NAMES[@]} -eq 0 ] || want "$b" || want "${b}Outer" || continue
-  for variant in "" "-DOUTER_COMPACT_VERT:Outer"; do
-    def=${variant%%:*}
-    sfx=${variant#*:}
-    out="${b}${sfx}.vert.spv"
-    if ! log=$(glslangValidator -V --target-env vulkan1.2 $def -o "$out" "$b.vert" 2>&1); then echo "$log" >&2; echo "FAILED: $b.vert $def" >&2; exit 1; fi
-    spirv-val --target-env vulkan1.2 "$out"
-    n=$((n+1))
-  done
+
+# 2. Bindless GpuDrivenWorld / GpuGrassCard stage-named .vert/.frag -> <file>.spv (Vulkan 1.2)
+for f in GpuWorld.vert GpuWorld.frag GpuShadow.vert GpuShadowOpaque.frag GpuShadowAlpha.frag \
+         GpuCubeShadow.vert GpuCubeShadowOpaque.frag GpuCubeShadowAlpha.frag \
+         GpuReflCube.vert GpuReflCubeOpaque.frag GpuReflCubeAlpha.frag \
+         GpuGrassCard.vert GpuGrassCard.frag GpuGrassCardShadow.vert GpuGrassCardShadow.frag; do
+  [ -e "$f" ] || continue
+  b="${f%.*}"
+  want "$f" || want "$b" || continue
+  if ! log=$(glslangValidator -V --target-env vulkan1.2 -o "$f.spv" "$f" 2>&1); then echo "$log" >&2; echo "FAILED: $f" >&2; exit 1; fi
+  spirv-val --target-env vulkan1.2 "$f.spv"
+  n=$((n+1))
 done
-# UNOFFICIAL 2026-10-28 (RT): Rt/*.comp are the RT helper's passes (NvrRtHelper.exe, 64-bit; GL_EXT_ray_query needs SPIR-V 1.4+): Vulkan 1.2.
+
+# 3. Renamed / multi-pass outputs loaded explicitly by C++
+while read -r out src env defs; do
+  [ -n "$out" ] || continue
+  b="${src%.*}"
+  want "$out" || want "${out%.*}" || want "$src" || want "$b" || continue
+  # shellcheck disable=SC2086
+  if ! log=$(glslangValidator -V --target-env "$env" $defs -o "$out.spv" "$src" 2>&1); then echo "$log" >&2; echo "FAILED: $out ($src)" >&2; exit 1; fi
+  spirv-val --target-env "$env" "$out.spv"
+  n=$((n+1))
+done <<'CUSTOM_VARIANTS'
+GpuWorldCullPass1        GpuWorldCull.comp           vulkan1.2
+GpuWorldCullPass2        GpuWorldCull.comp           vulkan1.2 -DPASS2
+GpuWorldOpaque.frag      GpuWorld.frag               vulkan1.2 -DGPU_WORLD_OPAQUE
+GpuWorldOuter.vert       GpuWorld.vert               vulkan1.2 -DOUTER_COMPACT_VERT
+GpuShadowOuter.vert      GpuShadow.vert              vulkan1.2 -DOUTER_COMPACT_VERT
+GpuWorldHizBase          GpuWorldHizBuild.comp       vulkan1.1
+GpuWorldHizMip           GpuWorldHizBuild.comp       vulkan1.1 -DMIP_PASS
+GpuGrassNearVS           GpuGrass.vert               vulkan1.1 -DGG_FAR=0
+GpuGrassFarVS            GpuGrass.vert               vulkan1.1 -DGG_FAR=1
+GpuGrassNearCasterVS     GpuGrass.vert               vulkan1.1 -DGG_CASTER=1 -DGG_FAR=0
+GpuGrassFarCasterVS      GpuGrass.vert               vulkan1.1 -DGG_CASTER=1 -DGG_FAR=1
+GpuGrassNearRecordsVS    GpuGrass.vert               vulkan1.1 -DGG_RECORDS=1 -DGG_FAR=0
+GpuGrassFarRecordsVS     GpuGrass.vert               vulkan1.1 -DGG_RECORDS=1 -DGG_FAR=1
+GpuGrassCount            GpuGrassCull.comp           vulkan1.1 -DGG_COUNT=1
+GpuParticlesVS           GpuParticles.vert           vulkan1.1
+GpuParticlesFS           GpuParticles.frag           vulkan1.1
+DepthOfFieldPbrScatterVS DepthOfFieldPbrScatter.vert vulkan1.1
+DepthOfFieldPbrScatterFS DepthOfFieldPbrScatterFS.frag vulkan1.1
+CUSTOM_VARIANTS
+
+# 4. RT helper's passes (NvrRtHelper.exe, 64-bit; Vulkan 1.2)
 for f in Rt/*.comp; do
   [ -e "$f" ] || continue
   b="${f%.*}"
-  [ ${#NAMES[@]} -eq 0 ] || want "$(basename "$b")" || continue
+  want "$(basename "$b")" || continue
   if ! log=$(glslangValidator -V --target-env vulkan1.2 -o "$b.spv" "$f" 2>&1); then echo "$log" >&2; echo "FAILED: $f" >&2; exit 1; fi
   spirv-val --target-env vulkan1.2 "$b.spv"
   n=$((n+1))
 done
-# UNOFFICIAL 2026-11-02: the RT helper's passes built from another pass's source with a define (no .comp of their own; each source's
-# header names its variants; 2026-11-04 RtPathTraceGrid: PTLightGrid). Checked 2026-11-02: all four rebuild byte for byte with the Vulkan SDK 1.3.296.0 glslangValidator.
+
 while read -r out src defs; do
-  [ ${#NAMES[@]} -eq 0 ] || want "$out" || want "$src" || continue
+  want "$out" || want "$src" || continue
   # shellcheck disable=SC2086
   if ! log=$(glslangValidator -V --target-env vulkan1.2 $defs -o "Rt/$out.spv" "Rt/$src.comp" 2>&1); then echo "$log" >&2; echo "FAILED: Rt/$out" >&2; exit 1; fi
   spirv-val --target-env vulkan1.2 "Rt/$out.spv"
@@ -69,24 +107,30 @@ RtShadowDenoisePostBlur RtShadowDenoiseBlur -DPOST
 RtShadowDenoisePackSun RtShadowDenoisePack -DSUN
 RtShadowDenoisePackLamps RtShadowDenoisePack -DLAMPS
 RT_VARIANTS
+
+# 5. variants.txt -> <frag>-<suffix>.spv (spirv-opt -O + spirv-val)
 v=0
 while read -r frag suffix defs; do
   case "$frag" in ""|\#*) continue ;; esac
-  [ ${#NAMES[@]} -eq 0 ] || want "$frag" || continue
+  want "$frag" || want "$frag-$suffix" || continue
   out="$frag-$suffix.spv"
-  # UNOFFICIAL 2026-11-15 (rt-denoise-inputs): a compute pass' variant too (DlssRRGuides-mirror): <frag>.comp when there is no <frag>.frag
   src="$frag.frag"; [ -e "$src" ] || src="$frag.comp"
+  env=vulkan1.1
+  if grep -qE "GL_EXT_ray_query|GL_EXT_nonuniform_qualifier" "$src"; then env=vulkan1.2; fi
   # shellcheck disable=SC2086
-  if ! log=$(glslangValidator -V --target-env vulkan1.1 $defs -o "$out.tmp" "$src" 2>&1); then echo "$log" >&2; echo "FAILED: $frag $suffix" >&2; exit 1; fi
-  spirv-opt -O --target-env=vulkan1.1 "$out.tmp" -o "$out"
+  if ! log=$(glslangValidator -V --target-env $env $defs -o "$out.tmp" "$src" 2>&1); then echo "$log" >&2; echo "FAILED: $frag $suffix" >&2; exit 1; fi
+  spirv-opt -O --target-env=$env "$out.tmp" -o "$out"
   rm -f "$out.tmp"
-  spirv-val --target-env vulkan1.1 "$out"
+  spirv-val --target-env $env "$out"
   v=$((v+1))
 done < <(tr -d '\r' < variants.txt)
+
 echo "compiled $n shaders, $v variants"
-# (2026-11-24) the Reflections shader-file check's hashes (Reflections.cpp LogReflShaderFiles) follow the files just built; kept by hand they
-# went stale and every log called the build's own files OLD. Rebuild the DLL after it changes the table.
-py=""
-for c in python python3; do command -v "$c" >/dev/null 2>&1 && "$c" -c "" >/dev/null 2>&1 && { py="$c"; break; }; done	# (Windows: python3 may be the Store stub)
-if [ -n "$py" ]; then "$py" -I ../../../../tools/nvr-dxvk/refl-hashes.py
-else echo "NOTE: no python: run tools/nvr-dxvk/refl-hashes.py by hand (Reflections.cpp's shader-file hashes)" >&2; fi
+if command -v py >/dev/null 2>&1 && py -3.10 -I -c "" >/dev/null 2>&1; then
+  py -3.10 -I ../../../../tools/nvr-dxvk/refl-hashes.py
+else
+  py=""
+  for c in python python3; do command -v "$c" >/dev/null 2>&1 && "$c" -c "" >/dev/null 2>&1 && { py="$c"; break; }; done
+  if [ -n "$py" ]; then "$py" -I ../../../../tools/nvr-dxvk/refl-hashes.py
+  else echo "NOTE: no python: run tools/nvr-dxvk/refl-hashes.py by hand (Reflections.cpp's shader-file hashes)" >&2; fi
+fi

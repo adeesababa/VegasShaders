@@ -20,6 +20,7 @@
 #include "MaterialSSSProto.h"	// UNOFFICIAL 2026-11-25 MaterialSSS point-lamp & interior-dir SSS
 #include "VmCoat.h"
 #include "ScreenSpaceShadows.h"	// UNOFFICIAL 2026-11-27 the lamps' screen-space shadow mask (core/LampScreenShadows.h)
+#include "MaterialRules.h"
 
 namespace DeferredLamps {
 	inline const char* kSection = "Shaders.ShadowsInteriors.Deferred";
@@ -447,7 +448,10 @@ namespace DeferredLamps {
 			for (int k = 0; k < 4; k++) { if (Vis[k]) { Vis[k]->Release(); Vis[k] = nullptr; } if (VisTex[k]) { VisTex[k]->Release(); VisTex[k] = nullptr; } }
 			for (int k = 0; k < 4; k++)
 				if (FAILED(TheRenderManager->device->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &VisTex[k], NULL)) ||
+					!VisTex[k] ||
 					FAILED(VisTex[k]->GetSurfaceLevel(0, &Vis[k]))) {
+					for (int j = 0; j < 4; j++) { if (Vis[j]) { Vis[j]->Release(); Vis[j] = nullptr; } if (VisTex[j]) { VisTex[j]->Release(); VisTex[j] = nullptr; } }
+					VisWidth = VisHeight = 0;
 					Logger::Log("[ERROR] UNOFFICIAL DeferredLamps: could not make the shadow targets (%ux%u): every lamp's shadow at the lamp pass's level", width, height);
 					ShadowPassFailed = true;
 					return false;
@@ -578,6 +582,7 @@ namespace DeferredLamps {
 				{ 1, 11, NVR_EXT_BIND_SAMPLED_IMAGE, 11, NVR_EXT_VIEW_2D,  FALSE, 0 }, // t_vmCoat
 				{ 1, 12, NVR_EXT_BIND_SAMPLED_IMAGE, 12, NVR_EXT_VIEW_2D,  FALSE, 0 }, // t_vmFlake
 				{ 1, 13, NVR_EXT_BIND_SAMPLED_IMAGE, 13, NVR_EXT_VIEW_2D,  FALSE, 0 }, // t_lampSss
+				{ 1, 14, NVR_EXT_BIND_SAMPLED_IMAGE, 14, NVR_EXT_VIEW_2D,  FALSE, 0 }, // t_matPayload
 				{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D,   FALSE, 0 }, // Constants
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        0, NVR_EXT_VIEW_2D,   FALSE, 0 }, // linearSampler
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        1, NVR_EXT_VIEW_2D,   FALSE, 4 }, // pointSampler
@@ -604,14 +609,20 @@ namespace DeferredLamps {
 		}
 		if (!ComputeRt0DummySurf) {
 			if (FAILED(d->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &ComputeRt0DummyTex, NULL)) ||
+				!ComputeRt0DummyTex ||
 				FAILED(ComputeRt0DummyTex->GetSurfaceLevel(0, &ComputeRt0DummySurf))) {
+				if (ComputeRt0DummySurf) { ComputeRt0DummySurf->Release(); ComputeRt0DummySurf = nullptr; }
+				if (ComputeRt0DummyTex)  { ComputeRt0DummyTex->Release();  ComputeRt0DummyTex  = nullptr; }
 				ComputeFailed = true;
 				return false;
 			}
 		}
 		if (!ComputeSpecDummySurf) {
 			if (FAILED(d->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &ComputeSpecDummyTex, NULL)) ||
+				!ComputeSpecDummyTex ||
 				FAILED(ComputeSpecDummyTex->GetSurfaceLevel(0, &ComputeSpecDummySurf))) {
+				if (ComputeSpecDummySurf) { ComputeSpecDummySurf->Release(); ComputeSpecDummySurf = nullptr; }
+				if (ComputeSpecDummyTex)  { ComputeSpecDummyTex->Release();  ComputeSpecDummyTex  = nullptr; }
 				ComputeFailed = true;
 				return false;
 			}
@@ -620,14 +631,20 @@ namespace DeferredLamps {
 	}
 
 	// UNOFFICIAL 2026-12-01 Indoor ShadowDetail weights ([Shaders.PBR.ShadowDetail], live):
-	// BumpedSkylight -> cb.spare[2], MicroCavity -> cb.spare[3] in DeferredLamps.comp (uploaded but no longer read: the shader's pixelCav is 1.0 since 1.1.7-test3).
+	// BumpedSkylight -> cb.spare[2], MicroCavity -> cb.spare[3] in DeferredLamps.comp.
 	inline bool ReadIntShadowDetail(float& bumpedSky, float& microCavity) {
 		bumpedSky = 0.0f;
 		microCavity = 0.0f;
 		if (!TheShaderManager || !TheShaderManager->Shaders.PBR || !TheShaderManager->Shaders.PBR->Enabled) return false;
-		if (!TheSettingManager || TheSettingManager->GetSettingI("Shaders.PBR.ShadowDetail", "Enabled") == 0) return false;
-		bumpedSky = std::clamp(TheSettingManager->GetSettingF("Shaders.PBR.ShadowDetail", "BumpedSkylight"), 0.0f, 2.0f);
-		microCavity = std::clamp(TheSettingManager->GetSettingF("Shaders.PBR.ShadowDetail", "MicroCavity"), 0.0f, 2.0f);
+		if (!TheSettingManager) return false;
+		const char* kShadowDetailSection = "Shaders.PBR.ShadowDetail";
+		SettingManager::Configuration::ConfigNode sdNode;
+		const bool sdEnabled = TheSettingManager->Config.FillNode(&sdNode, kShadowDetailSection, "Enabled") ? sdNode.BoolValue : true;
+		if (!sdEnabled) return false;
+		const float rawBumped = TheSettingManager->Config.FillNode(&sdNode, kShadowDetailSection, "BumpedSkylight") ? sdNode.FloatValue : 1.0f;
+		const float rawCavity = TheSettingManager->Config.FillNode(&sdNode, kShadowDetailSection, "MicroCavity") ? sdNode.FloatValue : 0.65f;
+		bumpedSky = std::clamp(rawBumped, 0.0f, 2.0f);
+		microCavity = std::clamp(rawCavity, 0.0f, 2.0f);
 		return bumpedSky > 0.001f || microCavity > 0.001f;
 	}
 
@@ -741,7 +758,7 @@ namespace DeferredLamps {
 		cb.dlShadow[0] = (float)tileMinX; cb.dlShadow[1] = (float)tileMinY; cb.dlShadow[2] = bias; cb.dlShadow[3] = linearZ ? 1.0f : 0.0f;
 		cb.dlDepth[0] = Vm.on ? Vm.depth[0] : drawn._33;
 		cb.dlDepth[1] = Vm.on ? Vm.depth[1] : drawn._43;
-		cb.dlDepth[2] = 0.01f; cb.dlDepth[3] = 2.0f;
+		cb.dlDepth[2] = 0.004f; cb.dlDepth[3] = 0.25f;
 
 		float fog[4] = {};
 		const bool fogExact = !Vm.on && FogCompiled() && DebugView < 2 && DeferredFog::Params(fog);
@@ -791,8 +808,9 @@ namespace DeferredLamps {
 		memcpy(cb.psFocus, PointShadowForward::Magnified, 16);
 		memcpy(cb.psSoft, PointShadowForward::Soft, 16);
 
+		const bool rtLampLive = RtLampShadows::CompiledIn && RtLampShadows::Mode > 0.0f;
 		IDirect3DBaseTexture9* rtTex = ManyLamps::Table;
-		if (RtLampShadows::CompiledIn) {
+		if (rtLampLive) {
 			memcpy(cb.rtReproject, RtLampShadows::Reproject, sizeof(cb.rtReproject));
 			memcpy(cb.rtParams, RtLampShadows::RtConstant, 16);
 			cb.rtParams[0] = RtLampShadows::Mode;
@@ -809,7 +827,7 @@ namespace DeferredLamps {
 		if (SkinCompiledIn()) flags |= 1u << 2u;
 		if (SkinCompiledIn() && SkinSpecSurface) flags |= 1u << 3u;
 		if (landLive) flags |= 1u << 4u;
-		if (RtLampShadows::CompiledIn) flags |= 1u << 5u;
+		if (rtLampLive) flags |= 1u << 5u;
 		if (depthIsLinear) flags |= 1u << 6u;
 		if ((1.0 - NiDX9Renderer::GetSingleton()->m_fZClear) != 0.0) flags |= 1u << 7u;
 		const bool physLights = TheSettingManager->GetSettingI(kSection, "PhysicalLights") != 0;
@@ -867,6 +885,8 @@ namespace DeferredLamps {
 		if (wetFilmLive) flags |= 1u << 26u;	// kFlagWetFilm
 		const bool vmCoatLive = Vm.on ? VmCoat::HasVmData(t.Width, t.Height) : VmCoat::HasWorldData(t.Width, t.Height);
 		if (vmCoatLive) flags |= 1u << 27u;	// kFlagVmCoat
+		const bool matPayloadLive = CapturedNormals::PayloadDrawn && CapturedNormals::MaterialPayloadTexture != nullptr;
+		if (matPayloadLive) flags |= 1u << 30u;	// kFlagMatPayload
 		const bool lampSssLive = !Vm.on && DebugView == 0 && ScreenSpaceShadows::Lamps::MadeThisSpan() && ScreenSpaceShadows::Lamps::Texture != nullptr;
 		if (lampSssLive) {
 			flags |= 1u << 28u;	// kFlagLampSSS
@@ -946,18 +966,18 @@ namespace DeferredLamps {
 			{ 11, NVR_EXT_BIND_SAMPLED_IMAGE, vmCoatLive ? static_cast<IDirect3DBaseTexture9*>(VmCoat::CoatTex) : depthTex, 0, 0, 0, FALSE },
 			{ 12, NVR_EXT_BIND_SAMPLED_IMAGE, vmCoatLive ? static_cast<IDirect3DBaseTexture9*>(VmCoat::FlakeTex) : depthTex, 0, 0, 0, FALSE },
 			{ 13, NVR_EXT_BIND_SAMPLED_IMAGE, lampSssLive ? static_cast<IDirect3DBaseTexture9*>(ScreenSpaceShadows::Lamps::Texture) : depthTex, 0, 0, 0, FALSE },
+			{ 14, NVR_EXT_BIND_SAMPLED_IMAGE, matPayloadLive ? static_cast<IDirect3DBaseTexture9*>(CapturedNormals::MaterialPayloadTexture) : depthTex, 0, 0, 0, FALSE },
 			{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, ComputeUbo,                       0, 0, sizeof(cb), FALSE },
 			{ 0, NVR_EXT_BIND_SAMPLER,        DxvkCompute::LinearClamp(),       0, 0, 0, FALSE },
 			{ 1, NVR_EXT_BIND_SAMPLER,        DxvkCompute::PointClamp(),        0, 0, 0, FALSE },
 			{ 2, NVR_EXT_BIND_SAMPLER,        mipSampler ? mipSampler : DxvkCompute::LinearClamp(), 0, 0, 0, FALSE },
 		};
 		const bool useFast = ComputeFastPipeline != nullptr &&
-			!RtLampShadows::CompiledIn && DebugView == 0 && !Vm.on && !vmCoatLive &&
+			!rtLampLive && DebugView == 0 && !Vm.on && !vmCoatLive &&
 			(flags & (1u << 21u)) == 0u &&
 			CapturedNormals::V2CompiledIn() &&
 			PointShadowForward::Quality <= 1.5f &&
-			PointShadowForward::Soft[0] <= 0.0f && PointShadowForward::Soft[3] <= 0.0f &&
-			cb.spare[0] <= 0.001f && cb.spare[1] <= 0.001f;
+			(pbrV2On || (cb.spare[0] <= 0.001f && cb.spare[1] <= 0.001f));
 		if (!skipComputeDispatch) {
 			static bool loggedFast = false, loggedSlow = false;
 			if (useFast && !loggedFast) {
@@ -966,8 +986,8 @@ namespace DeferredLamps {
 					(int)intDir.active, SkinSpecSurface ? 1 : 0, (int)tileAligned, (int)vmCoatLive, (int)linear, (int)fogExact, tileMaxX - tileMinX, tileMaxY - tileMinY);
 			} else if (!useFast && ComputeFastPipeline != nullptr && !loggedSlow) {
 				loggedSlow = true;
-				Logger::Log("UNOFFICIAL DeferredLamps: fast compute pipeline SKIPPED (rt=%d dbg=%d vm=%d sss=%d v2=%d vmCoat=%d lin=%d fog=%d q=%.1f soft=%.2f/%.2f cc=%.2f/%.2f)",
-					(int)RtLampShadows::CompiledIn, DebugView, (int)Vm.on, (flags & (1u << 21u)) != 0u ? 1 : 0, (int)CapturedNormals::V2CompiledIn(), (int)vmCoatLive, (int)linear, (int)fogExact,
+				Logger::Log("UNOFFICIAL DeferredLamps: fast compute pipeline SKIPPED (rt=%d dbg=%d vm=%d sss=%d v2=%d vmCoat=%d lin=%d fog=%d q=%.1f soft=%.4f/%.4f cc=%.2f/%.2f)",
+					(int)rtLampLive, DebugView, (int)Vm.on, (flags & (1u << 21u)) != 0u ? 1 : 0, (int)CapturedNormals::V2CompiledIn(), (int)vmCoatLive, (int)linear, (int)fogExact,
 					PointShadowForward::Quality, PointShadowForward::Soft[0], PointShadowForward::Soft[3], cb.spare[0], cb.spare[1]);
 			}
 		}
@@ -1074,7 +1094,7 @@ namespace DeferredLamps {
 		const bool intFullScreenApply = !exteriorCell && !Vm.on && DebugView == 0 && CapturedNormals::V2CompiledIn() && ComputePossible() &&
 			((TheSettingManager && TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0) || ReadIntShadowDetail(applySdBumped, applySdCavity));
 		if (!binds && !intDir.active && !(intFullScreenApply && CapturedNormals::Drawn)) return;
-		const bool skipDraw = DebugView == 6;	// the records' tangent-frame view ([Shaders.ShadowsInteriors.Forward] DebugView 6): no lamps over it
+		const bool skipDraw = DebugView == 6 || MaterialRules::gDebugViewActive.load(std::memory_order_relaxed);	// the records' tangent-frame view ([Shaders.ShadowsInteriors.Forward] DebugView 6), or MaterialRules DebugView: no lamps over it
 		// any deferred handle still bound goes back to its forward one (draws after the list must light their lamps)
 		IDirect3DPixelShader9* bound = nullptr;
 		d->GetPixelShader(&bound);
@@ -1097,10 +1117,10 @@ namespace DeferredLamps {
 			TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "KeepDarkening") != 0 &&
 			TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "DarkeningBlur") == 0 &&
 			ComputePossible();
-		if (!intDir.active && !intFullScreenApply && !Vm.on && DebugView == 0 && !keepDarkWanted &&
+		if (!intDir.active && !intFullScreenApply && DebugView == 0 && !keepDarkWanted &&
 			ManyLamps::TableFrame == ManyLamps::FrameId && ManyLamps::ListsFrame == ManyLamps::FrameId &&
 			(ManyLamps::ActiveLamps.empty() || ManyLamps::LastFroxelEntries == 0)) {
-			if (Shadows) ShadowedThisFrame = true;
+			if (!Vm.on && Shadows) ShadowedThisFrame = true;
 			StatZeroLamps++;
 			return;
 		}
@@ -1142,7 +1162,12 @@ namespace DeferredLamps {
 			if (!CopyTex || CopyMade.Width != t.Width || CopyMade.Height != t.Height || CopyMade.Format != t.Format) {
 				if (Copy) { Copy->Release(); Copy = nullptr; }
 				if (CopyTex) { CopyTex->Release(); CopyTex = nullptr; }
-				if (FAILED(d->CreateTexture(t.Width, t.Height, 1, D3DUSAGE_RENDERTARGET, t.Format, D3DPOOL_DEFAULT, &CopyTex, NULL)) || FAILED(CopyTex->GetSurfaceLevel(0, &Copy))) {
+				CopyMade = {};
+				if (FAILED(d->CreateTexture(t.Width, t.Height, 1, D3DUSAGE_RENDERTARGET, t.Format, D3DPOOL_DEFAULT, &CopyTex, NULL)) ||
+					!CopyTex ||
+					FAILED(CopyTex->GetSurfaceLevel(0, &Copy))) {
+					if (Copy) { Copy->Release(); Copy = nullptr; }
+					if (CopyTex) { CopyTex->Release(); CopyTex = nullptr; }
 					CopyFailed.Set("could not make the frame's copy: forward lamps");
 					target->Release(); StatSkipped++; return;
 				}
@@ -1151,11 +1176,12 @@ namespace DeferredLamps {
 			if (FAILED(d->StretchRect(target, NULL, Copy, NULL, D3DTEXF_NONE))) { target->Release(); StatSkipped++; return; }
 			StatCopies++;
 		}
+		D3DVIEWPORT9 vp = {}; RenderRect::ResolveSceneViewport(d, Vm.on, Vm.nativeLayer, vp);
+		if (vp.Width == 0 || vp.Height == 0) { target->Release(); StatSkipped++; return; }
 		static GpuTimer timer("Deferred lamps"), vmTimer("Deferred lamps (first person)");	// (2026-11-15 DeferredFirstPerson: its own timer)
 		GpuProfileScope gpu(Vm.on ? vmTimer : timer, d);
 
 		D3DVIEWPORT9 savedVp = {}; d->GetViewport(&savedVp);
-		D3DVIEWPORT9 vp = {}; RenderRect::ResolveSceneViewport(d, Vm.on, Vm.nativeLayer, vp);
 		IDirect3DSurface9* rt[4] = {};
 		for (DWORD i = 1; i < 4; i++) if (SUCCEEDED(d->GetRenderTarget(i, &rt[i])) && rt[i]) d->SetRenderTarget(i, nullptr);
 		IDirect3DVertexShader9* vs = nullptr; IDirect3DPixelShader9* ps = nullptr; IDirect3DVertexDeclaration9* decl = nullptr;
@@ -1427,5 +1453,31 @@ namespace DeferredLamps {
 		// (the forward handle if a deferred one was bound, see above)
 		d->SetPixelShader(ps); if (ps) ps->Release();
 		target->Release();
+	}
+
+	inline void ReleaseResources() {
+		for (int k = 0; k < 4; k++) {
+			if (Vis[k]) { Vis[k]->Release(); Vis[k] = nullptr; }
+			if (VisTex[k]) { VisTex[k]->Release(); VisTex[k] = nullptr; }
+		}
+		VisWidth = VisHeight = 0;
+		if (Copy) { Copy->Release(); Copy = nullptr; }
+		if (CopyTex) { CopyTex->Release(); CopyTex = nullptr; }
+		CopyMade = {};
+		if (LightSurf) { LightSurf->Release(); LightSurf = nullptr; }
+		if (LightTex) { LightTex->Release(); LightTex = nullptr; }
+		LightW = LightH = 0;
+		if (ComputeRt0DummySurf) { ComputeRt0DummySurf->Release(); ComputeRt0DummySurf = nullptr; }
+		if (ComputeRt0DummyTex) { ComputeRt0DummyTex->Release(); ComputeRt0DummyTex = nullptr; }
+		if (ComputeSpecDummySurf) { ComputeSpecDummySurf->Release(); ComputeSpecDummySurf = nullptr; }
+		if (ComputeSpecDummyTex) { ComputeSpecDummyTex->Release(); ComputeSpecDummyTex = nullptr; }
+		if (ComputeDummyCubeTex) { ComputeDummyCubeTex->Release(); ComputeDummyCubeTex = nullptr; }
+		DxvkCompute::Drop(ComputeUbo);
+		DxvkCompute::Drop(ComputePipeline);
+		DxvkCompute::Drop(ComputeFastPipeline);
+		DxvkCompute::Drop(KeepDarkUbo);
+		DxvkCompute::Drop(KeepDarkPipeline);
+		ComputeTried = ComputeFailed = false;
+		KeepDarkTried = KeepDarkFailed = false;
 	}
 }

@@ -52,7 +52,7 @@ vec3 random(vec2 seed) {
 vec4 cinema(vec2 uv) {
     // Letter box
     float aspectRatio = pc.cinemaData.x; // Ratio of the visible image (Width/Height)
-    if (aspectRatio != 1.0) {
+    if (aspectRatio > 1.0e-4 && aspectRatio != 1.0) {
         float letterboxHeight = (1.0 - pc.reciprocalResolution.z / aspectRatio) / 2.0;
         float depth = readDepth(uv);
         if ((uv.y < letterboxHeight || uv.y > 1.0 - letterboxHeight) && depth > pc.cinemaSettings.w)
@@ -78,14 +78,19 @@ vec4 cinema(vec2 uv) {
     float overlayStrength = pc.cinemaData.w;
     color = mix(color, blendModeOverlay(color, color), overlayStrength);
 
-    // Vignette: HLSL smoothstep(1, 1 - softness, dist), written out so that edge0 > edge1 is the same arithmetic
+    // Vignette: HLSL smoothstep(1, 1 - softness, dist), guarded against softness == 0 div-by-zero
     float softness = pc.cinemaData.y;
     float intensity = pc.cinemaData.z;
     float dist = length(posToCenter) / 2.0;
-    float e0 = 1.0;
-    float e1 = 1.0 - softness;
-    float s = clamp((dist - e0) / (e1 - e0), 0.0, 1.0);
-    float vignette = s * s * (3.0 - 2.0 * s);
+    float vignette;
+    if (abs(softness) < 1.0e-5) {
+        vignette = (dist < 1.0) ? 1.0 : 0.0;
+    } else {
+        float e0 = 1.0;
+        float e1 = 1.0 - softness;
+        float s = clamp((dist - e0) / (e1 - e0), 0.0, 1.0);
+        vignette = s * s * (3.0 - 2.0 * s);
+    }
 
     color.rgb *= vignette * intensity + (1.0 - intensity);
 

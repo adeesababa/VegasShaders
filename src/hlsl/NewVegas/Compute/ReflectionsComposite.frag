@@ -105,14 +105,18 @@ vec3 EnvironmentFresnelF0Tinted(float roughness, float NdotV, vec3 F0, vec3 f90S
     vec4 r = roughness * c0 + c1;
     float a004 = min(r.x * r.x, exp2(-9.28 * NdotV)) * r.x + r.y;
     vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
-    float f90 = clamp(50.0 * dot(F0, vec3(0.3333)), 0.0, 1.0) * clamp(1.0 - roughness, 0.0, 1.0);
+    float s = clamp(1.0 - roughness, 0.0, 1.0);
+    float f90Base = clamp(50.0 * dot(F0, vec3(0.3333)), 0.0, 1.0);
+    float dielF90 = f90Base * (s * s) * smoothstep(0.92, 0.25, roughness);
+    float f90 = mix(dielF90, f90Base * s, SurfaceMetal);
     vec3 F90 = max(vec3(f90) * f90Scale, F0);
     return F0 * ab.x + F90 * ab.y;
 }
 
 // Decode GBufferV2's fd-sunvis dielectric specular F0 (Includes/DeferredPixel.hlsl FDSunVisDecode: 0..0.08 in 0.01 steps, 0.04 default).
-float DecodeGBufferF0(vec2 ruv) {
+float DecodeGBufferF0(vec2 ruv, bool gbValid) {
     float f0 = 0.04;
+    if (!gbValid) return f0;
     if (cb.wetFx2.w > 0.5) {
         float a = textureLod(sampler2D(t_capNormals, POINT_S), ruv, 0.0).a;
         float q = (a > 0.99 && a < 2.005) ? floor(abs(a - (a > 1.5 ? 2.0 : 1.0)) * 1024.0 + 0.5) : 0.0;
@@ -256,6 +260,9 @@ void main() {
         return;
     }
     float dZ = abs(dFdx(depth)) + abs(dFdy(depth));
+    vec3 surfPos = SurfacePosition(ruv, depth);
+    vec3 dSurfPosDx = dFdx(surfPos);
+    vec3 dSurfPosDy = dFdy(surfPos);
     if (depth >= farZ * 0.98 && !ViewModelAt(ruv)) {
         o_color = DebugView > 0.0 ? vec4(color.rgb * 0.15, color.a) : color;
         return;
@@ -283,9 +290,11 @@ void main() {
     vec4 vmFlake = vec4(0.0);
     if ((pc.pass & 4u) != 0u) {
         if (pixelWeapon) {
-            vmCoat = textureLod(sampler2D(t_vmCoat, POINT_S), ruv, 0.0);
-            vmFlake = textureLod(sampler2D(t_vmFlake, POINT_S), ruv, 0.0);
-        } else if (!IsWeapon(ruv)) {
+            if ((pc.pass & 16u) != 0u) {
+                vmCoat = textureLod(sampler2D(t_vmCoat, POINT_S), ruv, 0.0);
+                vmFlake = textureLod(sampler2D(t_vmFlake, POINT_S), ruv, 0.0);
+            }
+        } else if (!IsWeapon(ruv) && cb.wetFx2.w > 0.5) {
             vec4 c = textureLod(sampler2D(t_vmCoat, POINT_S), ruv, 0.0);
             if (dot(c, vec4(1.0)) > 0.001) {
                 vec4 f = textureLod(sampler2D(t_vmFlake, POINT_S), ruv, 0.0);
@@ -299,13 +308,12 @@ void main() {
     }
     bool hasCoat = dot(vmCoat, vec4(1.0)) > 0.001;
     float effRough = pixelWeapon ? sqrt(clamp(roughness * roughness + min(normalVar * 0.12, 0.03), 0.0004, 1.0)) : roughness;
-    vec3 surfPos = SurfacePosition(ruv, depth);
     vec3 V = normalize(surfPos);   // (2026-10-30: the weapon's own FOV)
     vec4 reflection = vec4(0.0);
     if ((pixelWeapon || hasCoat) && (pc.pass & 2u) != 0u && DebugView < 4.5) {
         // Non-RT weapon reflections read the prefiltered cubemap directly at full resolution with the pixel's exact shading normal,
         // avoiding half-res temporal/16px-blur ghosting across steep weapon bevels.
-        vec3 worldR = ViewToWorldDir(reflect(V, N));
+        vec3 worldR = SpecularDominantDir(ViewToWorldDir(N), ViewToWorldDir(reflect(V, N)), effRough);
         vec4 grid = vec4(0.0), env = vec4(0.0);
         if (CubeOn > 0.0) env = EnvAlong(worldR, effRough);
         float gridFirst = smoothstep(0.15, 0.35, effRough);
@@ -340,6 +348,7 @@ void main() {
         vec2 base = floor(position);
         vec2 fraction = position - base;
         float tolerance = depth * 0.03 + 4.0;
+        vec3 centerNs = SmoothViewNormal(ruv);
         float weights = 1.0e-5;
         vec2 rectMaxTap = max(cb.renderScale.xy - 0.5 * LowTexel, 0.5 * LowTexel);
         for (int y = 0; y < 2; y++) {
@@ -350,6 +359,7 @@ void main() {
                 float weight = (x != 0 ? fraction.x : 1.0 - fraction.x) * (y != 0 ? fraction.y : 1.0 - fraction.y);
                 float zDiff = abs(tapDepth - depth);
                 weight *= exp(-zDiff / tolerance);
+                weight *= max(pow(max(dot(centerNs, SmoothViewNormal(tapPixelUV)), 0.0), 12.0), 1.0e-3);
                 if (zDiff > tolerance * 4.0) weight *= 1.0e-4;
                 if (WeaponAt(tapPixelUV) != pixelWeapon) weight *= 1.0e-4;
                 vec4 tap = textureLod(sampler2D(t_buffer, POINT_S), at, 0.0);
@@ -369,9 +379,10 @@ void main() {
     // Read AlbedoBuffer for both world and 1st-person weapon pixels; on weapons, non-PBR diffuse textures paint dark blued
     // steel at low linear values (~0.03-0.08), so remap perceptual brightness into realistic conductor F0 [0.30..0.90]
     // instead of letting dark diffuse albedo crush metal reflections down to dielectric 0.04.
-    vec4 albedoSample = cb.wetFx2.z > 0.5 ? textureLod(sampler2D(t_albedo, POINT_S), ruv, 0.0) : vec4(0.0);
-    bool albedoKnown = albedoSample.a > 0.5;
-    float baseDielectricF0 = SurfaceGlass ? 0.04 : DecodeGBufferF0(ruv);
+    bool gbRecordValid = pixelWeapon ? true : (GBufferOn ? SurfaceGBuffer : (cb.wetFx2.w > 0.5 && GBufferRecordAt(ruv)));
+    vec4 albedoSample = (cb.wetFx2.z > 0.5 && gbRecordValid) ? textureLod(sampler2D(t_albedo, POINT_S), ruv, 0.0) : vec4(0.0);
+    bool albedoKnown = gbRecordValid && albedoSample.a > 0.5;
+    float baseDielectricF0 = SurfaceGlass ? 0.04 : DecodeGBufferF0(ruv, gbRecordValid);
     // (2026-12-01 PBR puddles) Real water has IOR 1.33 -> F0 = 0.02 (~2% looking straight down so submerged mud/pebbles stay clear,
     // rising naturally to 40-85% at grazing angles), instead of dry stone's 0.04.
     float waterMask = saturate(max(SurfaceWetShare, SurfaceStanding));
@@ -474,13 +485,14 @@ void main() {
     // REFL_SPECOCC_ON: SpecularOcclusion (world floor attenuation + roughness-aware occlusion on shadowed weapons and world metals).
     // (2026-11-26 puddle mirror) water on the surface (SurfaceWetShare: wet film, puddles) is not occluded: its darkness is the water darkening the ground
     // (2026-11-27 upstream 1.1.5 merge: upstream's weapon term 0.75 x smoothstep(0.08, 0.45), our wet share on the world)
-    float worldMetalOcc = mix(1.0, 0.55 * smoothstep(0.10, 0.55, effRough), SurfaceMetal);
-    float worldDielectricOcc = smoothstep(0.06, 0.42, effRough);
+    float worldMetalOcc = mix(1.0, mix(0.45, 0.85, smoothstep(0.10, 0.55, effRough)), SurfaceMetal);
+    float worldDielectricOcc = mix(0.65, 1.0, smoothstep(0.06, 0.42, effRough));
     float specOcc = pixelWeapon
         ? cb.data4.w * 0.75 * smoothstep(0.08, 0.45, effRough)
         : cb.data4.w * (1.0 - SurfaceMirror) * (1.0 - SurfaceWetShare) * (SurfaceGlass ? 0.0 : 1.0) * worldMetalOcc * mix(worldDielectricOcc, 1.0, step(0.01, SurfaceMetal));
     if (SpecOccOn && specOcc > 0.0) {
-        float surfaceLight = luma(linearize(color.rgb));
+        float albedoDiv = albedoKnown ? mix(clamp(luma(albedoSample.rgb), 0.15, 1.0), 1.0, smoothstep(0.25, 0.75, SurfaceMetal)) : 1.0;
+        float surfaceLight = luma(linearize(color.rgb)) / albedoDiv;
         float reflectedLight = max(luma(reflected) * cb.layoutData.z, 1.0e-6);
         float occlusion = mix(1.0, saturate(surfaceLight / reflectedLight), specOcc);
         if (abs(DebugView - 8.0) < 0.5) { o_color = vec4(saturate(surfaceLight * 8.0), saturate(reflectedLight * 8.0), occlusion, 1.0); return; }
@@ -521,7 +533,7 @@ void main() {
         float fMag = length(fVec);
         if (fMag > 0.002) {
             vec2 fDir = fVec / fMag;
-            vec3 perturb = dFdx(surfPos) * fDir.x + dFdy(surfPos) * fDir.y;
+            vec3 perturb = dSurfPosDx * fDir.x + dSurfPosDy * fDir.y;
             perturb -= N * dot(perturb, N);
             float pLen2 = dot(perturb, perturb);
             vec3 N_flake = pLen2 > 1.0e-12 ? normalize(N + perturb * (inversesqrt(pLen2) * fMag)) : N;

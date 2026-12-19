@@ -73,7 +73,7 @@ void WaterShaders::UpdateSettings() {
 	// pick the settings group that matches the water the player is in
 	const char* sectionName = TheShaderManager->GameState.isExterior ? "Shaders.Water.Default" : "Shaders.Water.Interiors";
 
-	if (TESWaterForm* currentWater = Player->parentCell->GetWaterForm()) {
+	if (TESWaterForm* currentWater = (Player && Player->parentCell) ? Player->parentCell->GetWaterForm() : nullptr) {
 		UInt32 waterType = currentWater->GetWaterType();
 		if (waterType == TESWaterForm::WaterType::kWaterType_Blood)
 			sectionName = "Shaders.Water.Blood";

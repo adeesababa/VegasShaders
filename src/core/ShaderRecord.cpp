@@ -122,7 +122,7 @@ void ShaderProgram::ClearSampler(const char* SamplerName, size_t NameLength) {
 		// GetTextureRecord bails without assigning Texture when the sampler type is
 		// unrecognised, so this can legitimately be null.
 		if (!slot.Texture) continue;
-		if (slot.Name.size() >= NameLength && memcmp(slot.Name.data(), SamplerName, NameLength) == 0 && slot.Texture->Texture) slot.Texture->Texture = nullptr;
+		if (slot.Name.size() + 1 >= NameLength && memcmp(slot.Name.c_str(), SamplerName, NameLength) == 0 && slot.Texture->Texture) slot.Texture->Texture = nullptr;
 	}
 }
 
@@ -612,9 +612,8 @@ void ShaderRecord::BuildDefines(ShaderTemplate& Template, const D3DXMACRO* Overr
 	// UNOFFICIAL _rmaos maps (Includes/Object.hlsl, ObjectTemplate.hlsl, Render.cpp RmaosDraw): compiled in only when on at
 	// startup, so that otherwise the object shaders are exactly what they were.
 	AppendDefine("RMAOS_ON", TheSettingManager->GetSettingI("Shaders.PBR.Rmaos", "Enabled") ? "1" : "0");
-	// 2026-11-04 dust on top surfaces (Includes/ObjectDust.hlsl) and micro-shadowing (Includes/Object.hlsl, needs RMAOS_ON): compiled in
-	// only when on at startup, so that off the object and parallax shaders are exactly what they were.
-	if (TheSettingManager->GetSettingI("Shaders.PBR.Dust", "Enabled")) AppendDefine("DUST_ON", "1");
+	// 2026-11-04 micro-shadowing (Includes/Object.hlsl, needs RMAOS_ON): compiled in only when on at startup, so that off
+	// the object and parallax shaders are exactly what they were.
 	if (TheSettingManager->GetSettingI("Shaders.PBR.MicroShadow", "Enabled") && !ShaderFallback::Dropped(ShaderFallback::MicroShadow, fallbackFamily)) AppendDefine("MICRO_SHADOW_ON", "1");	// (2026-11-12 ShaderFallback)
 	// UNOFFICIAL 2026-11-09 FromGameData (Includes/Object.hlsl NVR_EnvData, Render.cpp RmaosDraw; needs RMAOS_ON): metal from the game's env-map
 	// flag, strength and mask. Defined only when on at startup, so that off the define list and the shaders are exactly as before.
@@ -642,15 +641,19 @@ void ShaderRecord::BuildDefines(ShaderTemplate& Template, const D3DXMACRO* Overr
 	if (ReflMaterial::CompiledIn())
 		AppendDefine("REFL_MATERIAL_ON", "1");
 
-	// UNOFFICIAL rain drops on the first-person arms and weapon, and AllObjects (Includes/HudRain.hlsl; Wetness Effects' HudRaindrops,
-	// effects/WetnessEffects/HudRaindrops.h, 2026-11-04 in place of Wet World's HudDrops): compiled in only when on at startup.
-	AppendDefine("HUD_RAIN_ON", TheSettingManager->GetSettingI("Shaders.WetnessEffects.HudRaindrops", "Enabled") ? "1" : "0");
+	// UNOFFICIAL 2026-12-08: HudRain moved to deferred passes (Compute\HudRainWorld.comp for world AllObjects,
+	// Shaders\GearWeather.hlsl for first-person gun/arms, Compute\HudRainScreen.frag for Pip-Boy screen).
+	AppendDefine("HUD_RAIN_ON", "0");
 
 	// UNOFFICIAL linear lighting (Includes/LinearLight.hlsl: ObjectTemplate, TerrainTemplate): permanently on for DeferredRenderer = 2.
 	AppendDefine("LINEAR_LIGHTING_ON", "1");
 	AppendDefine("LINEAR_SCENE_ON", "1");
 	// UNOFFICIAL 2026-10-28 CapturedNormals (Shaders/Includes/CapturedNormals.hlsl, core/CapturedNormals.h): permanently GBufferV2 (4).
 	AppendDefine("CAPTURED_NORMALS_ON", "4");
+	// 2026-12-12 (off-work audit): the leaf vertex shaders' two lamp interpolators (STLEAF001 / STLEAF003.vso LEAF_VS_LAMPS) are read only
+	// by DeferredFoliage's lamp twin, which is compiled only when [Main.Main.Quality] DeferredFoliageLamps is on at startup (the same
+	// read, DeferredFoliage::LampsWantedAtStartup). Defined only then, so with it off (shipped) the define list is as before.
+	if (DeferredFoliage::LampsWantedAtStartup()) AppendDefine("LEAF_VS_LAMPS_ON", "1");
 	// UNOFFICIAL 2026-11-16 fd-batchE ([Main.Main.Quality] DeferredADFog, restart, default off; docs/next/FD-BATCH-E.md item 19): the light-only
 	// base pass (AD) sends the game's fog amount and its deferred records keep 1 - that fog (ObjectTemplate.hlsl / ParallaxTemplate.hlsl
 	// AD_FOG_KEEP_ON). Defined only when on, so the define lists (and the shader cache's keys) are as before with it off.
@@ -785,8 +788,6 @@ void ShaderRecord::BuildDefines(ShaderTemplate& Template, const D3DXMACRO* Overr
 	// UNOFFICIAL 2026-10-13 blood on the first-person weapon and gloves (Includes/HandBlood.hlsl, HandBlood.cpp): compiled in only
 	// when on at startup, like TERRAIN_BLEND (the per-draw switch alone cost every lit object 2-5 %).
 	AppendDefine("HAND_BLOOD", TheSettingManager->GetSettingI("Shaders.HandBlood.Status", "Enabled") ? "1" : "0");
-	// UNOFFICIAL 2026-10-16 cloth wind (Includes/ClothWind.hlsl, core/ClothWind.h): the vertex shaders get it only when on at startup.
-	AppendDefine("CLOTH_WIND_ON", TheSettingManager->GetSettingI("Shaders.Cloth.Main", "Enabled") ? "1" : "0");
 	// UNOFFICIAL 2026-11-03 PipboyFit (Includes/PipboyFit.hlsl, core/PipboyFit.h): sleeves fitted under the Pip-Boy, likewise.
 	AppendDefine("PIPBOY_FIT_ON", TheSettingManager->GetSettingI("Shaders.PipboyFit.Main", "Enabled") ? "1" : "0");
 	// UNOFFICIAL 2026-10-20 plant wind (Includes/PlantWind.hlsl, core/PlantWind.h): the static plants' part, likewise.
@@ -1462,8 +1463,18 @@ void ShaderRecord::SetCT() {
 	// come through RenderPassStandardHook (and the land's lamp-shadow constants, c168-c172, PointShadowForward::BindTerrain) left c169 stale.
 	if (CloudSunReg) ForwardCloudShadows::ForShader(TheRenderManager->device, CloudSunFoliage);
 
-	// Pixel records start from empty stages (vertex records leave them alone).
-	for (int stage = 0; ClearSamplers && stage < 16; stage++) TheRenderManager->renderState->SetTexture(stage, nullptr);
+	// Pixel records start from empty stages (vertex records leave them alone); skip clearing stages we immediately rebind or already null.
+	uint16_t boundStageMask = 0u;
+	if (ClearSamplers) {
+		for (UInt32 i = 0; i < TextureShaderValuesCount; i++) {
+			const ShaderTextureValue& slot = TextureShaderValues[i];
+			if (slot.Texture && slot.RegisterIndex < 16) boundStageMask |= (uint16_t)(1u << slot.RegisterIndex);
+		}
+		for (int stage = 0; stage < 16; stage++) {
+			if (!(boundStageMask & (1u << stage)) && TheRenderManager->renderState->GetTexture(stage) != nullptr)
+				TheRenderManager->renderState->SetTexture(stage, nullptr);
+		}
+	}
 
 	// binds textures
 	for (UInt32 i = 0; i < TextureShaderValuesCount; i++) {
@@ -1747,11 +1758,14 @@ ShaderRecordPixel* NiD3DPixelShaderEx::GetShaderRecord(ShaderRecordType Variant)
 }
 
 // As the vertex version above.
+void ForgetPixelShaderSideRecords(NiD3DPixelShaderEx* Shader);	// ShaderManager.cpp
+
 void __fastcall NiD3DPixelShaderEx::Free(NiD3DPixelShaderEx* Shader) {
 	if (!ShaderOwnership::Ours(Shader)) { ThisCall(0xE89970, Shader); return; }	// (2026-11-03) as the vertex version
 	ShaderOwnership::Forget(Shader);
 	LateInteriors::Forget(Shader);	// UNOFFICIAL 2026-11-16 fast-restart (its lamp-shadow records are not made later)
 	GameShaderPairs::Forget(Shader->ShaderHandleBackup);	// UNOFFICIAL 2026-11-13 (its handle goes with it)
+	ForgetPixelShaderSideRecords(Shader);
 	Shader->DisposeShader();
 	if (ShaderCollection* family = TheShaderManager->GetShaderCollection(Shader->Name)) {
 		auto& members = family->PixelShaderList;
@@ -1779,7 +1793,11 @@ int ShaderRecordPixel::PuddleDataRegister() {
 // nothing crashed the game at startup instead of falling back to the game's own shader.
 ShaderRecordVertex::~ShaderRecordVertex() { if (ShaderHandle) ShaderHandle->Release(); }
 ShaderRecordPixel::~ShaderRecordPixel() {
+	if (Current == this) Current = nullptr;
 	LinearPreDecode::Unregister(ShaderHandle);	// UNOFFICIAL 2026-10-17 LinearPreDecode
+	LinearScene::Unregister(ShaderHandle);
+	CapturedNormals::ForgetHandle(ShaderHandle);
+	DxvkCompute::ForgetLandPixelShader(ShaderHandle);
 	if (ShaderHandle) ShaderHandle->Release();
 }
 

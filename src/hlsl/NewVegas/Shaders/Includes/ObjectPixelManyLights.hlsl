@@ -133,16 +133,12 @@ PS_OUTPUT main(PS_INPUT IN) {
 #endif
     PS_OUTPUT pout;
 #if !defined(NVR_SLOT_TIGHT)
-    if (NVR_OuterLodClip.x > 0.0f && SHADOW_WP_VALID(IN)) {
+    [branch] if (NVR_OuterLodClip.x > 0.0f && SHADOW_WP_VALID(IN)) {
         float3 olp = SHADOW_WP_LOAD(IN);
         float dOuter = (NVR_OuterLodClip.x - length(olp.xy)) * NVR_OuterLodClip.y;
-        if (dOuter >= 1.0f) {
-            clip(-1.0f);
-        } else if (dOuter > 0.0f) {
-            float2 pIgn = floor(OBJ_OUTER_VPOS) + NVR_OuterLodClip.z;
-            float nIgn = frac(52.9829189f * frac(dot(pIgn, float2(0.06711056f, 0.00583715f))));
-            if (nIgn < dOuter) clip(-1.0f);
-        }
+        float2 pIgn = floor(OBJ_OUTER_VPOS) + NVR_OuterLodClip.z;
+        float nIgn = frac(52.9829189f * frac(dot(pIgn, float2(0.06711056f, 0.00583715f))));
+        clip((dOuter >= 1.0f || (dOuter > 0.0f && nIgn < dOuter)) ? -1.0f : 1.0f);
     }
 #endif
 #ifndef NVR_LIGHT_DEFERRED	// (the lighting-free record: no lamp, so no flashlight cone)
@@ -182,8 +178,14 @@ PS_OUTPUT main(PS_INPUT IN) {
     HudRain(IN.uv.xy, SHADOW_WP_LOAD(IN), SHADOW_WP_VALID(IN));	// UNOFFICIAL: rain drops, before the textures are read
     float4 baseColor = HUD_RAIN_TEX(BaseMap, IN.uv.xy);
     
+    #if defined(OBJ_ALPHA_HASH) || defined(OBJ_CUT_COVERAGE)
+        const float objCutAlpha = OBJ_CUT_OUT(baseColor.a);
+        #define OBJ_CUT_ALPHA objCutAlpha
+    #else
+        #define OBJ_CUT_ALPHA OBJ_CUT_OUT(baseColor.a)
+    #endif
     #ifdef OBJ_TOGGLES
-        OBJ_ALPHA_TEST(baseColor.a);
+        OBJ_ALPHA_TEST(OBJ_CUT_ALPHA);
     #endif
     
     baseColor.rgb = OBJ_WITH_VCOLOR(baseColor.rgb, IN.vertexColor.rgb);
@@ -350,11 +352,6 @@ PS_OUTPUT main(PS_INPUT IN) {
             const float3 gbShadingNormal = SHADOW_WP_VALID(IN) ? CapturedDerivNormal(SHADOW_WP_LOAD(IN), IN.uv.xy, skyNormal, normal.xyz) : 0.0f;
         #endif
     #endif
-    #if DUST_ON && !defined(HAIR) && !defined(DIFFUSE) && !defined(ONLY_SPECULAR) && !defined(ONLY_LIGHT)
-        // 2026-11-04 dust on top surfaces, as in the LIGHTS < 4 variant (user: the dust came and went as the player moved: objects
-        // switch between the two variants as lamps come into reach, and this one had none)
-        baseColor.rgb = DustCover(baseColor.rgb, skyNormal, SHADOW_WP_LOAD(IN), SHADOW_WP_VALID(IN));
-    #endif
 
     // UNOFFICIAL 2026-11-04 Wetness Effects (as the LIGHTS < 4 variant): the albedo darkened before any light sees it. Only the sun's
     // path (OBJ_TOGGLES) has the position and the sun.
@@ -399,13 +396,15 @@ PS_OUTPUT main(PS_INPUT IN) {
         #include "includes/ManyLightsDirect.hlsl"
         #undef LIGHT_FINISH
         #ifdef NVR_LIGHT_DEFERRED
+        const float effMetallic4 = saturate(metallic * max(1.0f + TESR_PBRMath.z, 0.0f));
+        const float effLightRough4 = saturate(lightRoughness * max(1.0f + TESR_PBRMath.w, 0.05f));
         float unifiedKeep4 = 1.0f;
         [branch] if (TESR_PBRMetalLook.w < -1.0f) {
             const float uReach = -TESR_PBRMetalLook.w;
             unifiedKeep4 = SHADOW_WP_VALID(IN) ? smoothstep(0.7f * uReach, uReach, length(SHADOW_WP_LOAD(IN))) : 0.0f;
         }
         dielKS4 *= unifiedKeep4;
-        lighting += getAmbientLighting(AmbientColor.rgb, baseColor.rgb * (1.0f - metallic) * (1.0f - dielKS4), skyNormal,
+        lighting += getAmbientLighting(AmbientColor.rgb, baseColor.rgb * (1.0f - effMetallic4) * (1.0f - dielKS4), skyNormal,
                                        SHADOW_WP_VALID(IN) ? 1.0f : 0.0f);
         [branch] if (TESR_SharpSky.w <= 0.5f && unifiedKeep4 > 0.001f)
         #else
@@ -423,16 +422,16 @@ PS_OUTPUT main(PS_INPUT IN) {
             float3 metalWp4 = SHADOW_WP_LOAD(IN);
             float upReflect4 = metalWpValid4 > 0.0f ? reflect(normalize(metalWp4), metalWorldNormal4).z : 0.0f;
             #ifdef NVR_LIGHT_DEFERRED
-            lighting += getSurfaceIBL(AmbientColor.rgb, baseColor.rgb, lightRoughness, ndv4, upReflect4, metalWpValid4,
-                                      metalWp4, metalWorldNormal4, skyNormal, saturate(viewNorm4.z), metallic, dielKS4) * unifiedKeep4;
+            lighting += getSurfaceIBL(AmbientColor.rgb, baseColor.rgb, effLightRough4, ndv4, upReflect4, metalWpValid4,
+                                      metalWp4, metalWorldNormal4, skyNormal, saturate(viewNorm4.z), effMetallic4, dielKS4) * unifiedKeep4;
             #else
             lighting += getSurfaceIBL(AmbientColor.rgb, baseColor.rgb, lightRoughness, ndv4, upReflect4, metalWpValid4,
                                       metalWp4, metalWorldNormal4, skyNormal, saturate(viewNorm4.z), metallic, dielKS4);
             #endif
         #else
             #ifdef NVR_LIGHT_DEFERRED
-            lighting += getSurfaceIBL(AmbientColor.rgb, baseColor.rgb, lightRoughness, ndv4, 0.0f, 0.0f,
-                                      (0.0f).xxx, (0.0f).xxx, (0.0f).xxx, saturate(viewNorm4.z), metallic, dielKS4) * unifiedKeep4;
+            lighting += getSurfaceIBL(AmbientColor.rgb, baseColor.rgb, effLightRough4, ndv4, 0.0f, 0.0f,
+                                      (0.0f).xxx, (0.0f).xxx, (0.0f).xxx, saturate(viewNorm4.z), effMetallic4, dielKS4) * unifiedKeep4;
             #else
             lighting += getSurfaceIBL(AmbientColor.rgb, baseColor.rgb, lightRoughness, ndv4, 0.0f, 0.0f,
                                       (0.0f).xxx, (0.0f).xxx, (0.0f).xxx, saturate(viewNorm4.z), metallic, dielKS4);
@@ -517,9 +516,9 @@ PS_OUTPUT main(PS_INPUT IN) {
         #endif
     #endif
     #ifdef METAL
-        pout.color.a = ReflMaterialAlpha(OBJ_CUT_OUT(baseColor.a) * AmbientColor.a, lightRoughness, metallic);	// UNOFFICIAL MaterialAware reflections (Object.hlsl)
+        pout.color.a = ReflMaterialAlpha(OBJ_CUT_ALPHA * AmbientColor.a, lightRoughness, metallic);	// UNOFFICIAL MaterialAware reflections (Object.hlsl)
     #else
-        pout.color.a = ReflMaterialAlpha(OBJ_CUT_OUT(baseColor.a) * AmbientColor.a, roughness, 0.0f);	// UNOFFICIAL MaterialAware reflections (Object.hlsl)
+        pout.color.a = ReflMaterialAlpha(OBJ_CUT_ALPHA * AmbientColor.a, roughness, 0.0f);	// UNOFFICIAL MaterialAware reflections (Object.hlsl)
     #endif
 #if CAPTURED_NORMALS_ON
     #ifdef NVR_MANY_GLOW

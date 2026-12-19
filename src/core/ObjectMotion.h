@@ -67,7 +67,9 @@ namespace ObjectMotion {
 		if (LeanHooks::Sample(LeanHooks::CheckNoted)) { auto it = Map.find(geo); LeanHooks::Count(LeanHooks::CheckNoted, it != Map.end() && it->second.seen == frame); }
 		return true;
 	}
-	inline std::vector<NiGeometry*> Moving;
+	struct MovingItem { NiGeometry* geo; Entry* entry; };
+	inline std::vector<MovingItem> Moving;
+	inline std::vector<float> ScratchBeforeBones;	// reused across draws/frames to avoid per-draw heap churn in DrawOne
 	inline UInt32 NoteFrame = 0;		// the frame the notes are for (Moving is cleared when it changes)
 	inline UInt32 LastPrune = 0;
 	inline bool CamPrevKnown = false;
@@ -106,6 +108,8 @@ namespace ObjectMotion {
 			return;
 		}
 		const UInt32 frame = TheFrameRateManager->FrameNumber;
+		if (Map.bucket_count() < 2048) Map.reserve(2048);
+		if (Moving.capacity() < 256) Moving.reserve(256);
 		if (frame != NoteFrame) {
 			NoteFrame = frame;
 			Moving.clear();
@@ -172,7 +176,7 @@ namespace ObjectMotion {
 					if (px * px + py * py + pz * pz <= tol * tol) { CameraFollowers++; return; }
 				}
 			}
-			Moving.push_back(geo);
+			Moving.push_back({ geo, &e });
 		}
 	}
 
@@ -220,7 +224,7 @@ namespace ObjectMotion {
 		e.cur = geo->m_worldTransform;
 		e.seen = frame;
 		Noted++;
-		if (e.hasPrev && BonesMoved(e)) Moving.push_back(geo);
+		if (e.hasPrev && BonesMoved(e)) Moving.push_back({ geo, &e });
 	}
 
 	// Same as NoteSkinned, using bone matrices built directly by GpuDrivenWorld instead of skin->BoneMatrixes.
@@ -244,13 +248,22 @@ namespace ObjectMotion {
 		e.cur = geo->m_worldTransform;
 		e.seen = frame;
 		Noted++;
-		if (e.hasPrev && BonesMoved(e)) Moving.push_back(geo);
+		if (e.hasPrev && BonesMoved(e)) Moving.push_back({ geo, &e });
 	}
 
 	inline void Release() {
 		if (Surface) { Surface->Release(); Surface = nullptr; }
 		if (Texture) { Texture->Release(); Texture = nullptr; }
 		MadeW = MadeH = 0;
+	}
+
+	inline void ReleaseResources() {
+		Release();
+		if (VS) { VS->Release(); VS = nullptr; }
+		if (PS) { PS->Release(); PS = nullptr; }
+		Failed = false;
+		Data.x = 0.0f;
+		MadeFrame = 0xFFFFFFFF;
 	}
 
 	inline bool Compile(IDirect3DDevice9* d) {
@@ -330,11 +343,10 @@ namespace ObjectMotion {
 	}
 
 	// One moved geometry into the motion target (shaders, view-projection and states already set). kind: 0 nothing drawn, 1 rigid, 2 skinned.
-	__declspec(noinline) inline void DrawOne(IDirect3DDevice9* d, NiGeometry* geo, int& kind) {
+	__declspec(noinline) inline void DrawOne(IDirect3DDevice9* d, NiGeometry* geo, const Entry* entry, int& kind) {
 		kind = 0;
-		auto found = Map.find(geo);
-		if (found == Map.end() || !found->second.hasPrev || !geo->geomData) return;
-		const Entry& e = found->second;
+		if (!entry || !entry->hasPrev || !geo->geomData) return;
+		const Entry& e = *entry;
 		if (e.skinned) {
 			NiSkinInstance* skin = geo->skinInstance;
 			if (!skin || !skin->SkinPartition || !skin->SkinPartition->Partitions) return;
@@ -342,9 +354,15 @@ namespace ObjectMotion {
 			d->SetVertexShaderConstantF(8, flag, 1);
 			// Last frame's bones are relative to last frame's camera: moved to this frame's, so both palettes sit in one space and the
 			// difference is the move in the world (no camera term).
-			std::vector<float> before = e.prevBones;
+			const size_t prevCount = e.prevBones.size();
+			ScratchBeforeBones.resize(prevCount);
+			if (prevCount) memcpy(ScratchBeforeBones.data(), e.prevBones.data(), prevCount * sizeof(float));
 			const D3DXVECTOR3 shift = e.camPrev - e.camCur;
-			for (size_t b = 0; b + 12 <= before.size(); b += 12) { before[b + 3] += shift.x; before[b + 7] += shift.y; before[b + 11] += shift.z; }
+			for (size_t b = 0; b + 12 <= prevCount; b += 12) {
+				ScratchBeforeBones[b + 3] += shift.x;
+				ScratchBeforeBones[b + 7] += shift.y;
+				ScratchBeforeBones[b + 11] += shift.z;
+			}
 			const float none[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 			d->SetVertexShaderConstantF(122, none, 1);
 			DismemberPartition* dismember = skin->IsKindOf<BSDismemberSkinInstance>() ? ((BSDismemberSkinInstance*)skin)->partitions : nullptr;
@@ -354,7 +372,7 @@ namespace ObjectMotion {
 				NiSkinPartition::Partition* part = &skin->SkinPartition->Partitions[p];
 				if (!part->BuffData) continue;
 				UploadBones(d, 9, e.bones.data(), boneCount, part->pBones, part->Bones);
-				UploadBones(d, 64, before.data(), boneCount, part->pBones, part->Bones);
+				UploadBones(d, 64, ScratchBeforeBones.data(), boneCount, part->pBones, part->Bones);
 				Drawer->DrawSkinnedGeometryBuffer(geo, part->BuffData, part);
 			}
 			kind = 2;
@@ -377,8 +395,8 @@ namespace ObjectMotion {
 	}
 
 	// (A geometry freed between its note and this pass would fault: caught, and the feature goes off rather than the game down.)
-	inline bool DrawGuarded(IDirect3DDevice9* d, NiGeometry* geo, int& kind) {
-		__try { DrawOne(d, geo, kind); return true; }
+	inline bool DrawGuarded(IDirect3DDevice9* d, NiGeometry* geo, const Entry* entry, int& kind) {
+		__try { DrawOne(d, geo, entry, kind); return true; }
 		__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 	}
 
@@ -402,6 +420,9 @@ namespace ObjectMotion {
 			MadeW = dd.Width; MadeH = dd.Height;
 			Logger::Log("ObjectMotion: motion target %ux%u", dd.Width, dd.Height);
 		}
+		// (2026-12-12) Nothing moved itself this frame: no clear, and Data.x stays 0, so every reader takes the camera's motion alone,
+		// which is what the all-zero buffer gave it (each subtracts the buffer's move, 0 here, only while Ready() / Data.x says it is made).
+		if (Moving.empty()) return;
 		d->ColorFill(Surface, NULL, D3DCOLOR_ARGB(0, 0, 0, 0));	// "moved with the world"
 		Data.x = 1.0f;
 		MadeFrame = TheFrameRateManager->FrameNumber;
@@ -453,9 +474,9 @@ namespace ObjectMotion {
 		d->SetVertexShaderConstantF(123, forward, 1);
 
 		unsigned drawnGeos = 0, drawnSkinned = 0;
-		for (NiGeometry* geo : Moving) {
+		for (const MovingItem& item : Moving) {
 			int kind = 0;
-			if (!DrawGuarded(d, geo, kind)) { Logger::Log("[ERROR] ObjectMotion: a fault drawing a moved geometry: off for the session"); Failed = true; break; }
+			if (!DrawGuarded(d, item.geo, item.entry, kind)) { Logger::Log("[ERROR] ObjectMotion: a fault drawing a moved geometry: off for the session"); Failed = true; break; }
 			if (kind) drawnGeos++;
 			if (kind == 2) drawnSkinned++;
 		}

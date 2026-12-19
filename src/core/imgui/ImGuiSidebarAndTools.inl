@@ -2,8 +2,8 @@
 // The search results, the New-in-patch page, or the selected section: title, help, the LUT pickers (LUT page) and the rows.
 static void RenderContent() {
 	if (SearchActive()) return RenderSearchResults();
+	if (gMenu.page == "@UnderDevelopment") gMenu.page = kQuickTabId;
 	if (gMenu.page == kQuickTabId) return RenderQuickSettingsPage();
-	if (gMenu.page == kUnderDevTabId) return RenderUnderDevelopmentPage();
 	if (gMenu.page == kGearWeatherTabId) return RenderGearWeatherPage();
 	if (gMenu.page == kAoTabId) return RenderIndirectLightingPage();
 	if (gMenu.page == kRtTabId) return RenderRayTracingPage();
@@ -41,6 +41,31 @@ static void RenderContent() {
 			MaterialEditor::DrawPanel();
 			ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.5f));
 		}
+	}
+	if (gMenu.page == "Shaders.PBR.Main") {
+		if (MenuWidgets::SubHeader("Material subsurface scattering###pbr_sss_adv", true, UnsavedSettings::Key("Main.Main.Quality", "MaterialSSS"))) {
+			DrawSettingKey("Main.Main.Quality", "MaterialSSS", false, "Material subsurface scattering");
+			ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.35f));
+		}
+	}
+	if (HasUpscalerKey() && (gMenu.page == "Shaders.TAA.Main" || gMenu.page == "Shaders.TAA.FSR" || gMenu.page == "Shaders.TAA.DLSS")) {
+		static const char* const kUpscalers[] = { "0 - Fast TSR", "1 - NVIDIA DLSS", "2 - AMD FSR 3.1" };
+		const int maxUp = DxvkCompute::Available() ? 3 : 1;
+		const int u = (std::min)(CurrentTaaUpscaler(), maxUp - 1);
+		ImGui::PushID("adv_taa_upscaler");
+		const float uw = MenuWidgets::RowBegin("Upscaler", MenuWidgets::ResetSlotWidth(),
+			ScopeMarked("Shaders.TAA.Upscale:Upscaler, Shaders.TAA.DLSS:Enabled, Shaders.TAA.FSR:Enabled"));
+		ImGui::SetNextItemWidth(uw);
+		const int pickedU = NamePicker("##adv_upscaler", kUpscalers[u], kUpscalers, maxUp, u);
+		if (ImGui::IsItemHovered() || MenuWidgets::RowLabelHovered())
+			WrappedTooltip("Select temporal upscaling & anti-aliasing: Fast TSR (built-in), NVIDIA DLSS (RTX cards), or AMD FSR 3.1.");
+		ImGui::PopID();
+		if (pickedU >= 0 && pickedU != u) {
+			PickerWrites writes("aa", DetectAaUpscalerMode);
+			SetTaaUpscaler(pickedU);
+			TheSettingManager->LoadSettings();
+		}
+		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.35f));
 	}
 	RenderSettingsList(rows);
 	RenderAttachedSections(gMenu.page);	// 2026-11-05
@@ -122,7 +147,8 @@ static bool DrawShaderEntryRow(const std::string& path, const std::string& name)
 		ImGui::TextUnformatted(label.c_str());
 		MenuWidgets::MarkLastItem(label.c_str(), SidebarMarked(path));	// 2026-11-25 (unsaved marks)
 		ImGui::PopStyleColor();
-		RestartBadge(("Shaders." + name + (kind == SettingManager::MenuSwitch::MainEnabled ? ".Main" : ".Status")).c_str(), "Enabled");
+		const std::string switchSec = EffectSwitchSection(name);
+		if (!switchSec.empty()) RestartBadge(switchSec.c_str(), "Enabled");
 	}
 	if (forced) {
 		ImGui::SameLine();
@@ -174,9 +200,6 @@ static void DrawChildren(const std::string& path) {
 		ImGui::PushID(kDeferredTabId);
 		DrawLeafSection(kDeferredTabId, "Deferred renderer");
 		ImGui::PopID();
-		ImGui::PushID(kDebugTabId);
-		DrawLeafSection(kDebugTabId, "Debug views");
-		ImGui::PopID();
 	};
 	for (const std::string& child : children) {
 		if (!(shaders && IsMovedShaderEntry(child)))	// UNOFFICIAL 2026-10-25: drawn under the entry it belongs with
@@ -195,6 +218,7 @@ static bool HiddenFromSidebar(const std::string& path, const std::string& name) 
 	// 2026-11-05: SleepingMode hidden
 	if (path == "Main.SleepingMode") return true;
 	if (path == "Shaders.Debug" && !DevOptionsShown()) return true;
+	if (!DevOptionsShown() && path.compare(0, 8, "Shaders.") == 0 && path.find('.', 8) == std::string::npos && IsLegacySupersededEffect(name)) return true;
 	// While Ambient Light is on in Simple mode, standalone AmbientOcclusion and BounceLight are superseded; switch modes on AO & Bounce Light or toggle Advanced
 	if (!AdvancedShown() && EffectOn("AmbientLight") && (path == "Shaders.AmbientOcclusion" || path == "Shaders.BounceLight")) return true;
 	// (user: camera mode and fly camera under Main > Misc; frame rate options under Performance "if they do anything at all": they do
@@ -232,16 +256,15 @@ static const EffectGroup kEffectGroups[] = {
 	{ "Shadows", "ShadowsExteriors, ShadowsInteriors" },
 	{ "Ray tracing", nullptr },
 	{ "Sky and atmosphere", "Sky, VolumetricClouds, VolumetricFog, VolumetricLight, GodRays, SunGlare, Sandstorm, HeatHaze" },
-	{ "Weather and water", "Precipitations, Snow, SnowAccumulation, WetnessEffects, Puddles, Water, Underwater, WaterLens" },
-	{ "Ground and plants", "Terrain, POM, Grass, Plants" },
-	{ "Characters", "Skin, Cloth, PipboyFit, HandBlood" },
-	{ "Camera and colour", "Tonemapping, Exposure, HDR, Bloom, BloomLegacy, Lens, LUT, Coloring, ImageAdjust, Cinema, Bodycam, DepthOfField, MotionBlur, LowHF" },
+	{ "Weather and water", "Precipitations, Snow, SnowAccumulation, WetnessEffects, Puddles, Water, Underwater, WaterLens, @GearWeather" },
+	{ "Ground and plants", "Terrain, WorldSurface, Footprints, POM, Grass, Plants" },
+	{ "Characters", "Skin, PipboyFit, HandBlood, BloodFluid" },
+	{ "Camera and colour", "Tonemapping, Exposure, LocalExposure, HDR, Bloom, BloomLegacy, Lens, LUT, Coloring, ImageAdjust, Cinema, Bodycam, DepthOfField, MotionBlur, LowHF" },
 	{ "Anti-aliasing and sharpening", "TAA, SMAA, Sharpening, DitherBuster, SkyDither" },
 	{ "Particles and gun effects", "Particles, GPUParticles, GunFX" },
-	{ "Under Development", "WorldSurface, @GearWeather" },
 	// "fun" looks that are no part of a normal setup, at the bottom where they stay out of the way (off by default)
 	{ "Extras", "Dream" },
-	{ "Developer", "Debug" },
+	{ "Developer", "Debug, @DebugViews" },	// (2026-12-12, owner: "move the debug options so that they fall under the develop drop down instead of the main menu")
 };
 
 // ---- The effects list's folders (2026-11-10) ----------------------------------------------------------------------------------
@@ -255,6 +278,7 @@ static const EffectGroup kEffectGroups[] = {
 static const char* const kLayoutRt = "@RayTracing";
 static const char* const kLayoutAo = "@IndirectLighting";
 static const char* const kLayoutGearWeather = "@GearWeather";
+static const char* const kLayoutDebug = "@DebugViews";	// (2026-12-12) the Debug views page, in the Developer folder (it was under Main > Main)
 static bool s_layoutDirty = true;		// entries may be missing from the folders (first use, or after an edit)
 static size_t s_layoutChildren = 0;		// how many effects the list had when the folders were last checked
 static std::string s_layoutEntry, s_layoutFolder;	// what the open right-click menu is about (one of them)
@@ -322,7 +346,13 @@ static void LayoutEnsure(const StringList& children) {
 	placed = LayoutPlace(kLayoutAo) || placed;
 	placed = LayoutPlace(kLayoutRt) || placed;
 	placed = LayoutPlace(kLayoutGearWeather) || placed;
-	if (placed && layout.custom) MenuLayout::Save();
+	placed = LayoutPlace(kLayoutDebug) || placed;
+	if (layout.migrated) {
+		if (layout.custom) MenuLayout::Save();
+		else MenuLayout::RemoveFile();
+		layout.migrated = false;
+	}
+	else if (placed && layout.custom) MenuLayout::Save();
 }
 
 // After any change the player makes: it is their own arrangement from now on, written at once.
@@ -374,8 +404,9 @@ static bool DrawEffectGroupRow(const MenuLayout::Folder& folder, const std::vect
 	for (const std::string& e : effects) marked = marked || SidebarMarked("Shaders." + e);
 	for (const std::string& e : folder.entries) {
 		reveal = reveal || (gMenu.revealPage && e == kLayoutGearWeather && gMenu.page == kGearWeatherTabId);
+		reveal = reveal || (gMenu.revealPage && e == kLayoutDebug && gMenu.page == kDebugTabId);
 		marked = marked || (e == kLayoutRt && SidebarMarked(kRtTabId)) || (e == kLayoutAo && SidebarMarked(kAoTabId)) ||
-			(e == kLayoutGearWeather && SidebarMarked(kGearWeatherTabId));
+			(e == kLayoutGearWeather && SidebarMarked(kGearWeatherTabId)) || (e == kLayoutDebug && SidebarMarked(kDebugTabId));
 	}
 	const ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_FramePadding;
 	const std::string label = folder.name + "###effectgroup" + folder.name;
@@ -433,6 +464,7 @@ static void DrawEffectGroups(const StringList& children) {
 			if (e == kLayoutRt) rayTracing = pages = true;
 			else if (e == kLayoutAo) pages = true;
 			else if (e == kLayoutGearWeather) pages = true;
+			else if (e == kLayoutDebug) pages = true;
 			else if (std::find(children.begin(), children.end(), e) != children.end() && shown(e)) effects.push_back(e);
 		}
 		if (!folder.entries.empty() && effects.empty() && !pages) continue;	// (only hidden effects, as Developer > Debug; an EMPTY folder shows: something can be moved in)
@@ -459,7 +491,19 @@ static void DrawEffectGroups(const StringList& children) {
 				MenuWidgets::MarkLastItem(label, SidebarMarked(kGearWeatherTabId));
 				NoteRowRightClick(kGearWeatherTabId);
 				ImGui::PopStyleColor();
-				if (ImGui::IsItemHovered()) ImGui::SetTooltip("First-person weapon and sleeve weathering (frost, snowflakes, sandstorm dust, rain wetness, mud).");
+				if (ImGui::IsItemHovered()) ImGui::SetTooltip("First-person weapon and sleeve weathering (ice and frost, snowflakes, sandstorm dust, rain wetness).");
+				ImGui::PopID();
+			}
+			else if (e == kLayoutDebug) {	// (2026-12-12)
+				const bool isShown = gMenu.page == kDebugTabId;
+				ImGui::PushID(kDebugTabId);
+				ImGui::PushStyleColor(ImGuiCol_Text, isShown ? ImGui::GetStyleColorVec4(ImGuiCol_Text) : MenuWidgets::MutedText(0.35f));
+				const char* const label = "Debug views";
+				if (ImGui::Selectable(label, isShown)) gMenu.page = kDebugTabId;
+				MenuWidgets::MarkLastItem(label, SidebarMarked(kDebugTabId));
+				NoteRowRightClick(kDebugTabId);
+				ImGui::PopStyleColor();
+				if (ImGui::IsItemHovered()) ImGui::SetTooltip("Every shader and renderer debug view in one place.");
 				ImGui::PopID();
 			}
 			else if (std::find(effects.begin(), effects.end(), e) != effects.end()) RenderSectionNode("Shaders." + e, e, true);
@@ -477,6 +521,7 @@ static std::string LayoutEntryOfPath(const std::string& path) {
 	if (path == kRtTabId || IsRtSection(path)) return kLayoutRt;
 	if (path == kAoTabId) return kLayoutAo;
 	if (path == kGearWeatherTabId) return kLayoutGearWeather;
+	if (path == kDebugTabId) return kLayoutDebug;
 	if (path.compare(0, 8, "Shaders.") != 0) return std::string();
 	const std::string effect = path.substr(8, path.find('.', 8) == std::string::npos ? std::string::npos : path.find('.', 8) - 8);
 	return MenuLayout::FolderOf(effect) ? effect : std::string();	// (an effect nested under another's entry is not in the folders)
@@ -486,6 +531,7 @@ static std::string LayoutEntryLabel(const std::string& entry) {
 	if (entry == kLayoutRt) return "Ray tracing pages";
 	if (entry == kLayoutAo) return "Ambient occlusion & bounce light";
 	if (entry == kLayoutGearWeather) return "Gear weather (1st-person)";
+	if (entry == kLayoutDebug) return "Debug views";
 	return ShownText(MenuEntryLabel(entry));
 }
 
@@ -496,7 +542,7 @@ static void LayoutRowDragDrop(const std::string& path) {
 	if (!ImGui::IsItemActive() && !(ImGui::IsDragDropActive() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem))) return;
 	const std::string entry = LayoutEntryOfPath(path);
 	if (entry.empty()) return;
-	const bool own = path == "Shaders." + entry || path == kRtTabId || path == kAoTabId || path == kGearWeatherTabId;
+	const bool own = path == "Shaders." + entry || path == kRtTabId || path == kAoTabId || path == kGearWeatherTabId || path == kDebugTabId;
 	if (own && ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceNoHoldToOpenOthers)) {
 		ImGui::SetDragDropPayload("VSENTRY", entry.c_str(), entry.size() + 1);
 		ImGui::TextUnformatted(LayoutEntryLabel(entry).c_str());
@@ -616,37 +662,47 @@ static const CategoryScope kCategoryScopes[] = {
 	{ "@Cat.Lighting", "@AmbientLight, @AmbientOcclusion, @BounceLight, @PBR, @Specular, @Reflections, @Flashlight, Shaders.AmbientLight.Main, "
 		"Shaders.AmbientOcclusion.Exteriors, Shaders.AmbientOcclusion.Interiors, Shaders.AmbientOcclusion.GTAO, Shaders.AmbientOcclusion.RT, "
 		"Shaders.AmbientOcclusion.Skylighting, Shaders.BounceLight.Main, Shaders.PBR.Main, Shaders.PBR.Metal, Shaders.PBR.Rmaos, Shaders.PBR.Linear, "
-		"Shaders.Specular.Exterior, Shaders.Specular.Rain, Shaders.Reflections.Main, Shaders.Reflections.RT, Shaders.Flashlight.Main, "
-		"Shaders.Flashlight.Deferred" },
+		"Main.Main.Quality:MaterialSSS, Shaders.ShadowsInteriors.Deferred:PhysicalLights, Shaders.ShadowsInteriors.Deferred:PhysicalLightsFalloff, "
+		"Shaders.ShadowsInteriors.Deferred:PhysicalLightsAmbientBalance, Shaders.ShadowsInteriors.Deferred:PhysicalLightsConeShaping, "
+		"Shaders.ShadowsInteriors.Deferred:PhysicalLightsFillSpecSuppress, Shaders.ShadowsInteriors.Deferred:PhysicalLightsFireBlackbody, "
+		"Shaders.Specular.Exterior, Shaders.Specular.Rain, Shaders.Reflections.Main, Shaders.Reflections.RT, Shaders.Puddles.Main:Roughness, "
+		"Shaders.Flashlight.Main, Shaders.Flashlight.Deferred" },
 	{ "@Cat.Shadows", "@ShadowsExteriors, @ContactHardening, @CloudShadows, @ShadowsInteriors, @VolumetricClouds, Shaders.VolumetricClouds.Main:Shadows, "
 		"Shaders.ShadowsExteriors.Main, Shaders.ShadowsExteriors.ScreenSpace, Shaders.ShadowsExteriors.SSShadows, Shaders.ShadowsExteriors.TerrainShadows, Shaders.ShadowsExteriors.RT, "
 		"Shaders.ContactHardening.Main, Shaders.CloudShadows.Main, Shaders.ShadowsInteriors.Main, Shaders.ShadowsInteriors.Forward, "
-		"Shaders.ShadowsInteriors.Atlas, Shaders.ShadowsInteriors.RT" },
+		"Shaders.ShadowsInteriors.Atlas, Shaders.ShadowsInteriors.Deferred, Shaders.ShadowsInteriors.RT" },
 	{ "@Cat.Sky", "@Sky, @VolumetricClouds, @VolumetricFog, @VolumetricLight, @GodRays, @SunGlare, @Sandstorm, @HeatHaze, @DustMotes, "
 		"Shaders.Sky.Main, Shaders.Sky.Physical, Shaders.Sky.Clouds, Shaders.VolumetricClouds.Main, Shaders.VolumetricFog.Main, Shaders.VolumetricFog.Night, "
 		"Shaders.VolumetricFog.Interiors, Shaders.VolumetricLight.Main, Shaders.VolumetricLight.Night, Shaders.GodRays.Main, Shaders.GodRays.Coloring, "
-		"Shaders.SunGlare.Main, Shaders.Sandstorm.Main, Shaders.HeatHaze.Main, Shaders.DustMotes.Main" },
+		"Shaders.SunGlare.Main, Shaders.Sandstorm.Main, Shaders.HeatHaze.Main, Shaders.DustMotes.Main, "
+		"Shaders.ShadowsExteriors.Deferred:PhysicalSun, Shaders.ShadowsExteriors.Deferred:PhysicalSunArc, Shaders.ShadowsExteriors.Deferred:PhysicalSunStrength, "
+		"Shaders.ShadowsExteriors.Deferred:PhysicalSunAmbientBalance, Shaders.ShadowsExteriors.Deferred:PhysicalSunWeatherCoupling, Shaders.ShadowsExteriors.Deferred:PhysicalTwilight, "
+		"Shaders.ShadowsExteriors.Deferred:RealSunPath, Shaders.ShadowsExteriors.Deferred:SunNoonElevation, "
+		"Shaders.ShadowsExteriors.Deferred:SunAzimuthOffset, Shaders.ShadowsExteriors.Deferred:SunSheen, Shaders.ShadowsExteriors.Deferred:SunSheenRoughness, "
+		"Shaders.ShadowsExteriors.Deferred:PhysicalMoon, Shaders.ShadowsExteriors.Deferred:PhysicalMoonStrength, Shaders.ShadowsExteriors.Deferred:PhysicalMoonAmbientBalance, "
+		"Shaders.ShadowsExteriors.Deferred:PhysicalMoonSkyGlow" },
 	{ "@Cat.Weather", "@Precipitations, @Snow, @SnowAccumulation, @WetnessEffects, @Puddles, @Water, @Underwater, @WaterLens, "
 		"Shaders.Precipitations.Main, Shaders.Snow.Main, Shaders.SnowAccumulation.Main, Shaders.WetnessEffects.Main, Shaders.WetnessEffects.Raindrops, "
 		"Shaders.WetnessEffects.HudRaindrops, Shaders.Puddles.Main, Shaders.Water.Default, Shaders.Water.Interiors, "
 		"Shaders.Water.Placed, Shaders.WaterLens.Main, Main.Main.Quality:GearWeather, Main.Main.Quality:GearWeatherStrength, "
-		"Main.Main.Quality:GearWeatherFrost, Main.Main.Quality:GearWeatherSand, Main.Main.Quality:GearWeatherWet, Main.Main.Quality:GearWeatherMud, "
-		"Main.Main.Quality:GearWeatherSpeed, Main.Main.Quality:GearWeatherSkin, Main.Main.Quality:GearWeatherScale, Main.Main.Quality:GearWeatherForce" },	// test4: + the gear weather card
-	{ "@Cat.Ground", "@Terrain, @WorldSurface, @POM, @Grass, @Plants, @Foliage, Shaders.WorldSurface.Main, Shaders.WorldSurface.Dust, "
-		"Shaders.WorldSurface.Rust, Shaders.WorldSurface.Waterline, Shaders.WorldSurface.Moss, Shaders.Terrain.Blending, Shaders.Terrain.Variation, Shaders.Terrain.Macro, "
+		"Main.Main.Quality:GearWeatherFrost, Main.Main.Quality:GearWeatherSand, Main.Main.Quality:GearWeatherWet, "
+		"Main.Main.Quality:GearWeatherSpeed, Main.Main.Quality:GearWeatherSkin, Main.Main.Quality:GearWeatherScale, Main.Main.Quality:GearWeatherForce, "
+		"Main.Main.Quality:DeferredFirstPerson" },	// test4: + the gear weather card
+	{ "@Cat.Ground", "@Terrain, @WorldSurface, @Footprints, @POM, @Grass, @Plants, @Foliage, Shaders.WorldSurface.Main, Shaders.WorldSurface.Dust, "
+		"Shaders.WorldSurface.Rust, Shaders.WorldSurface.Waterline, Shaders.WorldSurface.Moss, Shaders.Footprints, Shaders.Terrain.Blending, Shaders.Terrain.Variation, Shaders.Terrain.Macro, "
 		"Shaders.Terrain.Parallax, Shaders.Terrain.Displacement, Shaders.POM.Main, Shaders.POM.Displacement, Shaders.Grass.Main, Shaders.Grass.GPUGrass, "
 		"Shaders.Grass.Wind, Shaders.Grass.Interaction, Shaders.Plants.Wind, Shaders.Foliage.Main" },
-	{ "@Cat.Characters", "@Skin, @Cloth, @PipboyFit, @HandBlood, Shaders.Skin.Main, Shaders.Skin.Scattering, Shaders.Skin.Interiors, Shaders.Cloth.Main, "
-		"Shaders.Cloth.Interiors, Shaders.PipboyFit.Main, Shaders.HandBlood.Main" },
+	{ "@Cat.Characters", "@Skin, @PipboyFit, @HandBlood, @BloodFluid, Shaders.Skin.Main, Shaders.Skin.Scattering, Shaders.Skin.Interiors, "
+		"Shaders.PipboyFit.Main, Shaders.HandBlood.Main, Shaders.BloodFluid.Main" },
 	{ "@Cat.Camera", "@Tonemapping, @Exposure, @LocalExposure, @HDR, @Bloom, @BloomLegacy, @LUT, @Coloring, @ImageAdjust, @Lens, @DepthOfField, "
 		"@MotionBlur, @Cinema, @Bodycam, @LowHF, @Dream, Shaders.Tonemapping.Main, Shaders.Tonemapping.Interiors, Shaders.Tonemapping.Night, "
 		"Shaders.Exposure.Main, Shaders.Exposure.Interiors, Shaders.Exposure.Night, Shaders.LocalExposure.Main, Shaders.HDR.Main, Shaders.Bloom.Main, "
 		"Shaders.Bloom.Night, Shaders.Bloom.Interiors, Shaders.BloomLegacy.Exteriors, Shaders.BloomLegacy.Interiors, Shaders.LUT.Main, "
 		"Shaders.Coloring.Default, Shaders.ImageAdjust.Main, Shaders.ImageAdjust.Night, Shaders.ImageAdjust.Interiors, Shaders.Lens.Main, "
-		"Shaders.Lens.Night, Shaders.Lens.Interiors, Shaders.DepthOfField.FirstPersonView, Shaders.DepthOfField.ThirdPersonView, "
+		"Shaders.Lens.Night, Shaders.Lens.Interiors, Shaders.DepthOfField.Modern, Shaders.DepthOfField.FirstPersonView, Shaders.DepthOfField.ThirdPersonView, "
 		"Shaders.MotionBlur.FirstPersonView, Shaders.MotionBlur.ThirdPersonView, Shaders.Cinema.Main, Shaders.Bodycam.Main, Shaders.Bodycam.Night, "
 		"Shaders.Bodycam.Interiors, Shaders.LowHF.Main, Shaders.Dream.Main" },
-	{ "@Cat.AA", "Main.Main.ReducedQuality:FXAA, @SMAA, @TAA, @Sharpening, @DitherBuster, @SkyDither, Shaders.TAA.FSR, Shaders.TAA.DLSS, "
+	{ "@Cat.AA", "Main.Main.ReducedQuality:FXAA, @SMAA, @TAA, @Sharpening, @DitherBuster, @SkyDither, Shaders.TAA.Upscale, Shaders.TAA.FSR, Shaders.TAA.DLSS, "
 		"Shaders.TAA.Main, Shaders.TAA.Cutouts, Shaders.SMAA.Main, Shaders.Sharpening.Main, Shaders.Sharpening.Interiors, Shaders.DitherBuster.Main, "
 		"Shaders.SkyDither.Main" },
 	{ "@Cat.Particles", "@Particles, @GPUParticles, Shaders.Particles.Main, Shaders.GPUParticles.Main, @GunFX, Shaders.GunFX.Main" },
@@ -654,7 +710,7 @@ static const CategoryScope kCategoryScopes[] = {
 
 // Quick settings: its rows besides the AA and AO / sky / bounce light pickers (the ray tracing ones only with the DXVK fork).
 static const char* const kScopeQuickPage = "Main.Main.Misc:RenderEffects, Main.Main.Quality:MaxQuality, "
-	"Shaders.TAA.FSR:RenderScale, Shaders.TAA.DLSS:RenderScale";
+	"Shaders.TAA.Upscale:Upscaler, Shaders.TAA.Upscale:RenderScale, Shaders.TAA.FSR:RenderScale, Shaders.TAA.DLSS:RenderScale";
 static const char* const kScopeQuickPageRt = "Main.Main.RayTracing:RTInteriors, Main.Main.RayTracing:RTExteriors, Main.Main.RayTracing:PTRealtime, "
 	"Main.Main.RayTracing:PTRealtimeLevel, Main.Main.RayTracing:PTStandDownRT";
 
@@ -758,8 +814,9 @@ static void MarkSidebarRows() {
 					(DxvkCompute::Available() && ScopeHas(kScopeQuickPageRt, section, key)))
 				trail.push_back(kQuickTabId);
 			if (DevOptionsShown() && VisualItemHas(kDeferredPageSunKeys, section, key)) trail.insert(trail.end(), { "Main", "Main.Main", kDeferredTabId });
-			if (DebugPageHas(section, key)) trail.insert(trail.end(), { "Main", "Main.Main", kDebugTabId });
-			if (ScopeHas(kScopeUnderDev, section, key)) trail.push_back(kUnderDevTabId);
+			if (section == "Main.Main.Quality" && key == "MaterialSSS")
+				trail.insert(trail.end(), { "Shaders", "Shaders.PBR", "Shaders.PBR.Main", "Main", "Main.Main", kDeferredTabId });
+			if (DebugPageHas(section, key)) trail.insert(trail.end(), { "Shaders", kDebugTabId });	// (2026-12-12: in the Developer folder)
 			if (ScopeHas(kScopeGearWeather, section, key)) trail.insert(trail.end(), { "Shaders", kGearWeatherTabId });
 			for (const CategoryScope& c : kCategoryScopes) if (ScopeHas(c.Scope, section, key)) trail.push_back(c.Id);
 			for (const std::string& row : trail) s_markedRows.insert(row);
@@ -776,7 +833,7 @@ static bool SidebarMarked(const std::string& row) {
 
 // "Quick settings" at the top of the sidebar: the default landing page when the menu opens.
 static void DrawQuickSettingsEntry() {
-	if (gMenu.page.empty()) gMenu.page = kQuickTabId;
+	if (gMenu.page.empty() || gMenu.page == "@UnderDevelopment") gMenu.page = kQuickTabId;
 	const bool shown = gMenu.page == kQuickTabId;
 	ImGui::PushID(kQuickTabId);
 	ImGui::PushStyleColor(ImGuiCol_Text, MenuSkin::Heading(shown ? 0.25f : 0.0f));
@@ -788,25 +845,11 @@ static void DrawQuickSettingsEntry() {
 	ImGui::PopID();
 }
 
-// "Under Development" right below Quick settings.
-static void DrawUnderDevelopmentEntry() {
-	const bool shown = gMenu.page == kUnderDevTabId;
-	ImGui::PushID(kUnderDevTabId);
-	ImGui::PushStyleColor(ImGuiCol_Text, MenuSkin::Heading(shown ? 0.25f : 0.0f));
-	if (ImGui::Selectable("Under Development", shown)) gMenu.page = kUnderDevTabId;
-	MenuWidgets::MarkLastItem("Under Development", SidebarMarked(kUnderDevTabId));
-	ImGui::PopStyleColor();
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("Experimental features currently in active development: GearWeather, WorldSurface, MaterialSSS, and RealSunPath/SunSheen.");
-	ImGui::PopID();
-}
-
 static void RenderSidebar() {
 	RenderSearchBox();	// UNOFFICIAL 2026-10-25: menu search
 	if (SearchActive()) return RenderSearchSidebar();
 	ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.5f));
 	DrawQuickSettingsEntry();
-	DrawUnderDevelopmentEntry();
 
 	// The skin's IndentSpacing is 0 (the pages indent their own groups): the sidebar's folds get a small step per level
 	ImGui::PushStyleVar(ImGuiStyleVar_IndentSpacing, ImGui::GetFontSize());
@@ -1267,7 +1310,7 @@ static void DrawDeepProbeWindowBody() {
 		ImGui::SameLine();
 		if (ImGui::RadioButton("20s", gMenu.deepProbeDuration == 20)) gMenu.deepProbeDuration = 20;
 		ImGui::SameLine();
-		ImGui::Checkbox("Auto-close menu", &gMenu.deepProbeAutoClose);
+		MenuWidgets::InlineToggle("Auto-close menu", "##probeautoclose", &gMenu.deepProbeAutoClose);
 		// UNOFFICIAL 2026-11-28 (deepprobe-live): live mode runs until stopped
 		if (ImGui::Button("Start Live")) DeepProbe::RequestStartLive(gMenu.deepProbeExactShaders);
 		if (ImGui::IsItemHovered())
@@ -1281,7 +1324,7 @@ static void DrawDeepProbeWindowBody() {
 		if (ImGui::IsItemHovered())
 			ImGui::SetTooltip("Stand still (~15-25 s): toggles each enabled VS effect off in memory for 45 frames to measure true delta frame ms, GPU busy, and Render CPU.");
 		ImGui::SameLine();
-		ImGui::Checkbox("Exact per-shader GPU", &gMenu.deepProbeExactShaders);
+		MenuWidgets::InlineToggle("Exact per-shader GPU", "##probeexactshaders", &gMenu.deepProbeExactShaders);
 		if (ImGui::IsItemHovered())
 			ImGui::SetTooltip("Also records per-pixel-shader GpuTimeline (up to 246 shaders, 4096 marks/f) and automatic [SPV] timers for every Vulkan .spv pass.");
 		ImGui::SameLine();

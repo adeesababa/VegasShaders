@@ -6,5 +6,5 @@ SoftScale = 0.25                     # [0.0-2.0] UNOFFICIAL 2026-11-04 soft part
 MeshSoftScale = 0.25                 # [0.0-2.0] The same for unlit effect meshes (glows, lamp cards, muzzle and impact flashes, the dust storm walls), over the mesh's bounding radius times this. Big meshes such as the dust storm fade over a long way: lower this if they look too faint near the ground. 0 = off.
 
 [_Shaders.Particles.Status]
-Enabled = false                      # UNOFFICIAL, optional: lights blood, smoke, dust and debris particles and the blood decals on characters by the ambient, the sun (through the sun shadows) and nearby lamps, so they no longer glow in the shade, at night or indoors. With SoftScale / MeshSoftScale above 0, every particle and unlit effect (muzzle flashes, fire, sparks, glows) also fades softly where it meets the scene. Off = exactly the game's own particle shaders.
+Enabled = true                       # UNOFFICIAL, optional: lights blood, smoke, dust and debris particles and the blood decals on characters by the ambient, the sun (through the sun shadows) and nearby lamps, so they no longer glow in the shade, at night or indoors. With SoftScale / MeshSoftScale above 0, every particle and unlit effect (muzzle flashes, fire, sparks, glows) also fades softly where it meets the scene. Off = exactly the game's own particle shaders.
 

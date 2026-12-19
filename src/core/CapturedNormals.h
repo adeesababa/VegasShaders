@@ -52,7 +52,7 @@ namespace CapturedNormals {
 	inline int Recreations = 0;
 	inline UInt32 RecreationsSince = 0;	// UNOFFICIAL 2026-11-02 RetryFailedEffects: LiveFrames when the Recreations window began
 	inline FailOnce::Latch MakeFail{ "CapturedNormals target" };	// a target that could not be made, or the thrash stop below (not the self-check)
-	inline D3DXVECTOR4 Data = { 0.0f, 0.004f, 2.0f, 0.5f };	// TESR_CapturedNormalsData: x 1 = holds this frame's, y z the distance match's share and units, w the least cosine to the depth normal (CapturedNormalAgrees)
+	inline D3DXVECTOR4 Data = { 0.0f, 0.004f, 0.25f, 0.5f };	// TESR_CapturedNormalsData: x 1 = holds this frame's, y z the distance match's share and units, w the least cosine to the depth normal (CapturedNormalAgrees)
 	inline std::unordered_set<IDirect3DPixelShader9*> Writers;	// the templates' pixel shaders compiled with CAPTURED_NORMALS_ON (ShaderRecord)
 	inline IDirect3DPixelShader9* LastPS = nullptr;  inline bool LastWriter = false;
 	inline UInt32 Frames = 0, Writes = 0, Masked = 0, Unbinds = 0;
@@ -288,6 +288,23 @@ namespace CapturedNormals {
 		return AlbedoCompiled;
 	}
 	inline IDirect3DSurface9* AlbedoDrawSurface() { return AlbedoSurface; }
+	// Tier 3 thin full-res RGBA8_UNORM MaterialPayload sidecar: R=metal8, G=rough8, B=rmaosAO8, A=F0_254 (0 = sentinel).
+	inline bool PayloadChecked = false, PayloadCompiled = false;
+	inline IDirect3DTexture9* MaterialPayloadTexture = nullptr; inline IDirect3DSurface9* MaterialPayloadSurface = nullptr;
+	inline IDirect3DTexture9* VmNativePayloadTex = nullptr;     inline IDirect3DSurface9* VmNativePayloadSurf = nullptr;
+	inline IDirect3DTexture9* SavedWorldPayloadTex = nullptr;   inline IDirect3DSurface9* SavedWorldPayloadSurf = nullptr;
+	inline bool PayloadDrawn = false;
+	inline ID3D9NvrExtPipeline* PayloadFillPipe = nullptr;
+	inline IDirect3DSurface9* PayloadDummySurf = nullptr;
+	inline bool PayloadFillTried = false, PayloadFillFailed = false;
+	inline bool PayloadCompiledIn() {
+		if (!PayloadChecked) {
+			PayloadChecked = true;
+			PayloadCompiled = AlbedoCompiledIn() && DxvkCompute::Available();
+		}
+		return PayloadCompiled;
+	}
+	inline IDirect3DSurface9* PayloadDrawSurface() { return MaterialPayloadSurface; }
 	// UNOFFICIAL 2026-11-14 GBufferV2 (CAPTURED_NORMALS_ON 4; Includes/CapturedNormals.hlsl): permanently enabled for DeferredRenderer = 2.
 	inline bool V2Checked = false, V2Compiled = false;
 	inline bool V2CompiledIn() {
@@ -400,8 +417,8 @@ namespace CapturedNormals {
 	inline IDirect3DStateBlock9* PassApplySB = nullptr;
 	inline bool PassSBFailed = false;
 	inline void ReleasePassStateBlocks() {
-		if (PassSavedSB) { PassSavedSB->Release(); PassSavedSB = nullptr; }
-		if (PassApplySB) { PassApplySB->Release(); PassApplySB = nullptr; }
+		if (PassSavedSB) { SharedDrawState::UnregisterNoShaderStateBlock(PassSavedSB); PassSavedSB->Release(); PassSavedSB = nullptr; }
+		if (PassApplySB) { SharedDrawState::UnregisterNoShaderStateBlock(PassApplySB); PassApplySB->Release(); PassApplySB = nullptr; }
 		PassSBDevice = nullptr;
 		PassSBFailed = false;
 		if (VmClearSB) { VmClearSB->Release(); VmClearSB = nullptr; }
@@ -443,6 +460,8 @@ namespace CapturedNormals {
 			PassSBFailed = true;
 			return false;
 		}
+		SharedDrawState::RegisterNoShaderStateBlock(PassSavedSB);
+		SharedDrawState::RegisterNoShaderStateBlock(PassApplySB);
 		PassSBDevice = d;
 		return true;
 	}
@@ -570,19 +589,19 @@ namespace CapturedNormals {
 			static const char* kPS =
 				"sampler2D N : register(s0);"
 				"float4 main(float2 uv : TEXCOORD0) : COLOR0 {"
-				"  float a = tex2D(N, uv).a; clip(a - 2.02);"
+				"  float4 n = tex2D(N, uv); float a = n.a; clip(59000.0 - n.b); clip(a - 2.02);"
 				"  return float4(6.0, 0.0, saturate((a - 2.05) / 0.4), 1.0); }";
 			// UNOFFICIAL 2026-11-14 GBufferV2: the same in layout v2: skin's shading model 6, no shading normal (g 4: the skin template has no
 			// target left for it; readers take the smooth normal), written by the class
 			static const char* kPSV2 =
 				"sampler2D N : register(s0);"
 				"float4 main(float2 uv : TEXCOORD0) : COLOR0 {"
-				"  float a = tex2D(N, uv).a; clip(a - 2.02);"
+				"  float4 n = tex2D(N, uv); float a = n.a; clip(59000.0 - n.b); clip(a - 2.02);"
 				"  return float4(6.0, 4.0, saturate((a - 2.05) / 0.4), 1.0); }";
 			static const char* kPSV2Deferred =	// (DeferredSkin: the deferred skin's own record stays)
 				"sampler2D N : register(s0);"
 				"float4 main(float2 uv : TEXCOORD0) : COLOR0 {"
-				"  float a = tex2D(N, uv).a; clip(a - 2.02); clip(3.5 - a);"
+				"  float4 n = tex2D(N, uv); float a = n.a; clip(59000.0 - n.b); clip(a - 2.02); clip(3.5 - a);"
 				"  return float4(6.0, 4.0, saturate((a - 2.05) / 0.4), 1.0); }";
 			SkinFillPS = FullScreenShader(d, V2Compiled ? (SkinDeferredCodes ? kPSV2Deferred : kPSV2) : kPS, "MaterialBufferSkin", SkinFillFailed);
 			if (!SkinFillPS) return;
@@ -602,14 +621,14 @@ namespace CapturedNormals {
 			static const char* kPS =
 				"sampler2D N : register(s0); sampler2D S : register(s1); float4 G : register(c0);"
 				"float4 main(float2 uv : TEXCOORD0) : COLOR0 {"
-				"  float a = tex2D(N, uv).a; clip(a - 2.02);"
+				"  float4 n = tex2D(N, uv); float a = n.a; clip(59000.0 - n.b); clip(a - 2.02);"
 				"  float3 raw = max(tex2D(S, uv).rgb, 0.0); clip(dot(raw, 1.0) - 0.002);"
 				"  float3 c = G.x > 1.0 ? pow(raw, G.x) : raw;"
 				"  return float4(c, 1.0); }";
 			static const char* kPSDeferred =	// (DeferredSkin: the deferred skin's own albedo stays)
 				"sampler2D N : register(s0); sampler2D S : register(s1); float4 G : register(c0);"
 				"float4 main(float2 uv : TEXCOORD0) : COLOR0 {"
-				"  float a = tex2D(N, uv).a; clip(a - 2.02); clip(3.5 - a);"
+				"  float4 n = tex2D(N, uv); float a = n.a; clip(59000.0 - n.b); clip(a - 2.02); clip(3.5 - a);"
 				"  float3 raw = max(tex2D(S, uv).rgb, 0.0); clip(dot(raw, 1.0) - 0.002);"
 				"  float3 c = G.x > 1.0 ? pow(raw, G.x) : raw;"
 				"  return float4(c, 1.0); }";
@@ -674,23 +693,52 @@ namespace CapturedNormals {
 		if (ReflMergeFailed || !MaterialTexture || MaterialData.x < 0.5f || !target) return false;
 		if (!ReflMergePS) {
 			static const char* kPS =
-				"sampler2D M : register(s0); sampler2D VM : register(s1); float4 Q : register(c0);"
+				"sampler2D M : register(s0); sampler2D VM : register(s1); sampler2D D : register(s2); sampler2D C : register(s3); float4 Q : register(c0); float4 P : register(c1);"
 				"float4 main(float2 uv : TEXCOORD0) : COLOR0 {"
 				"  if (Q.x > 0.5f) { float r = tex2Dlod(VM, float4(uv, 0.0f, 0.0f)).x; if (Q.y > 0.5f ? r > 0.0f : r < 0.99999f) clip(-1.0f); }"
+				"  if (Q.z > 0.5f) {"
+				"    float z = tex2Dlod(D, float4(uv, 0.0f, 0.0f)).x * Q.w;"
+				"    float2 s = uv * P.zw;"
+				"    float3 vp = float3((s.x * 2.0f - 1.0f) * P.x, (1.0f - s.y * 2.0f) * P.y, 1.0f) * z;"
+				"    float dist = length(vp);"
+				"    float4 c = tex2Dlod(C, float4(uv, 0.0f, 0.0f));"
+				"    if (c.a > 0.5f && c.b < 59000.0f && abs(c.b - dist) > (c.b > dist ? (dist * 0.003f + 0.15f) : (dist * 0.006f + 0.30f))) clip(-1.0f);"
+				"  }"
 				"  float4 m = tex2D(M, uv); clip(m.r - 0.5);"
-				"  float b = m.b < -1.99 && m.b > -3.01 ? -2.0 - m.b : m.b; clip(b);"	// (2026-11-12 ptbump: a no-highlight record's roughness, as before the code)
-				"  return float4(saturate(b), saturate(frac(m.r) / 0.49), 0.5, 0.0); }";
+				"  float b = m.b < -1.99 && m.b > -3.01 ? -2.0 - m.b : m.b; clip(b);"
+				"  float rawM = floor(m.r + 0.004); float mdl = rawM > 15.5 ? rawM - 16.0 : rawM;"
+				"  float met = abs(mdl - 4.0) < 0.5 ? 0.0 : saturate((m.r - rawM) / 0.484375);"
+				"  return float4(saturate(b), met, 0.5, 0.0); }";
 			ReflMergePS = FullScreenShader(d, kPS, "Reflections MaterialBufferRoughness", ReflMergeFailed);
 			if (!ReflMergePS) return false;
 		}
 		IDirect3DBaseTexture9* vmDepth = ViewModelDepthTexture();
 		const bool clipVm = vmDepth && !VmCapturedThisFrame(TheFrameRateManager->FrameNumber);
-		float saved[4] = {};
-		d->GetPixelShaderConstantF(0, saved, 1);
-		const float q[4] = { clipVm ? 1.0f : 0.0f, DepthReversed() ? 1.0f : 0.0f, 0.0f, 0.0f };
-		d->SetPixelShaderConstantF(0, q, 1);
-		FullScreenPass(d, target, ReflMergePS, MaterialTexture, true, D3DBLEND_INVDESTALPHA, D3DBLEND_DESTALPHA, clipVm ? vmDepth : nullptr);
-		d->SetPixelShaderConstantF(0, saved, 1);
+		static IDirect3DBaseTexture9** depthSlot = nullptr;
+		if (!depthSlot && TheTextureManager) {
+			std::string dn = "TESR_DepthBuffer";
+			depthSlot = TheTextureManager->GetTextureSlotByName(dn);
+		}
+		IDirect3DBaseTexture9* depthTex = depthSlot ? *depthSlot : nullptr;
+		const bool hasDepth = depthTex && Texture && Data.x > 0.5f && TheRenderManager && TheRenderManager->projMatrix._11 != 0.0f && TheRenderManager->projMatrix._22 != 0.0f;
+		D3DSURFACE_DESC td = {};
+		float invScaleX = 1.0f, invScaleY = 1.0f;
+		if (hasDepth && SUCCEEDED(target->GetDesc(&td)) && RenderRect::Active()) {
+			const UINT rw = RenderRect::Width(td.Width), rh = RenderRect::Height(td.Height);
+			if (rw > 0 && rh > 0) { invScaleX = (float)td.Width / (float)rw; invScaleY = (float)td.Height / (float)rh; }
+		}
+		float saved[2][4] = {};
+		d->GetPixelShaderConstantF(0, &saved[0][0], 2);
+		const float c[2][4] = {
+			{ clipVm ? 1.0f : 0.0f, DepthReversed() ? 1.0f : 0.0f, hasDepth ? 1.0f : 0.0f, hasDepth ? TheRenderManager->CameraData.y : 0.0f },
+			{ hasDepth ? 1.0f / TheRenderManager->projMatrix._11 : 1.0f, hasDepth ? 1.0f / TheRenderManager->projMatrix._22 : 1.0f, invScaleX, invScaleY }
+		};
+		d->SetPixelShaderConstantF(0, &c[0][0], 2);
+		FullScreenPass(d, target, ReflMergePS, MaterialTexture, true, D3DBLEND_INVDESTALPHA, D3DBLEND_DESTALPHA,
+			clipVm ? vmDepth : (hasDepth ? (IDirect3DBaseTexture9*)Texture : nullptr),
+			hasDepth ? depthTex : nullptr,
+			hasDepth ? (IDirect3DBaseTexture9*)Texture : nullptr);
+		d->SetPixelShaderConstantF(0, &saved[0][0], 2);
 		return true;
 	}
 
@@ -1057,9 +1105,11 @@ namespace CapturedNormals {
 		Texture = SavedWorldTex;            TextureSurface = SavedWorldSurf;
 		MaterialTexture = SavedWorldMatTex; MaterialSurface = SavedWorldMatSurf;
 		AlbedoTexture = SavedWorldAlbTex;   AlbedoSurface = SavedWorldAlbSurf;
+		MaterialPayloadTexture = SavedWorldPayloadTex; MaterialPayloadSurface = SavedWorldPayloadSurf;
 		SavedWorldTex = nullptr;            SavedWorldSurf = nullptr;
 		SavedWorldMatTex = nullptr;         SavedWorldMatSurf = nullptr;
 		SavedWorldAlbTex = nullptr;         SavedWorldAlbSurf = nullptr;
+		SavedWorldPayloadTex = nullptr;     SavedWorldPayloadSurf = nullptr;
 		VmNativeSwapped = false;
 	}
 
@@ -1070,10 +1120,10 @@ namespace CapturedNormals {
 			if (surf) { surf->Release(); surf = nullptr; }
 			if (tex) { tex->Release(); tex = nullptr; }
 		};
-		auto ensurePair = [&](IDirect3DTexture9*& tex, IDirect3DSurface9*& surf) -> bool {
+		auto ensurePairFmt = [&](IDirect3DTexture9*& tex, IDirect3DSurface9*& surf, D3DFORMAT fmt) -> bool {
 			if (tex && surf) return true;
 			releasePair(tex, surf);
-			if (FAILED(d->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &tex, NULL)) || !tex ||
+			if (FAILED(d->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, fmt, D3DPOOL_DEFAULT, &tex, NULL)) || !tex ||
 				FAILED(tex->GetSurfaceLevel(0, &surf)) || !surf) {
 				releasePair(tex, surf);
 				return false;
@@ -1084,14 +1134,25 @@ namespace CapturedNormals {
 			releasePair(VmNativeTex, VmNativeSurf);
 			releasePair(VmNativeMatTex, VmNativeMatSurf);
 			releasePair(VmNativeAlbTex, VmNativeAlbSurf);
+			releasePair(VmNativePayloadTex, VmNativePayloadSurf);
 			VmNativeW = VmNativeH = 0;
 		}
-		if (!ensurePair(VmNativeTex, VmNativeSurf) || !ensurePair(VmNativeMatTex, VmNativeMatSurf) || !ensurePair(VmNativeAlbTex, VmNativeAlbSurf)) {
+		if (!ensurePairFmt(VmNativeTex, VmNativeSurf, D3DFMT_A16B16G16R16F) ||
+			!ensurePairFmt(VmNativeMatTex, VmNativeMatSurf, D3DFMT_A16B16G16R16F) ||
+			!ensurePairFmt(VmNativeAlbTex, VmNativeAlbSurf, D3DFMT_A16B16G16R16F)) {
 			releasePair(VmNativeTex, VmNativeSurf);
 			releasePair(VmNativeMatTex, VmNativeMatSurf);
 			releasePair(VmNativeAlbTex, VmNativeAlbSurf);
+			releasePair(VmNativePayloadTex, VmNativePayloadSurf);
 			VmNativeW = VmNativeH = 0;
 			return false;
+		}
+		if (PayloadCompiledIn()) {
+			if (!ensurePairFmt(VmNativePayloadTex, VmNativePayloadSurf, D3DFMT_A8R8G8B8)) {
+				releasePair(VmNativePayloadTex, VmNativePayloadSurf);
+			} else {
+				ClearSurface(d, VmNativePayloadSurf, w, h, D3DCOLOR_ARGB(0, 0, 0, 0), true);
+			}
 		}
 		VmNativeW = w; VmNativeH = h;
 		ClearSurface(d, VmNativeSurf, w, h, D3DCOLOR_ARGB(0, 0, 0, 0), true);
@@ -1100,9 +1161,11 @@ namespace CapturedNormals {
 		SavedWorldTex = Texture;            SavedWorldSurf = TextureSurface;
 		SavedWorldMatTex = MaterialTexture; SavedWorldMatSurf = MaterialSurface;
 		SavedWorldAlbTex = AlbedoTexture;   SavedWorldAlbSurf = AlbedoSurface;
+		SavedWorldPayloadTex = MaterialPayloadTexture; SavedWorldPayloadSurf = MaterialPayloadSurface;
 		Texture = VmNativeTex;              TextureSurface = VmNativeSurf;
 		MaterialTexture = VmNativeMatTex;   MaterialSurface = VmNativeMatSurf;
 		AlbedoTexture = VmNativeAlbTex;     AlbedoSurface = VmNativeAlbSurf;
+		MaterialPayloadTexture = VmNativePayloadTex; MaterialPayloadSurface = VmNativePayloadSurf;
 		VmNativeSwapped = true;
 		return true;
 	}
@@ -1120,12 +1183,25 @@ namespace CapturedNormals {
 		if (VmNativeMatTex) { VmNativeMatTex->Release(); VmNativeMatTex = nullptr; }
 		if (VmNativeAlbSurf) { VmNativeAlbSurf->Release(); VmNativeAlbSurf = nullptr; }
 		if (VmNativeAlbTex) { VmNativeAlbTex->Release(); VmNativeAlbTex = nullptr; }
+		if (VmNativePayloadSurf) { VmNativePayloadSurf->Release(); VmNativePayloadSurf = nullptr; }
+		if (VmNativePayloadTex) { VmNativePayloadTex->Release(); VmNativePayloadTex = nullptr; }
 		if (TextureSurface) { TextureSurface->Release(); TextureSurface = nullptr; }
 		if (Texture) { Texture->Release(); Texture = nullptr; }
 		if (MaterialSurface) { MaterialSurface->Release(); MaterialSurface = nullptr; }
 		if (MaterialTexture) { MaterialTexture->Release(); MaterialTexture = nullptr; }
 		if (AlbedoSurface) { AlbedoSurface->Release(); AlbedoSurface = nullptr; }
 		if (AlbedoTexture) { AlbedoTexture->Release(); AlbedoTexture = nullptr; }
+		if (MaterialPayloadSurface) { MaterialPayloadSurface->Release(); MaterialPayloadSurface = nullptr; }
+		if (MaterialPayloadTexture) { MaterialPayloadTexture->Release(); MaterialPayloadTexture = nullptr; }
+		if (PayloadDummySurf) { PayloadDummySurf->Release(); PayloadDummySurf = nullptr; }
+		DxvkCompute::Drop(PayloadFillPipe);
+		PayloadFillTried = PayloadFillFailed = false;
+		PayloadDrawn = false;
+		if (VmSkinSurface) { VmSkinSurface->Release(); VmSkinSurface = nullptr; }
+		if (VmSkinTex) { VmSkinTex->Release(); VmSkinTex = nullptr; }
+		if (ContrastCopy) { ContrastCopy->Release(); ContrastCopy = nullptr; }
+		if (ContrastCopyTex) { ContrastCopyTex->Release(); ContrastCopyTex = nullptr; }
+		ContrastMade = {};
 		if (CheckCopyClear) { CheckCopyClear->Release(); CheckCopyClear = nullptr; }
 		if (CheckCopyList) { CheckCopyList->Release(); CheckCopyList = nullptr; }
 		if (CheckCopy) { CheckCopy->Release(); CheckCopy = nullptr; }
@@ -1135,6 +1211,22 @@ namespace CapturedNormals {
 		Made = {};
 		GrassArmed = GrassLateOk = GrassLateBound = false; GrassLateTarget = nullptr;	// UNOFFICIAL 2026-11-12 (the late grass binds: gone with the targets)
 		GrassOwnOk = false; GrassOwnTarget = nullptr;	// (PTGrassOwnPixel)
+	}
+
+	inline void ForgetHandle(IDirect3DPixelShader9* handle) {
+		if (!handle) return;
+		Writers.erase(handle);
+		GrassWriters.erase(handle);
+		LeafWriters.erase(handle);
+		FoliageDeferredHandles.erase(handle);
+		CodeWriters.erase(handle);
+		SkinCodeWriters.erase(handle);
+		BeamMarkers.erase(handle);
+		MaterialWriters.erase(handle);
+		ContrastWriters.erase(handle);
+		AlbedoWriters.erase(handle);
+		AlbedoLightOnlyWriters.erase(handle);
+		if (LastPS == handle) { LastPS = nullptr; LastWriter = LastGrassWriter = LastLeafWriter = LastFoliageDeferred = LastCodeWriter = LastSkinCodeWriter = LastBeamMarker = LastMaterialWriter = LastContrastWriter = LastAlbedoWriter = LastAlbedoLightOnly = false; }
 	}
 
 	inline IDirect3DSurface9* DrawSurface() { return TextureSurface; }
@@ -1173,6 +1265,16 @@ namespace CapturedNormals {
 				if (AlbedoSurface) { AlbedoSurface->Release(); AlbedoSurface = nullptr; }
 				if (AlbedoTexture) { AlbedoTexture->Release(); AlbedoTexture = nullptr; }
 				AlbedoCompiled = false;
+			}
+		}
+		if (ok && MaterialCompiled && AlbedoCompiled && PayloadCompiledIn()) {
+			bool made = SUCCEEDED(d->CreateTexture(t.Width, t.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &MaterialPayloadTexture, NULL)) &&
+				SUCCEEDED(MaterialPayloadTexture->GetSurfaceLevel(0, &MaterialPayloadSurface));
+			if (!made) {
+				Logger::Log("[WARNING] MaterialPayload: could not make its %ux%u RGBA8 target: falling back to G-buffer decode", t.Width, t.Height);
+				if (MaterialPayloadSurface) { MaterialPayloadSurface->Release(); MaterialPayloadSurface = nullptr; }
+				if (MaterialPayloadTexture) { MaterialPayloadTexture->Release(); MaterialPayloadTexture = nullptr; }
+				PayloadCompiled = false;
 			}
 		}
 		if (!ok) {
@@ -1234,36 +1336,44 @@ namespace CapturedNormals {
 	inline SetRTFn NextSetRT = nullptr;  inline SetRSFn NextSetRS = nullptr;  inline SetPSFn NextSetPS = nullptr;
 	inline HRESULT STDMETHODCALLTYPE SetRTHook(IDirect3DDevice9* d, DWORD i, IDirect3DSurface9* s) {
 		const HRESULT r = NextSetRT(d, i, s);
-		if (i < 4 && SUCCEEDED(r)) T.rt[i] = s;
+		if (i < 4 && SUCCEEDED(r) && !SharedDrawState::StateRecording && LeanHooks::OnFrameThread()) T.rt[i] = s;
 		return r;
 	}
 	inline HRESULT STDMETHODCALLTYPE SetRSHook(IDirect3DDevice9* d, D3DRENDERSTATETYPE st, DWORD v) {
-		switch (st) {
-		case D3DRS_COLORWRITEENABLE: T.colorWrite = v; break;
-		case D3DRS_ALPHABLENDENABLE: T.blend = v; break;
-		case D3DRS_SRCBLEND: T.src = v; break;
-		case D3DRS_DESTBLEND: T.dst = v; break;
-		case D3DRS_COLORWRITEENABLE2: T.colorWrite2 = v; break;
-		case D3DRS_COLORWRITEENABLE3: T.colorWrite3 = v; break;
-		case D3DRS_COLORWRITEENABLE1: T.colorWrite1 = v; break;	// UNOFFICIAL 2026-10-31 AlbedoBuffer
-		case D3DRS_ZWRITEENABLE: T.zWrite = v; break;
-		default: break;
+		const HRESULT r = NextSetRS(d, st, v);
+		if (SUCCEEDED(r) && !SharedDrawState::StateRecording && LeanHooks::OnFrameThread()) {
+			switch (st) {
+			case D3DRS_COLORWRITEENABLE: T.colorWrite = v; break;
+			case D3DRS_ALPHABLENDENABLE: T.blend = v; break;
+			case D3DRS_SRCBLEND: T.src = v; break;
+			case D3DRS_DESTBLEND: T.dst = v; break;
+			case D3DRS_COLORWRITEENABLE2: T.colorWrite2 = v; break;
+			case D3DRS_COLORWRITEENABLE3: T.colorWrite3 = v; break;
+			case D3DRS_COLORWRITEENABLE1: T.colorWrite1 = v; break;	// UNOFFICIAL 2026-10-31 AlbedoBuffer
+			case D3DRS_ZWRITEENABLE: T.zWrite = v; break;
+			default: break;
+			}
 		}
-		return NextSetRS(d, st, v);
+		return r;
 	}
 	inline HRESULT STDMETHODCALLTYPE SetPSHook(IDirect3DDevice9* d, IDirect3DPixelShader9* ps) {
 		const HRESULT r = NextSetPS(d, ps);
-		if (SUCCEEDED(r)) T.ps = ps;
+		if (SUCCEEDED(r) && !SharedDrawState::StateRecording && LeanHooks::OnFrameThread()) T.ps = ps;
 		return r;
 	}
 	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe, tracked-render-states): SharedDrawState::StateEpoch when Resync last read the
-	// device (noted before its reads, LeanHooks on only), and whether a recording was open then; StateNowLean's F10 counts.
+	// device (noted before its reads), and whether a recording was open then; enforced across all tracked T.* fields.
 	inline LONG ZWriteEpoch = 0;
 	inline bool ZWriteEpochOk = false;
 	inline unsigned LeanZAnswers = 0, LeanZAsked = 0, LeanZTick = 0, LeanZChecks = 0, LeanZMisses = 0;
+	inline bool TrackedFresh() {
+		return Tracked && (!SharedDrawState::StateEpochHooked || (ZWriteEpochOk && !SharedDrawState::StateRecording && ZWriteEpoch == SharedDrawState::StateEpoch));
+	}
+	inline bool Lean();
 	// Everything tracked, from the device itself (the span's start; after a state block).
 	inline void Resync(IDirect3DDevice9* d) {
-		if (LeanHooks::On) { ZWriteEpoch = SharedDrawState::StateEpoch; ZWriteEpochOk = !SharedDrawState::StateRecording; }	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe)
+		ZWriteEpoch = SharedDrawState::StateEpoch;
+		ZWriteEpochOk = !SharedDrawState::StateRecording;
 		for (DWORD i = 0; i < 4; i++) { IDirect3DSurface9* s = nullptr; if (SUCCEEDED(d->GetRenderTarget(i, &s)) && s) s->Release(); T.rt[i] = s; }
 		IDirect3DPixelShader9* ps = nullptr; d->GetPixelShader(&ps); if (ps) ps->Release(); T.ps = ps;
 		d->GetRenderState(D3DRS_COLORWRITEENABLE, &T.colorWrite); d->GetRenderState(D3DRS_ALPHABLENDENABLE, &T.blend);
@@ -1272,25 +1382,32 @@ namespace CapturedNormals {
 		d->GetRenderState(D3DRS_COLORWRITEENABLE1, &T.colorWrite1);	// UNOFFICIAL 2026-10-31 AlbedoBuffer
 		d->GetRenderState(D3DRS_ZWRITEENABLE, &T.zWrite);
 		Tracked = true;
+		if (InSpan) SharedDrawState::Valid = Lean();
 	}
 	inline void AfterStateBlock(IDirect3DDevice9* d) { if (InSpan && Tracked) Resync(d); }
 
 	inline void HookTracking(IDirect3DDevice9* d) {
 		if (LeanHooked || !d) return;
 		void** table = *(void***)d;
-		DWORD old = 0;
 		const int slots[3] = { 37, 57, 107 };	// SetRenderTarget, SetRenderState, SetPixelShader
-		for (int k = 0; k < 3; k++) if (!VirtualProtect(&table[slots[k]], sizeof(void*), PAGE_EXECUTE_READWRITE, &old)) return;
+		DWORD old[3] = {};
+		for (int k = 0; k < 3; k++) {
+			if (!VirtualProtect(&table[slots[k]], sizeof(void*), PAGE_EXECUTE_READWRITE, &old[k])) {
+				for (int j = 0; j < k; j++) { DWORD tmp = 0; VirtualProtect(&table[slots[j]], sizeof(void*), old[j], &tmp); }
+				return;
+			}
+		}
 		NextSetRT = (SetRTFn)table[37]; table[37] = (void*)&SetRTHook;
 		NextSetRS = (SetRSFn)table[57]; table[57] = (void*)&SetRSHook;
 		NextSetPS = (SetPSFn)table[107]; table[107] = (void*)&SetPSHook;
+		for (int k = 0; k < 3; k++) { DWORD tmp = 0; VirtualProtect(&table[slots[k]], sizeof(void*), old[k], &tmp); }
 		LeanHooked = true;
 		PassSums::AfterStateBlock = &AfterStateBlock;
 		Logger::Log("CapturedNormals: lean draw hook on (render targets, pixel shader and blend states tracked from the device's Set calls)");
 	}
 	// DXVK only: the native runtime puts its own device-table entries back now and then (EnsureHooked), and a Set call that slipped past
 	// the tracking would leave a stale record; there the hook keeps asking the device.
-	inline bool Lean() { return Tracked && LeanHooked && LeanWanted && DxvkCompute::HasExtension(); }
+	inline bool Lean() { return TrackedFresh() && LeanHooked && LeanWanted && DxvkCompute::HasExtension(); }
 	inline IDirect3DSurface9* TargetNow(IDirect3DDevice9* d, DWORD i) {
 		if (Lean()) return T.rt[i];
 		IDirect3DSurface9* s = nullptr;
@@ -1405,23 +1522,36 @@ namespace CapturedNormals {
 		CoverageDraws++;
 	}
 
+	// Unbind any of CapturedNormals' own MRTs (RT1..3) currently bound on the device. Returns true if at least one was unbound.
+	inline bool UnbindOurs(IDirect3DDevice9* d) {
+		IDirect3DSurface9* const ours[3] = { AlbedoDrawSurface(), MaterialDrawSurface(), DrawSurface() };
+		bool any = false;
+		D3DVIEWPORT9 vp = {};
+		for (DWORD i = 1; i <= 3; i++) {
+			if (!ours[i - 1]) continue;
+			IDirect3DSurface9* rt = nullptr;
+			if (SUCCEEDED(d->GetRenderTarget(i, &rt)) && rt) rt->Release();
+			if (rt && rt == ours[i - 1]) {
+				if (!any) { d->GetViewport(&vp); any = true; }
+				d->SetRenderTarget(i, nullptr);
+			}
+		}
+		if (any) {
+			d->SetViewport(&vp);
+			d->SetRenderState(D3DRS_COLORWRITEENABLE1, 0xF);
+			d->SetRenderState(D3DRS_COLORWRITEENABLE2, 0xF);
+			d->SetRenderState(D3DRS_COLORWRITEENABLE3, 0xF);
+		}
+		return any;
+	}
+
 	// UNOFFICIAL 2026-11-12 grass records after the main list (see GrassWriters). GrassLateEnd: our targets off the device (only where
 	// they are still ours), the write masks as Unbind leaves them, and under the game's MSAA the three resolved again for the readers.
 	inline void GrassLateEnd(IDirect3DDevice9* d) {
 		GrassArmed = false;
 		if (!GrassLateBound) return;
 		GrassLateBound = false;
-		D3DVIEWPORT9 vp; d->GetViewport(&vp);
-		IDirect3DSurface9* const ours[3] = { AlbedoDrawSurface(), MaterialDrawSurface(), DrawSurface() };
-		for (DWORD i = 1; i <= 3; i++) {
-			IDirect3DSurface9* rt = nullptr;
-			if (SUCCEEDED(d->GetRenderTarget(i, &rt)) && rt) rt->Release();
-			if (rt && rt == ours[i - 1]) d->SetRenderTarget(i, nullptr);
-		}
-		d->SetViewport(&vp);
-		d->SetRenderState(D3DRS_COLORWRITEENABLE1, 0xF);
-		d->SetRenderState(D3DRS_COLORWRITEENABLE2, 0xF);
-		d->SetRenderState(D3DRS_COLORWRITEENABLE3, 0xF);
+		UnbindOurs(d);
 	}
 	// A draw outside the span while a grass shader was the last thing bound (GrassArmed). The device is asked (nothing is tracked here);
 	// the first draw that is not a grass writer's ends it, so the rest of the frame's draws pay one flag test.
@@ -1511,9 +1641,11 @@ namespace CapturedNormals {
 	}
 
 	inline void BeforeDraw(IDirect3DDevice9* d) {
+		if (SharedDrawState::FlushDeferredResyncFn) SharedDrawState::FlushDeferredResyncFn(d);
+		if (InSpan && Tracked && !TrackedFresh()) Resync(d);
 		if (SharedDrawState::WatchingDepth && !SharedDrawState::DepthWrittenSinceCopy) {
 			DWORD zw = TRUE;
-			if (Tracked) zw = T.zWrite;
+			if (TrackedFresh()) zw = T.zWrite;
 			else d->GetRenderState(D3DRS_ZWRITEENABLE, &zw);
 			if (zw != FALSE) SharedDrawState::DepthWrittenSinceCopy = true;
 		}
@@ -1604,10 +1736,16 @@ namespace CapturedNormals {
 			const DWORD mask = StateNow(d, D3DRS_COLORWRITEENABLE, 0xF), blend = StateNow(d, D3DRS_ALPHABLENDENABLE, FALSE);
 			const DWORD src = blend ? StateNow(d, D3DRS_SRCBLEND, D3DBLEND_ONE) : D3DBLEND_ONE, dst = blend ? StateNow(d, D3DRS_DESTBLEND, D3DBLEND_ZERO) : D3DBLEND_ZERO;
 			opaqueHair = (mask & 7) && !blend;
-			if (opaqueHair || (BeamNow && (mask & 7) && (src == D3DBLEND_SRCALPHA && dst == D3DBLEND_INVSRCALPHA))) {
+			if (opaqueHair) {
+				if (!Bound) Bind(d);
+				// Write full RT3 (0, 0, FLASH_BEAM_FAR, dither<=1) so stale underlying skin code (RT3.a >= 3.5) is also cleared.
+				SetMask(d, D3DRS_COLORWRITEENABLE3, 0xF);
+				if (BeamNow) BeamMarks++;
+			}
+			else if (BeamNow && (mask & 7) && (src == D3DBLEND_SRCALPHA && dst == D3DBLEND_INVSRCALPHA)) {
 				if (!Bound) Bind(d);
 				SetMask(d, D3DRS_COLORWRITEENABLE3, D3DCOLORWRITEENABLE_BLUE);
-				if (BeamNow) BeamMarks++;
+				BeamMarks++;
 			}
 			else {
 				if (Bound) SetMask(d, D3DRS_COLORWRITEENABLE3, 0);
@@ -1712,7 +1850,11 @@ namespace CapturedNormals {
 			if (ContrastCopy) { ContrastCopy->Release(); ContrastCopy = nullptr; }
 			if (ContrastCopyTex) { ContrastCopyTex->Release(); ContrastCopyTex = nullptr; }
 			if (FAILED(d->CreateTexture(t.Width, t.Height, 1, D3DUSAGE_RENDERTARGET, t.Format, D3DPOOL_DEFAULT, &ContrastCopyTex, NULL)) ||
+				!ContrastCopyTex ||
 				FAILED(ContrastCopyTex->GetSurfaceLevel(0, &ContrastCopy))) {
+				if (ContrastCopy) { ContrastCopy->Release(); ContrastCopy = nullptr; }
+				if (ContrastCopyTex) { ContrastCopyTex->Release(); ContrastCopyTex = nullptr; }
+				ContrastMade = {};
 				Logger::Log("[ERROR] ShadowContrast: could not make the frame's copy (%ux%u format %u): the game's passes keep their shadows as before", t.Width, t.Height, (unsigned)t.Format);
 				ContrastFailed = true;
 				return;
@@ -1848,7 +1990,15 @@ namespace CapturedNormals {
 			if (SUCCEEDED(d->GetRenderTarget(3, &rt3)) && rt3) rt3->Release();
 			if ((rt3 && rt3 == DrawSurface()) || MaterialBound || AlbedoBound) Unbind(d);	// (AlbedoBound: 2026-10-31 AlbedoBuffer)
 		}
-		else if (GrassLateBound) { const bool armed = GrassArmed; GrassLateEnd(d); GrassArmed = armed; }	// UNOFFICIAL 2026-11-12 (the late grass binds)
+		else if (GrassLateBound) {
+			// Only drop GrassLateBound when our MRTs were actually bound on the device; helpers like GlassMask::BeforeStage
+			// temporarily save & unbind RT1..3 around their own Clear and restore them afterward, which previously cleared
+			// GrassLateBound while leaving our MRTs bound so the next D3DCLEAR_TARGET wiped the G-buffer.
+			if (UnbindOurs(d)) GrassLateBound = false;
+		}
+		else if ((flags & D3DCLEAR_TARGET) && Live && TextureSurface) {
+			UnbindOurs(d);
+		}
 		return NextClear(d, count, rects, flags, color, z, stencil);
 	}
 
@@ -2028,7 +2178,8 @@ namespace CapturedNormals {
 		if (MaterialTexture && MaterialCompiled) ClearSurface(d, MaterialDrawSurface(), t.Width, t.Height, D3DCOLOR_ARGB(0, 0, 0, 0), forceFullClear);	// UNOFFICIAL MaterialBuffer: class 0
 		MaterialDrawn = MaterialBound = ForwardSkinDrawn = false;
 		if (AlbedoTexture && AlbedoCompiled) ClearSurface(d, AlbedoDrawSurface(), t.Width, t.Height, D3DCOLOR_ARGB(0, 0, 0, 0), forceFullClear);	// UNOFFICIAL 2026-10-31 AlbedoBuffer: unwritten
-		AlbedoDrawn = AlbedoBound = false;
+		if (MaterialPayloadTexture && PayloadCompiled) ClearSurface(d, MaterialPayloadSurface, t.Width, t.Height, D3DCOLOR_ARGB(0, 0, 0, 0), forceFullClear);
+		AlbedoDrawn = AlbedoBound = PayloadDrawn = false;
 		SkinAlbedoTex = nullptr; SkinAlbedoMsaa = nullptr; SkinAlbedoSurface = nullptr;	// (noted again by the skin draws of this span)
 		SkinScatteringBound = false;
 		{	// (2026-11-11) [Main.Main.Quality] CapturedBlendedAlpha, live (a missing key: on); a log line of its work now and then
@@ -2101,7 +2252,7 @@ namespace CapturedNormals {
 							float v[4]; D3DXFloat16To32Array(v, row + x * 4, 4);
 							if (!MaterialWritten(v)) continue;	// (2026-11-14 GBufferV2: either layout)
 							{ const int cls = MaterialClass(v); if (cls <= 7) byClass[(std::max)(cls, 0)]++; }	// 2026-10-31: r = class + 0.49 x metal
-							const float metal = (std::max)(v[0] - floorf(v[0] + 0.004f), 0.0f) / 0.49f;
+							const float metal = (std::max)(v[0] - floorf(v[0] + 0.004f), 0.0f) / 0.484375f;
 							if (metal > 0.02f) { metalTexels++; metalMax = (std::max)(metalMax, metal); }
 							if (V2Compiled) { if (v[0] >= 15.99f) v2Specular++; if (fabsf(v[1]) <= 1.001f) v2Normals++; else v2NoNormal++; if (MaterialClass(v) > 7) v2ByModel[(std::min)(MaterialClass(v), 15) - 8]++; }
 							else thickMax = (std::max)(thickMax, v[1]);
@@ -2130,13 +2281,40 @@ namespace CapturedNormals {
 	// UNOFFICIAL 2026-11-07 (ptaaa-firstperson) the hands' bare skin colour (VmSkin: the skin template's COLOR2, the stored curve) into the
 	// AlbedoBuffer where the captured normals mark skin (a >= 1.5) and VmSkin was written this span (cleared to 0: any colour or luma there;
 	// a pure-black texel in the dark is the one miss and keeps the world's colour), decoded as SkinAlbedoFill decodes the skin blur's
+	inline IDirect3DPixelShader9* VmSkinMatFillPS = nullptr; inline bool VmSkinMatFillFailed = false;
+	inline void VmSkinMatFill(IDirect3DDevice9* d) {
+		if (VmNativeSwapped) { SkinFill(d); return; }
+		if (VmSkinMatFillFailed || !MaterialSurface || !Texture) return;
+		if (TheSettingManager->GetSettingI("Main.Main.Quality", "MaterialBufferSkin") == 0) return;
+		IDirect3DBaseTexture9* vmDepth = ViewModelDepthTexture();
+		if (!vmDepth) { SkinFill(d); return; }
+		if (!VmSkinMatFillPS) {
+			static const char* kPS =
+				"sampler2D N : register(s0); sampler2D VM : register(s1); float4 Q : register(c0);"
+				"float4 main(float2 uv : TEXCOORD0) : COLOR0 {"
+				"  float r = tex2Dlod(VM, float4(uv, 0.0f, 0.0f)).x;"
+				"  if (!(Q.x > 0.5f ? r > 0.0f : r < 0.99999f)) clip(-1.0f);"
+				"  float4 n = tex2D(N, uv); float a = n.a; clip(59000.0 - n.b); clip(a - 2.02); clip(3.5 - a);"
+				"  return float4(6.0, Q.y, saturate((a - 2.05) / 0.4), 1.0); }";
+			VmSkinMatFillPS = FullScreenShader(d, kPS, "MaterialBuffer view-model skin fill", VmSkinMatFillFailed);
+			if (!VmSkinMatFillPS) return;
+		}
+		float saved[4] = {};
+		d->GetPixelShaderConstantF(0, saved, 1);
+		const float q[4] = { DepthReversed() ? 1.0f : 0.0f, V2Compiled ? 4.0f : 0.0f, 0.0f, 0.0f };
+		d->SetPixelShaderConstantF(0, q, 1);
+		FullScreenPass(d, MaterialSurface, VmSkinMatFillPS, Texture, false, D3DBLEND_ONE, D3DBLEND_ZERO, vmDepth);
+		d->SetPixelShaderConstantF(0, saved, 1);
+		SkinFills++;
+	}
+
 	inline void VmSkinFill(IDirect3DDevice9* d) {
 		if (VmSkinFillFailed || !AlbedoSurface || !Texture || !VmSkinTex) return;
 		if (!VmSkinFillPS) {
 			static const char* kPS =
 				"sampler2D N : register(s0); sampler2D S : register(s1); float4 G : register(c0);"
 				"float4 main(float2 uv : TEXCOORD0) : COLOR0 {"
-				"  float a = tex2D(N, uv).a; clip(a - 1.5);"
+				"  float4 n = tex2D(N, uv); float a = n.a; clip(59000.0 - n.b); clip(a - 2.02); clip(3.5 - a);"
 				"  float4 s = tex2D(S, uv); clip(dot(s, 1.0) - 0.002);"
 				"  float3 c = max(s.rgb, 0.0); c = G.x > 1.0 ? pow(c, G.x) : c;"
 				"  return float4(c, 1.0); }";
@@ -2356,9 +2534,9 @@ namespace CapturedNormals {
 		if (!Failed) VmClearNonWriters(d, reversedZ);
 		else VmStencilOk = false;
 		if (Writes != VmWritesBefore && !Failed) {
-			if (MaterialTexture && MaterialCompiled && VmForwardSkinDrawn) SkinFill(d);	// the hands' material (class 6) from their captured normals' alpha (the world's again: the same values)
+			if (MaterialTexture && MaterialCompiled && VmForwardSkinDrawn) VmSkinMatFill(d);	// the hands' material (class 6) masked to viewmodel pixels
 			if (VmSkinDrawn) VmSkinFill(d);
-			VmFrame = frame;
+			if (!VmNativeSwapped) VmFrame = frame;
 			if (VmWanted && VmCaptures++ % 3600 == 0)	// (2026-11-15: the path tracer's line, not DeferredFirstPerson's)
 				Logger::Log("UNOFFICIAL RT path trace: the first-person model's colour, normals and material captured for the path tracer (%u draws this frame, %u bare-skin draws so far)", Writes - VmWritesBefore, VmSkinDraws);
 		}
@@ -2388,7 +2566,7 @@ namespace CapturedNormals {
 			"  float hasN = written > 0.5f && abs(m.g) <= 1.001f ? 1.0f : 0.0f;"
 			"  float3 sm = n.a > 0.5f ? Oct(n.rg) : 0.0f;"
 			"  float3 sn = hasN > 0.5f ? Oct(float2(m.g, m.a)) : sm;"
-			"  float metal = saturate(frac(m.r) / 0.49f);"
+			"  float metal = (written > 0.5f && abs(c - 4.0f) >= 0.5f) ? saturate((m.r - floor(m.r + 0.004f)) / 0.484375f) : 0.0f;"
 			"  float rough = m.b >= 0.0f ? m.b : (m.b < -1.99f && m.b > -3.01f ? -2.0f - m.b : -1.0f);"
 			"  float v = V.x; float3 o = 0.0f;"
 			"  if (v < 1.5f) o = pow(saturate(a.rgb), 1.0f / 2.2f) * (a.a > 0.0f ? 1.0f : 0.0f);"

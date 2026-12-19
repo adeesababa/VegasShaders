@@ -64,7 +64,14 @@ namespace ShadowPool {
 			c.texture = nullptr;
 			return false;
 		}
-		for (int j = 0; j < 6; j++) c.texture->GetCubeMapSurface((D3DCUBEMAP_FACES)j, 0, &c.faces[j]);
+		for (int j = 0; j < 6; j++) {
+			if (FAILED(c.texture->GetCubeMapSurface((D3DCUBEMAP_FACES)j, 0, &c.faces[j])) || !c.faces[j]) {
+				for (int k = 0; k < 6; k++) if (c.faces[k]) { c.faces[k]->Release(); c.faces[k] = nullptr; }
+				c.texture->Release();
+				c.texture = nullptr;
+				return false;
+			}
+		}
 		return true;
 	}
 

@@ -53,6 +53,7 @@ namespace FootPrints {
 
 	// Sand (WorldSurface.comp): the recent prints, relative to the camera: [i] = (x, y, z, yaw), meta[i] = (slot 0/1, strength 0..1,
 	// scale, 0). Returns how many (at most max).
-	int SandPrints(const float* camPos, float (*pos)[4], float (*meta)[4], int max);
+	int SandPrints(const float* camPos, float (*pos)[4], float (*meta)[4], float (*extra)[4], int max);	// extra: x = strength in a dust drift, y = 1 a paw
 	bool SandOn();
+	void ReleaseResources();
 }

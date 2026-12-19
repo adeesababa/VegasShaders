@@ -12,7 +12,6 @@
 #include "PassSort.h"
 #include "OnePassDepth.h"
 #include "HiddenObjectCulling.h"
-#include "ClothWind.h"
 #include "PlantWind.h"
 #include "RenderRect.h"
 #include "SkinBones.h"
@@ -3836,7 +3835,6 @@ namespace {
 		UInt32& skinnedStat  = isCube ? sCubeSkinned  : sShadowSkinned;
 		UInt32& fallbackStat = isCube ? sCubeFallback : sShadowFallback;
 
-		const bool checkCloth = ClothWind::S.On && ClothWind::S.CompiledIn;
 		const bool checkPlant = !isCube && PlantWind::StaticsOn;
 
 		static std::vector<NiGeometry*> sShadowClaimedScratch[3];
@@ -3884,23 +3882,9 @@ namespace {
 				NiSourceTexture* const* t0Ptr = ((const BSShaderPPLightingProperty*)shade)->ppTextures[0];
 				NiSourceTexture* diffuseTex = t0Ptr ? *t0Ptr : nullptr;
 
-				// Leave any wind-animated cloth or static plant (or uncached texture verdict) on D3D9
+				// Leave any wind-animated static plant (or uncached texture verdict) on D3D9
 				bool windKeep = false;
-				if (checkCloth) {
-					if (!diffuseTex || !diffuseTex->ddsPath1) {
-						if (isSkinned) windKeep = true;
-					} else {
-						auto cw = ClothWind::ByTexture.find(diffuseTex);
-						if (cw == ClothWind::ByTexture.end() || cw->second.second || cw->second.first != diffuseTex->ddsPath1) {
-							windKeep = true;
-						} else if (isSkinned && ClothWind::S.AutoDetect) {
-							auto av = ClothWind::VerdictOfData.find(gd);
-							if (av == ClothWind::VerdictOfData.end() || !av->second.v || av->second.v->state == 2)
-								windKeep = true;
-						}
-					}
-				}
-				if (!windKeep && !isSkinned && checkPlant && diffuseTex && diffuseTex->ddsPath1) {
+				if (!isSkinned && checkPlant && diffuseTex && diffuseTex->ddsPath1) {
 					auto pw = PlantWind::ByTexture.find(diffuseTex);
 					if (pw == PlantWind::ByTexture.end() || pw->second.second || pw->second.first != diffuseTex->ddsPath1)
 						windKeep = true;

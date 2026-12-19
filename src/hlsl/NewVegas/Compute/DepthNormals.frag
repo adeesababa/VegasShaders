@@ -49,7 +49,7 @@ vec2 combinedDepthFromRaw(float worldDepth, float viewModelDepth) {
     float nearZ = pc.cameraData.x;
     float farZ = pc.cameraData.y;
     float combinedViewZ = viewZFromRaw(worldDepth, nearZ, farZ);
-    if (viewModelDepth > 0.0)
+    if (pc.depthConstants.z > 0.5 ? viewModelDepth > 0.0 : viewModelDepth < 0.99999)
         combinedViewZ = viewZFromRaw(viewModelDepth, max(pc.depthConstants.x, 1.0e-4), farZ);
     return vec2(combinedViewZ / farZ, toPS(combinedViewZ, nearZ, farZ));
 }

@@ -42,6 +42,7 @@ namespace ReactiveMask {
 	inline UInt32 ReadyFrame = 0;		// FrameNumber the mask was made in
 	inline UInt32 WetFilmFrame = 0;		// FrameNumber wet/puddle film was folded into the mask
 	inline bool Failed = false;
+	inline bool WetFilmPSFailed = false;
 	inline UInt32 StatFrames = 0, StatMade = 0, StatCounted = 0;
 	inline double StatShare = 0.0;
 
@@ -55,10 +56,12 @@ namespace ReactiveMask {
 		for (IUnknown** p : { (IUnknown**)&OpaqueSurface, (IUnknown**)&Opaque, (IUnknown**)&FinalSurface, (IUnknown**)&Final, (IUnknown**)&Surface, (IUnknown**)&Texture })
 			if (*p) { (*p)->Release(); *p = nullptr; }
 		Width = Height = 0;
+		Format = D3DFMT_UNKNOWN;
+		OpaqueFrame = CopiesFrame = ReadyFrame = WetFilmFrame = 0;
 	}
 
 	inline bool Ensure(IDirect3DDevice9* d, const D3DSURFACE_DESC& t) {
-		if (Texture && Width == t.Width && Height == t.Height && Format == t.Format) return true;
+		if (Texture && Opaque && Final && Width == t.Width && Height == t.Height && Format == t.Format) return true;
 		Release();
 		auto make = [&](IDirect3DTexture9*& tex, IDirect3DSurface9*& surf, D3DFORMAT f) {
 			return SUCCEEDED(d->CreateTexture(t.Width, t.Height, 1, D3DUSAGE_RENDERTARGET, f, D3DPOOL_DEFAULT, &tex, NULL)) && SUCCEEDED(tex->GetSurfaceLevel(0, &surf));
@@ -218,17 +221,36 @@ namespace ReactiveMask {
 	// UNOFFICIAL 2026-12-08: materialTex = CapturedNormals::MaterialTexture (r = the material class), for the grass term below;
 	// nullptr = the film only (the 100% path's callers).
 	inline void AddWetFilm(IDirect3DDevice9* d, IDirect3DTexture9* filmTex, UINT drawW, UINT drawH, IDirect3DTexture9* materialTex = nullptr) {
-		if (!d || !filmTex || Failed || WetFilmFrame == FrameNumber()) return;
+		if (!d || !filmTex || Failed || WetFilmPSFailed || WetFilmFrame == FrameNumber()) return;
 		D3DSURFACE_DESC ft = {};
 		if (FAILED(filmTex->GetLevelDesc(0, &ft)) || !ft.Width || !ft.Height) return;
-		if (!Texture || Width != ft.Width || Height != ft.Height) {
-			D3DSURFACE_DESC t = ft;
-			if (!Ensure(d, t)) return;
+		// Preserve valid base mask drawn by Build() this frame; only allocate/resize Texture when missing or stale.
+		const bool haveValidBase = (Texture != nullptr && ReadyFrame == FrameNumber() && Scale() > 0.0f);
+		if (!Texture || (!haveValidBase && (Width != ft.Width || Height != ft.Height))) {
+			if (Opaque || Final) Release();
+			else {
+				if (Surface) { Surface->Release(); Surface = nullptr; }
+				if (Texture) { Texture->Release(); Texture = nullptr; }
+			}
+			if (FAILED(d->CreateTexture(ft.Width, ft.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &Texture, NULL)) ||
+				FAILED(Texture->GetSurfaceLevel(0, &Surface))) {
+				if (Texture) { Texture->Release(); Texture = nullptr; }
+				Surface = nullptr;
+				Failed = true;
+				return;
+			}
+			Width = ft.Width; Height = ft.Height;
+			ReadyFrame = 0;
 		}
 		if (!WetFilmPS) {
 			static const char* kWetPS =
-				"sampler2D F : register(s0); sampler2D M : register(s1); float4 K : register(c0);"
+				"sampler2D F : register(s0); sampler2D M : register(s1); sampler2D VM : register(s2); float4 K : register(c0);"
 				"float4 main(float2 uv : TEXCOORD0) : COLOR0 {"
+				// Viewmodel depth guard: wet ground/grass behind 1st-person weapons must not stamp reactive mask onto weapons.
+				"  if (K.y > 0.5f) {"
+				"    float vm = tex2D(VM, uv).x;"
+				"    if (K.z > 0.5f ? vm > 0.0f : vm < 0.99999f) return float4(0.0f, 0.0f, 0.0f, 1.0f);"
+				"  }"
 				"  float4 f = tex2D(F, uv);"
 				"  float gloss = f.g > 0.001f ? saturate(frac(f.r) / 0.99f) : 0.0f;"
 				"  float smooth = saturate(1.0f - f.g * 3.0f);"
@@ -245,6 +267,11 @@ namespace ReactiveMask {
 			ID3DXBuffer* code = nullptr; ID3DXBuffer* errors = nullptr;
 			const bool ok = SUCCEEDED(D3DXCompileShader(kWetPS, (UINT)strlen(kWetPS), NULL, NULL, "main", "ps_2_0", 0, &code, &errors, NULL)) && code &&
 				SUCCEEDED(d->CreatePixelShader((const DWORD*)code->GetBufferPointer(), &WetFilmPS));
+			if (!ok) {
+				WetFilmPSFailed = true;
+				Logger::Log("[ERROR] ReactiveMask: WetFilmPS compile failed (%s); wet film reactive disabled for session",
+					errors ? (const char*)errors->GetBufferPointer() : "?");
+			}
 			if (code) code->Release();
 			if (errors) errors->Release();
 			if (!ok) return;
@@ -256,17 +283,17 @@ namespace ReactiveMask {
 		IDirect3DSurface9* rt0 = nullptr; IDirect3DSurface9* zs = nullptr;
 		IDirect3DVertexShader9* vs = nullptr; IDirect3DPixelShader9* ps = nullptr;
 		IDirect3DVertexDeclaration9* decl = nullptr; DWORD fvf = 0;
-		IDirect3DBaseTexture9* tex0 = nullptr; IDirect3DBaseTexture9* tex1 = nullptr; D3DVIEWPORT9 vp = {};
+		IDirect3DBaseTexture9* tex0 = nullptr; IDirect3DBaseTexture9* tex1 = nullptr; IDirect3DBaseTexture9* tex2 = nullptr; D3DVIEWPORT9 vp = {};
 		float savedC0[4] = {};
 		d->GetRenderTarget(0, &rt0); d->GetDepthStencilSurface(&zs);
 		d->GetVertexShader(&vs); d->GetPixelShader(&ps); d->GetVertexDeclaration(&decl); d->GetFVF(&fvf);
-		d->GetTexture(0, &tex0); d->GetTexture(1, &tex1); d->GetViewport(&vp);
+		d->GetTexture(0, &tex0); d->GetTexture(1, &tex1); d->GetTexture(2, &tex2); d->GetViewport(&vp);
 		d->GetPixelShaderConstantF(0, savedC0, 1);
 
-		static const D3DRENDERSTATETYPE kRS[] = { D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ALPHABLENDENABLE, D3DRS_BLENDOP,
+		static const D3DRENDERSTATETYPE kRS[] = { D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ALPHABLENDENABLE, D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_BLENDOP,
 			D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_ALPHATESTENABLE, D3DRS_STENCILENABLE, D3DRS_SCISSORTESTENABLE,
 			D3DRS_CULLMODE, D3DRS_COLORWRITEENABLE, D3DRS_FILLMODE, D3DRS_SRGBWRITEENABLE, D3DRS_FOGENABLE, D3DRS_CLIPPLANEENABLE };
-		const DWORD want[] = { FALSE, FALSE, hadBase ? TRUE : FALSE, D3DBLENDOP_MAX,
+		const DWORD want[] = { FALSE, FALSE, hadBase ? TRUE : FALSE, FALSE, D3DBLENDOP_MAX,
 			D3DBLEND_ONE, D3DBLEND_ONE, FALSE, FALSE, FALSE,
 			D3DCULL_NONE, 0xFu, D3DFILL_SOLID, FALSE, FALSE, 0 };
 		DWORD savedRS[sizeof(kRS) / sizeof(kRS[0])];
@@ -276,8 +303,8 @@ namespace ReactiveMask {
 		}
 		static const D3DSAMPLERSTATETYPE kSS[] = { D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER, D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_SRGBTEXTURE };
 		const DWORD wantS[] = { D3DTEXF_POINT, D3DTEXF_POINT, D3DTEXF_NONE, D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP, FALSE };
-		DWORD savedS[2][sizeof(kSS) / sizeof(kSS[0])];
-		for (DWORD s = 0; s < 2; s++) for (unsigned i = 0; i < sizeof(kSS) / sizeof(kSS[0]); i++) {
+		DWORD savedS[3][sizeof(kSS) / sizeof(kSS[0])];
+		for (DWORD s = 0; s < 3; s++) for (unsigned i = 0; i < sizeof(kSS) / sizeof(kSS[0]); i++) {
 			if (FAILED(d->GetSamplerState(s, kSS[i], &savedS[s][i]))) savedS[s][i] = wantS[i];
 			if (savedS[s][i] != wantS[i]) d->SetSamplerState(s, kSS[i], wantS[i]);
 		}
@@ -291,20 +318,23 @@ namespace ReactiveMask {
 		state->SetVertexShader(NULL, false);
 		state->SetPixelShader(WetFilmPS, false);
 		d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+		IDirect3DBaseTexture9* vmDepth = TheTextureManager ? TheTextureManager->DepthTextureViewModel : nullptr;
 		d->SetTexture(0, filmTex);
 		d->SetTexture(1, materialTex ? materialTex : filmTex);	// without one K.x is 0, so what s1 holds does not matter
-		const float k[4] = { materialTex ? 0.4f : 0.0f, 0.0f, 0.0f, 0.0f };
+		d->SetTexture(2, vmDepth ? vmDepth : filmTex);
+		const float k[4] = { materialTex ? 0.4f : 0.0f, vmDepth ? 1.0f : 0.0f, TheRenderManager->IsReversedDepth() ? 1.0f : 0.0f, 0.0f };
 		d->SetPixelShaderConstantF(0, k, 1);
 		struct V { float x, y, z, w, u, v; };
 		const float wf = (float)rw, hf = (float)rh;
-		const float u1 = wf / (float)Width, v1 = hf / (float)Height;
+		const float u1 = (std::min)(1.0f, wf / (float)ft.Width), v1 = (std::min)(1.0f, hf / (float)ft.Height);
 		const V quad[4] = { { -0.5f, -0.5f, 0, 1, 0, 0 }, { wf - 0.5f, -0.5f, 0, 1, u1, 0 }, { -0.5f, hf - 0.5f, 0, 1, 0, v1 }, { wf - 0.5f, hf - 0.5f, 0, 1, u1, v1 } };
 		d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(V));
 		ReadyFrame = FrameNumber();
 		WetFilmFrame = FrameNumber();
 
-		for (DWORD s = 0; s < 2; s++) for (unsigned i = 0; i < sizeof(kSS) / sizeof(kSS[0]); i++) if (savedS[s][i] != wantS[i]) d->SetSamplerState(s, kSS[i], savedS[s][i]);
+		for (DWORD s = 0; s < 3; s++) for (unsigned i = 0; i < sizeof(kSS) / sizeof(kSS[0]); i++) if (savedS[s][i] != wantS[i]) d->SetSamplerState(s, kSS[i], savedS[s][i]);
 		d->SetPixelShaderConstantF(0, savedC0, 1);
+		d->SetTexture(2, tex2); if (tex2) tex2->Release();
 		d->SetTexture(1, tex1); if (tex1) tex1->Release();
 		for (unsigned i = 0; i < sizeof(kRS) / sizeof(kRS[0]); i++) if (savedRS[i] != want[i]) d->SetRenderState(kRS[i], savedRS[i]);
 		d->SetRenderTarget(0, rt0); if (rt0) rt0->Release();

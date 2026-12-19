@@ -31,9 +31,36 @@
 #include <unordered_set>
 #include <vector>
 #include <string>
+#include <cstring>
 #include <algorithm>
 #include "PassSums.h"
 #include "ReflMaterialRule.h"
+
+#ifndef NVR_IS_BS_SHADER_PROP_DEFINED
+#define NVR_IS_BS_SHADER_PROP_DEFINED
+inline bool IsBSShaderProp(const NiShadeProperty* sp) {
+	if (!sp) return false;
+	thread_local static const NiRTTI* sBsRtti = nullptr;
+	const NiRTTI* r = sp->GetRTTI();
+	if (sBsRtti) {
+		for (; r; r = r->parent) if (r == sBsRtti) return true;
+		return false;
+	}
+	for (; r; r = r->parent) {
+		if (r->name && strcmp(r->name, "BSShaderProperty") == 0) {
+			sBsRtti = r;
+			return true;
+		}
+	}
+	return false;
+}
+inline BSShaderProperty* AsBSShaderProp(NiShadeProperty* sp) {
+	return IsBSShaderProp(sp) ? static_cast<BSShaderProperty*>(sp) : nullptr;
+}
+inline const BSShaderProperty* AsBSShaderProp(const NiShadeProperty* sp) {
+	return IsBSShaderProp(sp) ? static_cast<const BSShaderProperty*>(sp) : nullptr;
+}
+#endif
 
 namespace ReflMaterial {
 	inline int Startup = -1;					// MaterialAware > 0 and the _rmaos maps on, read once (the shaders are compiled with it)
@@ -59,11 +86,19 @@ namespace ReflMaterial {
 	inline UInt32 FlaggedPasses = 0, Frames = 0;
 	inline UInt16 LastFlaggedPass = 0;
 	inline bool LastFlagged = false;
+	inline bool AoAlphaFlagged = false;
+	inline bool AoWriteChanged = false;
+	inline bool AoPayloadActive = false;
 	inline DWORD SavedWrite = 0xF;				// the pass's colour write mask before OnShadersBound added alpha
+	inline DWORD SavedAoWrite = 0xF;
 	inline bool WriteChanged = false;
 	inline UInt32 DiagBound = 0, DiagChanged = 0, DiagFlagged = 0, DiagMask[16] = {};	// diagnostic counts for the log (per report)
 	// UNOFFICIAL 2026-11-07 (perf-mirrorfix) the other passes' own alpha (ReflMaterialRule.h Own / Cover)
-	inline bool FirstPersonLive = false;		// the first-person scene writes alpha (BeginFirstPerson)
+	inline bool FirstPersonLive = false;		// whether this frame's first-person scene ran with MaterialAware live (kept past EndFirstPerson for RefreshViewModel)
+	inline bool FirstPersonActive = false;		// true only while inside BeginFirstPerson..EndFirstPerson with MaterialAware live
+	inline bool FirstPersonInPass = false;		// true only while inside BeginFirstPerson..EndFirstPerson with MaterialAware or AoPayloadActive
+	inline bool FirstPersonStatesSet = false;	// true when BeginFirstPerson applied SetSceneStates
+	inline bool WorldInPass = false;			// true while inside BeginWorld..EndWorld with MaterialAware or AoPayloadActive
 	// UNOFFICIAL 2026-11-12 [Shaders.Reflections.Main] ReplaceForward (effects/Reflections/README.md "Replace, not add"): TESR_ReflReplace as
 	// the game's env-map pass (EnvTemplate.hlsl) reads it: x the share of last frame's reflection coverage taken out of the env map (0: off,
 	// the pass is exactly as before), y how the pass finds last frame's pixel: 0 (the world scene, 2026-11-24) where the surface was then
@@ -189,15 +224,37 @@ namespace ReflMaterial {
 		StatesSet = false;
 	}
 
+	// Clear only bit 3 (D3DCOLORWRITEENABLE_ALPHA) from the device's current mask so RGB write changes inside a pass are never clobbered.
+	inline void ClearAddedAlphaWrite(IDirect3DDevice9* device) {
+		DWORD write = 0;
+		device->GetRenderState(D3DRS_COLORWRITEENABLE, &write);
+		if (write & D3DCOLORWRITEENABLE_ALPHA)
+			device->SetRenderState(D3DRS_COLORWRITEENABLE, write & ~(DWORD)D3DCOLORWRITEENABLE_ALPHA);
+	}
+
 	inline void BeginWorld(NiDX9RenderState* state, IDirect3DDevice9* device, bool live) {
 		ForwardReplaceInWorld = !ForwardReplaceWorldUsed; ForwardReplaceWorldUsed = true; ForwardReplaceLive(ForwardReplaceInWorld);	// UNOFFICIAL 2026-11-12 ReplaceForward (above; before the early return: it does not need MaterialAware)
 		Writing = CompiledIn() && live;
+		FirstPersonLive = false;
+		FirstPersonActive = false;
+		FirstPersonInPass = false;
+		FirstPersonStatesSet = false;
 		Current = -1.0f;
+		LastFlagged = false;
+		WriteChanged = false;
+		AoAlphaFlagged = false;
+		AoWriteChanged = false;
 		NeutralDepth = 0;
-		if (!Writing || !state || !device) { Writing = false; return; }
-		ReadSettings();
+		WorldInPass = (Writing || AoPayloadActive) && state && device;
+		if (!WorldInPass) {
+			Writing = false;
+			if (device) Send(device, 0.0f);
+			return;
+		}
+		if (Writing) ReadSettings();
+		else Send(device, 0.0f);
 		SetSceneStates(state, device);
-		Frames++;
+		if (Writing) Frames++;
 	}
 
 	// UNOFFICIAL 2026-11-07 (perf-mirrorfix) the first-person scene (Render.cpp RenderFirstPersonHook): drawn into the same target before
@@ -206,26 +263,51 @@ namespace ReflMaterial {
 	inline void BeginFirstPerson(NiDX9RenderState* state, IDirect3DDevice9* device, bool live, bool replaceForward = false, bool envTemplateBound = false) {
 		ForwardReplaceLive(replaceForward, true);	// UNOFFICIAL 2026-11-20: only subtract last frame's reflection coverage from the gun's env map when RT weapon reflections are active (otherwise world reflections behind the gun cut holes out of it)
 		if (device && envTemplateBound) device->SetPixelShaderConstantF(36, ForwardReplace, 1);
-		FirstPersonLive = CompiledIn() && live && state && device && !StatesSet;
+		const bool prevStatesSet = StatesSet;
+		FirstPersonLive = CompiledIn() && live && state && device && !prevStatesSet;
+		FirstPersonActive = FirstPersonLive;
+		FirstPersonInPass = (FirstPersonLive || (AoPayloadActive && state && device)) && !prevStatesSet;
+		FirstPersonStatesSet = FirstPersonInPass;
+		LastFlagged = false;
+		WriteChanged = false;
+		AoAlphaFlagged = false;
+		AoWriteChanged = false;
 		NeutralDepth = 0;
-		if (FirstPersonLive) {
+		if (FirstPersonStatesSet) {
 			Current = -1.0f;
 			SetSceneStates(state, device);
+			if (!FirstPersonLive) Send(device, 0.0f);
+		} else if (device) {
+			Current = -1.0f;
+			Send(device, 0.0f);
 		}
 	}
 	inline void EndFirstPerson(NiDX9RenderState* state, IDirect3DDevice9* device, bool envTemplateBound = false) {
 		ForwardReplaceLive(ForwardReplaceInWorld);	// UNOFFICIAL 2026-11-12 ReplaceForward
 		if (device && envTemplateBound) device->SetPixelShaderConstantF(36, ForwardReplace, 1);
-		if (device && FirstPersonLive && Current != 0.0f && Current != -1.0f) Send(device, 0.0f);
-		if (FirstPersonLive) RestoreSceneStates(state, device, "first-person");
-		FirstPersonLive = false;
+		if (device && Current != 0.0f && Current != -1.0f) Send(device, 0.0f);
+		if (device && AoWriteChanged) { ClearAddedAlphaWrite(device); AoWriteChanged = false; }
+		if (device && WriteChanged) { ClearAddedAlphaWrite(device); WriteChanged = false; }
+		AoAlphaFlagged = false;
+		LastFlagged = false;
+		if (FirstPersonStatesSet) RestoreSceneStates(state, device, "first-person");
+		FirstPersonStatesSet = false;
+		FirstPersonActive = false;
+		FirstPersonInPass = false;
+		// Keep FirstPersonLive until next BeginWorld/BeginFirstPerson so DeferredFirstPerson::End and RenderFirstPersonHook
+		// pass the real !FirstPersonLive flag to MaterialPayload::RefreshViewModel.
 	}
 
 	inline void EndWorld(NiDX9RenderState* state, IDirect3DDevice9* device) {
 		ForwardReplaceInWorld = false; ForwardReplaceLive(false);	// UNOFFICIAL 2026-11-12 ReplaceForward: nothing drawn after the world scene reads it
 		if (device && Current != 0.0f && Current != -1.0f) Send(device, 0.0f);
+		if (device && AoWriteChanged) { ClearAddedAlphaWrite(device); AoWriteChanged = false; }
+		if (device && WriteChanged) { ClearAddedAlphaWrite(device); WriteChanged = false; }
+		AoAlphaFlagged = false;
+		LastFlagged = false;
 		RestoreSceneStates(state, device, "world");
 		Writing = false;
+		WorldInPass = false;
 		if (Frames >= 1800) {
 			Logger::Log("MaterialAware reflections: %u object passes per frame wrote their material (average of %u frames); %u pass kinds refused",
 				FlaggedPasses / Frames, Frames, (unsigned)Refused.size());
@@ -251,11 +333,22 @@ namespace ReflMaterial {
 	inline void NeutralRebind(IDirect3DDevice9* device);
 	inline void OnShadersBound(IDirect3DDevice9* device) {
 		NeutralRebind(device);	// (2026-11-07 perf-mirrorfix) a pass that set its own write mask after NeutralBegin
-		if (!LastFlagged || WriteChanged || !device) return;
+		if (!(LastFlagged || AoAlphaFlagged) || WriteChanged || AoWriteChanged || !device) return;
+		if (AoAlphaFlagged) {
+			DWORD write = 0;
+			device->GetRenderState(D3DRS_COLORWRITEENABLE, &write);
+			if (!(write & 7u) || (write & D3DCOLORWRITEENABLE_ALPHA)) return;
+			SavedAoWrite = write;
+			device->SetRenderState(D3DRS_COLORWRITEENABLE, write | D3DCOLORWRITEENABLE_ALPHA);
+			AoWriteChanged = true;
+			return;
+		}
 		DiagBound++;
-		device->GetRenderState(D3DRS_COLORWRITEENABLE, &SavedWrite);
-		if (SavedWrite & D3DCOLORWRITEENABLE_ALPHA) return;
-		device->SetRenderState(D3DRS_COLORWRITEENABLE, SavedWrite | D3DCOLORWRITEENABLE_ALPHA);
+		DWORD write = 0;
+		device->GetRenderState(D3DRS_COLORWRITEENABLE, &write);
+		if (!(write & 7u) || (write & D3DCOLORWRITEENABLE_ALPHA)) return;
+		SavedWrite = write;
+		device->SetRenderState(D3DRS_COLORWRITEENABLE, write | D3DCOLORWRITEENABLE_ALPHA);
 		WriteChanged = true;
 		DiagChanged++;
 	}
@@ -263,7 +356,7 @@ namespace ReflMaterial {
 	// UNOFFICIAL 2026-11-07 (perf-mirrorfix) the pass's facts for ReflMaterialRule::Decide (device: read only for what Decide needs then)
 	inline ReflMaterialRule::Pass PassFacts(const void* pass, NiGeometry* geometry, bool world, bool hasMap) {
 		ReflMaterialRule::Pass p;
-		p.live = world ? Writing : FirstPersonLive;
+		p.live = world ? (Writing || (WorldInPass && AoPayloadActive)) : (FirstPersonActive || (FirstPersonInPass && AoPayloadActive));
 		p.world = world;
 		p.hasGeometry = pass && geometry;
 		if (!p.live || !p.hasGeometry) return p;
@@ -285,7 +378,10 @@ namespace ReflMaterial {
 		if (NeutralDepth++ > 0) return;
 		NeutralWrite = ReflMaterialRule::Keep;
 		NeutralAlphaAdded = NeutralBlendChanged = false;
-		if (!device || !(world || firstPerson) || !(world ? Writing : FirstPersonLive)) return;
+		if (device && Current > 1.5f) Send(device, 0.0f);
+		const bool sceneLive = (world && (Writing || (WorldInPass && AoPayloadActive))) ||
+			(firstPerson && (FirstPersonActive || (FirstPersonInPass && AoPayloadActive)));
+		if (!device || !sceneLive) return;
 		ReflMaterialRule::Pass p = PassFacts(pass, geometry, world, hasMap);
 		if (!p.live || !p.hasGeometry) return;
 		DWORD separate = FALSE, write = 0;
@@ -323,6 +419,7 @@ namespace ReflMaterial {
 	inline void NeutralEnd(IDirect3DDevice9* device) {
 		if (NeutralDepth <= 0) return;
 		if (--NeutralDepth > 0) return;
+		if (device && Current > 1.5f) Send(device, 0.0f);
 		if (device && NeutralAlphaAdded) {	// the mask the game believes in (its cache never saw the alpha bit)
 			DWORD write = 0;
 			device->GetRenderState(D3DRS_COLORWRITEENABLE, &write);
@@ -346,7 +443,8 @@ namespace ReflMaterial {
 		const char* pixelShader, DrawState& s) {
 		s = DrawState();
 		ReflMaterialRule::Draw d;
-		d.live = device && ((world && Writing) || (firstPerson && FirstPersonLive));
+		d.live = device && ((world && (Writing || (WorldInPass && AoPayloadActive))) ||
+			(firstPerson && (FirstPersonActive || (FirstPersonInPass && AoPayloadActive))));
 		if (!d.live) return ReflMaterialRule::Keep;
 		DWORD write = 0, blend = FALSE, separate = FALSE, src = D3DBLEND_ONE, dst = D3DBLEND_ZERO;
 		device->GetRenderState(D3DRS_COLORWRITEENABLE, &write);
@@ -408,27 +506,53 @@ namespace ReflMaterial {
 	// hasMap: with an _rmaos map. (2026-11-07 perf-mirrorfix: the decision is ReflMaterialRule::Decide's Material.)
 	inline void ForPass(const void* pass, NiGeometry* geometry, bool world, bool firstPerson, bool hasMap, IDirect3DDevice9* device) {
 		LastFlagged = false;
-		if (!(world ? Writing : (firstPerson && FirstPersonLive)) || !device) return;
-		UInt16 e = pass ? *(const UInt16*)((const UInt8*)pass + 0x04) : 0;
-		const bool flag = ReflMaterialRule::Decide(PassFacts(pass, geometry, world, hasMap)) == ReflMaterialRule::Material;
-		Send(device, flag ? 1.0f : 0.0f);
-		if (flag) { FlaggedPasses++; LastFlagged = true; LastFlaggedPass = e; OnShadersBound(device); }
+		AoAlphaFlagged = false;
+		AoWriteChanged = false;
+		if (!device) return;
+		if (world ? Writing : (firstPerson && FirstPersonActive)) {
+			UInt16 e = pass ? *(const UInt16*)((const UInt8*)pass + 0x04) : 0;
+			const bool flag = ReflMaterialRule::Decide(PassFacts(pass, geometry, world, hasMap)) == ReflMaterialRule::Material;
+			Send(device, flag ? 1.0f : 0.0f);
+			if (flag) { FlaggedPasses++; LastFlagged = true; LastFlaggedPass = e; OnShadersBound(device); }
+			return;
+		}
+		if (((world && WorldInPass) || (firstPerson && FirstPersonInPass)) && AoPayloadActive && hasMap && pass && geometry && !InBlendedList) {
+			const UInt16 e = *(const UInt16*)((const UInt8*)pass + 0x04);
+			const BSShaderProperty* sp = AsBSShaderProp(geometry->propertyState.m_spShadeProperty);
+			const NiAlphaProperty* alpha = geometry->propertyState.m_spAlphaProperty;
+			const bool opaqueProp = sp && sp->fAlpha >= 0.999f && sp->fFadeAlpha >= 0.999f;
+			const bool noAlphaFlag = !(alpha && (alpha->flags & (NiAlphaProperty::ALPHA_BLEND_MASK | NiAlphaProperty::TEST_ENABLE_MASK)));
+			if (opaqueProp && noAlphaFlag && PassSums::KindOf(e) == PassSums::None && !Refused.count(e)) {
+				Send(device, 2.0f);
+				AoAlphaFlagged = true;
+				LastFlaggedPass = e;
+				OnShadersBound(device);
+				return;
+			}
+		}
+		if (Current != 0.0f) Send(device, 0.0f);
 	}
 
 	// After the pass drew: the flag goes back to 0 at once (draws that do not come through the pass hooks, such as the sorted
 	// blended ones, must never see it), and the state the pass drew with is still set: a flagged pass that blended goes on the
 	// refused list.
 	inline void AfterPass(IDirect3DDevice9* device) {
-		if (!LastFlagged || !device) return;
+		if ((!LastFlagged && !AoAlphaFlagged) || !device) return;
+		const bool wasAo = AoAlphaFlagged;
 		LastFlagged = false;
-		DiagFlagged++;
-		{ DWORD mask = 0; device->GetRenderState(D3DRS_COLORWRITEENABLE, &mask); DiagMask[mask & 15]++; }
+		AoAlphaFlagged = false;
 		Send(device, 0.0f);
-		if (WriteChanged) { device->SetRenderState(D3DRS_COLORWRITEENABLE, SavedWrite); WriteChanged = false; }
+		if (wasAo) {
+			if (AoWriteChanged) { ClearAddedAlphaWrite(device); AoWriteChanged = false; }
+		} else {
+			DiagFlagged++;
+			{ DWORD mask = 0; device->GetRenderState(D3DRS_COLORWRITEENABLE, &mask); DiagMask[mask & 15]++; }
+			if (WriteChanged) { ClearAddedAlphaWrite(device); WriteChanged = false; }
+		}
 		DWORD blend = FALSE;
 		device->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend);
 		if (!blend) return;
 		Refused.insert(LastFlaggedPass);
-		Logger::Log("[WARNING] MaterialAware reflections: pass %03X drew blended with the material flag on (its colour may have been wrong for one draw); it is left out from now on", (unsigned)LastFlaggedPass);
+		Logger::Log("[WARNING] MaterialAware/AO alpha: pass %03X drew blended with the c212.x flag on (its colour may have been wrong for one draw); it is left out from now on", (unsigned)LastFlaggedPass);
 	}
 }

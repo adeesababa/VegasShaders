@@ -43,6 +43,11 @@
 #include "EffectChain.h"	// UNOFFICIAL 2026-11-02 the post-process chain as step tables
 #include "ScopeOverlay.h"	// UNOFFICIAL 2026-11-12 [Main.Main.Scope] (its settings, read below)
 #include "ScopeCamera.h"	// UNOFFICIAL 2026-11-12 [Main.Main.Scope] the picture-in-picture scope (its settings; BeginExtraCamera below)
+#include "ScopeFog.h"
+#include "SkyCoverage.h"
+#include "WeaponMask.h"
+#include "BloodFluid.h"
+#include "GunFX.h"
 #include "FailOnce.h"	// UNOFFICIAL 2026-11-02 RetryFailedEffects: the cell serial its latches wait for
 #include "ShaderFallback.h"	// UNOFFICIAL 2026-11-12 ShaderFallback (the family's members loaded again after a drop)
 #include "GameShaderPairs.h"	// UNOFFICIAL 2026-11-13 [Main.Main.Misc] GameShaderPairCheck / GameShaderPairRepair (its settings, read below)
@@ -815,7 +820,7 @@ __declspec(noinline) ShaderManager::ConstantIt ShaderManager::FindConstantLean(c
 // Everything is saved first and put back as it was by EndExtraCamera (plain copies: the main frame's values are bit-identical). The
 // caller forces the next shader bind to upload again after each call (Render.cpp ForcePixelConstants / ForceVertexConstants): the
 // uploads pass ConstantFilter like any other, which compares them with what the device holds, so nothing stale is skipped.
-// Not handled (they stay the main camera's; small or unused in a scope's picture): TESR_WetnessCamera, TESR_DustOrigin and the
+// Not handled (they stay the main camera's; small or unused in a scope's picture): TESR_WetnessCamera and the
 // clouds' shadow origin (patterns anchored to the world, off by the distance between the two cameras), TESR_DepthConstants and
 // every screen-space buffer a shader reads by pixel position (soft particles' depth, terrain blending, the reflection buffer).
 namespace {
@@ -1100,8 +1105,8 @@ void ShaderManager::UpdateConstants() {
 			PresetManager::ResolveAndApply(cell, true);	// UNOFFICIAL 2026-10-19: automatic (keeps live edits, see PresetManager.h)
 	}
 
-	// Weather.
-	auto weatherIs = [weather](TESWeather::WeatherType type) { return weather && weather->GetWeatherType() == type; };
+	// Weather (classification is a bitmask: e.g. Cloudy | Rainy).
+	auto weatherIs = [weather](TESWeather::WeatherType type) { return weather && (weather->GetWeatherType() & type) != 0; };
 	GameState.isUnderwater = theSky->GetIsUnderWater();
 	GameState.isRainy = weatherIs(TESWeather::WeatherType::kType_Rainy);
 	GameState.isSnow = weatherIs(TESWeather::WeatherType::kType_Snow);
@@ -1547,6 +1552,100 @@ template <typename ShaderEx> static bool HasAnyRecord(ShaderEx* shader) {
 * frame's end (NiDX9Renderer__Do_EndFrame), never during a draw. A shader that no longer compiles keeps no record: the game's own draws.
 */
 void GameEyesForgetRecords();	// Render.cpp (UNOFFICIAL 2026-11-09 the eye variant)
+void GameEyesForgetShader(NiD3DPixelShaderEx* pixel);	// Render.cpp
+
+static void DetachDeferredHandle(IDirect3DPixelShader9* h) {
+	if (!h) return;
+	auto pairIt = DeferredRenderer::Pairs.find(h);
+	if (pairIt != DeferredRenderer::Pairs.end()) {
+		if (!pairIt->second.forward) {
+			auto fIt = DeferredLamps::ForwardOf.find(h);
+			if (fIt != DeferredLamps::ForwardOf.end() && fIt->second) fIt->second->Release();
+		}
+		DeferredRenderer::Pairs.erase(pairIt);
+	}
+	DeferredLamps::ForwardOf.erase(h);
+	DeferredLamps::ForwardOfOutdoor.erase(h);
+	DeferredRenderer::Handles.erase(h);
+	DeferredRenderer::PlainHandles.erase(h);
+	DeferredRenderer::LandHandles.erase(h);
+	DeferredSkin::Handles.erase(h);
+	DeferredFoliage::Handles.erase(h);
+	DeferredFoliage::LampHandles.erase(h);
+	DeferredSun::FoliageHandles.erase(h);
+	DeferredSun::LandHandles.erase(h);
+	DeferredSun::FarLandHandles.erase(h);
+	DeferredSun::Handles.erase(h);
+}
+
+void ForgetPixelShaderSideRecords(NiD3DPixelShaderEx* pixel) {
+	if (!pixel) return;
+	GameEyesForgetShader(pixel);
+	if (auto it = PointShadowForward::ExteriorRecords.find(pixel); it != PointShadowForward::ExteriorRecords.end()) {
+		delete it->second;
+		PointShadowForward::ExteriorRecords.erase(it);
+	}
+	PointShadowForward::TerrainRecords.erase(pixel);
+
+	DeferredRenderer::Missing.erase(pixel);
+	if (auto it = DeferredRenderer::Records.find(pixel); it != DeferredRenderer::Records.end()) {
+		if (it->second && it->second->ShaderHandle) DetachDeferredHandle(it->second->ShaderHandle);
+		DeferredRenderer::Records.erase(it);
+	}
+	if (auto it = LightFreeRecords::Records.find(pixel); it != LightFreeRecords::Records.end()) {
+		if (it->second && it->second->ShaderHandle) DetachDeferredHandle(it->second->ShaderHandle);
+		delete it->second;
+		LightFreeRecords::Records.erase(it);
+	}
+	LightFreeRecords::FarLand.erase(pixel);
+	LightFreeRecords::NearLand.erase(pixel);
+	LightFreeRecords::FadeBand.erase(pixel);
+	LightFreeRecords::SunObjects.erase(pixel);
+
+	if (auto it = DeferredSkin::Records.find(pixel); it != DeferredSkin::Records.end()) {
+		if (it->second && it->second->ShaderHandle) DetachDeferredHandle(it->second->ShaderHandle);
+		delete it->second;
+		DeferredSkin::Records.erase(it);
+	}
+	if (auto it = DeferredFoliage::Records.find(pixel); it != DeferredFoliage::Records.end()) {
+		if (it->second && it->second->ShaderHandle) DetachDeferredHandle(it->second->ShaderHandle);
+		delete it->second;
+		DeferredFoliage::Records.erase(it);
+	}
+	if (auto it = DeferredFoliage::LampRecords.find(pixel); it != DeferredFoliage::LampRecords.end()) {
+		if (it->second && it->second->ShaderHandle) DetachDeferredHandle(it->second->ShaderHandle);
+		delete it->second;
+		DeferredFoliage::LampRecords.erase(it);
+	}
+	if (auto it = DeferredTransparents::Records.find(pixel); it != DeferredTransparents::Records.end()) {
+		if (it->second && it->second->ShaderHandle) {
+			DeferredTransparents::Handles.erase(it->second->ShaderHandle);
+			DeferredTransparents::SpecularHandles.erase(it->second->ShaderHandle);
+		}
+		delete it->second;
+		DeferredTransparents::Records.erase(it);
+	}
+	if (auto it = DeferredTransparents::RecordsExterior.find(pixel); it != DeferredTransparents::RecordsExterior.end()) {
+		if (it->second && it->second->ShaderHandle) {
+			DeferredTransparents::Handles.erase(it->second->ShaderHandle);
+			DeferredTransparents::ExteriorHandles.erase(it->second->ShaderHandle);
+			DeferredTransparents::SpecularHandles.erase(it->second->ShaderHandle);
+		}
+		delete it->second;
+		DeferredTransparents::RecordsExterior.erase(it);
+	}
+	if (auto it = DeferredTransparents::Hair::Records.find(pixel); it != DeferredTransparents::Hair::Records.end()) {
+		if (it->second && it->second->ShaderHandle) DeferredTransparents::Hair::Handles.erase(it->second->ShaderHandle);
+		delete it->second;
+		DeferredTransparents::Hair::Records.erase(it);
+	}
+	if (auto it = DeferredTransparents::Decals::Records.find(pixel); it != DeferredTransparents::Decals::Records.end()) {
+		if (it->second && it->second->ShaderHandle) DeferredTransparents::Decals::Handles.erase(it->second->ShaderHandle);
+		delete it->second;
+		DeferredTransparents::Decals::Records.erase(it);
+	}
+}
+
 void ShaderManager::ReloadShaders() {
 	auto timer = TimeLogger();
 	GameEyesForgetRecords();
@@ -1557,7 +1656,7 @@ void ShaderManager::ReloadShaders() {
 		std::vector<NiD3DVertexShaderEx*> vertex; vertex.swap(collection->VertexShaderList);
 		std::vector<NiD3DPixelShaderEx*> pixel; pixel.swap(collection->PixelShaderList);
 		for (NiD3DVertexShaderEx* s : vertex) { s->DisposeShader(); LoadShader(s); vs++; }
-		for (NiD3DPixelShaderEx* s : pixel) { s->DisposeShader(); LoadShader(s); ps++; }
+		for (NiD3DPixelShaderEx* s : pixel) { ForgetPixelShaderSideRecords(s); s->DisposeShader(); LoadShader(s); ps++; }
 	}
 	Logger::Log("RELOAD SHADERS: %u vertex and %u pixel shaders loaded again from their .hlsl", vs, ps);
 	RtCore::Restart("reloadshaders: it starts again with the Compute\\Rt .spv files as they are now");	// UNOFFICIAL 2026-11-02 (warm slot RT iterations)
@@ -3492,4 +3591,58 @@ void FrameChain::End() {
 	Surf[0] = Surf[1] = nullptr;
 	Active = false;
 	GameTarget = nullptr;
+}
+
+void FrameChain::ReleaseResources() {
+	if (Active) End();
+	for (Pair& pair : Pairs) {
+		for (int s = 0; s < 2; ++s) {
+			if (pair.Surface[s]) { pair.Surface[s]->Release(); pair.Surface[s] = nullptr; }
+			if (pair.Texture[s]) { pair.Texture[s]->Release(); pair.Texture[s] = nullptr; }
+		}
+		pair.Format = D3DFMT_UNKNOWN;
+		pair.Width = pair.Height = 0;
+	}
+	Tex[0] = Tex[1] = nullptr;
+	Surf[0] = Surf[1] = nullptr;
+	if (GameTexture) { GameTexture->Release(); GameTexture = nullptr; }
+	GameTarget = nullptr;
+	SavedTexture = nullptr;
+	SavedSurface = nullptr;
+	FinalEffect = nullptr;
+	FinalWritten = false;
+	Active = false;
+}
+
+void ShaderManager::ReleaseDefaultPoolOnReset() {
+	Chain.ReleaseResources();
+	if (FrameVertex) { FrameVertex->Release(); FrameVertex = nullptr; }
+	if (FrameVertexRect) { FrameVertexRect->Release(); FrameVertexRect = nullptr; }
+	FrameVertexRectScale[0] = FrameVertexRectScale[1] = 0.0f;
+
+	// Previously orphaned OnDeviceLost() handlers:
+	if (TheShadowManager) TheShadowManager->OnDeviceLost();
+	if (Effects.AmbientLight) Effects.AmbientLight->OnDeviceLost();
+	if (Effects.DepthOfField) Effects.DepthOfField->OnDeviceLost();
+	if (Effects.Exposure) Effects.Exposure->OnDeviceLost();
+	if (Effects.Reflections) Effects.Reflections->OnDeviceLost();
+	if (Effects.VolumetricClouds) Effects.VolumetricClouds->OnDeviceLost();
+
+	// Core and effect D3DPOOL_DEFAULT resource releases:
+	CapturedNormals::Release();
+	LinearScene::ReleaseResources();
+	ObjectMotion::ReleaseResources();
+	ScopeFog::ReleaseResources();
+	BackDepth::Release();
+	SkyCoverage::ReleaseResources();
+	WeaponMask::ReleaseResources();
+	DeferredSun::ReleaseResources();
+	DeferredLamps::ReleaseResources();
+	DeferredSkin::ReleaseResources();
+	FlashlightDeferred::ReleaseResources();
+	BloodFluid::ReleaseResources();
+	GunFX::ReleaseResources();
+	FootPrints::ReleaseResources();
+	GpuParticles::ReleaseResources();
+	if (Effects.VolumetricFog) Effects.VolumetricFog->ReleaseResources();
 }

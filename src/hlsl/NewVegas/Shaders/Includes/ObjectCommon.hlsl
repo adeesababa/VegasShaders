@@ -427,11 +427,9 @@
     #undef METAL
     // UNOFFICIAL 2026-11-19: eyes now keep forward sun shadows (offset EYE_SHADOW_OFFSET units toward the sun to clear eyelids/brow
     // sockets while still catching hats, roofs, walls, and clouds). Skip screen-space RT sun lookup (s15 stays free for FlashBeam and
-    // RT eyelids cannot be offset), dust, wetness, and HUD rain on eyeballs; FlashBeam moves from c108-c116 (now sun cascades) to
+    // RT eyelids cannot be offset), wetness, and HUD rain on eyeballs; FlashBeam moves from c108-c116 (now sun cascades) to
     // c146-c154 (free because SUN_CROSSFADE = 0, OBJECT_WETNESS off, HUD_RAIN off on NVR_EYE).
     #define RT_SUN_FORWARD_OFF 1
-    #undef DUST_ON
-    #define DUST_ON 0
     // Wrapped Lambert: the light reaches round the ball by EYE_WRAP of its quarter turn, as light scattering through the white would.
     #define EYE_WRAP 0.3f
     #define EYE_SHADOW_OFFSET 3.0f
@@ -509,13 +507,6 @@
     #define SHADOW_SUN_CONTACT_IN 1   // UNOFFICIAL 2026-11-06 forward contact shadows (Includes/Shadow.hlsl; compiled in only with Bend on at start): one lookup
 #endif
 #include "includes/Shadow.hlsl"
-// 2026-11-04 dust on top surfaces ([Shaders.PBR.Dust], Includes/ObjectDust.hlsl): compiled in only when on at startup (DUST_ON).
-#ifndef DUST_ON
-    #define DUST_ON 0
-#endif
-#if defined(PS) && DUST_ON
-#include "includes/ObjectDust.hlsl"
-#endif
 // UNOFFICIAL 2026-11-04 Wetness Effects (Includes/Wetness.hlsl, from Physically-Based-Reloaded; in place of WetWorld's screen pass): the
 // passes that light the material's own albedo with the sun get the water layer; lamp-only, highlight-only and lamp-first passes do not,
 // nor the interior records (no rain indoors). Its constants are the sun cross-fade's (c146-c159), so not with SUN_CROSSFADE; s12 is free
@@ -786,15 +777,6 @@ float3 ApplyBarrelHeat(float3 color, float mask) {
     #include "includes/PipboyFit.hlsl"	// UNOFFICIAL 2026-11-03 PipboyFit
 #endif
 
-// UNOFFICIAL 2026-10-16 cloth wind (Includes/ClothWind.hlsl, core/ClothWind.h): compiled into the vertex shaders only when
-// [Shaders.Cloth.Main] Enabled is on at startup (CLOTH_WIND_ON); per draw it runs only for cloth (NVR sets c248-c253).
-#ifndef CLOTH_WIND_ON
-    #define CLOTH_WIND_ON 0
-#endif
-#if defined(VS) && CLOTH_WIND_ON
-    #define CLOTH_WIND
-    #include "includes/ClothWind.hlsl"
-#endif
 // UNOFFICIAL 2026-10-20 plant wind (Includes/PlantWind.hlsl, core/PlantWind.h): static plants bend in the grass field wind; compiled in
 // only when [Shaders.Plants.Wind] Enabled is on at startup (PLANT_WIND_ON); per draw it runs only for plants (c248.x = -1).
 #ifndef PLANT_WIND_ON
@@ -817,15 +799,12 @@ struct VS_INPUT {
     float3 binormal : BINORMAL;
     float3 normal : NORMAL;
     float4 uv : TEXCOORD0;	// xy texture coordinates
-#if defined(OBJ_VCOLOR) || defined(CLOTH_WIND) || defined(NVR_FOLD) || defined(OBJ_FOLD_COLOR)
-    float4 vertexColor : COLOR0;	// (cloth wind: its red is the mask, read in every pass so all passes move alike)
+#if defined(OBJ_VCOLOR) || defined(NVR_FOLD) || defined(OBJ_FOLD_COLOR)
+    float4 vertexColor : COLOR0;
 #endif
 #ifdef SKIN
     float3 blendWeight : BLENDWEIGHT;	// three bone weights (the fourth is 1 - their sum)
     float4 blendIndices : BLENDINDICES;	// bone indices as colour (x 765: three rows a bone)
-#endif
-#if defined(CLOTH_WIND)
-    float3 clothWeight : TEXCOORD7;	// UNOFFICIAL 2026-10-19 cloth mask 5: vertex stream 1, bound only for worn cloth (read only in mask 5): weight, place on the hem ring, pendulum share (2026-10-20); still cloth (mask 6, 2026-10-20): weight, the billow's side
 #endif
 #ifdef NVR_INSTANCED
     // UNOFFICIAL 2026-11-14 MergeCopies (core/MergeCopies.h): the per-copy vertex constants of the game's pass 0xFC from stream 1, one
@@ -953,21 +932,16 @@ struct VS_INPUT {
 
 // Pieces both pixel-shader layouts use. Macros, so the constants they read (Toggles, AmbientColor) can be declared per layout below.
 #ifdef PS
-    // the game's alpha test against Toggles.w, skipped when the ambient's alpha marks the pass opaque
-    #ifdef OBJ_ALPHA_HASH
-        // UNOFFICIAL 2026-11-03 SmoothCutouts: alphaIn becomes 1 / -1 on a hashed draw (it is written out after: the fixed-function test agrees)
-        #define OBJ_ALPHA_TEST(alphaIn) alphaIn = AmbientColor.a >= 1 ? (alphaIn) : AlphaHash((alphaIn), alphaTestRef, OBJ_HASH_VPOS); clip(AmbientColor.a >= 1 ? 0 : ((alphaIn) - alphaTestRef))
-    #else
+    // the game's alpha test against Toggles.w, skipped when the ambient's alpha marks the pass opaque.
+    // OBJ_CUT_OUT runs once before OBJ_ALPHA_TEST (FarCoverage then AlphaHash), so OBJ_ALPHA_TEST only clips on that single result.
     #define OBJ_ALPHA_TEST(alphaIn) clip(AmbientColor.a >= 1 ? 0 : ((alphaIn) - alphaTestRef))
-    #endif
     // UNOFFICIAL 2026-11-16 far-foliage-aa (Includes/AlphaHash.hlsl AlphaCutOutput): the alpha the pass WRITES, which the game's own
-    // fixed-function alpha test cuts on. The shader test above runs only on fading passes (AmbientColor.a < 1) and in the non-OPT
-    // variants, so the hash and FarCoverage act here, on every variant (unmarked draws: unchanged).
+    // fixed-function alpha test cuts on. Computed once before OBJ_ALPHA_TEST so FarCoverage + AlphaHash execute in order without doubling.
     #if defined(OBJ_ALPHA_HASH)
         #ifdef OBJ_TOGGLES
             #define OBJ_CUT_OUT(a) AlphaCutOutput((a), alphaTestRef, IN.uv.xy, OBJ_HASH_VPOS)
         #else
-            #define OBJ_CUT_OUT(a) AlphaCutOutput((a), 0.5f, IN.uv.xy, OBJ_HASH_VPOS)
+            #define OBJ_CUT_OUT(a) AlphaCutOutput((a), -1.0f, IN.uv.xy, OBJ_HASH_VPOS)
         #endif
     #elif defined(OBJ_CUT_COVERAGE)
         #define OBJ_CUT_OUT(a) AlphaCutCoverage((a), IN.uv.xy)

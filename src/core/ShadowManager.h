@@ -143,6 +143,7 @@ public:
 	void					LogSunShadowStats(bool cachedDistant);
 	void					CollectMovers(const D3DXVECTOR3& SunDir);
 	bool					MoversInCascade(int cascade, ShadowsExteriorEffect::ShadowMapSettings* ShadowMap, float InnerDepth);
+	void					OnDeviceLost();
 
 private:
 	bool					CheckShaderFlags(NiGeometry*);	// false: no shader property, or one that casts no shadow (refraction, decals)

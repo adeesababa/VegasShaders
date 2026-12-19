@@ -1454,3 +1454,42 @@ ID3D9NvrExtAsset2 : public IUnknown {
 __CRT_UUID_DECL(ID3D9NvrExtSharedMemory, 0x6e2b0f3a,0x9c14,0x4d57,0x8a,0x41,0xb2,0xf0,0xc7,0xa9,0xd3,0x3c);
 __CRT_UUID_DECL(ID3D9NvrExtAsset2,       0x6e2b0f3a,0x9c14,0x4d57,0x8a,0x41,0xb2,0xf0,0xc7,0xa9,0xd3,0x3b);
 #endif
+
+/**
+ * UNOFFICIAL 2026-12-17 (1.10-vram-trim): DXVK memory allocator telemetry and
+ * explicit memory trim / defragmentation on worldspace transitions.
+ * Query ID3D9NvrExtAsset3 from ID3D9NvrExt or IDirect3DDevice9 with QueryInterface.
+ */
+enum NVR_EXT_TRIM_FLAGS {
+  NVR_EXT_TRIM_FREE_EMPTY = 0x1, // Drain shared caches and vkFreeMemory all empty chunks immediately
+  NVR_EXT_TRIM_DEFRAG     = 0x2, // Relocate surviving resources out of fragmented DEVICE_LOCAL chunks, then free empty chunks
+  NVR_EXT_TRIM_DEFAULT    = (NVR_EXT_TRIM_FREE_EMPTY | NVR_EXT_TRIM_DEFRAG),
+};
+
+struct NVR_EXT_VRAM_STATS {
+  UINT64  DeviceLocalAllocatedBytes; // DXVK VkDeviceMemory chunks allocated on DEVICE_LOCAL heaps
+  UINT64  DeviceLocalUsedBytes;      // Live DXVK sub-allocations inside DEVICE_LOCAL chunks
+  UINT64  HostVisibleAllocatedBytes; // DXVK host-visible chunks allocated
+  UINT64  HostVisibleUsedBytes;      // Live host-visible sub-allocations
+  UINT64  OsBudgetBytes;             // VK_EXT_memory_budget total DEVICE_LOCAL budget
+  UINT64  OsUsageBytes;              // VK_EXT_memory_budget total DEVICE_LOCAL usage
+  UINT    DeviceLocalChunkCount;     // Live non-null DEVICE_LOCAL chunks
+  UINT    DeviceLocalMovableChunks;  // DEVICE_LOCAL chunks eligible for defragmentation (canMove == true)
+  UINT    DeviceLocalEmptyChunks;    // Empty DEVICE_LOCAL chunks not yet freed
+  UINT    PendingRelocations;        // Resources currently queued for CS relocation
+};
+
+MIDL_INTERFACE("6e2b0f3a-9c14-4d57-8a41-b2f0c7a9d33d")
+ID3D9NvrExtAsset3 : public IUnknown {
+  virtual HRESULT STDMETHODCALLTYPE GetDxvkMemoryStats(
+          NVR_EXT_VRAM_STATS*         pStats) = 0;
+
+  virtual HRESULT STDMETHODCALLTYPE TrimMemory(
+          UINT                        Flags,
+          NVR_EXT_VRAM_STATS*         pBefore,
+          NVR_EXT_VRAM_STATS*         pAfter) = 0;
+};
+
+#ifndef _MSC_VER
+__CRT_UUID_DECL(ID3D9NvrExtAsset3,       0x6e2b0f3a,0x9c14,0x4d57,0x8a,0x41,0xb2,0xf0,0xc7,0xa9,0xd3,0x3d);
+#endif

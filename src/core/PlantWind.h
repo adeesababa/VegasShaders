@@ -14,22 +14,26 @@
 //   follow). Global per frame: TESR_PlantLeafWind* (the shaders run nothing of it while it is off). The sun's shadow maps draw the
 //   leaves with Shadows\ShadowMap.vso: the same boost and lean there (not the small flutter: the game's leaf parameters leave no place
 //   to add it without changing the shadow's off path).
-// - Static plants (STAT records: Joshua trees, yuccas, banana yucca, creosote, sagebrush, ... by texture keyword, as cloth): bent
+// - Static plants (STAT records: Joshua trees, yuccas, banana yucca, creosote, sagebrush, ... by texture keyword): bent
 //   by the field wind, rooted at the ground (weight 0 at the plant's base rising with the square of the height above it; tall plants
-//   stiffer, so a Joshua tree's crown sways less than a bush's top), plus a small flutter. Done by the cloth wind's machinery
-//   (core/ClothWind.h): per draw c248-c253 (the cloth's registers; c248.x = -1 marks a plant draw, which the cloth code never runs on),
-//   compiled into NVR's object vertex shaders (ObjectTemplate.hlsl) and the shadow map shader only when Enabled at startup
-//   (PLANT_WIND_ON), its SAFETY rule (every pass of an object moves it the same way, or none does: an object with a vanilla vertex
-//   shader in any pass stays still) and its clean-up after each draw (AfterDraw). Every number sent is worked out from the object's
+//   stiffer, so a Joshua tree's crown sways less than a bush's top), plus a small flutter. Per draw c248-c253 (c248.x = -1 marks a
+//   plant draw), compiled into NVR's object vertex shaders (ObjectTemplate.hlsl) and the shadow map shader only when Enabled at startup
+//   (PLANT_WIND_ON), with its SAFETY rule (every pass of an object moves it the same way, or none does: an object with a vanilla vertex
+//   shader in any pass stays still) and clean-up after each draw (AfterDraw). Every number sent is worked out from the object's
 //   world transform and the frame's wind, so every pass of a frame, the shadow maps included, gets the same move.
 // Cacti, agave and stumps stay rigid (Exclude); sea plants are animated by their meshes; far LOD trees stay still (as in vanilla).
-// Ideas: the grass field wind and the cloth wind here; Sousa, 'Vegetation Procedural Animation and Shading in Crysis', GPU Gems 3
+// Ideas: the grass field wind here; Sousa, 'Vegetation Procedural Animation and Shading in Crysis', GPU Gems 3
 // ch. 16 (2007): bend weight rising with the square of the height, travelling waves for the gusts.
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstring>
 #include <string>
 #include <vector>
 #include <unordered_map>
-#include "ClothWind.h"
+#include <unordered_set>
 #include "GrassWind.h"
+#include "LeanHooks.h"
 
 namespace PlantWind {
 
@@ -51,7 +55,78 @@ namespace PlantWind {
 	inline bool StaticsOn = false;	// ...and the static plants (CompiledIn)
 	inline std::vector<std::string> Words, Excluded;
 	inline std::string WordsFrom, ExcludeFrom;
-	inline std::unordered_map<const void*, ClothWind::TexVerdict> ByTexture;	// (UNOFFICIAL 2026-11-30 LeanHooks: was the pair TexVerdict extends)
+	struct TexVerdict : std::pair<std::string, bool> {
+		unsigned Tag = 0;
+		TexVerdict() = default;
+		TexVerdict(std::string path, bool verdict) : std::pair<std::string, bool>(std::move(path), verdict) {}
+		TexVerdict(std::pair<std::string, bool>&& from) : std::pair<std::string, bool>(std::move(from)) {}
+	};
+
+	inline std::unordered_map<const void*, TexVerdict> ByTexture;
+	// Per-draw c248 tracking & SAFETY bookkeeping (every pass of an object must carry an NVR plant-capable VS).
+	inline bool NonZeroSent = false;	// device c248 may hold plant values or a non-plant shader's constants (grass/particles)
+	inline bool GrassInC248 = false;	// c248 holds a non-plant shader's constants (cleared when a plant-capable VS is bound)
+	inline bool CurrentVSCapable = false;
+	inline const void* PassGeometry = nullptr;
+	struct BookEntry { UInt32 seen = 0, vanilla = 0, tentative = 0; bool capable = false; };
+	inline std::unordered_map<const void*, BookEntry> Book;
+	inline std::vector<const void*> TentativeList;
+	inline UInt32 BookFrame = 2;
+	inline bool SeenLast(const void* g) { auto e = Book.find(g); return e != Book.end() && e->second.seen == BookFrame - 1; }
+	inline bool VanillaLast(const void* g) { auto e = Book.find(g); return e != Book.end() && e->second.vanilla == BookFrame - 1; }
+	inline void NoteSeen(const void* g) { Book[g].seen = BookFrame; }
+	inline void NoteVanilla(const void* g) { Book[g].vanilla = BookFrame; }
+	inline void NoteTentative(const void* g, bool capable) {
+		BookEntry& e = Book[g];
+		if (e.tentative != BookFrame) { e.tentative = BookFrame; e.capable = capable; TentativeList.push_back(g); }
+		else e.capable = e.capable && capable;
+	}
+	inline std::unordered_set<std::string> CapableNames;
+	inline bool CapableBuilt = false;
+	inline bool CapableName(const char* name) {
+		if (!CapableBuilt && TheShaderManager && TheShaderManager->Shaders.PBR) {
+			CapableBuilt = true;
+			for (const auto& [n, t] : TheShaderManager->Shaders.PBR->Templates())
+				if (t.Name && !strcmp(t.Name, "ObjectTemplate") && n.size() > 4 && n.substr(n.size() - 4) == ".vso") CapableNames.insert(std::string(n));
+		}
+		return name && CapableNames.count(name) != 0;
+	}
+	inline void Zero(IDirect3DDevice9* device) {
+		if (!NonZeroSent || !device) return;
+		static const float zero[4] = { 0, 0, 0, 0 };
+		device->SetVertexShaderConstantF(248, zero, 1);
+		NonZeroSent = false; GrassInC248 = false;
+	}
+	inline void ForceZero(IDirect3DDevice9* device) {
+		if (!device) return;
+		static const float zero[4] = { 0, 0, 0, 0 };
+		device->SetVertexShaderConstantF(248, zero, 1);
+		NonZeroSent = false; GrassInC248 = false;
+	}
+	inline void OnVSConstantsRestored(const float c248[4], bool prevNonZero, bool prevGrass) {
+		const bool nonZero = prevNonZero || c248[0] != 0.0f || c248[1] != 0.0f || c248[2] != 0.0f || c248[3] != 0.0f;
+		NonZeroSent = nonZero;
+		GrassInC248 = prevGrass || nonZero;
+	}
+	inline void ZeroPlant(IDirect3DDevice9* device) {
+		if (GrassInC248) return;
+		if (device) Zero(device);
+	}
+	inline void AfterDraw(IDirect3DDevice9* device) { ZeroPlant(device); }
+	inline void ZeroFor(IDirect3DDevice9* device, bool shadowPass) { if (shadowPass) Zero(device); else ZeroPlant(device); }
+	inline void NoteVertexShader(const char* name) {
+		if (!CompiledInRead && TheSettingManager) { CompiledInRead = true; CompiledIn = TheSettingManager->GetSettingI("Shaders.Plants.Wind", "Enabled") != 0; }
+		if (!CompiledIn) { CurrentVSCapable = false; return; }
+		const bool capable = CapableName(name);
+		if (!capable) { NonZeroSent = true; GrassInC248 = true; }
+		if (capable && GrassInC248 && TheRenderManager) Zero(TheRenderManager->device);
+		CurrentVSCapable = StaticsOn && capable;
+	}
+	inline void NoteShaders(const void* geometry, bool nvrVertexShader, const char* /*vertexShaderName*/ = nullptr) {
+		if (!StaticsOn || !geometry) return;
+		NoteSeen(geometry);
+		if (!nvrVertexShader) NoteVanilla(geometry);
+	}
 	inline float Strength = 1.0f;		// the weather's wind as the game's grass gets it, 1 at a middling wind (see BeginFrame)
 	inline float GrassMin = 5.0f, GrassMax = 125.0f;
 	inline double ClockNow = 0.0;		// the grass wind's clock this frame (radians, 0..8 pi, TimeOffset applied)
@@ -74,27 +149,83 @@ namespace PlantWind {
 		TheShaderManager->RegisterConstant("TESR_PlantLeafWind3", &LeafC);
 	}
 
-	inline void SplitList(const char* text, std::vector<std::string>& out) { ClothWind::SplitList(text, out); }
+	inline std::string Norm(const std::string& in) {
+		std::string o(in);
+		for (char& c : o) { c = (char)tolower((unsigned char)c); if (c == '/') c = '\\'; }
+		return o;
+	}
+	inline void SplitList(const char* text, std::vector<std::string>& out) {
+		out.clear();
+		std::string w;
+		for (const char* c = text; ; c++) {
+			if (!*c || *c == ',') { while (!w.empty() && w.back() == ' ') w.pop_back(); if (!w.empty()) out.push_back(Norm(w)); w.clear(); if (!*c) break; }
+			else if (!(w.empty() && *c == ' ')) w += *c;
+		}
+	}
 	inline bool IsPlantTexture(const char* path) {
 		if (!path || !path[0]) return false;
-		const std::string p = ClothWind::Norm(path);
+		const std::string p = Norm(path);
 		bool hit = false;
 		for (const std::string& w : Words) if (!w.empty() && p.find(w) != std::string::npos) { hit = true; break; }
 		if (!hit) return false;
 		for (const std::string& x : Excluded) if (!x.empty() && p.find(x) != std::string::npos) return false;
 		return true;
 	}
+	inline bool ClassifyTexture(const NiSourceTexture* diffuse) {
+		if (!diffuse || !diffuse->ddsPath1) return false;
+		auto known = ByTexture.find(diffuse);
+		if (known != ByTexture.end() && (LeanHooks::On ? LeanHooks::TexSame(known->second.Tag, known->second.first, diffuse->ddsPath1) : known->second.first == diffuse->ddsPath1))
+			return known->second.second;
+		if (ByTexture.size() >= 4096) ByTexture.clear();
+		const bool plant = IsPlantTexture(diffuse->ddsPath1);
+		ByTexture[diffuse] = { std::string(diffuse->ddsPath1), plant };
+		return plant;
+	}
+	inline const NiAVObject* RootOf(const NiAVObject* geometry);
+	inline bool ComputeParams(const NiGeometry* geometry, const NiSourceTexture* diffuse, float outC[24]) {
+		if (!StaticsOn || !geometry || geometry->skinInstance || !diffuse || !diffuse->ddsPath1 || !ClassifyTexture(diffuse))
+			return false;
+		const NiAVObject* root = RootOf(geometry);
+		if (!root || !root->m_kWorldBound) return false;
+		const NiTransform& w = geometry->m_worldTransform;
+		const float s = w.scale > 1e-4f ? w.scale : 1.0f;
+		const float (*R)[3] = w.rot.data;
+		const double T[3] = { w.pos.x, w.pos.y, w.pos.z };
+		const float base = root->m_worldTransform.pos.z;
+		const float H = (std::max)(root->m_kWorldBound->Center.z + root->m_kWorldBound->Radius - base, 10.0f);
+		const float lean = S.Bend * Strength * (H * 0.01f) / (1.0f + (H / S.StiffHeight) * (H / S.StiffHeight));
+		auto toObj = [&](const float* v, float* o, float f) { for (int j = 0; j < 3; j++) o[j] = f * (R[0][j] * v[0] + R[1][j] * v[1] + R[2][j] * v[2]); };
+		const float k1[3] = { K[0], K[1], 0.0f };
+		const float k2[3] = { 0.5f * (K[0] - K[1]), 0.5f * (K[1] + K[0]), 0.0f };
+		const float up[3] = { 0.0f, 0.0f, 1.0f }, dir[3] = { Dir[0], Dir[1], 0.0f };
+		outC[0] = -1.0f; outC[1] = lean; outC[2] = lean * S.Flutter; outC[3] = 1.0f / H;
+		toObj(k1, &outC[4], s);  outC[7] = (float)Wrap(ClockNow * 0.25 - (T[0] * K[0] + T[1] * K[1]));
+		toObj(k2, &outC[8], s);  outC[11] = (float)Wrap(ClockNow * 0.25 - (T[0] * k2[0] + T[1] * k2[1]));
+		const double rp = sin(root->m_worldTransform.pos.x * 12.9898 + root->m_worldTransform.pos.y * 78.233) * 43758.5453;
+		toObj(kFlutterWave, &outC[12], s);
+		outC[15] = (float)Wrap(2.0 * ClockNow + (rp - floor(rp)) * kTwoPi + T[0] * kFlutterWave[0] + T[1] * kFlutterWave[1] + T[2] * kFlutterWave[2]);
+		toObj(up, &outC[16], s);  outC[19] = (float)(T[2] - base);
+		toObj(dir, &outC[20], 1.0f / s);  outC[23] = 0.0f;
+		return true;
+	}
 
-	// Once a frame (Render.cpp, before the scene walk, after ClothWind::BeginFrame): the settings (live), the shared wind and clock.
+	// Once a frame (Render.cpp, before the scene walk): the settings (live), the shared wind and clock.
 	inline void BeginFrame(const Sky* sky, bool exterior) {
+		for (const void* g : TentativeList) {
+			BookEntry& e = Book[g];
+			if (e.seen != BookFrame) { e.seen = BookFrame; if (!e.capable) e.vanilla = BookFrame; }
+		}
+		TentativeList.clear();
+		BookFrame++;
+		if ((BookFrame & 1023) == 0)
+			for (auto it = Book.begin(); it != Book.end();) it = BookFrame - it->second.seen > 2 && BookFrame - it->second.tentative > 2 ? Book.erase(it) : std::next(it);
 		const char* section = "Shaders.Plants.Wind";
-		if (!CompiledInRead) { CompiledInRead = true; CompiledIn = TheSettingManager->GetSettingI(section, "Enabled") != 0; ClothWind::PlantsCompiledIn = CompiledIn; }
+		if (!CompiledInRead) { CompiledInRead = true; CompiledIn = TheSettingManager->GetSettingI(section, "Enabled") != 0; }
 		S.Enabled = TheSettingManager->GetSettingI(section, "Enabled") != 0;
 		On = S.Enabled && exterior;
 		StaticsOn = On && CompiledIn;
-		ClothWind::PlantsOn = StaticsOn;
 		GrassWind::ClockWanted = S.Enabled;
-		// (the whole text: GetSettingS cuts a string at 79 characters, as ClothWind::BeginFrame reads its lists)
+		// (the whole text: GetSettingS cuts a string at 79 characters)
 		// UNOFFICIAL 2026-11-04: read with the wind off too: MaterialBuffer's plant class (Render.cpp MaterialForPass) uses the same lists.
 		auto readList = [&](const char* key, std::string& from, std::vector<std::string>& out) {
 			SettingManager::Configuration::ConfigNode node;
@@ -194,23 +325,24 @@ namespace PlantWind {
 		return true;
 	}
 
-	// Right after ClothWind::ForGeometry for every object draw (the game's passes, RenderPassStandardHook, and NVR's sun shadow
-	// passes, RenderPass::RenderAccum): a static plant's move in c248-c253, or nothing (ForGeometry has cleaned c248, or put a cloth's
-	// values there: this draw is cloth). ClothWind::AfterDraw cleans it after the draw.
+	// Before each object draw (the game's passes, RenderPassStandardHook, and NVR's sun shadow passes, RenderPass::RenderAccum):
+	// a static plant's move in c248-c253, or cleans c248 for non-plants. AfterDraw cleans it after the draw.
 	inline void ForGeometry(IDirect3DDevice9* device, NiGeometry* geometry, bool shadowPass = false, bool firstPerson = false) {
-		if (!StaticsOn || !device || !geometry || firstPerson || ClothWind::NonZeroSent || geometry->skinInstance) return;
-		// SAFETY (ClothWind.h): every pass of the object with an NVR vertex shader that carries the code, or it stays still. The same rule
-		// and bookkeeping as ClothWind::ForGeometry (with the cloth on both run it: the same answers).
+		if (!StaticsOn || !device || !geometry || firstPerson || geometry->skinInstance) {
+			if (CompiledIn) ZeroFor(device, shadowPass);
+			return;
+		}
+		// SAFETY: every pass of the object with an NVR vertex shader that carries the code, or it stays still.
 		bool boundAnswer = false;
 		if (!shadowPass) {
-			ClothWind::NoteTentative(geometry, ClothWind::CurrentVSCapable);
-			boundAnswer = !ClothWind::SeenLast(geometry) && ClothWind::CurrentVSCapable && !ClothWind::VanillaLast(geometry);
+			NoteTentative(geometry, CurrentVSCapable);
+			boundAnswer = !SeenLast(geometry) && CurrentVSCapable && !VanillaLast(geometry);
 		}
 		BSShaderProperty* property = (BSShaderProperty*)geometry->GetProperty(NiProperty::PropertyType::kType_Shade);
 		const UInt32 vtable = property ? *(UInt32*)property : 0;
-		if (vtable != 0x10AE0D0 && vtable != 0x10B9910) return;	// BSShaderPPLightingProperty, Lighting30ShaderProperty
+		if (vtable != 0x10AE0D0 && vtable != 0x10B9910) { ZeroFor(device, shadowPass); return; }	// BSShaderPPLightingProperty, Lighting30ShaderProperty
 		const NiSourceTexture* diffuse = ((BSShaderPPLightingProperty*)property)->ppTextures[0] ? ((BSShaderPPLightingProperty*)property)->ppTextures[0][0] : nullptr;
-		if (!diffuse || !diffuse->ddsPath1) return;
+		if (!diffuse || !diffuse->ddsPath1) { ZeroFor(device, shadowPass); return; }
 		bool plant;
 		auto known = ByTexture.find(diffuse);
 		// (UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): on, the path compared once per texture per RenderHook call, LeanHooks.h TexSame;
@@ -221,11 +353,11 @@ namespace PlantWind {
 			plant = IsPlantTexture(diffuse->ddsPath1); ByTexture[diffuse] = { std::string(diffuse->ddsPath1), plant };
 			if (plant && (MatchesLogged < 32 || S.Log)) { MatchesLogged++; Logger::Log("UNOFFICIAL Plant wind: PLANT %s ('%s')", diffuse->ddsPath1, geometry->m_pcName ? geometry->m_pcName : ""); }
 		}
-		if (!plant) return;
-		if (!shadowPass && !boundAnswer && (!ClothWind::SeenLast(geometry) || ClothWind::VanillaLast(geometry))) { SkipSafety++; return; }
-		if (shadowPass && ClothWind::VanillaLast(geometry)) { SkipShadowVanilla++; return; }
+		if (!plant) { ZeroFor(device, shadowPass); return; }
+		if (!shadowPass && !boundAnswer && (!SeenLast(geometry) || VanillaLast(geometry))) { SkipSafety++; ZeroFor(device, shadowPass); return; }
+		if (shadowPass && VanillaLast(geometry)) { SkipShadowVanilla++; ZeroFor(device, shadowPass); return; }
 		const NiAVObject* root = RootOf(geometry);
-		if (!root || !root->m_kWorldBound) { SkipNoRoot++; return; }
+		if (!root || !root->m_kWorldBound) { SkipNoRoot++; ZeroFor(device, shadowPass); return; }
 
 		// The object's world transform: world = T + s R p (R = rot.data[row][column]); the shader works in the object's own space p.
 		const NiTransform& w = geometry->m_worldTransform;
@@ -252,7 +384,7 @@ namespace PlantWind {
 		toObj(up, &c[16], s);  c[19] = (float)(T[2] - base);
 		toObj(dir, &c[20], 1.0f / s);  c[23] = 0.0f;
 		device->SetVertexShaderConstantF(248, c, 6);
-		ClothWind::NonZeroSent = true; ClothWind::GrassInC248 = false;	// ClothWind::AfterDraw / Zero clean c248 after this draw
+		NonZeroSent = true; GrassInC248 = false;	// AfterDraw / Zero clean c248 after this draw
 		if (shadowPass) DrawsShadow++; else DrawsLit++;
 	}
 }

@@ -54,6 +54,7 @@ class FrameChain {
 public:
 	bool					Begin(IDirect3DSurface9* gameTarget); // false: chain unavailable, legacy behaviour
 	void					End();
+	void					ReleaseResources();
 	bool					IsActive() const { return Active; }
 	// True when an effect's (RenderTarget, RenderedSurface) pair is the chain's. Every effect that
 	// renders through the chain asks this first, which is also where a pending direct-to-target final
@@ -136,6 +137,7 @@ public:
 	bool					LoadShader(NiD3DVertexShader* vertexShader);
 	bool					LoadShader(NiD3DPixelShader* pixelShader);
 	void					ReloadEffects();	// disposes and loads every effect again
+	void					ReleaseDefaultPoolOnReset();	// central D3DPOOL_DEFAULT cleanup before IDirect3DDevice9::Reset()
 	void					ProcessLazyEffectLoads();	// UNOFFICIAL 2026-11-23: loads newly toggled lazy effects outside BeginScene/ImGui
 	void					ReloadShaders();	// UNOFFICIAL 2026-10-25 (test only): every replaced game shader loaded again ('reloadshaders')
 	ShaderCollection*		GetShaderCollection(const char* shaderName);

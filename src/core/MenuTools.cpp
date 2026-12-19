@@ -4,6 +4,7 @@
 #include "../base/PluginVersion.h"
 #include "imgui_internal.h"	// ImMax / ImClamp; brings imgui.h
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <iterator>
 
@@ -795,15 +796,16 @@ const ConditionGroup kConditionGroups[] = { { "Day", 0, 1 }, { "Night", 1, 1 }, 
 const char* const kScaleKeys[3] = { "LightingScale", "AmbientScale", "SkylightingScale" };
 
 // Draws the sliders (3 PBR, then 3 Terrain when there are 6). Returns true when one moved.
-bool ScaleSliders(Link link, float* values, int count) {
+bool ScaleSliders(Link link, float* values, const float* minVals, const float* maxVals, int count) {
 	static const char* const kNames[6] = { "PBR Light", "PBR Ambient", "PBR Sky", "Terrain Light", "Terrain Ambient", "Terrain Sky" };
 	bool moved = false;
 	for (int i = 0; i < count; i++) {
 		const float was = values[i];
 		ImGui::PushID(i);
-		const bool edited = ImGui::DragFloat(kNames[i], &values[i], 0.005f, 0.0f, 0.0f, "%.3f");
+		const bool edited = ImGui::DragFloat(kNames[i], &values[i], 0.005f, minVals[i], maxVals[i], "%.3f", ImGuiSliderFlags_AlwaysClamp);
 		ImGui::PopID();
 		if (!edited) continue;
+		values[i] = std::isfinite(values[i]) ? ImClamp(values[i], minVals[i], maxVals[i]) : minVals[i];
 		moved = true;
 		if (was == 0.0f || link == Link::Unlinked) continue;	// from zero there is no ratio to follow
 
@@ -815,7 +817,10 @@ bool ScaleSliders(Link link, float* values, int count) {
 			hi = pbrSide ? 3 : count;
 		}
 		for (int j = lo; j < hi; j++)
-			if (j != i) values[j] *= ratio;
+			if (j != i) {
+				const float scaled = values[j] * ratio;
+				values[j] = std::isfinite(scaled) ? ImClamp(scaled, minVals[j], maxVals[j]) : minVals[j];
+			}
 	}
 	return moved;
 }
@@ -839,16 +844,31 @@ bool ConditionBlock(Condition& c) {
 	ImGui::Separator();
 	LinkChoice(c.link, c.terrain != nullptr);
 
-	float values[6] = {};
-	for (int k = 0; k < 3; k++) values[k] = TheSettingManager->GetSettingF(c.pbr, kScaleKeys[k]);
-	if (c.terrain)
-		for (int k = 0; k < 3; k++) values[3 + k] = TheSettingManager->GetSettingF(c.terrain, kScaleKeys[k]);
+	float values[6] = {}, minVals[6] = {}, maxVals[6] = {};
+	auto loadRange = [](const char* section, const char* key, float& lo, float& hi) {
+		if (!TheSettingManager->GetSettingRange(section, key, lo, hi) || hi <= lo) {
+			lo = 0.0f;
+			hi = 3.0f;
+		}
+	};
+	for (int k = 0; k < 3; k++) {
+		values[k] = TheSettingManager->GetSettingF(c.pbr, kScaleKeys[k]);
+		loadRange(c.pbr, kScaleKeys[k], minVals[k], maxVals[k]);
+	}
+	if (c.terrain) {
+		for (int k = 0; k < 3; k++) {
+			values[3 + k] = TheSettingManager->GetSettingF(c.terrain, kScaleKeys[k]);
+			loadRange(c.terrain, kScaleKeys[k], minVals[3 + k], maxVals[3 + k]);
+		}
+	}
 
-	const bool moved = ScaleSliders(c.link, values, c.terrain ? 6 : 3);
+	const bool moved = ScaleSliders(c.link, values, minVals, maxVals, c.terrain ? 6 : 3);
 	if (moved) {
-		for (int k = 0; k < 3; k++) TheSettingManager->SetSettingF(c.pbr, kScaleKeys[k], values[k]);
+		for (int k = 0; k < 3; k++)
+			TheSettingManager->SetSettingF(c.pbr, kScaleKeys[k], ImClamp(values[k], minVals[k], maxVals[k]));
 		if (c.terrain)
-			for (int k = 0; k < 3; k++) TheSettingManager->SetSettingF(c.terrain, kScaleKeys[k], values[3 + k]);
+			for (int k = 0; k < 3; k++)
+				TheSettingManager->SetSettingF(c.terrain, kScaleKeys[k], ImClamp(values[3 + k], minVals[3 + k], maxVals[3 + k]));
 	}
 	ImGui::PopID();
 	return moved;

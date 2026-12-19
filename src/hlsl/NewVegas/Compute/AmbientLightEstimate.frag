@@ -14,6 +14,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : enable
 #extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_samplerless_texture_functions : require
 #include "AmbientLight.glsl"
 
 #ifdef NVR_GI
@@ -71,14 +72,15 @@ float SliceSin(float c, float side, float cosN, float sinN) {
 #endif
 
 vec4 Estimate(vec2 uv) {
-    vec4 center = pointLod(t_prep, uv);
+    ivec2 fragPx = ivec2(gl_FragCoord.xy);
+    vec4 center = texelFetch(t_prep, fragPx, 0);
     vec3 origin = PositionFromViewZ(uv, center.x);
     float fade = smoothstep(NearFade, NearFade * 2.0, origin.z) * (1.0 - smoothstep(DrawDistance * 0.7, DrawDistance, origin.z));
     if (fade <= 0.0) return vec4(0.0, 0.0, 0.0, 1.0);
 
     vec3 normal = OctDecode(Unpack2(center.y));
     vec3 viewVec = normalize(-origin);
-    vec3 noise = textureLod(sampler2D(t_blueNoise, NVR_SAMPLER(pc.pointWrap)), uv / (256.0 * cb.alLayout.zw), 0.0).xyz;
+    vec3 noise = texelFetch(t_blueNoise, fragPx & ivec2(255), 0).xyz;
     noise.xy = fract(noise.xy + (cb.alTemporal.x > 0.0 ? cb.alTemporal.z : 0.0) * vec2(0.618034, 0.754878));
     vec2 screenRadius = Radius * vec2(cb.projectionTransform[0][0], cb.projectionTransform[1][1]) / (2.0 * origin.z);
     screenRadius *= min(1.0, MaxScreenRadius / screenRadius.x);
@@ -89,6 +91,7 @@ vec4 Estimate(vec2 uv) {
     vec2 invTexel = 1.0 / cb.alLayout.zw;
     vec2 scale = renderScaleXY();
     vec2 maxUV = max(scale - 0.5 * cb.alLayout.zw, vec2(0.0));
+    ivec2 maxPx = max(ivec2(floor(maxUV * invTexel)), ivec2(0));
 #ifdef NVR_GI
     float chance = fract(noise.z + (cb.alTemporal.x > 0.0 ? cb.alTemporal.z : 0.0) * 0.569840);
     float thickness = max(pc.gi.x, 1.0);
@@ -135,8 +138,9 @@ vec4 Estimate(vec2 uv) {
             [[unroll]] for (int side = 0; side < 2; side++) {
                 vec2 sampleUV = uv + (side == 0 ? offset : -offset);
                 float onScreen = step(0.0, sampleUV.x) * step(sampleUV.x, scale.x) * step(0.0, sampleUV.y) * step(sampleUV.y, scale.y);
-                sampleUV = (floor(clamp(sampleUV, vec2(0.0), maxUV) * invTexel) + 0.5) * cb.alLayout.zw;
-                vec4 texel = pointLod(t_prep, sampleUV);
+                ivec2 tapPx = clamp(ivec2(floor(sampleUV * invTexel)), ivec2(0), maxPx);
+                sampleUV = (vec2(tapPx) + 0.5) * cb.alLayout.zw;
+                vec4 texel = texelFetch(t_prep, tapPx, 0);
                 vec3 delta = PositionFromViewZ(sampleUV, texel.x) - origin;
                 float dist = length(delta) + 1e-4;
                 vec3 dir = delta * (1.0 / dist);
@@ -149,21 +153,27 @@ vec4 Estimate(vec2 uv) {
                 if (weight > fract(chance + float(k * 2 + side) * 0.618034)) {
                     float sideSign = side == 0 ? 1.0 : -1.0;
                     float front = SliceSin(dot(dir, viewVec), sideSign, cosNormal, sinNGI);
-                    float back = SliceSin(dot(normalize(delta - viewVec * thickness), viewVec), sideSign, cosNormal, sinNGI);
+                    float back = SliceSin(dot(safeNormalize(delta - viewVec * thickness, viewVec), viewVec), sideSign, cosNormal, sinNGI);
                     uint bits = Sectors(0.5 + 0.5 * min(front, back), 0.5 + 0.5 * max(front, back));
                     uint fresh = bits & ~covered;
                     if (fresh != 0u) {
                         // Its surface sends light this way only if it faces this pixel (its normal against the direction to it).
                         float facing = saturate(-dot(OctDecode(Unpack2(texel.y)), dir) * 8.0);
-                        vec3 l = pointLod(t_light, sampleUV).rgb;
-                        sliceLight += (float(bitCount(fresh)) * facing) * (l * l);
+                        if (facing > 0.0) {
+                            vec3 l = texelFetch(t_light, tapPx, 0).rgb;
+                            sliceLight += (float(bitCount(fresh)) * facing) * (l * l);
+                        }
                     }
                     covered |= bits;
                 }
 #endif
             }
         }
+#ifdef NVR_GI
+        float sinN = sinNGI;
+#else
         float sinN = sin(n);
+#endif
         visibility += projectedLength * SliceArc(horizonCos0, horizonCos1, n, cosNormal, sinN);
         float full = projectedLength * SliceArc(lowCos0, lowCos1, n, cosNormal, sinN);
         weightSum += full;

@@ -6,10 +6,10 @@ DayMultiplier = 1.0                   # [0.0-4.0] Strength of godrays during the
 LightShaftPasses = 8                  # Not used.
 Luminance = 0.8                       # Treshold for minimum luminosity of areas casting rays. Lower means more of the sky will cast rays.
 NightMultiplier = 0.5                 # [0.0-4.0] Strength of godrays during dusk/dawn transition (godrays do not render once full night begins).
-RayDensity = 1.0                      # Curve for reduction of the intensity of godrays near the sunglare.
+RayDensity = 1.0                      # Not used.
 RayIntensity = 1.0                    # [0.0-4.0] Multiplier for the intensity of the bright areas being blurred to create the rays.
 RayLength = 1.0                       # [0.0-3.0] Multiplier for the length of rays.
-RayVisibility = 50.0                  # Exponent for the godrays contrast.
+RayVisibility = 50.0                  # Not used.
 SunGlareEnabled = true                # Strength of the effect will be scaled with the weather sunglare setting.
 TimeEnabled = false                    # Strength of the effect will be strongest around sunset/sunrise and not at all during noon.
 SunsetGlareFix = true                 # UNOFFICIAL (2026-10-29), CHANGES THE IMAGE: the sun glare the god rays start from gets the sunset colour boost ([Shaders.Sky.Main] SunsetR / G / B, red by default) at sunrise and sunset only, as the sun itself does. false = as before: the whole boost with the sun high and none at sunset (a red tint in the glare and the rays all day). Applies immediately.
@@ -22,6 +22,6 @@ Saturate = 0.0                        # [0.0-1.0] Influence of the coloring sett
 
 
 [_Shaders.GodRays.Status]
-Enabled = true                        # Screenspace godrays/volumetric rays.
+Enabled = false                        # Screenspace godrays/volumetric rays.
 
 

@@ -4,7 +4,7 @@
 // + Deferred G-buffer injection + Post-lighting 3D Brutal-Doom gore jets/bursts/lens splatters:
 //   - Compute\BloodCapture.spv : static/terrain G-buffer height capture (classes 1 & 4 only)
 //   - Compute\BloodSim.spv     : 3-substep equilibrium-clamped FP32 thin-film PDE + wakes
-//   - Compute\BloodApply.spv   : pre-lighting G-buffer surface blood (pools, walls/drips, bootprints)
+//   - Compute\BloodApply.spv   : post-lighting surface blood (pools, walls/drips, bootprints; after DeferredSun/Lamps/Flashlight)
 //   - Compute\BloodJets.spv    : post-lighting 3D multi-stream arterial geysers, gib bursts & lens drops
 
 #include <algorithm>
@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "GpuProfiler.h"
 #include "CapturedNormals.h"
@@ -39,7 +40,7 @@ namespace BloodFluid {
 	inline constexpr int kMaxStoredSplats = 256;
 	inline constexpr int kMaxStoredFootprints = 256;
 	inline constexpr int kMaxLensDrops = 24;
-	inline constexpr int kMaxGibChunks = 48;
+	inline constexpr int kMaxGibChunks = 96;	// (2026-12-12, owner: a second gib "deleted" the first one's pieces: one full gib takes up to 40 at GibAmount 2.5; was 48)
 	inline constexpr int kTileSize = 128;
 	inline constexpr int kAtlasDim = 1024; // 8x8 grid of 128x128 tiles
 	inline constexpr float kTexelSize = 1.75f; // ~224x224 world units per patch
@@ -165,7 +166,7 @@ namespace BloodFluid {
 		UINT pointSampler;
 		UINT linearSampler;
 		UINT noiseSampler;
-		UINT pad0;
+		UINT hasPayload;
 	};
 	struct ApplyConstants {
 		int   viewport[4];
@@ -192,8 +193,12 @@ namespace BloodFluid {
 		float shadowMiddleCenter[4];
 		float shadowInfo[4];         // as JetsConstants
 		float footShape[4];          // UNOFFICIAL 2026-12-09 Footprints: TESR_FootShapeData (x left, y right sole ready, z span, w on)
+		// UNOFFICIAL 2026-12-12 wet gloss: the pools' lamp highlights use BloodJets' 8 nearest lamps (same list, same units)
+		int   lampCounts[4];                  // x = lampCount (0..8)
+		float lampPosRad[kMaxJetLamps][4];    // xyz = world pos, w = reach
+		float lampCol[kMaxJetLamps][4];       // rgb = linear light colour
 	};
-	static_assert(sizeof(ApplyConstants) == 23136, "ApplyConstants layout mismatch");
+	static_assert(sizeof(ApplyConstants) == 23408, "ApplyConstants layout mismatch");
 
 	struct JetsPush {
 		UINT pointSampler;
@@ -238,7 +243,7 @@ namespace BloodFluid {
 		float       fogVol2[4];                  // x = nightExt, y = nightIns, z = 0, w = 0
 		float       fogShape[4];                 // x = (-1/LayerThickness if HeightLayer else nightHeightFalloff), y = (layerBase if HeightLayer else nightMaxHeight), z = HeightInfluence, w = MinDensityFloor
 	};
-	static_assert(sizeof(JetsConstants) == 8048, "JetsConstants layout mismatch");
+	static_assert(sizeof(JetsConstants) == 11888, "JetsConstants layout mismatch");
 
 	// UNOFFICIAL 2026-12-09 (decal colour): every blood colour is 4 floats. rgb = the hue, scaled so its brightest channel is about
 	// 0.68 (the CPU merge/compare thresholds and BloodJets expect that scale); [3] = the LEVEL: the linear albedo of the brightest
@@ -302,7 +307,12 @@ namespace BloodFluid {
 		float  phase = 0.0f;
 		int    patchSlot = -1;
 		float  color[4] = { 0.68f, 0.02f, 0.015f, kDefaultBloodLevel };
+		// (2026-12-12, owner: the spurt "gets desynced from the stump") what its frames were: held where it was (the actor not in
+		// the lists, its stump not found), the largest jump between two frames; logged when it ends
+		int    frames = 0, heldNoActor = 0, heldNoStump = 0;
+		float  maxJump = 0.0f;
 	};
+	inline int GeyserEndLogs = 0;
 
 	struct BurstState {
 		UInt32 ownerRefID = 0;
@@ -425,6 +435,7 @@ namespace BloodFluid {
 		bool   bleeds = false;
 		bool   isGlowing = false;
 		bool   hasFormBloodColor = false;
+		bool   formRedKnown = false;	// FormBloodInfo::redKnown
 		bool   hasBody = false;
 		float  formBloodColor[4] = { 0.68f, 0.02f, 0.015f, kDefaultBloodLevel };
 		float  worldPos[3] = {};
@@ -452,6 +463,7 @@ namespace BloodFluid {
 		UInt8  creatureType = 0xFF;
 		UInt32 materialType = 6;
 		float  color[4] = { 0.68f, 0.02f, 0.015f, kDefaultBloodLevel };
+		bool   redKnown = false;	// (2026-12-12) its own data says red (a red blood spout, a feral ghoul, an organic NPC): no decal turns it another colour
 	};
 
 	struct WalkCache {
@@ -484,7 +496,9 @@ namespace BloodFluid {
 	inline std::unordered_map<UInt32, WalkerState> Walkers;
 	inline std::unordered_map<UInt32, FormBloodInfo> FormBloodCache;
 	inline std::unordered_map<UInt32, std::array<float, 4>> SpeciesBloodColor;	// hue + level (CopyBloodColor)
-	inline std::unordered_map<void*, std::array<float, 5>> BloodTexSetCache;	// hue + level, [4] = 0 not blood, 1 blood, 2 blood with a path colour
+	// hue + level, [4] = 0 not blood, 1 blood, 2 blood with a path colour; [5] = 1: a weapon's flesh impact mark, not blood (2026-12-12)
+	inline std::unordered_map<void*, std::array<float, 6>> BloodTexSetCache;
+	inline std::unordered_set<UInt32> ColourLogged;	// (2026-12-12) base forms whose blood colour was logged
 	inline std::vector<GeyserState> Geysers;
 	inline std::vector<BurstState> Bursts;
 	inline std::vector<GibChunkState> GibChunks;
@@ -642,14 +656,16 @@ namespace BloodFluid {
 		return name && _strnicmp(name, "DismemberedLimb", 15) == 0;
 	}
 
-	// Per walk: the exact-name parent and child nodes of every cut bit, outside any giblet.
+	// Per walk: the exact-name parent, child, and grand nodes of every cut bit (plus Spine2 for capture-time filtering), outside any giblet.
 	struct LimbNodeHits {
 		const NiTransform* parent[16] = {};
 		const NiTransform* child[16] = {};
 		const NiTransform* grand[16] = {};
+		const NiTransform* spine2 = nullptr;
 	};
 
 	inline void MatchLimbNodes(const char* name, NiAVObject* obj, LimbNodeHits& hits) {
+		if (!hits.spine2 && (strcmp(name, "Bip01 Spine2") == 0 || strstr(name, "Spine2"))) hits.spine2 = &obj->m_worldTransform;
 		for (int k = 1; k <= 12; k++) {
 			if (!kCutChildNode[k]) continue;
 			if (!hits.parent[k] && strcmp(name, kStumpNode[k]) == 0) hits.parent[k] = &obj->m_worldTransform;
@@ -679,17 +695,37 @@ namespace BloodFluid {
 			for (int j = 0; j < 3; j++) {
 				r.off[k][j] = (p.rot.data[0][j] * d[0] + p.rot.data[1][j] * d[1] + p.rot.data[2][j] * d[2]) * invS;
 			}
-			r.have[k] = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) > 0.01f;
+			const float offLenSq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+			r.have[k] = offLenSq > 0.01f;
 			r.haveDir[k] = false;
 			if (hits.grand[k]) {
 				const NiTransform& g = *hits.grand[k];
 				const float e[3] = { g.pos.x - c.pos.x, g.pos.y - c.pos.y, g.pos.z - c.pos.z };
-				float l[3];
-				for (int j = 0; j < 3; j++) l[j] = p.rot.data[0][j] * e[0] + p.rot.data[1][j] * e[1] + p.rot.data[2][j] * e[2];
-				const float lLen = sqrtf(l[0] * l[0] + l[1] * l[1] + l[2] * l[2]);
-				if (lLen > 0.1f) {
-					for (int j = 0; j < 3; j++) r.dir[k][j] = l[j] / lLen;
-					r.haveDir[k] = true;
+				const float eLen = sqrtf(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
+				if (eLen > 0.1f) {
+					// Capture-time pose filter so aiming/crouching animations never bake inward-pointing limb vectors.
+					bool poseOk = true;
+					if ((k == 7 || k == 10) && hits.spine2) {
+						float pd[3] = { p.pos.x - hits.spine2->pos.x, p.pos.y - hits.spine2->pos.y, p.pos.z - hits.spine2->pos.z };
+						const float pdLen = sqrtf(pd[0] * pd[0] + pd[1] * pd[1] + pd[2] * pd[2]);
+						if (pdLen > 0.5f) {
+							const float dotDown = (e[0] * pd[0] + e[1] * pd[1] + e[2] * pd[2]) / (eLen * pdLen);
+							if (dotDown < 0.35f) poseOk = false;
+						}
+					} else if ((k == 3 || k == 5) && offLenSq > 0.01f) {
+						const float offLen = sqrtf(offLenSq);
+						const float dotOut = (e[0] * d[0] + e[1] * d[1] + e[2] * d[2]) / (eLen * offLen);
+						if (dotOut < 0.0f) poseOk = false;
+					}
+					if (poseOk) {
+						float l[3];
+						for (int j = 0; j < 3; j++) l[j] = p.rot.data[0][j] * e[0] + p.rot.data[1][j] * e[1] + p.rot.data[2][j] * e[2];
+						const float lLen = sqrtf(l[0] * l[0] + l[1] * l[1] + l[2] * l[2]);
+						if (lLen > 0.1f) {
+							for (int j = 0; j < 3; j++) r.dir[k][j] = l[j] / lLen;
+							r.haveDir[k] = true;
+						}
+					}
 				}
 			}
 		}
@@ -889,12 +925,23 @@ namespace BloodFluid {
 			CopyBloodColor(out, kGlowingBloodColor);
 			return true;
 		}
+		const bool isAnt = !ContainsLowerSubstr(lowerPath, "mutant") &&
+			(ContainsLowerSubstr(lowerPath, "fireant") || ContainsLowerSubstr(lowerPath, "giantant") ||
+			 ContainsLowerSubstr(lowerPath, "antqueen") || ContainsLowerSubstr(lowerPath, "antnectar") ||
+			 ContainsLowerSubstr(lowerPath, "_ant") || ContainsLowerSubstr(lowerPath, "\\ant") ||
+			 ContainsLowerSubstr(lowerPath, "/ant"));
+		const bool isFly = ContainsLowerSubstr(lowerPath, "bloatfly") ||
+			(!ContainsLowerSubstr(lowerPath, "firefly") && !ContainsLowerSubstr(lowerPath, "butterfly") &&
+			 (ContainsLowerSubstr(lowerPath, "_fly") || ContainsLowerSubstr(lowerPath, "\\fly") || ContainsLowerSubstr(lowerPath, "/fly")));
+		const bool isBug = ContainsLowerSubstr(lowerPath, "radbug") || ContainsLowerSubstr(lowerPath, "stinkbug") ||
+			(!ContainsLowerSubstr(lowerPath, "debug") &&
+			 (ContainsLowerSubstr(lowerPath, "_bug") || ContainsLowerSubstr(lowerPath, "\\bug") || ContainsLowerSubstr(lowerPath, "/bug")));
 		if (ContainsLowerSubstr(lowerPath, "green") || ContainsLowerSubstr(lowerPath, "slime") ||
 			ContainsLowerSubstr(lowerPath, "ooze") || ContainsLowerSubstr(lowerPath, "insect") ||
 			ContainsLowerSubstr(lowerPath, "scorpion") || ContainsLowerSubstr(lowerPath, "cazador") ||
-			ContainsLowerSubstr(lowerPath, "ant") || ContainsLowerSubstr(lowerPath, "mantis") ||
-			ContainsLowerSubstr(lowerPath, "bloat") || ContainsLowerSubstr(lowerPath, "fly") ||
-			ContainsLowerSubstr(lowerPath, "bug") || ContainsLowerSubstr(lowerPath, "roach")) {
+			isAnt || ContainsLowerSubstr(lowerPath, "mantis") ||
+			ContainsLowerSubstr(lowerPath, "bloat") || isFly ||
+			isBug || ContainsLowerSubstr(lowerPath, "roach")) {
 			CopyBloodColor(out, kInsectBloodColor);
 			return true;
 		}
@@ -1016,9 +1063,11 @@ namespace BloodFluid {
 				} else if (haveAnyCol) {
 					CopyBloodColor(out.color, anyCol);
 					out.hasColor = !IsReddishBloodColor(anyCol);
+					out.redKnown = !out.hasColor;
 				} else {
-					CopyBloodColor(out.color, kDefaultBloodColor);
+					// the deep red of FormBloodInfo (was kDefaultBloodColor, pinker: the 12:07 log's feral ghoul 0.68 0.10 0.10)
 					out.hasColor = false;
+					out.redKnown = out.creatureType == 5u;	// a feral ghoul: red (FalloutNV.esm: BloodSpoutRedDataSet; a Glowing One has its own glow set above)
 				}
 			} else if (base->formType == TESForm::kFormType_NPC) {
 				out.materialType = *(UInt32*)((UInt8*)base + 0x1E4);
@@ -1033,8 +1082,11 @@ namespace BloodFluid {
 					CopyBloodColor(out.color, kInsectBloodColor);
 					out.hasColor = true;
 				} else {
-					CopyBloodColor(out.color, kDefaultBloodColor);
+					// (2026-12-12, owner: the gibs' globs and streams "brighter" than the rest) the same deep red as every other body
+					// before its decal is seen (FormBloodInfo's own; was kDefaultBloodColor, 0.68 0.10 0.10: pinker, and a body blown
+					// apart may never see its decal to take the game's red)
 					out.hasColor = false;
+					out.redKnown = out.materialType == 6u;	// organic: people, ghoul NPCs included
 				}
 			}
 		} __except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -1085,12 +1137,18 @@ namespace BloodFluid {
 							strstr(path, "spark") == nullptr && strstr(path, "oil") == nullptr && strstr(path, "scorch") == nullptr;
 						float pathCol[4] = {};
 						const bool hasPathCol = isBlood && ExtractPathBloodColor(path, pathCol);
-						std::array<float, 5> entry = {
+						// (2026-12-12, owner: "ghouls have green droplets and blood. they should be red") an ImpactDecalFlesh / ...Glowing
+						// mark is the weapon's hit, tinted by the weapon (FalloutNV.esm: ImpactEnergyGreenFlesh01 = ImpactDecalFlesh01 at
+						// 191,255,170, the plasma weapons' hit on flesh) or by the target's kind; only a decal whose path says blood
+						// gives a creature its colour when not red.
+						const bool fleshMarkOnly = strstr(path, "blood") == nullptr;
+						std::array<float, 6> entry = {
 							hasPathCol ? pathCol[0] : kDefaultBloodColor[0],
 							hasPathCol ? pathCol[1] : kDefaultBloodColor[1],
 							hasPathCol ? pathCol[2] : kDefaultBloodColor[2],
 							hasPathCol ? pathCol[3] : kDefaultBloodColor[3],
-							isBlood ? (hasPathCol ? 2.0f : 1.0f) : 0.0f
+							isBlood ? (hasPathCol ? 2.0f : 1.0f) : 0.0f,
+							fleshMarkOnly ? 1.0f : 0.0f
 						};
 						if (BloodTexSetCache.size() > 1024) BloodTexSetCache.clear();
 						cached = BloodTexSetCache.emplace(texSet, entry).first;
@@ -1110,6 +1168,7 @@ namespace BloodFluid {
 					} else {
 						continue; // Skip untinted white blood decals so they never turn green creatures red
 					}
+					if (cached->second[5] > 0.5f && !IsReddishBloodColor(col)) continue;	// a weapon's coloured hit mark, not blood (see above)
 
 					BloodDecalSample& ds = out[n++];
 					ds.origin[0] = orig[0]; ds.origin[1] = orig[1]; ds.origin[2] = orig[2];
@@ -1135,6 +1194,8 @@ namespace BloodFluid {
 		bool haveLClav = false, haveRClav = false;
 		LimbNodeHits limbHits;
 		float stumpPos[16][3] = {};
+		float stumpParentPos[16][3] = {};
+		bool haveStumpParent[16] = {};
 		float stumpRot[16][3][3] = {};
 		float stumpScale[16] = {};
 		bool partExact[16] = {};
@@ -1214,8 +1275,18 @@ namespace BloodFluid {
 						if (!(canonCut & (1u << k)) || !kStumpNode[k]) continue;
 						const bool exact = (strcmp(name, kStumpNode[k]) == 0);
 						const char* token = (strncmp(kStumpNode[k], "Bip01 ", 6) == 0) ? (kStumpNode[k] + 6) : kStumpNode[k];
-						if (exact || (!partExact[k] && !parts->partFound[k] && strstr(name, token))) {
+						const bool badSub = !exact && (ContainsLowerSubstr(name, "twist") || ContainsLowerSubstr(name, "holster") ||
+							ContainsLowerSubstr(name, "attach") || ContainsLowerSubstr(name, "weapon"));
+						if (exact || (!badSub && !partExact[k] && !parts->partFound[k] && strstr(name, token))) {
 							stumpPos[k][0] = at.x; stumpPos[k][1] = at.y; stumpPos[k][2] = at.z;
+							if (obj->m_parent && obj->m_parent != root) {
+								stumpParentPos[k][0] = obj->m_parent->m_worldTransform.pos.x;
+								stumpParentPos[k][1] = obj->m_parent->m_worldTransform.pos.y;
+								stumpParentPos[k][2] = obj->m_parent->m_worldTransform.pos.z;
+								haveStumpParent[k] = true;
+							} else {
+								haveStumpParent[k] = false;
+							}
 							memcpy(stumpRot[k], obj->m_worldTransform.rot.data, sizeof(stumpRot[k]));
 							stumpScale[k] = obj->m_worldTransform.scale;
 							parts->partFound[k] = true;
@@ -1249,29 +1320,42 @@ namespace BloodFluid {
 		}
 
 		if (parts && canonCut != 0) {
-			// Self-calibrate distal bone matrix column & sign dynamically against Spine2 -> Neck
-			int bestCol = 0;
-			float bestSign = 1.0f;
-			if (haveSpine2 && haveNeck) {
-				float nx = neck[0] - spine2[0], ny = neck[1] - spine2[1], nz = neck[2] - spine2[2];
-				const float nLen = sqrtf(nx * nx + ny * ny + nz * nz);
-				if (nLen > 0.5f) {
-					nx /= nLen; ny /= nLen; nz /= nLen;
-					float bestDot = -1.0f;
-					for (int c = 0; c < 3; c++) {
-						const float d = spine2Rot[0][c] * nx + spine2Rot[1][c] * ny + spine2Rot[2][c] * nz;
-						if (fabsf(d) > bestDot) {
-							bestDot = fabsf(d);
-							bestCol = c;
-							bestSign = d >= 0.0f ? 1.0f : -1.0f;
-						}
+			(void)spine2Rot;
+			auto norm3 = [](float& x, float& y, float& z) -> bool {
+				const float l = sqrtf(x * x + y * y + z * z);
+				if (l > 0.05f) { x /= l; y /= l; z /= l; return true; }
+				return false;
+			};
+			auto enforceOutward = [&](float& dx, float& dy, float& dz, float rx, float ry, float rz, float minDot) {
+				if (!norm3(rx, ry, rz)) return;
+				const float d = dx * rx + dy * ry + dz * rz;
+				if (d < minDot) {
+					if (d < -0.95f) {
+						dx = rx; dy = ry; dz = rz;
+					} else {
+						const float push = minDot - d;
+						dx += rx * push; dy += ry * push; dz += rz * push;
+						if (!norm3(dx, dy, dz)) { dx = rx; dy = ry; dz = rz; }
 					}
+				}
+			};
+
+			const float torsoCenter[3] = {
+				haveSpine2 ? spine2[0] : outSpine[0],
+				haveSpine2 ? spine2[1] : outSpine[1],
+				haveSpine2 ? spine2[2] : outSpine[2]
+			};
+			float pelvisDown[3] = { 0.0f, 0.0f, -1.0f };
+			if (havePelvis) {
+				float pxD = pelvis[0] - torsoCenter[0];
+				float pyD = pelvis[1] - torsoCenter[1];
+				float pzD = pelvis[2] - torsoCenter[2];
+				if (norm3(pxD, pyD, pzD)) {
+					pelvisDown[0] = pxD; pelvisDown[1] = pyD; pelvisDown[2] = pzD;
 				}
 			}
 
-			// Fallback anchor for creature skeletons or mods (e.g. LiveDismember) with detached/renamed stump bones.
-			// UNOFFICIAL 2026-12-09 (owner: spurts on a limb that is not cut off): the head only. An arm or leg whose stump bone was not
-			// found gets no spurt (the old chest / pelvis / spine anchors put one where no limb was cut).
+			// Fallback anchor for creature skeletons or mods (e.g. LiveDismember) with detached/renamed stump bones (head only).
 			for (int k = 0; k < 16; k++) {
 				if (!(canonCut & (1u << k)) || parts->partFound[k]) continue;
 				if (k != 1) continue;
@@ -1293,10 +1377,6 @@ namespace BloodFluid {
 				float dx = 0.0f, dy = 0.0f, dz = 1.0f;
 				float px = stumpPos[k][0], py = stumpPos[k][1], pz = stumpPos[k][2];
 
-				// UNOFFICIAL 2026-12-09 round 2: the spurt sits where the cut joint was on the body: the parent bone's current world
-				// transform x the joint's stored offset in that bone's space, and leaves along that parent -> joint line (rotated with the
-				// parent, so it follows the body). Never a node of the giblet. With nothing stored (an actor never walked whole, or a
-				// skeleton without these exact names): the old estimates below, all from body-side bones; thigh cuts at the pelvis itself.
 				const bool useRest = rest && k <= 12 && rest->have[k] && partExact[k] && !partFallback[k];
 				if (useRest) {
 					const float* o = rest->off[k];
@@ -1304,66 +1384,131 @@ namespace BloodFluid {
 					float w[3];
 					for (int i = 0; i < 3; i++) w[i] = (stumpRot[k][i][0] * o[0] + stumpRot[k][i][1] * o[1] + stumpRot[k][i][2] * o[2]) * sc;
 					px += w[0]; py += w[1]; pz += w[2];
-					const float wLen = sqrtf(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
-					if (rest->haveDir[k]) {
-						// round 7: along the lost limb (cut joint -> next joint), turned with the parent bone
-						const float* u = rest->dir[k];
-						float v[3];
-						for (int i = 0; i < 3; i++) v[i] = stumpRot[k][i][0] * u[0] + stumpRot[k][i][1] * u[1] + stumpRot[k][i][2] * u[2];
-						const float vLen = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-						if (vLen > 0.05f) { dx = v[0] / vLen; dy = v[1] / vLen; dz = v[2] / vLen; }
-						else if (wLen > 0.05f) { dx = w[0] / wLen; dy = w[1] / wLen; dz = w[2] / wLen; }
-					} else if (wLen > 0.05f) { dx = w[0] / wLen; dy = w[1] / wLen; dz = w[2] / wLen; }
+					float wx = w[0], wy = w[1], wz = w[2];
+					const bool haveW = norm3(wx, wy, wz);
+
+					if (k == 4 || k == 6 || k == 8 || k == 9 || k == 11 || k == 12 || k == 1) {
+						// Rigid proximal bone segment (UpperArm->Forearm, Thigh->Calf, Calf->Foot, Neck->Head): 100% pose-invariant!
+						if (haveW) { dx = wx; dy = wy; dz = wz; }
+					} else if (k == 3 || k == 5) {
+						// UpperArm: blend pose-filtered UpperArm->Forearm with rigid Clavicle->UpperArm, clamped outward from shoulder.
+						if (rest->haveDir[k]) {
+							const float* u = rest->dir[k];
+							float vx = stumpRot[k][0][0] * u[0] + stumpRot[k][0][1] * u[1] + stumpRot[k][0][2] * u[2];
+							float vy = stumpRot[k][1][0] * u[0] + stumpRot[k][1][1] * u[1] + stumpRot[k][1][2] * u[2];
+							float vz = stumpRot[k][2][0] * u[0] + stumpRot[k][2][1] * u[1] + stumpRot[k][2][2] * u[2];
+							if (norm3(vx, vy, vz) && haveW) {
+								dx = 0.55f * vx + 0.45f * wx;
+								dy = 0.55f * vy + 0.45f * wy;
+								dz = 0.55f * vz + 0.45f * wz;
+								if (!norm3(dx, dy, dz)) { dx = wx; dy = wy; dz = wz; }
+							} else if (haveW) { dx = wx; dy = wy; dz = wz; }
+						} else if (haveW) { dx = wx; dy = wy; dz = wz; }
+						const bool haveClav = (k == 3) ? haveLClav : haveRClav;
+						const float* clav = (k == 3) ? lClav : rClav;
+						if (haveClav && haveSpine2) {
+							enforceOutward(dx, dy, dz, clav[0] - spine2[0], clav[1] - spine2[1], clav[2] - spine2[2], 0.45f);
+						} else if (haveW) {
+							enforceOutward(dx, dy, dz, wx, wy, wz, 0.45f);
+						}
+					} else if (k == 7 || k == 10) {
+						// Thigh: never spray sideways along Pelvis->Hip; use downward leg axis clamped to pelvisDown + hip outward bias.
+						const float sideX = haveW ? wx : 0.0f;
+						const float sideY = haveW ? wy : 0.0f;
+						const float sideZ = haveW ? wz : 0.0f;
+						if (rest->haveDir[k]) {
+							const float* u = rest->dir[k];
+							float vx = stumpRot[k][0][0] * u[0] + stumpRot[k][0][1] * u[1] + stumpRot[k][0][2] * u[2];
+							float vy = stumpRot[k][1][0] * u[0] + stumpRot[k][1][1] * u[1] + stumpRot[k][1][2] * u[2];
+							float vz = stumpRot[k][2][0] * u[0] + stumpRot[k][2][1] * u[1] + stumpRot[k][2][2] * u[2];
+							if (norm3(vx, vy, vz)) {
+								enforceOutward(vx, vy, vz, pelvisDown[0], pelvisDown[1], pelvisDown[2], 0.40f);
+								dx = 0.75f * vx + 0.25f * sideX;
+								dy = 0.75f * vy + 0.25f * sideY;
+								dz = 0.75f * vz + 0.25f * sideZ;
+							} else {
+								dx = 0.80f * pelvisDown[0] + 0.20f * sideX;
+								dy = 0.80f * pelvisDown[1] + 0.20f * sideY;
+								dz = 0.80f * pelvisDown[2] + 0.20f * sideZ;
+							}
+						} else {
+							dx = 0.80f * pelvisDown[0] + 0.20f * sideX;
+							dy = 0.80f * pelvisDown[1] + 0.20f * sideY;
+							dz = 0.80f * pelvisDown[2] + 0.20f * sideZ;
+						}
+						if (!norm3(dx, dy, dz)) { dx = pelvisDown[0]; dy = pelvisDown[1]; dz = pelvisDown[2]; }
+					}
 					parts->partMatch[k] |= 8;
 					parts->partRest[k][0] = o[0]; parts->partRest[k][1] = o[1]; parts->partRest[k][2] = o[2];
-				} else if (k == 1) {
+				} else if (k == 1 || k == 2 || k == 13) {
 					if (haveNeck && haveSpine2) {
 						dx = neck[0] - spine2[0]; dy = neck[1] - spine2[1]; dz = neck[2] - spine2[2];
-					} else if (haveNeck && !partFallback[1]) {
-						dx = bestSign * stumpRot[1][0][bestCol];
-						dy = bestSign * stumpRot[1][1][bestCol];
-						dz = bestSign * stumpRot[1][2][bestCol];
+					} else if (haveNeck && haveStumpParent[k] && !partFallback[k]) {
+						dx = stumpPos[k][0] - stumpParentPos[k][0];
+						dy = stumpPos[k][1] - stumpParentPos[k][1];
+						dz = stumpPos[k][2] - stumpParentPos[k][2];
 					} else if (haveSpine2) {
 						dx = spine2[0] - outSpine[0]; dy = spine2[1] - outSpine[1]; dz = spine2[2] - outSpine[2];
 					}
-					const float dLen = sqrtf(dx * dx + dy * dy + dz * dz + 1e-4f);
-					if (dLen > 0.05f) { dx /= dLen; dy /= dLen; dz /= dLen; }
-					else { dx = 0.0f; dy = 0.0f; dz = 1.0f; }
+					if (!norm3(dx, dy, dz)) { dx = 0.0f; dy = 0.0f; dz = 1.0f; }
 					const float off = haveNeck ? 5.0f : 6.5f;
 					px += dx * off; py += dy * off; pz += dz * off;
-				} else if ((k == 3 || k == 5) && haveSpine2 && !partFallback[k]) {
-					dx = px - spine2[0]; dy = py - spine2[1]; dz = pz - spine2[2];
-					const float dLen = sqrtf(dx * dx + dy * dy + dz * dz + 1e-4f);
-					dx /= dLen; dy /= dLen; dz /= dLen;
+				} else if ((k == 3 || k == 5) && !partFallback[k]) {
+					if (haveSpine2) {
+						dx = px - spine2[0]; dy = py - spine2[1]; dz = pz - spine2[2];
+					} else if (haveStumpParent[k]) {
+						dx = px - stumpParentPos[k][0]; dy = py - stumpParentPos[k][1]; dz = pz - stumpParentPos[k][2];
+					} else {
+						dx = px - torsoCenter[0]; dy = py - torsoCenter[1]; dz = pz - torsoCenter[2];
+					}
+					if (!norm3(dx, dy, dz)) { dx = 0.0f; dy = 0.0f; dz = 1.0f; }
 					px += dx * 6.5f; py += dy * 6.5f; pz += dz * 6.5f;
 				} else if ((k == 7 || k == 10) && havePelvis) {
-					float downX = pelvis[0] - outSpine[0], downY = pelvis[1] - outSpine[1], downZ = pelvis[2] - outSpine[2];
-					const float dLen = sqrtf(downX * downX + downY * downY + downZ * downZ + 1e-4f);
-					downX /= dLen; downY /= dLen; downZ /= dLen;
 					float leftX = 0.0f, leftY = 0.0f, leftZ = 0.0f;
 					if (haveLClav && haveRClav) {
 						leftX = lClav[0] - rClav[0]; leftY = lClav[1] - rClav[1]; leftZ = lClav[2] - rClav[2];
-						const float lLen = sqrtf(leftX * leftX + leftY * leftY + leftZ * leftZ + 1e-4f);
-						leftX /= lLen; leftY /= lLen; leftZ /= lLen;
+						if (!norm3(leftX, leftY, leftZ)) leftX = leftY = leftZ = 0.0f;
 					}
 					const float side = (k == 7) ? 1.0f : -1.0f;
-					dx = downX + leftX * (side * 0.28f);
-					dy = downY + leftY * (side * 0.28f);
-					dz = downZ + leftZ * (side * 0.28f);
-					const float invD = 1.0f / sqrtf(dx * dx + dy * dy + dz * dz + 1e-4f);
-					dx *= invD; dy *= invD; dz *= invD;
-					// at the pelvis itself (round 1's "Bip01 L/R Thigh" node rode on the giblet)
+					dx = 0.80f * pelvisDown[0] + leftX * (side * 0.20f);
+					dy = 0.80f * pelvisDown[1] + leftY * (side * 0.20f);
+					dz = 0.80f * pelvisDown[2] + leftZ * (side * 0.20f);
+					if (!norm3(dx, dy, dz)) { dx = pelvisDown[0]; dy = pelvisDown[1]; dz = pelvisDown[2]; }
 				} else if (partFallback[k]) {
 					dx = 0.0f; dy = 0.0f; dz = 1.0f;
 				} else {
-					dx = bestSign * stumpRot[k][0][bestCol];
-					dy = bestSign * stumpRot[k][1][bestCol];
-					dz = bestSign * stumpRot[k][2][bestCol];
-					const float dLen = sqrtf(dx * dx + dy * dy + dz * dz + 1e-4f);
-					dx /= dLen; dy /= dLen; dz /= dLen;
+					// Already-dismembered actors & creatures without LimbRest: use live parent->stump vector (never Spine2 axis borrowing).
+					if (haveStumpParent[k]) {
+						dx = stumpPos[k][0] - stumpParentPos[k][0];
+						dy = stumpPos[k][1] - stumpParentPos[k][1];
+						dz = stumpPos[k][2] - stumpParentPos[k][2];
+					} else {
+						dx = stumpPos[k][0] - torsoCenter[0];
+						dy = stumpPos[k][1] - torsoCenter[1];
+						dz = stumpPos[k][2] - torsoCenter[2];
+					}
+					if (!norm3(dx, dy, dz)) { dx = 0.0f; dy = 0.0f; dz = 1.0f; }
 					px += dx * kStumpDistal[k];
 					py += dy * kStumpDistal[k];
 					pz += dz * kStumpDistal[k];
+				}
+
+				// Universal outward hemisphere constraint: mathematically guarantees spurts never fire back through the body.
+				if (!partFallback[k]) {
+					if (k == 7 || k == 10) {
+						enforceOutward(dx, dy, dz, pelvisDown[0], pelvisDown[1], pelvisDown[2], 0.40f);
+					} else {
+						if (haveStumpParent[k]) {
+							enforceOutward(dx, dy, dz, stumpPos[k][0] - stumpParentPos[k][0],
+								stumpPos[k][1] - stumpParentPos[k][1], stumpPos[k][2] - stumpParentPos[k][2], 0.35f);
+						}
+						const float tx = stumpPos[k][0] - torsoCenter[0];
+						const float ty = stumpPos[k][1] - torsoCenter[1];
+						const float tz = stumpPos[k][2] - torsoCenter[2];
+						if (tx * tx + ty * ty + tz * tz > 16.0f) {
+							enforceOutward(dx, dy, dz, tx, ty, tz, 0.15f);
+						}
+					}
 				}
 
 				parts->partPos[k][0] = px; parts->partPos[k][1] = py; parts->partPos[k][2] = pz;
@@ -1403,6 +1548,14 @@ namespace BloodFluid {
 				for (UInt32 i = begin; i < end && n < maxActors; i++) {
 					Actor* actor = data[i];
 					if (!actor || (TESObjectREFR*)actor == (TESObjectREFR*)Player) continue;
+					// (2026-12-12, owner: the biggest blot the wrong colour, ghouls' blood turning green mid-fight) the lists also hold
+					// projectiles and explosions (the 12:05 log: 556mmRifleBulletProjectile, LimbExplosionBug, LimbDismemForcePush were
+					// taken as bodies, their "life state" read from a field they do not have, and given the colour of the green decals
+					// near them): only people and creatures bleed
+					{
+						const TESForm* bf = actor->baseForm;
+						if (!bf || (bf->formType != TESForm::kFormType_NPC && bf->formType != TESForm::kFormType_Creature)) continue;
+					}
 
 					RawActor& a = out[n];
 					a = RawActor{};
@@ -1421,6 +1574,7 @@ namespace BloodFluid {
 					a.materialType = fbi.materialType;
 					a.bleeds = fbi.bleeds;
 					a.hasFormBloodColor = fbi.hasColor;
+					a.formRedKnown = fbi.redKnown;
 					CopyBloodColor(a.formBloodColor, fbi.color);
 					if ((actor->flags & 0x800) != 0) a.bleeds = false; // disabled
 
@@ -1725,9 +1879,43 @@ namespace BloodFluid {
 		}
 	}
 
+	// UNOFFICIAL 2026-12-12 (owner: the gibbing "almost seems like it comes out in the same pattern / speed every time", "a slider for
+	// the quantity"). Each gib or cut rolls its own style: its seeds were the actor's ref alone (one pattern per actor, every time),
+	// its speeds and counts fixed and its pieces spread evenly round a ring. Now: a fresh seed per event, an energy (speeds and
+	// heights 0.70..1.35x), most of the time a lopsided lobe that a share of the pieces fly into, its own mist and length, and counts
+	// = [Shaders.BloodFluid.Main] GibAmount (0.25..2.5) x a roll of 0.70..1.30, held under the lists' sizes.
+	struct GibStyle { UInt32 seed; float energy, lobeAng, lobe, mist, dur, amount; };
+	inline UInt32 GibEventCounter = 0;
+	inline float GibAmountSetting() {
+		SettingManager::Configuration::ConfigNode node;
+		return TheSettingManager->Config.FillNode(&node, "Shaders.BloodFluid.Main", "GibAmount") ?
+			std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "GibAmount"), 0.25f, 2.5f) : 1.0f;
+	}
+	inline GibStyle MakeGibStyle(UInt32 seedBase, double now) {
+		GibStyle g;
+		g.seed = seedBase * 2654435761u ^ (++GibEventCounter) * 0x9E3779B9u ^ (UInt32)(now * 977.0);
+		g.energy = 0.70f + 0.65f * Hash01(g.seed + 1u);
+		g.lobeAng = Hash01(g.seed + 2u) * 6.28318f;
+		g.lobe = Hash01(g.seed + 3u) < 0.30f ? 0.0f : 0.25f + 0.55f * Hash01(g.seed + 4u);
+		g.mist = 0.55f + 0.90f * Hash01(g.seed + 5u);
+		g.dur = 0.80f + 0.45f * Hash01(g.seed + 6u);
+		g.amount = GibAmountSetting() * (0.70f + 0.60f * Hash01(g.seed + 7u));
+		return g;
+	}
+	inline int GibCount(int base, const GibStyle& g, int cap) {
+		return std::clamp((int)((float)base * g.amount + 0.5f), 1, cap);
+	}
+	// a piece's direction round the body: into the lobe for its share, else anywhere
+	inline float GibAngle(const GibStyle& g, UInt32 h) {
+		if (Hash01(h + 41u) < g.lobe) return g.lobeAng + (Hash01(h + 42u) - 0.5f) * (0.9f + 1.8f * (1.0f - g.lobe));
+		return Hash01(h + 43u) * 6.28318f;
+	}
+
 	inline void SpawnGibBurstAndLens(const float* origin, float groundZ, float slopeX, float slopeY, UInt32 spaceKey,
 		const float* playerPos, float power, bool dismembered, UInt32 seedBase, bool burstsOn, bool lensOn, bool bMovie, double now, const float* bloodCol = nullptr, UInt32 ownerRefID = 0) {
 		const float* col = bloodCol ? bloodCol : kDefaultBloodColor;
+		const GibStyle st = MakeGibStyle(seedBase, now);
+		seedBase = st.seed;
 
 		float awayX = origin[0] - playerPos[0];
 		float awayY = origin[1] - playerPos[1];
@@ -1739,16 +1927,22 @@ namespace BloodFluid {
 			BurstState bs = {};
 			bs.ownerRefID = ownerRefID;
 			bs.startAt = now;
-			bs.duration = (dismembered ? 1.05 : 0.78) * (bMovie ? 1.25 : 1.0);
+			bs.duration = (dismembered ? 1.05 : 0.78) * (bMovie ? 1.25 : 1.0) * st.dur;
 			bs.origin[0] = origin[0];
 			bs.origin[1] = origin[1];
 			bs.origin[2] = origin[2] + 10.0f;
-			bs.dir[0] = awayX / dist;
-			bs.dir[1] = awayY / dist;
-			bs.dir[2] = 0.28f;
-			bs.power = power * (bMovie ? 1.38f : 1.0f);
-			bs.speed = (dismembered ? 245.0f : 185.0f) * (bMovie ? 1.25f : 1.0f);
-			bs.mist = (dismembered ? 1.15f : 0.75f) * (bMovie ? 1.25f : 1.0f);
+			{	// away from the shooter, turned toward this one's lobe
+				const float lx = cosf(st.lobeAng), ly = sinf(st.lobeAng);
+				float bx = (awayX / dist) * (1.0f - 0.6f * st.lobe) + lx * 0.6f * st.lobe;
+				float by = (awayY / dist) * (1.0f - 0.6f * st.lobe) + ly * 0.6f * st.lobe;
+				const float bl = sqrtf(bx * bx + by * by + 1e-6f);
+				bs.dir[0] = bx / bl;
+				bs.dir[1] = by / bl;
+			}
+			bs.dir[2] = 0.12f + 0.40f * Hash01(seedBase + 11u);
+			bs.power = power * (bMovie ? 1.38f : 1.0f) * (0.80f + 0.40f * Hash01(seedBase + 12u)) * (0.85f + 0.15f * st.amount);
+			bs.speed = (dismembered ? 245.0f : 185.0f) * (bMovie ? 1.25f : 1.0f) * st.energy;
+			bs.mist = (dismembered ? 1.15f : 0.75f) * (bMovie ? 1.25f : 1.0f) * st.mist;
 			bs.seed = Hash01(seedBase * 19u + 7u) * 200.0f;
 			CopyBloodColor(bs.color, col);
 			Bursts.push_back(bs);
@@ -1756,11 +1950,11 @@ namespace BloodFluid {
 
 		// Extra crisp decal-style ground spatters thrown around regular combat dismemberments/kills
 		if (burstsOn) {
-			const int floorSpats = dismembered ? (bMovie ? 3 : 2) : 1;
+			const int floorSpats = GibCount(dismembered ? (bMovie ? 3 : 2) : 1, st, 8);
 			for (int i = 0; i < floorSpats; i++) {
 				const UInt32 h = seedBase * 67u + (UInt32)i * 157u;
-				const float ang = Hash01(h + 1u) * 6.28318f;
-				const float rOff = 14.0f + 34.0f * Hash01(h + 2u);
+				const float ang = GibAngle(st, h);
+				const float rOff = (14.0f + 34.0f * Hash01(h + 2u)) * (0.75f + 0.35f * st.energy);
 				SplatState fs = {};
 				fs.ownerRefID = ownerRefID;
 				fs.bornAt = now;
@@ -1781,12 +1975,12 @@ namespace BloodFluid {
 
 		// Extra temporary 3D tumbling gore meat/bone chunks that bounce on the floor & fade after landing
 		if (burstsOn && dismembered) {
-			const int chunkCount = bMovie ? 12 : 7;
+			const int chunkCount = GibCount(bMovie ? 12 : 7, st, 24);
 			for (int i = 0; i < chunkCount; i++) {
 				const UInt32 h = seedBase * 73u + (UInt32)i * 193u;
-				const float ang = Hash01(h + 1u) * 6.28318f;
-				const float spd = (95.0f + 135.0f * Hash01(h + 2u)) * (bMovie ? 1.20f : 1.0f);
-				const float up = 135.0f + 150.0f * Hash01(h + 3u);
+				const float ang = GibAngle(st, h);
+				const float spd = (80.0f + 165.0f * Hash01(h + 2u)) * (bMovie ? 1.20f : 1.0f) * st.energy;
+				const float up = (110.0f + 190.0f * Hash01(h + 3u)) * (0.80f + 0.25f * st.energy);
 				GibChunkState gc = {};
 				gc.ownerRefID = ownerRefID;
 				gc.bornAt = now;
@@ -1831,6 +2025,8 @@ namespace BloodFluid {
 
 	inline void SpawnWallBlasts(const float* origin, const float* playerPos, float strength, float sizeScale, float bMovieScale, UInt32 seedBase, bool dismembered, UInt32 spaceKey, double now, const float* bloodCol = nullptr, UInt32 ownerRefID = 0) {
 		const float* col = bloodCol ? bloodCol : kDefaultBloodColor;
+		const GibStyle st = MakeGibStyle(seedBase ^ 0x51ED270Bu, now);
+		seedBase = st.seed;
 		float awayX = origin[0] - playerPos[0];
 		float awayY = origin[1] - playerPos[1];
 		float len = sqrtf(awayX * awayX + awayY * awayY);
@@ -1841,7 +2037,7 @@ namespace BloodFluid {
 			awayX /= len; awayY /= len;
 		}
 
-		const int count = dismembered ? (bMovieScale > 1.2f ? 4 : 3) : (bMovieScale > 1.2f ? 2 : 1);
+		const int count = GibCount(dismembered ? (bMovieScale > 1.2f ? 4 : 3) : (bMovieScale > 1.2f ? 2 : 1), st, 8);
 		for (int i = 0; i < count; i++) {
 			SplatState s = {};
 			s.ownerRefID = ownerRefID;
@@ -1860,7 +2056,7 @@ namespace BloodFluid {
 			s.dir[0] = dx * invL; s.dir[1] = dy * invL; s.dir[2] = dz * invL;
 
 			s.radius = (48.0f + 28.0f * Hash01(seedBase + i * 19u)) * sizeScale * bMovieScale;
-			s.reach = (135.0f + 65.0f * Hash01(seedBase + i * 23u)) * sizeScale * (0.90f + 0.30f * bMovieScale);
+			s.reach = (135.0f + 65.0f * Hash01(seedBase + i * 23u)) * sizeScale * (0.90f + 0.30f * bMovieScale) * (0.75f + 0.35f * st.energy);
 			s.seed = Hash01(seedBase + i * 113u) * 100.0f;
 			s.strength = strength * (i == 0 ? 1.15f : 0.92f) * (0.95f + 0.25f * bMovieScale);
 			s.maxDrip = (64.0f + 66.0f * Hash01(seedBase + i * 53u)) * sizeScale * bMovieScale;
@@ -1872,6 +2068,8 @@ namespace BloodFluid {
 	inline void SpawnTotalGibExplosion(const float* origin, float groundZ, float slopeX, float slopeY, UInt32 spaceKey,
 		const float* playerPos, float wallSplatScale, bool wallSplatsOn, bool burstsOn, bool lensOn, bool bMovie, UInt32 seedBase, double now, const float* bloodCol = nullptr, UInt32 ownerRefID = 0) {
 		const float* col = bloodCol ? bloodCol : kDefaultBloodColor;
+		const GibStyle st = MakeGibStyle(seedBase, now);
+		seedBase = st.seed;
 
 		const float baseZ = (std::max)(origin[2], groundZ + 12.0f);
 
@@ -1881,28 +2079,28 @@ namespace BloodFluid {
 				BurstState bs = {};
 				bs.ownerRefID = ownerRefID;
 				bs.startAt = now;
-				bs.duration = (wave == 0 ? (bMovie ? 1.95 : 1.55) : (bMovie ? 2.10 : 1.70));
+				bs.duration = (wave == 0 ? (bMovie ? 1.95 : 1.55) : (bMovie ? 2.10 : 1.70)) * st.dur;
 				bs.origin[0] = origin[0];
 				bs.origin[1] = origin[1];
 				bs.origin[2] = baseZ + (wave == 0 ? 10.0f : 6.0f);
-				bs.dir[0] = 0.0f;
-				bs.dir[1] = 0.0f;
-				bs.dir[2] = 0.35f;
-				bs.power = -(wave == 0 ? (bMovie ? 2.15f : 1.65f) : (bMovie ? 2.45f : 1.95f));
-				bs.speed = (wave == 0 ? (bMovie ? 340.0f : 290.0f) : (bMovie ? 235.0f : 195.0f));
-				bs.mist = (wave == 0) ? (bMovie ? 1.55f : 1.25f) : 0.0f;
+				bs.dir[0] = cosf(st.lobeAng) * 0.55f * st.lobe;	// (2026-12-12) leaning into this one's lobe
+				bs.dir[1] = sinf(st.lobeAng) * 0.55f * st.lobe;
+				bs.dir[2] = 0.20f + 0.30f * Hash01(seedBase + 21u + (UInt32)wave);
+				bs.power = -(wave == 0 ? (bMovie ? 2.15f : 1.65f) : (bMovie ? 2.45f : 1.95f)) * (0.80f + 0.40f * Hash01(seedBase + 23u + (UInt32)wave)) * (0.85f + 0.15f * st.amount);
+				bs.speed = (wave == 0 ? (bMovie ? 340.0f : 290.0f) : (bMovie ? 235.0f : 195.0f)) * st.energy * (0.85f + 0.30f * Hash01(seedBase + 25u + (UInt32)wave));
+				bs.mist = (wave == 0) ? (bMovie ? 1.55f : 1.25f) * st.mist : 0.0f;
 				bs.seed = Hash01(seedBase * 29u + (UInt32)wave * 97u + 13u) * 200.0f;
 				CopyBloodColor(bs.color, col);
 				Bursts.push_back(bs);
 			}
 
 			// Omnidirectional bouncing meat & bone chunks
-			const int chunkCount = bMovie ? 20 : 14;
+			const int chunkCount = GibCount(bMovie ? 20 : 14, st, 40);
 			for (int i = 0; i < chunkCount; i++) {
 				const UInt32 h = seedBase * 89u + (UInt32)i * 211u;
-				const float ang = ((float)i + 0.75f * Hash01(h + 1u)) * (6.28318f / (float)chunkCount);
-				const float spd = (105.0f + 180.0f * Hash01(h + 2u)) * (bMovie ? 1.22f : 1.0f);
-				const float up = 155.0f + 180.0f * Hash01(h + 3u);
+				const float ang = GibAngle(st, h);
+				const float spd = (85.0f + 220.0f * Hash01(h + 2u)) * (bMovie ? 1.22f : 1.0f) * st.energy;
+				const float up = (125.0f + 230.0f * Hash01(h + 3u)) * (0.80f + 0.25f * st.energy);
 				GibChunkState gc = {};
 				gc.ownerRefID = ownerRefID;
 				gc.bornAt = now;
@@ -1939,11 +2137,11 @@ namespace BloodFluid {
 			}
 
 			// Ballistic blood blobs tracked on CPU: skewed 3-tier sizes landing as crisp ground spatters & irregular pools
-			const int blobCount = bMovie ? 34 : 22;
+			const int blobCount = GibCount(bMovie ? 34 : 22, st, 85);
 			for (int i = 0; i < blobCount; i++) {
-				if (BloodBlobs.size() >= 128) BloodBlobs.erase(BloodBlobs.begin());
+				if (BloodBlobs.size() >= 320) BloodBlobs.erase(BloodBlobs.begin());	// (2026-12-12) was 128: one gib throws up to 85, the next erased the last one's
 				const UInt32 h = seedBase * 137u + (UInt32)i * 251u;
-				const float ang = ((float)i + 0.85f * Hash01(h + 1u)) * (6.28318f / (float)blobCount);
+				const float ang = GibAngle(st, h);
 				const float szU = Hash01(h + 5u);
 				float blobRad, blobVol, spdMin, spdSpan, upMin, upSpan;
 				bool spatterOnly = false;
@@ -1970,8 +2168,8 @@ namespace BloodFluid {
 					upMin = 85.0f; upSpan = 130.0f;
 					spatterOnly = false;
 				}
-				const float spd = (spdMin + spdSpan * Hash01(h + 2u)) * (bMovie ? 1.18f : 1.0f);
-				const float up = upMin + upSpan * Hash01(h + 3u);
+				const float spd = (spdMin + spdSpan * Hash01(h + 2u)) * (bMovie ? 1.18f : 1.0f) * st.energy;
+				const float up = (upMin + upSpan * Hash01(h + 3u)) * (0.80f + 0.25f * st.energy);
 				BloodBlobState bb = {};
 				bb.ownerRefID = ownerRefID;
 				bb.pos[0] = origin[0] + cosf(ang) * 5.0f;
@@ -1999,11 +2197,11 @@ namespace BloodFluid {
 
 		// Omnidirectional 360-degree wall & rock splatters
 		if (wallSplatsOn) {
-			const int splatCount = bMovie ? 6 : 5;
+			const int splatCount = GibCount(bMovie ? 6 : 5, st, 12);
 			const float bMovieScale = bMovie ? 1.45f : 1.0f;
 			for (int i = 0; i < splatCount; i++) {
 				const UInt32 h = seedBase * 59u + (UInt32)i * 179u;
-				const float ang = ((float)i + 0.45f * (Hash01(h + 1u) - 0.5f)) * (6.28318f / (float)splatCount);
+				const float ang = Hash01(h + 44u) < 0.5f ? GibAngle(st, h) : ((float)i + 0.45f * (Hash01(h + 1u) - 0.5f)) * (6.28318f / (float)splatCount);	// half still round the ring: walls on every side
 				const float dz = 0.05f + 0.50f * Hash01(h + 2u);
 				float dx = cosf(ang), dy = sinf(ang);
 				const float invL = 1.0f / sqrtf(dx * dx + dy * dy + dz * dz + 1e-6f);
@@ -2301,19 +2499,23 @@ namespace BloodFluid {
 
 			float prevCol[4];
 			CopyBloodColor(prevCol, b.bloodColor);
+			const char* colourFrom = "red (default)";
 
 			if (a.hasFormBloodColor) {
 				CopyBloodColor(b.bloodColor, a.formBloodColor);
 				b.hasBloodColor = true;
+				colourFrom = "its own blood data";
 			} else if (a.isGlowing) {
 				CopyBloodColor(b.bloodColor, kGlowingBloodColor);
 				b.hasBloodColor = true;
+				colourFrom = "a Glowing One's skeleton";
 			} else {
-				if (!b.hasBloodColor && a.baseFormID != 0) {
+				if (!b.hasBloodColor && a.baseFormID != 0 && !a.formRedKnown) {
 					auto spIt = SpeciesBloodColor.find(a.baseFormID);
 					if (spIt != SpeciesBloodColor.end()) {
 						CopyBloodColor(b.bloodColor, spIt->second.data());
 						b.hasBloodColor = true;
+						colourFrom = "the colour remembered for its kind";
 					}
 				}
 				if (a.bleeds && a.lifeState != 0 && decalCount > 0) {
@@ -2332,22 +2534,29 @@ namespace BloodFluid {
 							if (d2 < bestRedD2) { bestRedD2 = d2; bestRed = di; }
 						} else if (d2 < bestD2) { bestD2 = d2; bestDecal = di; }
 					}
-					if (bestDecal >= 0) {
+					if (bestDecal >= 0 && !a.formRedKnown) {
+						colourFrom = "a non-red blood decal near it";
 						CopyBloodColor(b.bloodColor, decals[bestDecal].color);
 						b.hasBloodColor = true;
 						if (a.baseFormID != 0) {
 							SpeciesBloodColor[a.baseFormID] = { b.bloodColor[0], b.bloodColor[1], b.bloodColor[2], b.bloodColor[3] };
 						}
 					} else if (bestRed >= 0 && a.creatureType != 2 && IsReddishBloodColor(b.bloodColor)) {
+						colourFrom = "a red blood decal near it";
 						CopyBloodColor(b.bloodColor, decals[bestRed].color);
 						b.hasBloodColor = true;
 					}
 				}
 				if (!b.hasBloodColor) {
-					if (a.creatureType == 2) CopyBloodColor(b.bloodColor, kInsectBloodColor);
+					if (a.creatureType == 2) { CopyBloodColor(b.bloodColor, kInsectBloodColor); colourFrom = "an insect"; }
 					else CopyBloodColor(b.bloodColor, a.formBloodColor);	// default red, or a red creature's own BPTD decal tint and level
 				}
 			}
+			// (2026-12-12, owner: ghouls bled green) each kind's colour and where it came from, once per kind when one dies or is cut
+			if (a.lifeState != 0 && a.baseFormID != 0 && ColourLogged.size() < 64 && ColourLogged.insert(a.baseFormID).second)
+				Logger::Log("UNOFFICIAL BloodFluid colour: base %08X (creature type %d, material %u%s): %.2f %.2f %.2f from %s",
+					a.baseFormID, a.creatureType == 0xFF ? -1 : (int)a.creatureType, a.materialType, a.formRedKnown ? ", red by its data" : "",
+					b.bloodColor[0], b.bloodColor[1], b.bloodColor[2], colourFrom);
 
 			if (BloodColorChanged(prevCol, b.bloodColor)) {	// (2026-12-09: the level too, so a pool laid before its decal was seen gets it)
 				if (b.patchSlot >= 0 && Patches[b.patchSlot].active && Patches[b.patchSlot].spaceKey == curSpaceKey) {
@@ -2456,7 +2665,7 @@ namespace BloodFluid {
 							gs.duration = outBMovie ? 15.0 : 10.0;
 							gs.origin[0] = a.partPos[k][0];
 							gs.origin[1] = a.partPos[k][1];
-							gs.origin[2] = (std::max)(a.partPos[k][2], a.groundZ + 6.0f);
+							gs.origin[2] = a.partPos[k][2];	// (2026-12-12: was lifted to 6 units over the body's ground: the stream left the stump)
 							gs.groundZ = a.groundZ;
 							gs.groundSlope[0] = a.groundSlope[0];
 							gs.groundSlope[1] = a.groundSlope[1];
@@ -2612,22 +2821,34 @@ namespace BloodFluid {
 		}
 
 		// Update active 3D pulsing arterial geysers & feed floor landing patches
+		const bool geyserDebug = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "GeyserDebug") != 0;
 		for (auto it = Geysers.begin(); it != Geysers.end();) {
 			const double ageD = now - it->startAt;
 			if (!geysersOn || geyserStr <= 0.05f || ageD >= it->duration || ageD < 0.0) {
+				if (GeyserEndLogs < 30 && it->frames > 0) {
+					GeyserEndLogs++;
+					Logger::Log("UNOFFICIAL BloodFluid: spurt ended (ref %08X cut bit %d): %d frames, held still %d (actor not in the lists %d, "
+						"stump not found %d), largest jump between frames %.1f units",
+						it->refID, it->limbIdx, it->frames, it->heldNoActor + it->heldNoStump, it->heldNoActor, it->heldNoStump, it->maxJump);
+				}
 				it = Geysers.erase(it);
 				continue;
 			}
+			it->frames++;
 			const float age = (float)ageD;
 			const float lifeFrac = (float)(ageD / it->duration);
 			const float pressDecay = powf(1.0f - lifeFrac, 0.72f);
 
 			auto aIt = actorById.find(it->refID);
+			if (aIt == actorById.end()) it->heldNoActor++;
+			else if (!aIt->second->partFound[it->limbIdx]) it->heldNoStump++;
 			if (aIt != actorById.end() && aIt->second->partFound[it->limbIdx]) {
 				const RawActor& act = *aIt->second;
+				const float jx = act.partPos[it->limbIdx][0] - it->origin[0], jy = act.partPos[it->limbIdx][1] - it->origin[1];
+				it->maxJump = (std::max)(it->maxJump, sqrtf(jx * jx + jy * jy));
 				it->origin[0] = act.partPos[it->limbIdx][0];
 				it->origin[1] = act.partPos[it->limbIdx][1];
-				it->origin[2] = (std::max)(act.partPos[it->limbIdx][2], act.groundZ + 6.0f);
+				it->origin[2] = act.partPos[it->limbIdx][2];
 				it->groundZ = act.groundZ;
 				it->groundSlope[0] = act.groundSlope[0];
 				it->groundSlope[1] = act.groundSlope[1];
@@ -2646,9 +2867,37 @@ namespace BloodFluid {
 
 			const float sway = sinf(age * 4.5f + it->phase) * 0.14f;
 			const float curSpeed = it->launchSpeed * (0.45f + 0.55f * pressDecay);
-			const float vx = (it->dir[0] + sway * it->dir[1]) * curSpeed;
-			const float vy = (it->dir[1] - sway * it->dir[0]) * curSpeed;
-			const float vz = it->dir[2] * curSpeed;
+			const bool useZRef = fabsf(it->dir[2]) < 0.9f;
+			const float rx = useZRef ? 0.0f : 1.0f, ry = 0.0f, rz = useZRef ? 1.0f : 0.0f;
+			float t0x = it->dir[1] * rz - it->dir[2] * ry;
+			float t0y = it->dir[2] * rx - it->dir[0] * rz;
+			float t0z = it->dir[0] * ry - it->dir[1] * rx;
+			const float t0Len = sqrtf(t0x * t0x + t0y * t0y + t0z * t0z + 1e-6f);
+			t0x /= t0Len; t0y /= t0Len; t0z /= t0Len;
+			float sx = it->dir[0] + t0x * sway;
+			float sy = it->dir[1] + t0y * sway;
+			float sz = it->dir[2] + t0z * sway;
+			const float sInv = 1.0f / sqrtf(sx * sx + sy * sy + sz * sz + 1e-6f);
+			const float vx = sx * sInv * curSpeed;
+			const float vy = sy * sInv * curSpeed;
+			const float vz = sz * sInv * curSpeed;
+
+			// GeyserDebug (test only): a green bead where the spurt starts and smaller ones along its direction (1 unit = 1.43 cm)
+			if (geyserDebug) {
+				for (int m = 0; m < 4 && (int)outGibChunks.size() < kMaxGibChunks; m++) {
+					GpuGibChunk dbg = {};
+					const float r = m == 0 ? 2.2f : 1.1f, along = 5.0f * (float)m;
+					dbg.posRad[0] = it->origin[0] + it->dir[0] * along;
+					dbg.posRad[1] = it->origin[1] + it->dir[1] * along;
+					dbg.posRad[2] = it->origin[2] + it->dir[2] * along;
+					dbg.posRad[3] = -r;
+					dbg.rotFade[3] = 1.0f;
+					dbg.scaleSeed[0] = dbg.scaleSeed[1] = dbg.scaleSeed[2] = r;
+					dbg.scaleSeed[3] = 1.0f;
+					dbg.color[0] = 0.05f; dbg.color[1] = 1.0f; dbg.color[2] = 0.05f; dbg.color[3] = 0.5f;
+					outGibChunks.push_back(dbg);
+				}
+			}
 
 			GpuGeyser gg = {};
 			gg.originAge[0] = it->origin[0];
@@ -2669,7 +2918,7 @@ namespace BloodFluid {
 			}
 
 			if (dt > 1e-4f) {
-				const float dz0 = it->origin[2] - it->groundZ;
+				const float dz0 = (std::max)(it->origin[2] - it->groundZ, 6.0f);	// (the landing estimate keeps the old lift)
 				const float disc = vz * vz - 2.0f * kGravityZ * dz0;
 				if (disc > 0.0f) {
 					const float tLand = std::clamp((-vz - sqrtf(disc)) / kGravityZ, 0.08f, 1.4f);
@@ -2680,7 +2929,13 @@ namespace BloodFluid {
 					int slot = it->patchSlot;
 					if (slot < 0 || Patches[slot].spaceKey != curSpaceKey || !PointInsidePatchSafe(Patches[slot], hitX, hitY, 10.0f) ||
 						ColorDiffL1(Patches[slot].color, it->color) >= 0.25f) {
-						slot = FindOrAllocPatchAt(hitX, hitY, hitZ, it->groundSlope[0], it->groundSlope[1], 10.0f, curSpaceKey, now, camPos, camFwd, true, it->color);
+						// (2026-12-12) the patch over the stream's whole path when it fits (the shaders pool where it really hits: a
+						// slope, a crate or a wall before the flat-ground landing), else at the landing
+						float px = hitX, py = hitY;
+						const float tx = hitX - it->origin[0], ty = hitY - it->origin[1];
+						if (tx * tx + ty * ty < 190.0f * 190.0f) { px = it->origin[0] + 0.5f * tx; py = it->origin[1] + 0.5f * ty; }
+						const float pz = it->groundZ + it->groundSlope[0] * (px - it->origin[0]) + it->groundSlope[1] * (py - it->origin[1]);
+						slot = FindOrAllocPatchAt(px, py, pz, it->groundSlope[0], it->groundSlope[1], 10.0f, curSpaceKey, now, camPos, camFwd, true, it->color);
 						it->patchSlot = slot;
 					}
 					if (slot >= 0) {
@@ -3033,22 +3288,33 @@ namespace BloodFluid {
 			++it;
 		}
 
-		for (auto it = Footprints.begin(); it != Footprints.end();) {
-			if (!footprintsOn) {
-				it = Footprints.erase(it);
-				continue;
+		if (!footprintsOn) {
+			Footprints.clear();
+			FootprintWriteCursor = 0;
+		} else if (!Footprints.empty()) {
+			// Pick the newest up to kMaxFootprints valid in-range prints out of the 256-entry ring buffer.
+			std::vector<size_t> cand;
+			cand.reserve(Footprints.size());
+			const float maxD2 = (maxDist + 260.0f) * (maxDist + 260.0f);
+			for (size_t i = 0; i < Footprints.size(); i++) {
+				const FootprintState& fp = Footprints[i];
+				if (fp.spaceKey != curSpaceKey) continue;
+				const float dx = fp.pos[0] - camPos[0], dy = fp.pos[1] - camPos[1];
+				if ((dx * dx + dy * dy) <= maxD2) cand.push_back(i);
 			}
-			if (it->spaceKey == curSpaceKey && (int)outFootprints.size() < kMaxFootprints) {
-				const float dx = it->pos[0] - camPos[0], dy = it->pos[1] - camPos[1];
-				if ((dx * dx + dy * dy) <= (maxDist + 260.0f) * (maxDist + 260.0f)) {
-					GpuFootprint gf = {};
-					gf.posYaw[0] = it->pos[0]; gf.posYaw[1] = it->pos[1]; gf.posYaw[2] = it->pos[2]; gf.posYaw[3] = it->yaw;
-					gf.meta[0] = it->wetness; gf.meta[1] = (float)(now - it->bornAt); gf.meta[2] = it->side; gf.meta[3] = it->scale;
-					gf.color[0] = it->color[0]; gf.color[1] = it->color[1]; gf.color[2] = it->color[2]; gf.color[3] = it->color[3] * LevelScale;
-					outFootprints.push_back(gf);
-				}
+			if ((int)cand.size() > kMaxFootprints) {
+				std::partial_sort(cand.begin(), cand.begin() + kMaxFootprints, cand.end(),
+					[](size_t a, size_t b) { return Footprints[a].bornAt > Footprints[b].bornAt; });
+				cand.resize(kMaxFootprints);
 			}
-			++it;
+			for (size_t idx : cand) {
+				const FootprintState& fp = Footprints[idx];
+				GpuFootprint gf = {};
+				gf.posYaw[0] = fp.pos[0]; gf.posYaw[1] = fp.pos[1]; gf.posYaw[2] = fp.pos[2]; gf.posYaw[3] = fp.yaw;
+				gf.meta[0] = fp.wetness; gf.meta[1] = (float)(now - fp.bornAt); gf.meta[2] = fp.side; gf.meta[3] = fp.scale;
+				gf.color[0] = fp.color[0]; gf.color[1] = fp.color[1]; gf.color[2] = fp.color[2]; gf.color[3] = fp.color[3] * LevelScale;
+				outFootprints.push_back(gf);
+			}
 		}
 
 		for (int i = 0; i < kMaxPatches; i++) {
@@ -3167,6 +3433,7 @@ namespace BloodFluid {
 				{ 1, 8, NVR_EXT_BIND_SAMPLED_IMAGE,  8, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_spatterAtlas
 				{ 1, 9, NVR_EXT_BIND_SAMPLED_IMAGE,  9, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_shadowAtlas (2026-12-09, pool sheen)
 				{ 1, 10, NVR_EXT_BIND_SAMPLED_IMAGE, 10, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_footShapes (2026-12-09 Footprints)
+				{ 1, 11, NVR_EXT_BIND_STORAGE_IMAGE, 11, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_payload (MaterialPayload sidecar)
 				{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 }, // ApplyUBO
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        0, NVR_EXT_VIEW_2D, FALSE, 0 }, // pointSampler
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        1, NVR_EXT_VIEW_2D, FALSE, 4 }, // linearSampler
@@ -3180,6 +3447,8 @@ namespace BloodFluid {
 				{ 1, 4, NVR_EXT_BIND_SAMPLED_IMAGE,  4, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_spatterAtlas
 				{ 1, 5, NVR_EXT_BIND_SAMPLED_IMAGE,  5, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_shadowAtlas
 				{ 1, 6, NVR_EXT_BIND_SAMPLED_IMAGE,  6, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_avgLuma
+				{ 1, 7, NVR_EXT_BIND_SAMPLED_IMAGE,  7, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_material (2026-12-12)
+				{ 1, 8, NVR_EXT_BIND_SAMPLED_IMAGE,  8, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_albedo
 				{ 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 }, // JetsUBO
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        0, NVR_EXT_VIEW_2D, FALSE, 0 }, // pointSampler
 				{ 0, 0, NVR_EXT_BIND_SAMPLER,        1, NVR_EXT_VIEW_2D, FALSE, 4 }, // noiseSampler
@@ -3819,7 +4088,7 @@ namespace BloodFluid {
 					{ 2, NVR_EXT_BIND_SAMPLED_IMAGE,  CapturedNormals::MaterialTexture, 0, 0, 0, FALSE },
 					{ 3, NVR_EXT_BIND_SAMPLED_IMAGE,  CapturedNormals::AlbedoTexture,   0, 0, 0, FALSE },
 					{ 4, NVR_EXT_BIND_STORAGE_IMAGE,  GroundTex[GroundIdx],             0, 0, 0, FALSE },
-					{ 5, NVR_EXT_BIND_STORAGE_IMAGE,  GroundTex[1 - GroundIdx],         0, 0, 0, FALSE },
+					{ 5, NVR_EXT_BIND_STORAGE_IMAGE,  GroundTex[GroundIdx],             0, 0, 0, FALSE },
 					{ 6, NVR_EXT_BIND_STORAGE_IMAGE,  FluidTex[FluidIdx],               0, 0, 0, FALSE },
 					{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, CaptureUbo,                       0, 0, sizeof(capCb), FALSE },
 					{ 0, NVR_EXT_BIND_SAMPLER,        pointSamp,                        0, 0, 0, FALSE },
@@ -3835,7 +4104,7 @@ namespace BloodFluid {
 				disp.GroupsY = kTileSize / 8;
 				disp.GroupsZ = (UINT)activeCount;
 				DxvkCompute::PreLoad(bindings, _countof(bindings));
-				if (SUCCEEDED(ext->Dispatch(&disp))) GroundIdx ^= 1;
+				ext->Dispatch(&disp);
 			}
 
 			if (simCount > 0 && dt > 1e-4f) {
@@ -3883,7 +4152,7 @@ namespace BloodFluid {
 			}
 		}
 
-		// Stage 3: Pre-lighting G-buffer injection (pools, walls/drips, bootprints)
+		// Stage 3: Post-lighting surface blood injection (after DeferredSun / DeferredLamps / FlashlightDeferred)
 		{
 			ApplyConstants appCb = {};
 			appCb.viewport[0] = (int)box.left; appCb.viewport[1] = (int)box.top;
@@ -3916,6 +4185,9 @@ namespace BloodFluid {
 			memcpy(appCb.sunDir, PendingJets.sunDir, sizeof(appCb.sunDir));
 			memcpy(appCb.sunColor, PendingJets.sunColor, sizeof(appCb.sunColor));
 			appCb.sheen[0] = SheenScale;
+			appCb.lampCounts[0] = PendingJets.lampCount;
+			memcpy(appCb.lampPosRad, PendingJets.lampPosRad, sizeof(appCb.lampPosRad));
+			memcpy(appCb.lampCol, PendingJets.lampCol, sizeof(appCb.lampCol));
 			memcpy(appCb.shadowNear, PendingJets.shadowNear, sizeof(appCb.shadowNear));
 			memcpy(appCb.shadowMiddle, PendingJets.shadowMiddle, sizeof(appCb.shadowMiddle));
 			memcpy(appCb.shadowNearCenter, PendingJets.shadowNearCenter, sizeof(appCb.shadowNearCenter));
@@ -3929,6 +4201,11 @@ namespace BloodFluid {
 			if (!footprints.empty()) memcpy(appCb.footprints, footprints.data(), footprints.size() * sizeof(GpuFootprint));
 
 			if (SUCCEEDED(ext->UpdateBuffer(ApplyUbo, 0, sizeof(appCb), &appCb))) {
+				const bool hasPayload = CapturedNormals::PayloadCompiled && CapturedNormals::MaterialPayloadSurface != nullptr && CapturedNormals::PayloadDrawn;
+				if (!CapturedNormals::PayloadDummySurf && !hasPayload) {
+					d->CreateRenderTarget(1, 1, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &CapturedNormals::PayloadDummySurf, NULL);
+				}
+				IDirect3DSurface9* payloadBind = hasPayload ? CapturedNormals::MaterialPayloadSurface : CapturedNormals::PayloadDummySurf;
 				NVR_EXT_RESOURCE_BINDING bindings[] = {
 					{ 0, NVR_EXT_BIND_SAMPLED_IMAGE,  CapturedNormals::Texture,         0, 0, 0, FALSE },
 					{ 1, NVR_EXT_BIND_SAMPLED_IMAGE,  depthBind,                        0, 0, 0, FALSE },
@@ -3941,12 +4218,14 @@ namespace BloodFluid {
 					{ 8, NVR_EXT_BIND_SAMPLED_IMAGE,  spatterAtlas ? spatterAtlas : static_cast<IDirect3DBaseTexture9*>(DummyRt0Tex), 0, 0, 0, FALSE },
 					{ 9, NVR_EXT_BIND_SAMPLED_IMAGE,  PendingJets.shadowAtlasTex ? PendingJets.shadowAtlasTex : static_cast<IDirect3DBaseTexture9*>(DummyRt0Tex), 0, 0, 0, FALSE },
 					{ 10, NVR_EXT_BIND_SAMPLED_IMAGE, FootPrints::ShapeTexture ? static_cast<IDirect3DBaseTexture9*>(FootPrints::ShapeTexture) : static_cast<IDirect3DBaseTexture9*>(DummyRt0Tex), 0, 0, 0, FALSE },
+					{ 11, NVR_EXT_BIND_STORAGE_IMAGE, payloadBind,                      0, 0, 0, FALSE },
 					{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, ApplyUbo,                         0, 0, sizeof(appCb), FALSE },
 					{ 0, NVR_EXT_BIND_SAMPLER,        pointSamp,                        0, 0, 0, FALSE },
 					{ 1, NVR_EXT_BIND_SAMPLER,        linearSamp,                       0, 0, 0, FALSE },
 					{ 2, NVR_EXT_BIND_SAMPLER,        noiseSamp,                        0, 0, 0, FALSE },
 				};
 				ApplyPush push = {};
+				push.hasPayload = hasPayload ? 1u : 0u;
 				NVR_EXT_DISPATCH_DESC disp = {};
 				disp.pPipeline = ApplyPipe;
 				disp.BindingCount = _countof(bindings);
@@ -4051,6 +4330,7 @@ namespace BloodFluid {
 		jCb.params[3] = PendingJets.timeSec;
 		memcpy(jCb.sunDir, PendingJets.sunDir, sizeof(jCb.sunDir));
 		memcpy(jCb.sunColor, PendingJets.sunColor, sizeof(jCb.sunColor));
+		jCb.sunColor[3] = SheenScale;
 
 		const float gamma = LinearScene::Gamma > 1.0f ? LinearScene::Gamma : 2.2f;
 		jCb.gamma[0] = gamma; jCb.gamma[1] = 1.0f / gamma;
@@ -4251,6 +4531,7 @@ namespace BloodFluid {
 			IDirect3DBaseTexture9* lumaBind = PendingJets.avgLumaTex
 				? PendingJets.avgLumaTex
 				: static_cast<IDirect3DBaseTexture9*>(DummyRt0Tex);
+			const bool hasMaterial = CapturedNormals::MaterialTexture && CapturedNormals::AlbedoTexture;	// (2026-12-12) the stream hits the world only
 			NVR_EXT_RESOURCE_BINDING bindings[] = {
 				{ 0, NVR_EXT_BIND_SAMPLED_IMAGE,  normalsBind,      0, 0, 0, FALSE },
 				{ 1, NVR_EXT_BIND_SAMPLED_IMAGE,  combinedDepthTex, 0, 0, 0, FALSE },
@@ -4259,12 +4540,15 @@ namespace BloodFluid {
 				{ 4, NVR_EXT_BIND_SAMPLED_IMAGE,  spatterAtlas ? spatterAtlas : static_cast<IDirect3DBaseTexture9*>(DummyRt0Tex), 0, 0, 0, FALSE },
 				{ 5, NVR_EXT_BIND_SAMPLED_IMAGE,  shadowBind,       0, 0, 0, FALSE },
 				{ 6, NVR_EXT_BIND_SAMPLED_IMAGE,  lumaBind,         0, 0, 0, FALSE },
+				{ 7, NVR_EXT_BIND_SAMPLED_IMAGE,  hasMaterial ? static_cast<IDirect3DBaseTexture9*>(CapturedNormals::MaterialTexture) : static_cast<IDirect3DBaseTexture9*>(DummyRt0Tex), 0, 0, 0, FALSE },
+				{ 8, NVR_EXT_BIND_SAMPLED_IMAGE,  hasMaterial ? static_cast<IDirect3DBaseTexture9*>(CapturedNormals::AlbedoTexture) : static_cast<IDirect3DBaseTexture9*>(DummyRt0Tex), 0, 0, 0, FALSE },
 				{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, JetsUbo,          0, 0, sizeof(jCb), FALSE },
 				{ 0, NVR_EXT_BIND_SAMPLER,        pointSamp,        0, 0, 0, FALSE },
 				{ 1, NVR_EXT_BIND_SAMPLER,        noiseSamp,        0, 0, 0, FALSE },
 				{ 2, NVR_EXT_BIND_SAMPLER,        linearSamp,       0, 0, 0, FALSE },
 			};
 			JetsPush push = {};
+			push.pad1 = hasMaterial ? 1u : 0u;
 			NVR_EXT_DISPATCH_DESC disp = {};
 			disp.pPipeline = JetsPipe;
 			disp.BindingCount = _countof(bindings);

@@ -286,8 +286,8 @@ void SkinScatteringEffect::BeginFrame() {
 void SkinScatteringEffect::NoteSkinGeometry(const NiGeometry* geometry) {
 	if (!InWorldScene || FullScreenBounds) return;
 	SawSkinGeom = true;
-	const UINT rw = RenderRect::Active() ? RenderRect::Width(TheRenderManager->width) : TheRenderManager->width;
-	const UINT rh = RenderRect::Active() ? RenderRect::Height(TheRenderManager->height) : TheRenderManager->height;
+	unsigned rw = TheRenderManager->width, rh = TheRenderManager->height;
+	RenderRect::SceneRenderSize(false, false, rw, rh, rw, rh);
 	if (!rw || !rh || !geometry || !geometry->m_kWorldBound || !(geometry->m_kWorldBound->Radius > 0.0f)) {
 		FullScreenBounds = true;
 		return;
@@ -312,6 +312,9 @@ void SkinScatteringEffect::NoteSkinGeometry(const NiGeometry* geometry) {
 		return;
 	}
 
+	// Store normalized [0, 1] screen-space bounds (fixed-point 0..65536) so RenderScale < 1
+	// resolves identically in NoteSkinGeometry (pre-RenderRect::Begin), FillFromDeferredSkin, and ExtRender.
+	constexpr int kNormScale = 65536;
 	float umin = 1e9f, umax = -1e9f, vmin = 1e9f, vmax = -1e9f;
 	for (int k = 0; k < 8; k++) {
 		const D3DXVECTOR4 pt(
@@ -326,16 +329,21 @@ void SkinScatteringEffect::NoteSkinGeometry(const NiGeometry* geometry) {
 			return;
 		}
 		const float invW = 1.0f / clip.w;
-		const float sx = (clip.x * invW * 0.5f + 0.5f) * (float)rw;
-		const float sy = (-clip.y * invW * 0.5f + 0.5f) * (float)rh;
+		const float sx = clip.x * invW * 0.5f + 0.5f;
+		const float sy = -clip.y * invW * 0.5f + 0.5f;
 		umin = (std::min)(umin, sx); umax = (std::max)(umax, sx);
 		vmin = (std::min)(vmin, sy); vmax = (std::max)(vmax, sy);
 	}
-	constexpr int kPadPx = 64;
-	const int x0 = (std::max)(0, (int)floorf(umin) - kPadPx);
-	const int y0 = (std::max)(0, (int)floorf(vmin) - kPadPx);
-	const int x1 = (std::min)((int)rw, (int)ceilf(umax) + kPadPx);
-	const int y1 = (std::min)((int)rh, (int)ceilf(vmax) + kPadPx);
+	const float padU = 64.0f / (float)rw;
+	const float padV = 64.0f / (float)rh;
+	const float u0 = (std::max)(0.0f, (std::min)(1.0f, umin - padU));
+	const float v0 = (std::max)(0.0f, (std::min)(1.0f, vmin - padV));
+	const float u1 = (std::max)(0.0f, (std::min)(1.0f, umax + padU));
+	const float v1 = (std::max)(0.0f, (std::min)(1.0f, vmax + padV));
+	const int x0 = (std::max)(0, (int)floorf(u0 * (float)kNormScale));
+	const int y0 = (std::max)(0, (int)floorf(v0 * (float)kNormScale));
+	const int x1 = (std::min)(kNormScale, (int)ceilf(u1 * (float)kNormScale));
+	const int y1 = (std::min)(kNormScale, (int)ceilf(v1 * (float)kNormScale));
 	if (x1 <= x0 || y1 <= y0) return;
 
 	if (!HasSkinBounds || BoundsMaxX <= BoundsMinX || BoundsMaxY <= BoundsMinY) {
@@ -359,10 +367,11 @@ bool SkinScatteringEffect::ActiveBoundsRect(UINT rw, UINT rh, RECT& out) const {
 		out = { 0, 0, 0, 0 };
 		return false;
 	}
-	out.left   = (std::max)(0L, (LONG)BoundsMinX);
-	out.top    = (std::max)(0L, (LONG)BoundsMinY);
-	out.right  = (std::min)((LONG)rw, (LONG)BoundsMaxX);
-	out.bottom = (std::min)((LONG)rh, (LONG)BoundsMaxY);
+	constexpr float kInvNorm = 1.0f / 65536.0f;
+	out.left   = (std::max)(0L, (LONG)floorf((float)BoundsMinX * kInvNorm * (float)rw));
+	out.top    = (std::max)(0L, (LONG)floorf((float)BoundsMinY * kInvNorm * (float)rh));
+	out.right  = (std::min)((LONG)rw, (LONG)ceilf((float)BoundsMaxX * kInvNorm * (float)rw));
+	out.bottom = (std::min)((LONG)rh, (LONG)ceilf((float)BoundsMaxY * kInvNorm * (float)rh));
 	return out.right > out.left && out.bottom > out.top;
 }
 
@@ -573,8 +582,8 @@ void SkinScatteringEffect::FillFromDeferredSkin() {
 	if (SceneDesc.MultiSampleType != D3DMULTISAMPLE_NONE || !EnsureTarget(SceneDesc)) { Scene->Release(); return; }
 	if (!ClearedThisFrame) { ClearTarget(Scene); ClearedThisFrame = true; }
 	Scene->Release();
-	const UINT rw = RenderRect::Active() ? RenderRect::Width(SceneDesc.Width) : SceneDesc.Width;
-	const UINT rh = RenderRect::Active() ? RenderRect::Height(SceneDesc.Height) : SceneDesc.Height;
+	unsigned rw = SceneDesc.Width, rh = SceneDesc.Height;
+	RenderRect::SceneRenderSize(false, false, SceneDesc.Width, SceneDesc.Height, rw, rh);
 	RECT bounds = {};
 	if (!ActiveBoundsRect(rw, rh, bounds)) return;
 	if (DeferredSkin::FillBlurTargets(Device, MSAASurface ? MSAASurface : TextureSurface, AlbedoMSAASurface ? AlbedoMSAASurface : AlbedoTextureSurface, PassSums::Gamma, LinearScene::Linear, &bounds))
@@ -705,8 +714,8 @@ bool SkinScatteringEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9
 				}
 			}
 			if (!extComputeFailed && extComputePass && extComputeUniforms) {
-				const UINT rw = RenderRect::Active() ? RenderRect::Width(curDesc.Width) : curDesc.Width;
-				const UINT rh = RenderRect::Active() ? RenderRect::Height(curDesc.Height) : curDesc.Height;
+				unsigned rw = curDesc.Width, rh = curDesc.Height;
+				RenderRect::SceneRenderSize(false, false, curDesc.Width, curDesc.Height, rw, rh);
 				RECT box = {};
 				if (!ActiveBoundsRect(rw, rh, box)) return true; // No visible skin on screen: 0 ms
 

@@ -636,6 +636,8 @@ float GetFogShadowValue(float4x4 lightTransform, float4 coord, float offsetX, fl
 		return GetLightAmountValueEVSM4(mom, lsc.z, biasV, 0.2f, fmtBits);
 }
 
+// UNOFFICIAL 2026-12-12 (visual audit): positionWS is camera-relative, as the cascade centres and matrices (ShadowsExterior.cpp);
+// the callers passed the absolute world point, which was never inside a cascade, so this fallback never shadowed the fog.
 float GetFogShadowVisibility(float4 positionWS, float3 normal) {
 	float nDL = dot(normal, TESR_SmoothedSunDir.xyz);
 	float offK = saturate(1 - nDL);
@@ -980,7 +982,7 @@ void ModernFogTerms(float2 uvV, out float3 fogMul, out float3 fogAdd, out float 
 		}
 		else {
 			float3 wNrm = GetWorldNormalLod(IN.UVCoord);
-			shVis = lerp(1.0, GetFogShadowVisibility(float4(worldP, 1.0), wNrm), vfShadowStrength);
+			shVis = lerp(1.0, GetFogShadowVisibility(float4(eyeVec, 1.0), wNrm), vfShadowStrength);
 		}
 	}
 
@@ -1854,7 +1856,7 @@ float4 MasterReferenceFog(VSOUT IN) : COLOR0
 	float shVis = 1.0;
 	[branch]
 	if (vfIsExterior > 0.5 && vfShadowStrength > 0.0 && TESR_ShadowFade.y > 0.5) {
-		shVis = lerp(1.0, GetFogShadowVisibility(float4(worldP, 1.0), wNrm), vfShadowStrength);
+		shVis = lerp(1.0, GetFogShadowVisibility(float4(eyeVec, 1.0), wNrm), vfShadowStrength);
 	}
 
 	// default values used by interiors

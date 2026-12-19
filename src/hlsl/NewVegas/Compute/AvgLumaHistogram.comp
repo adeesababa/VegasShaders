@@ -126,7 +126,7 @@ float getFocalDistance(float oldFocus) {
     depth = centerDepth > depth ? centerDepth : depth;
     depth = clamp(depth / hyperFocalDistance, 0.0, 1.0);
 
-    float step = pow(max(oldFocus, depth), 0.1);
+    float step = pow(max(max(oldFocus, depth), 1.0e-6), 0.1);
     return stepTo(oldFocus, depth, 3.0 * step * pc.gameTime.w, 1.0 * step * pc.gameTime.w);
 }
 
@@ -194,7 +194,9 @@ void main() {
             float increaseRate = pc.exposureData.w;
             float animatedLuma = stepTo(oldLuma.g, newLuma, pc.gameTime.w * decreaseRate, pc.gameTime.w * increaseRate);
 
-            float focus = getFocalDistance(prev.b);
+            float oldFocus = prev.b;
+            if (isnan(oldFocus) || isinf(oldFocus)) oldFocus = 0.0;
+            float focus = getFocalDistance(oldFocus);
 
             vec4 result = vec4(newLuma, animatedLuma, focus, 1.0);
             cur = result;
