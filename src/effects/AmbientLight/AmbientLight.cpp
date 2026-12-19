@@ -449,7 +449,8 @@ int AmbientLightEffect::SetGridLamps() {
 // The grid, every few frames: the screen memory first (indoors and at night: no sun map), then inject (the sun map's surfaces
 // and/or the screen memory), then spread gridSteps times (each pass writes this step and the running total).
 void AmbientLightEffect::RenderGrid(IDirect3DDevice9* Device, bool sun, bool screen) {
-	D3DXHANDLE technique = Effect->GetTechniqueByName("AmbientLightGrid");
+	static CachedHandle techGrid;
+	D3DXHANDLE technique = TechniqueHandle(techGrid, "AmbientLightGrid");
 	D3DXHANDLE originHandle = ParameterHandle(paramGridOrigin, "NVR_GridOrigin");
 	D3DXHANDLE dataHandle = ParameterHandle(paramGridData, "NVR_GridData");
 	D3DXHANDLE lightHandle = ParameterHandle(paramGridLight, "NVR_GridLight");
@@ -475,7 +476,7 @@ void AmbientLightEffect::RenderGrid(IDirect3DDevice9* Device, bool sun, bool scr
 	const NiPoint3 camera = WorldSceneGraph->camera->m_worldTransform.pos;
 	D3DXVECTOR4 origin((float)(gridPendingOrigin[0] - camera.x), (float)(gridPendingOrigin[1] - camera.y), (float)(gridPendingOrigin[2] - camera.z), gridCell);
 	const bool colour = gridColorReady && gridWaveColorSurface[0] && gridAccumColorSurface[0];
-	D3DXVECTOR4 data(gridBounce, gridSpread, gridSunTexel, colour && gridSunHasColor ? 1.0f : 0.0f);
+	D3DXVECTOR4 data(gridBounce, gridSpread, gridSunTexel, colour && (!sun || gridSunHasColor) ? 1.0f : 0.0f);
 	const D3DXVECTOR4& sunColor = TheShaderManager->ShaderConst.sunColor;
 	D3DXVECTOR4 light(powf((std::max)(sunColor.x, 0.0f), 2.2f), powf((std::max)(sunColor.y, 0.0f), 2.2f), powf((std::max)(sunColor.z, 0.0f), 2.2f), 1.0f);
 	// The screen memory moves with the grid: a cell now at c was at c + shift.
@@ -509,6 +510,8 @@ void AmbientLightEffect::RenderGrid(IDirect3DDevice9* Device, bool sun, bool scr
 			fine ? (float)(gridPendingOrigin1[2] - camera.z) : 0.0f, fine ? gridCell / 4.0f : 0.0f);
 		Effect->SetVector(h, &origin1);
 	}
+	IDirect3DSurface9* savedTarget = nullptr;
+	Device->GetRenderTarget(0, &savedTarget);
 	Device->GetViewport(&original);
 	RenderRect::WholeViewport(Device, original);	// UNOFFICIAL 2026-10-27 RenderScale v2: not an earlier pass's drawn part
 	Effect->SetTechnique(technique);
@@ -651,6 +654,10 @@ void AmbientLightEffect::RenderGrid(IDirect3DDevice9* Device, bool sun, bool scr
 		}
 		Effect->End();
 	}
+	if (savedTarget) {
+		Device->SetRenderTarget(0, savedTarget);
+		savedTarget->Release();
+	}
 	Device->SetRenderTarget(1, nullptr);
 	Device->SetRenderTarget(2, nullptr);
 	Device->SetRenderTarget(3, nullptr);
@@ -780,7 +787,37 @@ void AmbientLightEffect::SmoothComputeRelease() {
 }
 
 void AmbientLightEffect::OnDeviceLost(bool /*shutdown*/) {
+	auto dropPair = [](IDirect3DTexture9*& tex, IDirect3DSurface9*& surf) {
+		if (surf) { surf->Release(); surf = nullptr; }
+		if (tex) { tex->Release(); tex = nullptr; }
+	};
+	dropPair(prepTexture, prepSurface);
+	for (int i = 0; i < 2; i++) {
+		dropPair(bufferTexture[i], bufferSurface[i]);
+		dropPair(historyTexture[i], historySurface[i]);
+		dropPair(occlusionHistory[i], occlusionHistorySurface[i]);
+		dropPair(balanceTexture[i], balanceSurface[i]);
+		dropPair(gridWave[i], gridWaveSurface[i]);
+		dropPair(gridAccum[i], gridAccumSurface[i]);
+		dropPair(gridScreen[i], gridScreenSurface[i]);
+		dropPair(gridScreenColor[i], gridScreenColorSurface[i]);
+		dropPair(gridScreenWalls[i], gridScreenWallsSurface[i]);
+		dropPair(gridWaveColor[i], gridWaveColorSurface[i]);
+		dropPair(gridAccumColor[i], gridAccumColorSurface[i]);
+	}
+	dropPair(statsTexture, statsSurface);
+	dropPair(giLightTexture, giLightSurface);
+	dropPair(gridSunTexture, gridSunSurface);
+	dropPair(gridGeometry, gridGeometrySurface);
+	dropPair(gridSunColorTexture, gridSunColorSurface);
 	if (gridSunDepth) { gridSunDepth->Release(); gridSunDepth = nullptr; }
+	buffersTried = false;
+	gridBuffersTried = false;
+	giLightTried = false;
+	giFailed = false;
+	historyValid = false;
+	balanceValid = false;
+	prepared = false;
 	gridValid = false;
 	gridFineValid = false;
 	gridScreenValid = false;
@@ -788,9 +825,24 @@ void AmbientLightEffect::OnDeviceLost(bool /*shutdown*/) {
 	gridColorReady = false;
 	gridSunHasColor = false;
 	gridColorValid = false;
+	gridSunLastDirValid = false;
 	SmoothComputeRelease();
 	DxvkCompute::Drop(blurPipeline);
+	blurComputeTried = false;
+	blurComputeOk = false;
 	smoothComputeFailed = false;
+	for (int s = 0; s < ExtShaderCount; s++) {
+		for (UINT t = 0; t < NVR_EXT_MAX_TARGETS; t++) {
+			DxvkCompute::Drop(extPasses[s][t].Pipeline);
+			extPasses[s][t].Tried = false;
+		}
+	}
+	DxvkCompute::Drop(extUniforms.Buffer);
+	extUniforms.Size = 0;
+	extUniforms.Tried = false;
+	ExtFailed = false;
+	extern void BounceLightOnDeviceLost();
+	BounceLightOnDeviceLost();
 }
 
 bool AmbientLightEffect::SmoothCompute(IDirect3DDevice9* Device, IDirect3DSurface9* Target, UINT Width, UINT Height) {
@@ -856,7 +908,6 @@ bool AmbientLightEffect::SmoothCompute(IDirect3DDevice9* Device, IDirect3DSurfac
 		Logger::Log("UNOFFICIAL AmbientLight: NormalSmoothing compute dispatch failed (%08lX); the D3D9 passes are used from now on.", result);
 		SmoothComputeRelease();
 		smoothComputeFailed = true;
-		DxvkCompute::Fail("an AmbientLightSmooth dispatch failed");
 		return false;
 	}
 	if (++smoothComputeFrames == 1) Logger::Log("UNOFFICIAL AmbientLight: NormalSmoothing compute path running (%ux%u, reach %d, %ux%u groups).", Width, Height, normalSmoothing, dispatch.GroupsX, dispatch.GroupsY);
@@ -1033,7 +1084,6 @@ bool AmbientLightEffect::RenderBlurCompute(const D3DXVECTOR4& layout, UINT width
 		Logger::Log("UNOFFICIAL AmbientLight: blur compute dispatch failed (%08lX); the D3D9 blur passes are used from now on", result);
 		DxvkCompute::Drop(blurPipeline);
 		blurComputeOk = false;
-		DxvkCompute::Fail("an AmbientLight blur dispatch failed");
 		return false;
 	}
 	if (++blurComputeFrames == 1) Logger::Log("UNOFFICIAL AmbientLight: blur compute path running (%ux%u, one dispatch for BlurX + BlurY).", width, height);
@@ -1333,18 +1383,27 @@ bool AmbientLightEffect::GIActive() {
 				giFiles = 0;
 			}
 		}
-		if (giFiles && !giLightTried) {
-			giLightTried = true;
+		if (giFiles) {
 			const int aoDiv = TheSettingManager->SettingsMain.Main.AOLowRes ? 4 : 2;
 			int width = fullResBuffers ? (int)TheRenderManager->width : MaxQuality::Reduced(TheRenderManager->width, aoDiv);	// the prep's size (EnsureBuffers; 2026-11-01 LowScaleFullRes)
 			int height = fullResBuffers ? (int)TheRenderManager->height : MaxQuality::Reduced(TheRenderManager->height, aoDiv);
 			// (2026-12-09 audit) the prep's real size: it was made with the AOLowRes of its own time, which a live toggle may have changed
 			D3DSURFACE_DESC prepDesc = {};
 			if (prepSurface && SUCCEEDED(prepSurface->GetDesc(&prepDesc))) { width = (int)prepDesc.Width; height = (int)prepDesc.Height; }
-			TheTextureManager->InitTexture("NVR_AmbientLightGILight", &giLightTexture, &giLightSurface, width, height, D3DFMT_A8R8G8B8);
-			if (!giLightTexture || !giLightSurface) {
-				Logger::Log("UNOFFICIAL AmbientLight: ComputeGI's light texture could not be made; off for this session.");
-				giFailed = true;
+			bool sizeMismatch = false;
+			if (giLightSurface) {
+				D3DSURFACE_DESC giDesc = {};
+				if (FAILED(giLightSurface->GetDesc(&giDesc)) || (int)giDesc.Width != width || (int)giDesc.Height != height) sizeMismatch = true;
+			}
+			if (!giLightTried || sizeMismatch) {
+				giLightTried = true;
+				if (giLightSurface) { giLightSurface->Release(); giLightSurface = nullptr; }
+				if (giLightTexture) { giLightTexture->Release(); giLightTexture = nullptr; }
+				TheTextureManager->InitTexture("NVR_AmbientLightGILight", &giLightTexture, &giLightSurface, width, height, D3DFMT_A8R8G8B8);
+				if (!giLightTexture || !giLightSurface) {
+					Logger::Log("UNOFFICIAL AmbientLight: ComputeGI's light texture could not be made; off for this session.");
+					giFailed = true;
+				}
 			}
 		}
 		state = giFailed ? 1 : giFiles ? 5 : 4;
@@ -1413,7 +1472,7 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 		// The light every surface gets (linear, on a white surface): the ambient, indoors plus half the cell's directional light.
 		auto linear = [](float c) { c = (std::max)(c, 0.0f); return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f); };
 		const float half = interior ? 0.5f : 0.0f;
-		sceneLight = D3DXVECTOR4(linear(ambient.x + half * direct.x), linear(ambient.y + half * direct.y), linear(ambient.z + half * direct.z), 1.0f);
+		sceneLight = D3DXVECTOR4(linear(ambient.x) + half * linear(direct.x), linear(ambient.y) + half * linear(direct.y), linear(ambient.z) + half * linear(direct.z), 1.0f);
 	}
 	D3DXHANDLE layoutHandle = ParameterHandle(paramLayout, "NVR_ALLayout");
 	IDirect3DTexture9* scene = TheTextureManager->RenderedTexture;

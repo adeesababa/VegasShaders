@@ -337,16 +337,23 @@ namespace detail {
 	}
 
 	inline void ClearWorldResources(bool keepBuffers) {
+		std::vector<uint32_t> cancelledTerrainSlots;
+		std::vector<uint32_t> cancelledGrassSlots;
 		const uint64_t drainDeadline = GetTickCount64() + 250ull;
 		for (uint32_t s = 0; s < kMaxInFlightCells; s++) {
 			if (!InFlightCells[s].reqId) continue;
 			AssetBank::CompletionItem tmp = {};
 			const uint64_t now = GetTickCount64();
 			const DWORD waitMs = (drainDeadline > now) ? (DWORD)(drainDeadline - now) : 0u;
-			if (waitMs > 0u && AssetBank::WaitForRequest(InFlightCells[s].reqId, tmp, waitMs))
+			if (waitMs > 0u && AssetBank::WaitForRequest(InFlightCells[s].reqId, tmp, waitMs)) {
 				AssetBank::ReleaseCompletionItem(tmp);
-			else
+			} else {
 				AssetBank::CancelRequest(InFlightCells[s].reqId);
+				if (InFlightCells[s].mode == 1 && InFlightCells[s].vbSlot != NVR_OUTER_SLOT_NONE)
+					cancelledTerrainSlots.push_back(InFlightCells[s].vbSlot);
+				else if (InFlightCells[s].mode == 2 && InFlightCells[s].vbSlot != NVR_OUTER_SLOT_NONE)
+					cancelledGrassSlots.push_back(InFlightCells[s].vbSlot);
+			}
 			InFlightCells[s] = {};
 		}
 		if (ScanReqId) {
@@ -430,6 +437,18 @@ namespace detail {
 		FreeTexIds.clear();
 		MatCache.clear();
 		ResetSlotPools();
+		if (keepBuffers) {
+			for (uint32_t slot : cancelledTerrainSlots) {
+				auto it = std::find(FreeTerrainSlots.begin(), FreeTerrainSlots.end(), slot);
+				if (it != FreeTerrainSlots.end()) FreeTerrainSlots.erase(it);
+				RetiredTerrainSlots.push_back({ slot, TickCounter });
+			}
+			for (uint32_t slot : cancelledGrassSlots) {
+				auto it = std::find(FreeGrassSlots.begin(), FreeGrassSlots.end(), slot);
+				if (it != FreeGrassSlots.end()) FreeGrassSlots.erase(it);
+				RetiredGrassSlots.push_back({ slot, TickCounter });
+			}
+		}
 
 		if (!keepBuffers) {
 			if (OuterVertBuf) { OuterVertBuf->Release(); OuterVertBuf = nullptr; }
@@ -779,9 +798,9 @@ namespace detail {
 				AssetBank::CancelRequest(slotSt.reqId);
 			}
 			if (slotSt.mode == 1 && slotSt.vbSlot != NVR_OUTER_SLOT_NONE)
-				detail::FreeTerrainSlots.push_back(slotSt.vbSlot);
+				detail::RetiredTerrainSlots.push_back({ slotSt.vbSlot, detail::TickCounter });
 			else if (slotSt.mode == 2 && slotSt.vbSlot != NVR_OUTER_SLOT_NONE)
-				detail::FreeGrassSlots.push_back(slotSt.vbSlot);
+				detail::RetiredGrassSlots.push_back({ slotSt.vbSlot, detail::TickCounter });
 			slotSt = {};
 		}
 		if (!detail::PendingTexIds.empty()) {
@@ -972,9 +991,9 @@ namespace detail {
 					}
 					AssetBank::CancelRequest(slotSt.reqId);
 					if (slotSt.mode == 1 && slotSt.vbSlot != NVR_OUTER_SLOT_NONE)
-						detail::FreeTerrainSlots.push_back(slotSt.vbSlot);
+						detail::RetiredTerrainSlots.push_back({ slotSt.vbSlot, detail::TickCounter });
 					else if (slotSt.mode == 2 && slotSt.vbSlot != NVR_OUTER_SLOT_NONE)
-						detail::FreeGrassSlots.push_back(slotSt.vbSlot);
+						detail::RetiredGrassSlots.push_back({ slotSt.vbSlot, detail::TickCounter });
 					slotSt = {};
 				}
 				continue;

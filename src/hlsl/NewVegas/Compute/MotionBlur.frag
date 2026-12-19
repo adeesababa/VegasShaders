@@ -21,12 +21,21 @@ void main() {
     vec2 texel = pc.reciprocalResolution.xy;
     vec2 offset = clamp(pc.blurData.xy, -pc.blurParams.z, pc.blurParams.z) * texel * pc.blurParams.y;
 
+    // Early-out when camera/motion delta is zero (still camera): skip 24 taps and all exp() calls.
+    if (dot(offset, offset) <= 1.0e-12) {
+        vec4 c = textureLod(sampler2D(t_rendered, NVR_SAMPLER(pc.samplerIndex)), uv, 0.0);
+        o_color = vec4(c.rgb, 1.0);
+        return;
+    }
+
     float g = max(pc.blurParams.x, 0.001);
-    vec4 sum = vec4(0.0);
-    float wsum = 0.0;
-    for (int i = 0; i < 12; i++) {
+    float invDenom = -1.0 / (5.0 * g * g);
+    vec4 center = textureLod(sampler2D(t_rendered, NVR_SAMPLER(pc.samplerIndex)), uv, 0.0);
+    vec4 sum = center * 2.0; // i == 0: w = 1.0, a == b == center
+    float wsum = 2.0;
+    for (int i = 1; i < 12; i++) {
         float fi = float(i);
-        float w = exp(-(fi * fi) / (5.0 * g * g));
+        float w = exp((fi * fi) * invDenom);
         vec2 stp = offset * (fi / 24.0);
         vec4 a = textureLod(sampler2D(t_rendered, NVR_SAMPLER(pc.samplerIndex)), uv + stp, 0.0);
         vec4 b = textureLod(sampler2D(t_rendered, NVR_SAMPLER(pc.samplerIndex)), uv - stp, 0.0);

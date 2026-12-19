@@ -3624,22 +3624,32 @@ namespace HandBlood {
 	// Game blood splats that appeared since the last call within `reach` of `eye` (reach+ = none).
 	static float NewBloodNear(const D3DXVECTOR3& eye, float reach) {
 		static RawDecal raw[1024];
-		static std::unordered_map<void*, UInt32> seen;
+		static std::unordered_map<void*, std::pair<UInt32, UInt32>> seen; // decal -> {originHash, gen}
+		static UInt32 gen = 0u;
 		static ULONGLONG lastCall = 0;
 		const ULONGLONG now = GetTickCount64();
 		const bool fresh = lastCall == 0 || now - lastCall > 1000;
 		lastCall = now;
 		const int fromTemp = ReadDecals(0x11E0E80u + 0x58u, raw, 0, 1024);
 		const int total = ReadDecals(0x11D6A30u, raw, fromTemp, 1024);
+		const UInt32 prevGen = gen;
+		if (++gen == 0u) {
+			seen.clear();
+			gen = 1u;
+		}
 		float nearest = reach;
-		std::unordered_map<void*, UInt32> next;
-		next.reserve(total);
 		for (int i = 0; i < total; i++) {
 			const RawDecal& s = raw[i];
 			const UInt32 key = HashOrigin(s.Origin);
-			next[s.Decal] = key;
 			auto old = seen.find(s.Decal);
-			if (fresh || (old != seen.end() && old->second == key) || !s.TextureSet || s.Local) continue;
+			const bool alreadySeen = (old != seen.end() && old->second.second == prevGen && old->second.first == key);
+			if (old != seen.end()) {
+				old->second.first = key;
+				old->second.second = gen;
+			} else {
+				seen.emplace(s.Decal, std::make_pair(key, gen));
+			}
+			if (fresh || alreadySeen || !s.TextureSet || s.Local) continue;
 			auto found = BloodTextureSets.find(s.TextureSet);
 			if (found == BloodTextureSets.end()) {
 				char path[260];
@@ -3652,8 +3662,42 @@ namespace HandBlood {
 			const float distance = sqrtf(dx * dx + dy * dy + dz * dz);
 			if (distance < nearest) nearest = distance;
 		}
-		seen.swap(next);
+		if (seen.size() > 1536u) {
+			for (auto it = seen.begin(); it != seen.end(); ) {
+				if (it->second.second != gen) it = seen.erase(it);
+				else ++it;
+			}
+		}
 		return nearest;
+	}
+
+	struct CachedHandBloodSettings {
+		UInt32 rev = 0xFFFFFFFFu;
+		float reach = 120.0f, perHit = 0.25f, dryTime = 60.0f, fadeTime = 120.0f;
+		float colorR = 0.25f, colorG = 0.02f, colorB = 0.02f;
+		float brightness = 1.0f, runTime = 4.0f, run = 0.5f, cellSize = 4.0f;
+		bool debugView = false;
+	};
+	static CachedHandBloodSettings sCfg;
+
+	static const CachedHandBloodSettings& RefreshSettings() {
+		const UInt32 rev = TheSettingManager->SettingsRevision;
+		if (sCfg.rev == rev) return sCfg;
+		sCfg.rev = rev;
+		const char* section = "Shaders.HandBlood.Main";
+		sCfg.reach      = std::clamp(TheSettingManager->GetSettingF(section, "Reach"), 10.0f, 1000.0f);
+		sCfg.perHit     = std::clamp(TheSettingManager->GetSettingF(section, "PerHit"), 0.0f, 1.0f);
+		sCfg.dryTime    = std::clamp(TheSettingManager->GetSettingF(section, "DryTime"), 1.0f, 3600.0f);
+		sCfg.fadeTime   = std::clamp(TheSettingManager->GetSettingF(section, "FadeTime"), 0.0f, 36000.0f);
+		sCfg.debugView  = TheSettingManager->GetSettingI(section, "DebugView") != 0;
+		sCfg.colorR     = TheSettingManager->GetSettingF(section, "ColorR");
+		sCfg.colorG     = TheSettingManager->GetSettingF(section, "ColorG");
+		sCfg.colorB     = TheSettingManager->GetSettingF(section, "ColorB");
+		sCfg.brightness = std::clamp(TheSettingManager->GetSettingF(section, "Brightness"), 0.05f, 2.0f);
+		sCfg.runTime    = std::clamp(TheSettingManager->GetSettingF(section, "RunTime"), 0.1f, 60.0f);
+		sCfg.run        = std::clamp(TheSettingManager->GetSettingF(section, "Run"), 0.0f, 2.0f);
+		sCfg.cellSize   = std::clamp(TheSettingManager->GetSettingF(section, "CellSize"), 0.2f, 20.0f);
+		return sCfg;
 	}
 
 	// Once a frame, before the scene.
@@ -3664,48 +3708,44 @@ namespace HandBlood {
 			Logger::Log("UNOFFICIAL HandBlood: %s", Compiled ? "on (blood on the first-person weapon and gloves)" : "off (not compiled into the shaders)");
 		}
 		if (!Compiled) return;
-		const char* section = "Shaders.HandBlood.Main";
+		const CachedHandBloodSettings& cfg = RefreshSettings();
 		const ULONGLONG now = GetTickCount64();
 		const float dt = LastTick ? std::clamp((now - LastTick) / 1000.0f, 0.0f, 0.25f) : 0.0f;
 		LastTick = now;
-		const float reach = std::clamp(TheSettingManager->GetSettingF(section, "Reach"), 10.0f, 1000.0f);
+		const float reach = cfg.reach;
 		const D3DXVECTOR3 eye(TheRenderManager->CameraPosition.x, TheRenderManager->CameraPosition.y, TheRenderManager->CameraPosition.z);
 		const float nearest = NewBloodNear(eye, reach);
 		if (nearest < reach) {
 			if (Amount < 0.02f) { Seed = (float)(rand() % 997); Spray = (rand() % 6283) / 1000.0f; }	// clean: a new spatter
 			const float closeness = 1.0f - nearest / reach;
-			Amount = std::clamp(Amount + std::clamp(TheSettingManager->GetSettingF(section, "PerHit"), 0.0f, 1.0f) * (0.35f + 0.65f * closeness), 0.0f, 1.0f);
+			Amount = std::clamp(Amount + cfg.perHit * (0.35f + 0.65f * closeness), 0.0f, 1.0f);
 			Wet = 1.0f;
 			SinceHit = 0.0f;
 			if (Logged < 20) { Logged++; Logger::Log("UNOFFICIAL HandBlood: fresh blood %.0f units away: amount %.2f", nearest, Amount); }
 		}
-		const float dryTime = std::clamp(TheSettingManager->GetSettingF(section, "DryTime"), 1.0f, 3600.0f);
-		const float fadeTime = std::clamp(TheSettingManager->GetSettingF(section, "FadeTime"), 0.0f, 36000.0f);
-		Wet = std::clamp(Wet - dt / dryTime, 0.0f, 1.0f);
-		if (fadeTime > 0.0f) Amount *= expf(-dt / fadeTime);
+		Wet = std::clamp(Wet - dt / cfg.dryTime, 0.0f, 1.0f);
+		if (cfg.fadeTime > 0.0f) Amount *= expf(-dt / cfg.fadeTime);
 		if (TheShaderManager->GameState.isUnderwater) Amount = 0.0f;	// washed off
 		if (Amount < 0.003f) Amount = 0.0f;
-		if (TheSettingManager->GetSettingI(section, "DebugView")) { Amount = 1.0f; Wet = 1.0f; }
+		if (cfg.debugView) { Amount = 1.0f; Wet = 1.0f; }
 		// The colour: the game's own blood decals' (their colour times the splatter texture's grey shade 0.12),
 		// falling back to ColorR/G/B until one has been seen.
 		constexpr float kMatchShade = 0.12f;
 		if (HaveTint) for (int c = 0; c < 3; c++) Draw[4 + c] = std::clamp(LastTint[c] * kMatchShade, 0.0f, 1.0f);
 		else {
-			Draw[4] = TheSettingManager->GetSettingF(section, "ColorR");
-			Draw[5] = TheSettingManager->GetSettingF(section, "ColorG");
-			Draw[6] = TheSettingManager->GetSettingF(section, "ColorB");
+			Draw[4] = cfg.colorR;
+			Draw[5] = cfg.colorG;
+			Draw[6] = cfg.colorB;
 		}
 		// Darker than the decals' own colour by Brightness (the blood is thick on the gun); the drops run over RunTime seconds
 		// after each hit, as far as Run says.
-		const float brightness = std::clamp(TheSettingManager->GetSettingF(section, "Brightness"), 0.05f, 2.0f);
-		for (int c = 4; c < 7; c++) Draw[c] = std::clamp(Draw[c] * brightness, 0.0f, 1.0f);
+		for (int c = 4; c < 7; c++) Draw[c] = std::clamp(Draw[c] * cfg.brightness, 0.0f, 1.0f);
 		SinceHit = std::clamp(SinceHit + dt, 0.0f, 1e6f);
-		const float runTime = std::clamp(TheSettingManager->GetSettingF(section, "RunTime"), 0.1f, 60.0f);
-		Draw[7] = std::clamp(TheSettingManager->GetSettingF(section, "Run"), 0.0f, 2.0f) * (1.0f - expf(-SinceHit / runTime));
-		if (TheSettingManager->GetSettingI(section, "DebugView")) Draw[7] = std::clamp(TheSettingManager->GetSettingF(section, "Run"), 0.0f, 2.0f);
+		Draw[7] = cfg.run * (1.0f - expf(-SinceHit / cfg.runTime));
+		if (cfg.debugView) Draw[7] = cfg.run;
 		Draw[0] = Amount;
 		Draw[1] = Wet;
-		Draw[2] = std::clamp(TheSettingManager->GetSettingF(section, "CellSize"), 0.2f, 20.0f);
+		Draw[2] = cfg.cellSize;
 		Draw[3] = Seed;
 	}
 
@@ -4232,23 +4272,26 @@ namespace GrassFirst {
 		// at the main list's end and the grass drawn after this
 		if (IDirect3DTexture9* map = FlashlightDeferred::ShadowMap()) {
 			D3DXVECTOR4 light[3];
-			if (FlashlightDeferred::LightParams(light) && GrassShadows::BeginSpot(TheRenderManager->device, map, TheShaderManager->SpotLightWorldToLightMatrix[0], light[0])) {
-				GpuProfileScope gpu(grassShadowTimer, TheRenderManager->device);
-				GrassShaders::DrawPart = 0;
-				((void(__cdecl*)())kEndPass)();
-				// (the cards the GPU grass strands stand in for stay out: the strands cast the flashlight's shadow themselves, GpuGrass.cpp)
-				const float strandReach = GpuGrass::FlashlightCasterReach();
-				for (const GrassShadows::Record& r : GrassShadows::Records) {
-					if (!GrassShadows::InNear(r.pass)) { GrassShadows::StatOutside++; continue; }
-					if (strandReach > 0.0f && NearestDistance(r.pass) <= strandReach) { GrassShadows::StatSkipped++; continue; }
-					RenderPassImmediately(r.pass, r.passId, r.a3, r.a4, r.a5);
-					GrassShadows::StatPasses++;
+			if (FlashlightDeferred::LightParams(light) && light[0].w > 1.0f) {
+				if (GrassShadows::BeginSpot(TheRenderManager->device, map, TheShaderManager->SpotLightWorldToLightMatrix[0], light[0])) {
+					GpuProfileScope gpu(grassShadowTimer, TheRenderManager->device);
+					GrassShaders::DrawPart = 0;
+					((void(__cdecl*)())kEndPass)();
+					// (the cards the GPU grass strands stand in for stay out: the strands cast the flashlight's shadow themselves, GpuGrass.cpp)
+					const float strandReach = GpuGrass::FlashlightCasterReach();
+					for (const GrassShadows::Record& r : GrassShadows::Records) {
+						if (!GrassShadows::InNear(r.pass)) { GrassShadows::StatOutside++; continue; }
+						if (strandReach > 0.0f && NearestDistance(r.pass) <= strandReach) { GrassShadows::StatSkipped++; continue; }
+						RenderPassImmediately(r.pass, r.passId, r.a3, r.a4, r.a5);
+						GrassShadows::StatPasses++;
+					}
+					((void(__cdecl*)(char, int))0x00B98540)(0, 0);
+					((void(__cdecl*)())kEndPass)();
+					GrassShadows::End(TheRenderManager->device);
 				}
-				((void(__cdecl*)(char, int))0x00B98540)(0, 0);
-				((void(__cdecl*)())kEndPass)();
-				GrassShadows::End(TheRenderManager->device);
+				if (!GrassShadows::Active)
+					GpuGrass::DrawFlashlightCasters(TheRenderManager->device);	// and the GPU grass strands, before the light pass reads the map
 			}
-			GpuGrass::DrawFlashlightCasters(TheRenderManager->device);	// and the GPU grass strands, before the light pass reads the map
 		}
 		GrassShadows::Records.clear();
 	}
@@ -6031,25 +6074,13 @@ static bool MaterialWFor(const void* Pass, float& w, bool inSpan, int ruleHint, 
 	if (LeanHooks::On) return MaterialWForLean(Pass, w, inSpan, ruleHint, hangsHint);	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x)
 	return MaterialWForToday(Pass, w, inSpan);
 }
-static bool GpuWorldSkipMaterial(NiGeometry* geometry, const NiSourceTexture* diffuse) {
-	const bool plantBlock = PlantWind::StaticsOn || (ForwardCloudShadows::Active && !ForwardCloudShadows::PlantShadows);
-	if (diffuse) {
-		if (RmaosDraw::HasSidecarMap(diffuse)) return true;
-		if (plantBlock && TreeFoliagePass(diffuse)) return true;
-	}
-	if (plantBlock && PlantPass(geometry)) return true;
-	return MaterialRulesDraw::SssModelFor(geometry, -1) > 0;
-}
-static void GpuWorldQueryMaterial(NiGeometry* geometry, const NiSourceTexture* diffuse, bool hangsOnSkeleton, GpuDrivenWorld::MaterialInfo& out) {
-	out = {};
-	out.matClass = (hangsOnSkeleton || (geometry && geometry->skinInstance)) ? 2u : 1u;
-	bool lockedClass = false;
+static bool GpuWorldEvalSkip(NiGeometry* geometry, const NiSourceTexture* diffuse, GpuDrivenWorld::MaterialInfo& out, bool& lockedClass, MaterialResolver::GlobalSettings& globals) {
 	const bool plantBlock = PlantWind::StaticsOn || (ForwardCloudShadows::Active && !ForwardCloudShadows::PlantShadows);
 	IDirect3DTexture9* coatTex = nullptr;
 	if (diffuse) {
 		if (RmaosDraw::HasSidecarMap(diffuse)) {
 			if (!RmaosDraw::QueryForGpuWorld(diffuse, out.rmaosTex, coatTex, out.rmaosAoStrength, out.rmaosMetalFromMap) || coatTex != nullptr) {
-				out.skip = true; out.skipSub = 1u; return;
+				out.skip = true; out.skipSub = 1u; return true;
 			}
 		}
 		if (ClothTag::ClassifyTexture(diffuse)) {
@@ -6057,21 +6088,36 @@ static void GpuWorldQueryMaterial(NiGeometry* geometry, const NiSourceTexture* d
 			lockedClass = true;
 		}
 		if (TreeFoliagePass(diffuse)) {
-			if (plantBlock) { out.skip = true; out.skipSub = 3u; return; }
+			if (plantBlock) { out.skip = true; out.skipSub = 3u; return true; }
 			if (!lockedClass && (!geometry || !geometry->skinInstance)) { out.matClass = 5u; lockedClass = true; }
 		}
 	}
 	if (PlantPass(geometry)) {
-		if (plantBlock) { out.skip = true; out.skipSub = 4u; return; }
+		if (plantBlock) { out.skip = true; out.skipSub = 4u; return true; }
 		if (!lockedClass && (!geometry || !geometry->skinInstance)) { out.matClass = 5u; lockedClass = true; }
 	}
 	if (PlantWind::StaticsOn && (!geometry || !geometry->skinInstance) && diffuse && PlantWind::ClassifyTexture(diffuse)) {
-		out.skip = true; out.skipSub = 4u; return;
+		out.skip = true; out.skipSub = 4u; return true;
 	}
-	if (geometry && geometry->skinInstance && PipboyFit::S.On && PipboyFit::S.ThirdPerson && !PipboyFit::InPowerArmor && PipboyFit::OnPlayer(geometry)) { out.skip = true; out.skipSub = 5u; return; }
-
-	const MaterialResolver::GlobalSettings globals = CurrentMaterialGlobals();
-	if (globals.debugView) { out.skip = true; out.skipSub = 6u; return; }
+	if (geometry && geometry->skinInstance && PipboyFit::S.On && PipboyFit::S.ThirdPerson && !PipboyFit::InPowerArmor && PipboyFit::OnPlayer(geometry)) {
+		out.skip = true; out.skipSub = 5u; return true;
+	}
+	globals = CurrentMaterialGlobals();
+	if (globals.debugView) { out.skip = true; out.skipSub = 6u; return true; }
+	return false;
+}
+static bool GpuWorldSkipMaterial(NiGeometry* geometry, const NiSourceTexture* diffuse) {
+	GpuDrivenWorld::MaterialInfo info = {};
+	bool lockedClass = false;
+	MaterialResolver::GlobalSettings globals = {};
+	return GpuWorldEvalSkip(geometry, diffuse, info, lockedClass, globals);
+}
+static void GpuWorldQueryMaterial(NiGeometry* geometry, const NiSourceTexture* diffuse, bool hangsOnSkeleton, GpuDrivenWorld::MaterialInfo& out) {
+	out = {};
+	out.matClass = (hangsOnSkeleton || (geometry && geometry->skinInstance)) ? 2u : 1u;
+	bool lockedClass = false;
+	MaterialResolver::GlobalSettings globals = {};
+	if (GpuWorldEvalSkip(geometry, diffuse, out, lockedClass, globals)) return;
 
 	MaterialResolver::SurfaceInput in = {};
 	in.table = &MaterialRulesDraw::Table;

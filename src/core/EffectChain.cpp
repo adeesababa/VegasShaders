@@ -224,10 +224,16 @@ static void InteriorApplyPass(ChainContext& ctx) {
 // Pre-tonemap steps (were RenderEffectsPreTonemapping's body)
 // ---------------------------------------------------------------------------------------------------------------------------
 
+// Tracked at file scope so PreStep_FrameQuad (when FrameVertex is recreated after ReleaseDefaultPoolOnReset)
+// and surface/device/size changes invalidate the cached "already cleared" flag for ShadowPassSurface.
+static bool s_shadowBufferClear = false;
+
 void ShaderManager::PreStep_FrameQuad(ChainContext& ctx) {
 	IDirect3DDevice9* Device = ctx.Device;
-	if (!FrameVertex && TheRenderManager && TheRenderManager->device)
+	if (!FrameVertex && TheRenderManager && TheRenderManager->device) {
 		CreateFrameVertex(TheRenderManager->width, TheRenderManager->height, &FrameVertex);
+		s_shadowBufferClear = false;	// device reset dropped D3DPOOL_DEFAULT targets; re-clear ShadowPassSurface on demand
+	}
 	// prepare device for effects
 	Device->SetStreamSource(0, FrameVertex, 0, sizeof(FrameVS));
 	Device->SetFVF(FrameFVF);
@@ -335,6 +341,8 @@ void ShaderManager::PreStep_RtCore(ChainContext& ctx) {
 	// shadows come next; indoors and outdoors, with or without the shadow passes. Nothing happens unless an RT effect is on (and the
 	// fork, a GPU with ray tracing and the helper are there).
 	{
+		// Process-once registration: RtCore::AddUser appends to a process-lifetime vector without deduplication,
+		// so re-running Register() on device reset would duplicate every RT user (RtCore calls Setup() automatically on restart/resize).
 		static bool rtRegistered = false;
 		if (!rtRegistered) { RtSunShadows::Register(); Effects.Reflections->RtRegister(); RtLampShadows::Register(); AmbientOcclusionEffect::RtRegister(); RtPathTrace::Register(); RtFogVisibility::Register(); rtRegistered = true; }	// UNOFFICIAL 2026-10-28 RT sun + RT reflections + RT lamp shadows + RT AO/sky (+ 2026-11-07 ptaaa-fog: RT fog visibility, last: it rides along)
 		// UNOFFICIAL 2026-11-10 (PT early kick, env NVR_RT_EARLY_PT; a no-op without it) the path tracer's early frame collected. Before
@@ -362,7 +370,19 @@ void ShaderManager::PreStep_ShadowPasses(ChainContext& ctx) {
 	const bool keepDarkening = ctx.keepDarkening;
 	// UNOFFICIAL (2026-10-07 review): the "no shadow" clear of the buffer is done once, not on every frame that draws no
 	// shadow pass (a full-screen clear and two target switches for a buffer that already held the clear value).
-	static bool shadowBufferClear = false;
+	static IDirect3DDevice9* s_shadowClearDevice = nullptr;
+	static IDirect3DSurface9* s_shadowClearSurface = nullptr;
+	static UINT s_shadowClearW = 0, s_shadowClearH = 0;
+	IDirect3DSurface9* curShadowSurface = Effects.ShadowsExteriors ? Effects.ShadowsExteriors->Textures.ShadowPassSurface : nullptr;
+	if (s_shadowClearDevice != Device || s_shadowClearSurface != curShadowSurface ||
+		s_shadowClearW != TheRenderManager->width || s_shadowClearH != TheRenderManager->height) {
+		s_shadowClearDevice = Device;
+		s_shadowClearSurface = curShadowSurface;
+		s_shadowClearW = TheRenderManager->width;
+		s_shadowClearH = TheRenderManager->height;
+		s_shadowBufferClear = false;
+	}
+	bool& shadowBufferClear = s_shadowBufferClear;
 	// render a shadow pass for point lights
 	const bool extShadowPasses = GameState.isExterior && Effects.ShadowsExteriors->Enabled &&
 		(Effects.ShadowsExteriors->Settings.Exteriors.Enabled || Effects.ShadowsExteriors->Constants.ShadowFade.z > 0.0f);
@@ -758,8 +778,8 @@ void ShaderManager::PreStep_ShadowApply(ChainContext& ctx) {
 void ShaderManager::PreStep_CoverMapUpdate(ChainContext& ctx) {
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
-	// UNOFFICIAL 2026-10-27 Persistent snow (CoverMap.h): the cover map's update before SnowAccumulation.
-	if (TheCoverMap && TheCoverMap->Settings.snow) {
+	// UNOFFICIAL 2026-10-27 Persistent wetness and snow (CoverMap.h): the cover map's update before SnowAccumulation.
+	if (TheCoverMap && (TheCoverMap->Settings.wet || TheCoverMap->Settings.snow)) {
 		static GpuTimer coverMapTimer("Cover map update");
 		GpuProfileScope gpu(coverMapTimer, Device);
 		TheCoverMap->RenderUpdate(Device, RenderTarget);
@@ -1130,7 +1150,9 @@ void ShaderManager::PreStep_Sandstorm(ChainContext& ctx) {
 void ShaderManager::PreStep_GunFX(ChainContext& ctx) {
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
-	IDirect3DSurface9* image = Chain.IsActive() ? TheTextureManager->RenderedSurface : RenderTarget;
+	IDirect3DSurface9* image = (Chain.IsActive() && !Chain.FinalIsWritten() && TheTextureManager->RenderedSurface)
+		? TheTextureManager->RenderedSurface
+		: RenderTarget;
 	IDirect3DBaseTexture9* depthTex = Effects.CombineDepth ? Effects.CombineDepth->Textures.CombinedDepthTexture : nullptr;
 	FlashlightDeferred::ApplyBeam(Device, image, depthTex);
 	GunFX::ApplyPreTonemapVolume(Device, image, depthTex);

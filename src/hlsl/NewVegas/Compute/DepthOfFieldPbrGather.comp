@@ -27,10 +27,12 @@ void main() {
     vec2 uv = (vec2(h) + 0.5) * u.halfRes.zw;
     vec4 center = texelFetch(sampler2D(t_prefilter, PBR_POINT), h, 0);
     vec4 tile   = textureLod(sampler2D(t_tile, PBR_LINEAR), uv, 0.0);
+    // Point-sample categorical tileClass (0/1/2/3) so bilinear filtering never blends class IDs across tile edges.
+    ivec2 tileCoord = clamp(ivec2(uv * u.tileRes.xy), ivec2(0), max(ivec2(u.tileRes.xy + 0.5) - ivec2(1), ivec2(0)));
 
     float tileNearPx = tile.x;
     float tileFarPx  = tile.y;
-    float tileClass  = tile.w;
+    float tileClass  = floor(texelFetch(sampler2D(t_tile, PBR_POINT), tileCoord, 0).w + 0.5);
 
     // Fast early-out on completely sharp tiles (Class 0).
     if (tileClass < 0.5 || max(tileNearPx, tileFarPx) < 0.35) {
@@ -68,9 +70,9 @@ void main() {
     vec2  invHalf     = u.halfRes.zw;
 
     vec3  farSum    = vec3(0.0);
-    vec3  farW      = vec3(0.0);
+    float farW      = 0.0;
     vec3  nearSum   = vec3(0.0);
-    vec3  nearW     = vec3(0.0);
+    float nearW     = 0.0;
     float nearHits  = 0.0;
     float totalTaps = 0.0;
 
@@ -81,12 +83,12 @@ void main() {
         if (centerCoC > 0.1) {
             float fw = saturate(centerCoC * 0.5) * cProfFar;
             farSum += center.rgb * fw;
-            farW   += vec3(fw);
+            farW   += fw;
         }
         if (centerCoC < -0.1) {
             float nw = saturate(-centerCoC * 0.5) * cProfNear;
             nearSum  += center.rgb * nw;
-            nearW    += vec3(nw);
+            nearW    += nw;
             nearHits += saturate(-centerCoC * 0.35);
         }
         totalTaps += 1.0;
@@ -100,12 +102,12 @@ void main() {
         float stepA        = TWO_PI / float(count);
         float ringAngleOff = angleJitter + float(r) * 0.5235988;
 
-        // Axial LoCA radial channel tint: subtly boosts green/cyan on far outer rim and red/magenta on near rim
-        // while keeping average luminance energy normalized!
+        // Axial LoCA radial channel tint: zero-mean across the disc (centered at 0.5) so uniform flat walls
+        // stay color-neutral while scalar weight normalization preserves green/cyan far rims and red/magenta near rims.
         vec3 farChW  = vec3(1.0);
         vec3 nearChW = vec3(1.0);
         if (!simplePerf && caAmt > 0.01) {
-            float rim = smoothstep(0.55, 1.0, normR) * caAmt * 0.32;
+            float rim = (smoothstep(0.55, 1.0, normR) - 0.5) * caAmt * 0.42;
             farChW  = vec3(1.0 - rim * 0.45, 1.0 + rim * 0.35, 1.0 + rim * 0.10);
             nearChW = vec3(1.0 + rim * 0.40, 1.0 - rim * 0.30, 1.0 + rim * 0.15);
         }
@@ -133,8 +135,8 @@ void main() {
                     float cocCover = smoothstep(distPx - 0.75, distPx + 0.75, sHalf + 0.35);
                     // Depth-aware agreement prevents sharp mid-ground leaking onto distant background
                     float depthAgree = (tileClass < 1.5) ? 1.0 : saturate(s.a / max(centerCoC, 0.5));
-                    vec3 w = vec3(cocCover * depthAgree * pupilW * profFar) * farChW;
-                    farSum += s.rgb * w;
+                    float w = cocCover * depthAgree * pupilW * profFar;
+                    farSum += s.rgb * (w * farChW);
                     farW   += w;
                 }
             }
@@ -150,8 +152,8 @@ void main() {
                     float cover = smoothstep(distPx - 0.75, distPx + 0.75, sNearHalf + 0.5);
                     if (cover > 0.001) {
                         float areaNorm = 1.0 / (sNearHalf * sNearHalf + 1.0);
-                        vec3 w = vec3(cover * areaNorm * pupilW * profNear) * nearChW;
-                        nearSum  += s.rgb * w;
+                        float w = cover * areaNorm * pupilW * profNear;
+                        nearSum  += s.rgb * (w * nearChW);
                         nearW    += w;
                         nearHits += cover * pupilW * saturate(-s.a * 0.35);
                     }
@@ -160,19 +162,10 @@ void main() {
         }
     }
 
-    vec3 outFar = vec3(
-        (farW.r > 1.0e-5) ? (farSum.r / farW.r) : center.r,
-        (farW.g > 1.0e-5) ? (farSum.g / farW.g) : center.g,
-        (farW.b > 1.0e-5) ? (farSum.b / farW.b) : center.b
-    );
+    vec3 outFar  = (farW  > 1.0e-5) ? max(farSum  / farW,  vec3(0.0)) : center.rgb;
+    vec3 outNear = (nearW > 1.0e-5) ? max(nearSum / nearW, vec3(0.0)) : vec3(0.0);
 
-    vec3 outNear = vec3(
-        (nearW.r > 1.0e-5) ? (nearSum.r / nearW.r) : 0.0,
-        (nearW.g > 1.0e-5) ? (nearSum.g / nearW.g) : 0.0,
-        (nearW.b > 1.0e-5) ? (nearSum.b / nearW.b) : 0.0
-    );
-
-    float nearAlpha = (nearW.g > 1.0e-5 && totalTaps > 0.5) ? saturate((nearHits / totalTaps) * 2.25) : 0.0;
+    float nearAlpha = (nearW > 1.0e-5 && totalTaps > 0.5) ? saturate((nearHits / totalTaps) * 2.25) : 0.0;
     if (centerCoC < -1.5) nearAlpha = max(nearAlpha, saturate((-centerCoC - 1.0) * 0.35));
 
     imageStore(i_far,  h, vec4(outFar, max(centerCoC, 0.0)));

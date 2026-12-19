@@ -136,7 +136,8 @@ float4 getRTWaterReflection(PS_INPUT IN, float3 surfaceNormal, float3 eyeDir, fl
     float2 uvBaseC = clamp(uvBase, uvLo, uvHi);
     float2 chosenUV = uvC;
     float4 s = tex2Dlod(TESR_ReflectionsBuffer, float4(chosenUV, 0.0, 0.0));
-    [branch] if (s.a > validWaterMax) {
+    bool baseInvalid = (s.a > validWaterMax);
+    [branch] if (baseInvalid) {
         float2 uvMid = lerp(uvC, uvBaseC, 0.5);
         float4 sMid = tex2Dlod(TESR_ReflectionsBuffer, float4(uvMid, 0.0, 0.0));
         if (sMid.a <= validWaterMax) { chosenUV = uvMid; s = sMid; }
@@ -146,13 +147,15 @@ float4 getRTWaterReflection(PS_INPUT IN, float3 surfaceNormal, float3 eyeDir, fl
         }
     }
 
-    // 4-neighbor bilinear fringe guard + nearest symmetric ring valid-water occluder fill
-    const float2 fringeStep = float2(0.0025, 0.0025);
-    bool needFill = (s.a > validWaterMax)
-        || (tex2Dlod(TESR_ReflectionsBuffer, float4(clamp(chosenUV + float2( fringeStep.x, 0.0), uvLo, uvHi), 0.0, 0.0)).a > validWaterMax)
-        || (tex2Dlod(TESR_ReflectionsBuffer, float4(clamp(chosenUV + float2(-fringeStep.x, 0.0), uvLo, uvHi), 0.0, 0.0)).a > validWaterMax)
-        || (tex2Dlod(TESR_ReflectionsBuffer, float4(clamp(chosenUV + float2(0.0,  fringeStep.y), uvLo, uvHi), 0.0, 0.0)).a > validWaterMax)
-        || (tex2Dlod(TESR_ReflectionsBuffer, float4(clamp(chosenUV + float2(0.0, -fringeStep.y), uvLo, uvHi), 0.0, 0.0)).a > validWaterMax);
+    // 4-neighbor bilinear fringe guard (skipped when base sample is already valid or ring fill is already required) + nearest symmetric ring valid-water occluder fill
+    bool needFill = (s.a > validWaterMax);
+    [branch] if (!needFill && baseInvalid) {
+        const float2 fringeStep = float2(0.0025, 0.0025);
+        needFill = (tex2Dlod(TESR_ReflectionsBuffer, float4(clamp(chosenUV + float2( fringeStep.x, 0.0), uvLo, uvHi), 0.0, 0.0)).a > validWaterMax)
+            || (tex2Dlod(TESR_ReflectionsBuffer, float4(clamp(chosenUV + float2(-fringeStep.x, 0.0), uvLo, uvHi), 0.0, 0.0)).a > validWaterMax)
+            || (tex2Dlod(TESR_ReflectionsBuffer, float4(clamp(chosenUV + float2(0.0,  fringeStep.y), uvLo, uvHi), 0.0, 0.0)).a > validWaterMax)
+            || (tex2Dlod(TESR_ReflectionsBuffer, float4(clamp(chosenUV + float2(0.0, -fringeStep.y), uvLo, uvHi), 0.0, 0.0)).a > validWaterMax);
+    }
     [branch] if (needFill) {
         static const float kRings[4] = { 0.006, 0.016, 0.034, 0.062 };
         static const float2 kDirs[8] = {

@@ -467,9 +467,11 @@ namespace {
 		static constexpr UInt32 kMask = kCap - 1u;
 		struct Slot { const void* key; UInt32 gen; };
 		std::vector<Slot> slots;
-		UInt32 gen = 0u;
+		UInt32 gen   = 0u;
+		UInt32 count = 0u;
 
 		void Clear() {
+			count = 0u;
 			if (slots.empty()) return;
 			if (++gen == 0u) {
 				gen = 1u;
@@ -477,22 +479,33 @@ namespace {
 			}
 		}
 
-		void Insert(const void* p) {
-			if (!p) return;
+		bool CanInsert(const void* p) const {
+			if (!p) return false;
+			return count < kCap || Contains(p);
+		}
+
+		bool Insert(const void* p) {
+			if (!p) return false;
 			if (slots.empty()) {
 				slots.assign(kCap, { nullptr, 0u });
 				gen = 1u;
 			}
+			if (count >= kCap) return Contains(p);
 			UInt32 idx = HashPtr32(p) & kMask;
 			for (UInt32 step = 0u; step < kCap; step++) {
 				Slot& s = slots[idx];
-				if (s.gen != gen || s.key == p) {
+				if (s.gen != gen) {
 					s.key = p;
 					s.gen = gen;
-					return;
+					count++;
+					return true;
+				}
+				if (s.key == p) {
+					return true;
 				}
 				idx = (idx + 1u) & kMask;
 			}
+			return false;
 		}
 
 		bool Contains(const void* p) const {
@@ -743,6 +756,7 @@ namespace {
 		Logger::Log("UNOFFICIAL GpuDrivenWorld: ResetGrassTuftPool (tufts=%u/%u patches=%u)",
 			sGrassTuftCursor, kMaxGrassTufts, (unsigned)sGrassPatchCache.size());
 		sGrassPatchCache.clear();
+		sGrassNormalTexSlots.clear();
 		sGrassTuftCursor = 0u;
 	}
 
@@ -2345,7 +2359,7 @@ namespace {
 		NiSourceTexture* normTex = (tex[1] && *tex[1])
 			? *tex[1]
 			: *(NiSourceTexture* const*)((fl0 & 0x80u) ? kDefaultNormalGloss : kDefaultNormalMap);
-		if (normTex) RegisterSourceTexture(normTex, normSlot);
+		if (normTex && !RegisterSourceTexture(normTex, normSlot)) return FailPass(FbTexReg);
 
 		UINT glowSlot = 0;
 		if (tex[2] && *tex[2]) {
@@ -2450,8 +2464,10 @@ namespace {
 		}
 		inst.matParams2[3] = matInfo.roughMax;
 
-		// Mark claimed object in DeferredRenderer right before committing instance so no early return leaves it marked
+		// Verify sClaimedPasses has capacity BEFORE marking DeferredRenderer so overflow never leaves g marked or double-drawn
+		if (!sClaimedPasses.CanInsert(pass)) return FailPass(FbCapOrMark);
 		if (!DeferredRenderer::Marked(g, true)) return FailPass(FbCapOrMark);
+		if (!sClaimedPasses.Insert(pass)) return FailPass(FbCapOrMark);
 		if (DeferredRenderer::PlainOf)
 			*DeferredRenderer::PlainOf = !isSpecular && !DeferredRenderer::SheenCompiled();
 		if (!isSkinned && hangsOnSkeleton && NoteRigidMotionOf)
@@ -2497,7 +2513,6 @@ namespace {
 			sSkinnedParts += skinPrep.partCount;
 		}
 
-		sClaimedPasses.Insert(pass);
 		sClaimedCount++;
 		if (hasSun) sHasSunClaimed = true;
 		if (outerCovered) OuterRingLod::NotifyNearRefDrawn(outerRefFid);
@@ -2803,25 +2818,71 @@ static void SweepIdleSourceSlots() {
 	if (!sAssetExt || (UInt32)(sNowMs - sLastSlotSweepMs) < kSlotSweepEveryMs) return;
 	sLastSlotSweepMs = sNowMs;
 	if (sOrphanSlots.empty() && sSourceTexSlots.empty()) return;
-	std::unordered_map<UINT, UInt32> inUse; // slot -> live owners
-	inUse.reserve(sSourceTexSlots.size() + sGrassNormalTexSlots.size());
-	for (const auto& kv : sSourceTexSlots) if (kv.second.slot) inUse[kv.second.slot]++;
-	for (const auto& kv : sGrassNormalTexSlots) if (kv.second) inUse[kv.second] += 1000u; // never returned from here
+
+	bool anyIdle = !sOrphanSlots.empty();
+	if (!anyIdle) {
+		for (const auto& kv : sSourceTexSlots) {
+			if ((UInt32)(sNowMs - kv.second.lastUseMs) >= kSlotIdleMs) {
+				anyIdle = true;
+				break;
+			}
+		}
+		if (!anyIdle) return;
+	}
+
+	static std::vector<UINT> sSweepSlots;
+	static std::vector<UINT> sSweepGrassSlots;
+	static std::vector<std::pair<UINT, UInt32>> sSweepRefCounts;
+
+	sSweepSlots.clear();
+	if (sSweepSlots.capacity() < sSourceTexSlots.size()) sSweepSlots.reserve(sSourceTexSlots.size());
+	for (const auto& kv : sSourceTexSlots) {
+		if (kv.second.slot) sSweepSlots.push_back(kv.second.slot);
+	}
+	std::sort(sSweepSlots.begin(), sSweepSlots.end());
+
+	sSweepRefCounts.clear();
+	if (sSweepRefCounts.capacity() < sSweepSlots.size()) sSweepRefCounts.reserve(sSweepSlots.size());
+	for (UINT slot : sSweepSlots) {
+		if (!sSweepRefCounts.empty() && sSweepRefCounts.back().first == slot)
+			sSweepRefCounts.back().second++;
+		else
+			sSweepRefCounts.emplace_back(slot, 1u);
+	}
+
+	sSweepGrassSlots.clear();
+	if (sSweepGrassSlots.capacity() < sGrassNormalTexSlots.size()) sSweepGrassSlots.reserve(sGrassNormalTexSlots.size());
+	for (const auto& kv : sGrassNormalTexSlots) {
+		if (kv.second) sSweepGrassSlots.push_back(kv.second);
+	}
+	std::sort(sSweepGrassSlots.begin(), sSweepGrassSlots.end());
+
+	auto findRefCount = [&](UINT slot) -> std::pair<UINT, UInt32>* {
+		auto it = std::lower_bound(sSweepRefCounts.begin(), sSweepRefCounts.end(), slot,
+			[](const std::pair<UINT, UInt32>& a, UINT b) { return a.first < b; });
+		if (it != sSweepRefCounts.end() && it->first == slot) return &(*it);
+		return nullptr;
+	};
+	auto isGrassSlot = [&](UINT slot) -> bool {
+		return std::binary_search(sSweepGrassSlots.begin(), sSweepGrassSlots.end(), slot);
+	};
+
 	size_t done = 0u;
 	while (!sOrphanSlots.empty() && done < kSlotSweepMax) {
 		const UINT slot = sOrphanSlots.back();
 		sOrphanSlots.pop_back();
-		if (inUse.count(slot)) continue; // re-issued to a live texture since: not ours to free
+		if (isGrassSlot(slot)) continue;
+		if (auto* rc = findRefCount(slot); rc && rc->second > 0u) continue; // re-issued to a live texture since: not ours to free
 		sAssetExt->UnregisterBindlessSlot(slot);
 		done++;
 	}
 	for (auto it = sSourceTexSlots.begin(); it != sSourceTexSlots.end() && done < kSlotSweepMax; ) {
 		const SourceSlotEntry e = it->second;
 		if ((UInt32)(sNowMs - e.lastUseMs) < kSlotIdleMs) { ++it; continue; }
-		auto u = inUse.find(e.slot);
-		const bool shared = e.slot && u != inUse.end() && u->second > 1u;
+		auto* rc = e.slot ? findRefCount(e.slot) : nullptr;
+		const bool shared = e.slot && (isGrassSlot(e.slot) || (rc && rc->second > 1u));
 		it = sSourceTexSlots.erase(it);
-		if (e.slot && u != inUse.end()) u->second--;
+		if (rc && rc->second > 0u) rc->second--;
 		if (!e.slot || shared) continue;
 		sAssetExt->UnregisterBindlessSlot(e.slot);
 		done++;
@@ -2940,7 +3001,7 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 	TESObjectCELL* cell = Player ? Player->parentCell : nullptr;
 	const uint32_t curOuterGen = OuterRingLod::GetShadowGeneration();
 	if (sGeoClaimCacheRev != sSettingsRev || sGeoClaimCacheOuterGen != curOuterGen ||
-	    (sInnerFrameSeq % 60u) == 0u || cell != sLastCell || sGeoClaimCache.size() > 8192u) {
+	    cell != sLastCell || sGeoClaimCache.size() > 8192u) {
 		sGeoClaimCache.clear();
 		sGeoClaimCacheRev = sSettingsRev;
 		sGeoClaimCacheOuterGen = curOuterGen;
@@ -3086,12 +3147,12 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 						batch.texAndTufts[2] = patch.tuftOffset;
 						batch.texAndTufts[3] = patch.tuftCount;
 
+						if (!sClaimedGrassPasses.Insert(pass)) { sGrassFallback++; continue; }
 						const float dcx = patch.center[0] - (float)sCamOrigin[0];
 						const float dcy = patch.center[1] - (float)sCamOrigin[1];
 						const float dcz = patch.center[2] - (float)sCamOrigin[2];
 						sGrassBatches.push_back(batch);
 						sGrassBatchDistSq.push_back(dcx * dcx + dcy * dcy + dcz * dcz);
-						sClaimedGrassPasses.Insert(pass);
 						sGrassClaimed++;
 						sGrassTufts += patch.tuftCount;
 						sGrassMaxBatchTufts = (std::max)(sGrassMaxBatchTufts, patch.tuftCount);
@@ -3369,8 +3430,9 @@ void RenderWorld(IDirect3DDevice9* dev) {
 
 	frame.misc2[0] = 1.0f;
 	frame.misc2[1] = pbr && pbr->Constants.Data.y > 0.0f ? pbr->Constants.Data.y : 1.0f;
-	const bool runTwoPass = hasNear && TwoPass && reversed && prevHiz.active && TheTextureManager && TheTextureManager->DepthTexture && (instCount >= 32u);
-	if (!runTwoPass) frame.hizOrigin[3] = 0.0f;
+	const bool usePrevHiz = hasNear && reversed && prevHiz.active && (instCount >= 32u);
+	const bool runTwoPass = usePrevHiz && TwoPass && TheTextureManager && TheTextureManager->DepthTexture;
+	frame.hizOrigin[3] = usePrevHiz ? 1.0f : 0.0f;
 	frame.misc2[2] = runTwoPass ? 1.0f : 0.0f;
 	frame.misc2[3] = (float)kMaxInstances;
 
@@ -3529,6 +3591,7 @@ void RenderWorld(IDirect3DDevice9* dev) {
 		}
 	};
 
+	bool submittedDraws = false;
 	if (hasNear) {
 		if (!UploadBufferChunked(ext, sFrameBuf, 0, &frame, sizeof(frame)) ||
 			!UploadBufferChunked(ext, sInstanceBuf, 0, sInstances.data(), instCount * sizeof(GpuWorldInstance)) ||
@@ -3551,23 +3614,14 @@ void RenderWorld(IDirect3DDevice9* dev) {
 			ext->Dispatch(&dd);
 		}
 
-		UINT opBackCount = 0u, opTwoCount = 0u, alBackCount = 0u, alTwoCount = 0u;
-		for (const GpuWorldInstance& inst : sInstances) {
-			const bool twoSided     = (inst.geom[3] & kFlagTwoSided) != 0u;
-			const bool needsDiscard = ((inst.geom[3] & kFlagAlphaTest) != 0u) || (fabsf(inst.bmax[3]) < 0.999f);
-			if (needsDiscard) {
-				if (twoSided) alTwoCount++; else alBackCount++;
-			} else {
-				if (twoSided) opTwoCount++; else opBackCount++;
-			}
-		}
-
-		// Pass 1 draw (opaque Early-Z before alpha-tested cutouts)
+		// Pass 1 draw (opaque Early-Z before alpha-tested cutouts); GpuWorldCull clamps counts[slot] <= kMaxInstances
+		const UINT capDraws = (std::min<UINT>)(instCount, kMaxInstances);
 		const UInt32 push1[4] = { 1u, 0u, 0u, 0u };
 		drawDesc.pPushData    = push1;
 		drawDesc.PushDataSize = sizeof(push1);
-		emitPassDraws(sDrawOpaquePipe, 0u, 0u, opBackCount, 1u, 1u, opTwoCount);
-		emitPassDraws(sDrawPipe,       4u, 8u, alBackCount, 5u, 9u, alTwoCount);
+		emitPassDraws(sDrawOpaquePipe, 0u, 0u, capDraws, 1u, 1u, capDraws);
+		emitPassDraws(sDrawPipe,       4u, 8u, capDraws, 5u, 9u, capDraws);
+		submittedDraws = true;
 
 		// Pass 2: resolve current depth -> build mid-frame Hi-Z -> recover disoccluded -> draw
 		if (runTwoPass) {
@@ -3626,8 +3680,8 @@ void RenderWorld(IDirect3DDevice9* dev) {
 			const UInt32 push2[4] = { 2u, 0u, 0u, 0u };
 			drawDesc.pPushData    = push2;
 			drawDesc.PushDataSize = sizeof(push2);
-			emitPassDraws(sDrawOpaquePipe, 2u, 3u,  opBackCount, 3u, 4u,  opTwoCount);
-			emitPassDraws(sDrawPipe,       6u, 10u, alBackCount, 7u, 11u, alTwoCount);
+			emitPassDraws(sDrawOpaquePipe, 2u, 3u,  capDraws, 3u, 4u,  capDraws);
+			emitPassDraws(sDrawPipe,       6u, 10u, capDraws, 7u, 11u, capDraws);
 		}
 
 		// Queue non-blocking async readback of GPU cull counters before outer ring reuses sCountBuf
@@ -3692,10 +3746,14 @@ void RenderWorld(IDirect3DDevice9* dev) {
 					const UINT capDraws = (std::min<UINT>)(outerTotal, kMaxInstances);
 					emitPassDraws(sOuterDrawOpaquePipe, 0u, 0u, capDraws, 1u, 1u, capDraws);
 					emitPassDraws(sOuterDrawPipe,       4u, 8u, capDraws, 5u, 9u, capDraws);
+					submittedDraws = true;
 				}
 			}
 		}
 	}
+
+	if (submittedDraws)
+		TAAEffect::NoteGpuWorldDraw(activeW, activeH);
 
 	// Notify CapturedNormals that all three G-buffer targets were populated cleanly
 	CapturedNormals::Drawn         = true;
@@ -4418,7 +4476,9 @@ void RenderReflCubePass(
 	UInt32 fallbackCount = 0u;
 	UInt32 fbVt = 0u, fbSkin = 0u, fbNoPpl = 0u, fbTex = 0u, fbMesh = 0u, fbCap = 0u;
 
-	auto processPass = [&](RenderPass* pass, bool forceAlpha, bool expectSkinned) {
+	static std::vector<NiGeometry*> sReflClaimedScratch[3];
+	auto processPass = [&](int passIdx, RenderPass* pass, bool forceAlpha, bool expectSkinned) {
+		sReflClaimedScratch[passIdx].clear();
 		if (!pass || pass->GeometryList.empty()) return;
 		sShadowPopScratch.clear();
 		sShadowKeepScratch.clear();
@@ -4499,7 +4559,10 @@ void RenderReflCubePass(
 			const bool drawCw   = stencil && stencil->GetDrawMode() == NiStencilProperty::DRAW_CW;
 
 			if (!isSkinned) {
-				if (instBase + (UInt32)sShadowInstScratch.size() + 1u > kMaxShadowInstances) {
+				const UInt32 curInds = (UInt32)(sShadowIndBuckets[0].size() + sShadowIndBuckets[1].size() +
+					sShadowIndBuckets[2].size() + sShadowIndBuckets[3].size());
+				if (instBase + (UInt32)sShadowInstScratch.size() + 1u > kMaxShadowInstances ||
+					sShadowIndCursor + curInds + 1u > kMaxShadowInstances) {
 					sShadowKeepScratch.push_back(g);
 					fallbackCount++;
 					fbCap++;
@@ -4547,13 +4610,17 @@ void RenderReflCubePass(
 				const UInt32 globalInstIdx = instBase + (UInt32)sShadowInstScratch.size();
 				sShadowInstScratch.push_back(inst);
 				sShadowIndBuckets[bucket].push_back({ mesh->indexCount, 1u, mesh->firstIndex, (SInt32)mesh->vertexOffset, globalInstIdx });
+				sReflClaimedScratch[passIdx].push_back(g);
 				claimedCount++;
 			} else {
 				const int bucket = (wantAlpha ? 2 : 0) + ((twoSided || drawBoth || drawCw) ? 1 : 0);
+				const UInt32 curInds = (UInt32)(sShadowIndBuckets[0].size() + sShadowIndBuckets[1].size() +
+					sShadowIndBuckets[2].size() + sShadowIndBuckets[3].size());
 				auto cachedIt = sFrameShadowSkinCache.find(skin);
 				if (cachedIt != sFrameShadowSkinCache.end()) {
 					const CachedShadowSkin& cs = cachedIt->second;
-					if (instBase + (UInt32)sShadowInstScratch.size() + cs.partCount > kMaxShadowInstances) {
+					if (instBase + (UInt32)sShadowInstScratch.size() + cs.partCount > kMaxShadowInstances ||
+						sShadowIndCursor + curInds + cs.partCount > kMaxShadowInstances) {
 						sShadowKeepScratch.push_back(g);
 						fallbackCount++;
 						fbCap++;
@@ -4570,6 +4637,7 @@ void RenderReflCubePass(
 						sShadowInstScratch.push_back(inst);
 						sShadowIndBuckets[bucket].push_back({ cs.meshes[i]->indexCount, 1u, cs.meshes[i]->firstIndex, (SInt32)cs.meshes[i]->vertexOffset, globalInstIdx });
 					}
+					sReflClaimedScratch[passIdx].push_back(g);
 					claimedCount++;
 					continue;
 				}
@@ -4584,6 +4652,7 @@ void RenderReflCubePass(
 					continue;
 				}
 				if (instBase + (UInt32)sShadowInstScratch.size() + skinPrep.partCount > kMaxShadowInstances ||
+					sShadowIndCursor + curInds + skinPrep.partCount > kMaxShadowInstances ||
 					boneBase + (UInt32)(sShadowBoneScratch.size() / 12u) + skinPrep.totalBones > kMaxShadowBones) {
 					sShadowKeepScratch.push_back(g);
 					fallbackCount++;
@@ -4629,6 +4698,7 @@ void RenderReflCubePass(
 					sShadowIndBuckets[bucket].push_back({ pm->indexCount, 1u, pm->firstIndex, (SInt32)pm->vertexOffset, globalInstIdx });
 				}
 				sPendingShadowSkins.emplace_back(skin, newCached);
+				sReflClaimedScratch[passIdx].push_back(g);
 				claimedCount++;
 			}
 		}
@@ -4637,9 +4707,23 @@ void RenderReflCubePass(
 			pass->GeometryList.push(*it);
 	};
 
-	processPass(opaquePass,  false, false);
-	processPass(alphaPass,   true,  false);
-	processPass(skinnedPass, false, true);
+	processPass(0, opaquePass,  false, false);
+	processPass(1, alphaPass,   true,  false);
+	processPass(2, skinnedPass, false, true);
+
+	auto restoreClaimedRefl = [&]() {
+		RenderPass* passes[3] = { opaquePass, alphaPass, skinnedPass };
+		for (int p = 0; p < 3; p++) {
+			if (!passes[p]) continue;
+			for (auto it = sReflClaimedScratch[p].rbegin(); it != sReflClaimedScratch[p].rend(); ++it)
+				passes[p]->GeometryList.push(*it);
+			sReflClaimedScratch[p].clear();
+		}
+		sShadowInstScratch.clear();
+		sShadowBoneScratch.clear();
+		sPendingShadowSkins.clear();
+		for (auto& b : sShadowIndBuckets) b.clear();
+	};
 
 	UINT bucketOffset[4] = {};
 	UINT bucketCount[4]  = {};
@@ -4751,11 +4835,20 @@ void RenderReflCubePass(
 				}
 			}
 		} else {
+			restoreClaimedRefl();
 			static bool sWarnedReflUpload = false;
 			if (!sWarnedReflUpload) {
 				sWarnedReflUpload = true;
-				Logger::Log("[WARNING] GpuDrivenWorld: ReflCube buffer upload failed");
+				Logger::Log("[WARNING] GpuDrivenWorld: ReflCube buffer upload failed, falling back to D3D9");
 			}
+		}
+	} else if (totalCmds > 0u) {
+		restoreClaimedRefl();
+		static bool sWarnedReflCap = false;
+		if (!sWarnedReflCap) {
+			sWarnedReflCap = true;
+			Logger::Log("[WARNING] GpuDrivenWorld: ReflCube indirect capacity reached (%u + %u > %u), falling back to D3D9",
+				sShadowIndCursor, totalCmds, kMaxShadowInstances);
 		}
 	}
 }
@@ -5146,6 +5239,8 @@ void RenderGrassCards(IDirect3DDevice9* dev) {
 		drawDesc.MaxDrawCount   = sGrassTwoBatches;
 		hrDraw1 = sBindless->DrawBindlessIndirectCount(&drawDesc);
 	}
+	if ((sGrassBackBatches > 0u && SUCCEEDED(hrDraw0)) || (sGrassTwoBatches > 0u && SUCCEEDED(hrDraw1)))
+		TAAEffect::NoteGpuWorldDraw(activeW, activeH);
 
 	if (wantStats) {
 		if (SUCCEEDED(sReadback->CopyToReadback(sGrassCountRb, 0, sGrassCountBuf, 0, kGrassStatsBytes)))
@@ -5226,6 +5321,7 @@ void OnFrameEnd() {
 
 void ReleaseResources() {
 	Active = false;
+	sOuterTickedThisFrame = false;
 	sGrassActive = false;
 	sGrassAllClaimed = false;
 	sGrassUploadedThisFrame = false;

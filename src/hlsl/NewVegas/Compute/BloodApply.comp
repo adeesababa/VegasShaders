@@ -794,7 +794,7 @@ void main() {
         const float eLum = dot(E, vec3(0.2126, 0.7152, 0.0722));
         float dirG = 0.0, dirP = 0.0;
         if (sunUp) {
-            const vec3 L = normalize(cb.sunDir.xyz);
+            const vec3 L = normalize(cb.sunDir.xyz + vec3(0.0, 0.0, 1.0e-6));
             const float sl = dot(max(cb.sunColor.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)) * sunShadow;
             dirG += sl * saturate(dot(normalize(N), L));
             dirP += sl * saturate(dot(Nw, L));
@@ -847,7 +847,7 @@ void main() {
         const float gloss = film * cover * cb.sheen.x * mix(1.0, 0.45, age);
         vec3 spec = vec3(0.0);
         if (sunUp) {
-            const vec3 L = normalize(cb.sunDir.xyz);
+            const vec3 L = normalize(cb.sunDir.xyz + vec3(0.0, 0.0, 1.0e-6));
             if (dot(Nw, L) > 0.0) {
                 const float s = WetGgx(Nw, V, L, NdotV, a2c) + 0.35 * WetGgx(Nw, V, L, NdotV, a2b);
                 spec += max(cb.sunColor.rgb, vec3(0.0)) * (s * sunShadow);

@@ -231,10 +231,14 @@ struct EditorState {
 	std::string             loadedRmaosPath;
 	CpuRgbaImage            baseFull;
 	CpuRgbaImage            basePreview; // max 256x256 for zero-lag live dragging
+	uint64_t                basePreviewGen = 0;
 	struct PreviewGpuEntry {
 		IDirect3DTexture9* tex = nullptr;
 		uint32_t           w = 0;
 		uint32_t           h = 0;
+		uint64_t           uploadedBaseGen = 0;
+		RmaosParams        uploadedParams;
+		bool               uploadedValid = false;
 	};
 	std::unordered_map<std::string, PreviewGpuEntry> previewGpuByPath;
 	std::unordered_set<std::string> livePreviewPaths;
@@ -716,6 +720,7 @@ void AcquireBaseRmaos(const TargetPart& part) {
 	const uint32_t pw = (std::min)(S.baseFull.width, 256u);
 	const uint32_t ph = (std::min)(S.baseFull.height, 256u);
 	DownsampleBox(S.baseFull, pw, ph, S.basePreview);
+	++S.basePreviewGen;
 	// Measured on the full map (min / max too: the preview's averaging would narrow the range), every pixel up to ~1M.
 	const size_t fullPx = (size_t)S.baseFull.width * S.baseFull.height;
 	sBaseStats = S.baseFull.valid() ? MeasureRmaos(S.baseFull.rgba.data(), fullPx, (std::max)((size_t)1, fullPx / (size_t)1048576u)) : RmaosStats();
@@ -754,6 +759,18 @@ void ReleasePreviewGpuFor(const std::string& normPath) {
 	S.previewGpuByPath.erase(it);
 }
 
+bool RmaosGradeParamsEqual(const RmaosParams& a, const RmaosParams& b) {
+	return a.uniformOverride == b.uniformOverride &&
+		a.roughScale == b.roughScale &&
+		a.roughBias == b.roughBias &&
+		a.roughMin == b.roughMin &&
+		a.roughMax == b.roughMax &&
+		a.metalScale == b.metalScale &&
+		a.metalBias == b.metalBias &&
+		a.aoStrength == b.aoStrength &&
+		a.specF0Scale == b.specF0Scale;
+}
+
 void UpdateLiveRmaosPreview(const std::string& normPath) {
 	if (normPath.empty() || !TheRenderManager || !TheRenderManager->device) return;
 	if (S.loadedRmaosPath != normPath || !S.basePreview.valid()) {
@@ -773,23 +790,29 @@ void UpdateLiveRmaosPreview(const std::string& normPath) {
 			return;
 		pe.w = w;
 		pe.h = h;
+		pe.uploadedValid = false;
 	}
 
-	std::vector<uint8_t> graded;
-	GradeRgba(S.basePreview, S.rmaosParams, graded);
-	D3DLOCKED_RECT lr = {};
-	if (SUCCEEDED(pe.tex->LockRect(0, &lr, nullptr, 0)) && lr.pBits) {
-		for (uint32_t y = 0; y < h; ++y) {
-			uint32_t* dst = (uint32_t*)((uint8_t*)lr.pBits + y * (size_t)lr.Pitch);
-			const uint8_t* src = graded.data() + (size_t)y * w * 4u;
-			for (uint32_t x = 0; x < w; ++x) {
-				dst[x] = ((uint32_t)src[x * 4 + 3] << 24) |
-				         ((uint32_t)src[x * 4 + 0] << 16) |
-				         ((uint32_t)src[x * 4 + 1] << 8)  |
-				         ((uint32_t)src[x * 4 + 2]);
+	if (!pe.uploadedValid || pe.uploadedBaseGen != S.basePreviewGen || !RmaosGradeParamsEqual(pe.uploadedParams, S.rmaosParams)) {
+		std::vector<uint8_t> graded;
+		GradeRgba(S.basePreview, S.rmaosParams, graded);
+		D3DLOCKED_RECT lr = {};
+		if (SUCCEEDED(pe.tex->LockRect(0, &lr, nullptr, 0)) && lr.pBits) {
+			for (uint32_t y = 0; y < h; ++y) {
+				uint32_t* dst = (uint32_t*)((uint8_t*)lr.pBits + y * (size_t)lr.Pitch);
+				const uint8_t* src = graded.data() + (size_t)y * w * 4u;
+				for (uint32_t x = 0; x < w; ++x) {
+					dst[x] = ((uint32_t)src[x * 4 + 3] << 24) |
+					         ((uint32_t)src[x * 4 + 0] << 16) |
+					         ((uint32_t)src[x * 4 + 1] << 8)  |
+					         ((uint32_t)src[x * 4 + 2]);
+				}
 			}
+			pe.tex->UnlockRect(0);
+			pe.uploadedBaseGen = S.basePreviewGen;
+			pe.uploadedParams = S.rmaosParams;
+			pe.uploadedValid = true;
 		}
-		pe.tex->UnlockRect(0);
 	}
 
 	MaterialEditorBridge::SetLiveRmaosPreview(normPath, pe.tex);
@@ -1540,9 +1563,19 @@ void DrawRmaosTunerTab(const TargetPart& part) {
 		ImGui::Text("This map: roughness %.2f (%.2f - %.2f), metalness %.2f (%.2f - %.2f), AO %.2f, specular %.2f",
 			sBaseStats.rMean, sBaseStats.rMin, sBaseStats.rMax, sBaseStats.mMean, sBaseStats.mMin, sBaseStats.mMax, sBaseStats.aoMean, sBaseStats.specMean);
 		if (S.basePreview.valid()) {
-			static std::vector<uint8_t> graded;
-			GradeRgba(S.basePreview, S.rmaosParams, graded);
-			const RmaosStats g = MeasureRmaos(graded.data(), (size_t)S.basePreview.width * S.basePreview.height, 1);
+			static uint64_t sStatsBaseGen = 0;
+			static RmaosParams sStatsParams;
+			static RmaosStats sStatsCached;
+			static bool sStatsValid = false;
+			if (!sStatsValid || sStatsBaseGen != S.basePreviewGen || !RmaosGradeParamsEqual(sStatsParams, S.rmaosParams)) {
+				static std::vector<uint8_t> graded;
+				GradeRgba(S.basePreview, S.rmaosParams, graded);
+				sStatsCached = MeasureRmaos(graded.data(), (size_t)S.basePreview.width * S.basePreview.height, 1);
+				sStatsBaseGen = S.basePreviewGen;
+				sStatsParams = S.rmaosParams;
+				sStatsValid = true;
+			}
+			const RmaosStats& g = sStatsCached;
 			ImGui::TextDisabled("With these settings: roughness %.2f (%.2f - %.2f), metalness %.2f (%.2f - %.2f), AO %.2f, specular %.2f",
 				g.rMean, g.rMin, g.rMax, g.mMean, g.mMin, g.mMax, g.aoMean, g.specMean);
 		}

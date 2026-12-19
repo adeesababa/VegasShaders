@@ -319,21 +319,19 @@ float4 main(PS_IN IN, out float depth : DEPTH DS_SKIN_SPEC_OUT) : COLOR0 {
 
     // The position: the exact linear view z (DeferredDepth 2) where this frame has it, else COLOR3's camera distance (a half float).
     const float3 ray = DD_CAMERA_RELATIVE_Z(DD, IN.vpos, 1.0f);	// forward component 1
+    const float storedZ = normals.b * rsqrt(dot(ray, ray));
+    // Depth-tested at the G-buffer's surface, a little nearer (as DeferredLamps.hlsl): computed from storedZ BEFORE
+    // linearZ refinement so whatever was drawn nearer without writing the G-buffer (hair, visored helmets) is rejected.
+    depth = saturate(DS_Depth.x + DS_Depth.y / max(storedZ * (1.0f - DS_Depth.z) - DS_Depth.w, 1.0f));
 #if defined(DS_DEPTH_AGREE) && DS_DEPTH_AGREE
     // UNOFFICIAL 2026-11-14 DeferredDistant (core/DeferredDistant.h; DeferredSun.h defines it with the switch on): the exact view z only where it
-    // agrees with COLOR3's half-float distance (1 / 512 of it + half a unit: the depth buffer's surface IS the G-buffer's). Where something that
-    // writes no G-buffer was drawn nearer (hair; the distant trees over the far land, now in the G-buffer) the depth copy holds THAT surface: lit
-    // from it, the depth test below passed and the G-buffer's surface was lit onto it; the G-buffer's own distance keeps the test refusing it.
-    const float storedZ = normals.b * rsqrt(dot(ray, ray));
+    // agrees with COLOR3's half-float distance (FP16-matched: the depth buffer's surface IS the G-buffer's).
     const float linearZ = DD_LINEAR_VIEW_Z(DD, TESR_DeferredDepthLinear, IN.vpos);
-    const float viewZ = DS_Ctrl.y > 0.5f && abs(linearZ - storedZ) <= storedZ * (1.0f / 512.0f) + 0.5f ? linearZ : storedZ;
+    const float viewZ = DS_Ctrl.y > 0.5f && abs(linearZ - storedZ) <= storedZ * 0.0012f + 0.04f ? linearZ : storedZ;
 #else
-    const float viewZ = DS_Ctrl.y > 0.5f ? DD_LINEAR_VIEW_Z(DD, TESR_DeferredDepthLinear, IN.vpos) : normals.b * rsqrt(dot(ray, ray));
+    const float viewZ = DS_Ctrl.y > 0.5f ? DD_LINEAR_VIEW_Z(DD, TESR_DeferredDepthLinear, IN.vpos) : storedZ;
 #endif
     const float3 P = ray * viewZ;
-    // Depth-tested at the G-buffer's surface, a little nearer (as DeferredLamps.hlsl): whatever was drawn nearer without writing the
-    // G-buffer (hair) is not lit as the surface behind it.
-    depth = saturate(DS_Depth.x + DS_Depth.y / max(viewZ * (1.0f - DS_Depth.z) - DS_Depth.w, 1.0f));
 
     const float3 V = -normalize(P);
     float bumped;

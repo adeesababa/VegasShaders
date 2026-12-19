@@ -512,19 +512,26 @@ bool RenderRect::ScreenShaped(unsigned w, unsigned h) {
 
 void RenderRect::ApplyViewport(IDirect3DDevice9* Device) {
 	ShaderManager* sm = TheShaderManager;
-	if (!On) return;	// off: nothing at all (the frame exactly as before)
-	IDirect3DSurface9* target = nullptr;
-	D3DSURFACE_DESC desc = {};
-	const bool got = SUCCEEDED(Device->GetRenderTarget(0, &target)) && target && SUCCEEDED(target->GetDesc(&desc));
-	if (target) target->Release();
-	if (!got || !ScreenShaped(desc.Width, desc.Height)) {
-		// a whole-target pass: only undo our own quad (a caller's own vertex buffer stays bound)
+	auto restoreFullQuad = [&]() {
+		if (!sm || !sm->FrameVertexRect) return;
 		IDirect3DVertexBuffer9* bound = nullptr;
 		UINT offset = 0, stride = 0;
 		if (SUCCEEDED(Device->GetStreamSource(0, &bound, &offset, &stride)) && bound) {
 			if (bound == sm->FrameVertexRect) Device->SetStreamSource(0, sm->FrameVertex, 0, sizeof(FrameVS));
 			bound->Release();
 		}
+	};
+	if (!On) {
+		restoreFullQuad();
+		return;
+	}
+	IDirect3DSurface9* target = nullptr;
+	D3DSURFACE_DESC desc = {};
+	const bool got = SUCCEEDED(Device->GetRenderTarget(0, &target)) && target && SUCCEEDED(target->GetDesc(&desc));
+	if (target) target->Release();
+	if (!got || !ScreenShaped(desc.Width, desc.Height)) {
+		// a whole-target pass: only undo our own quad (a caller's own vertex buffer stays bound)
+		restoreFullQuad();
 		return;
 	}
 	if (!sm->FrameVertexRect || sm->FrameVertexRectScale[0] != ScaleX || sm->FrameVertexRectScale[1] != ScaleY) {
@@ -922,7 +929,39 @@ void ShaderManager::EndExtraCamera() {
 }
 
 
+namespace {
+	struct UpdateConstantsState {
+		unsigned int cellFrame = ~0u;
+		bool cellChangedThisFrame = false;
+		bool cameraCutThisFrame = false;
+		D3DXVECTOR4 cutCamera = D3DXVECTOR4(0.0f, 0.0f, 0.0f, 0.0f);
+		bool cutInterior = false;
+		bool cutKnown = false;
+		UInt32 sunPathRev = ~0u;
+		int realSunPathCfg = 0;
+		bool physSunCfg = true, physSunArcCfg = true, physTwilightCfg = true;
+		float sunNoonElevCfg = 45.0f, sunAzimuthOffCfg = 0.0f;
+		NiPoint3 gameSunPos = {}, writtenSunPos = {};
+		bool haveWrittenSunPos = false;
+		NiPoint3 gameLightDir = {}, writtenLightDir = {};
+		bool haveWrittenLightDir = false;
+	};
+	UpdateConstantsState UpdateState;
+	const void* PreviousLampSlots[ShadowCubeMapsMax] = {};
+	UInt32 PhysLightsSettingRev = ~0u;
+	bool PhysLightsSettingCached = false;
+}
+
+namespace Diagnostics {
+	void ReleaseDefaultPoolResources();
+}
+
 void ShaderManager::InitializeConstants() {
+	ExtraSave = ExtraCameraSave{};
+	UpdateState = UpdateConstantsState{};
+	PreviousCell = nullptr;
+	memset(PreviousLampSlots, 0, sizeof(PreviousLampSlots));
+	PhysLightsSettingRev = ~0u;
 	ShaderConst.pWeather = nullptr;	// no weather seen yet
 	ShaderConst.MoonDisc = D3DXVECTOR4(0.0f, 0.0f, 1.0f, 2.0f);
 	if (Effects.WaterLens) Effects.WaterLens->Reset();	// UNOFFICIAL 2026-11-20: clear WaterLens state on save load / init
@@ -998,10 +1037,10 @@ void ShaderManager::UpdateConstants() {
 		}
 	}
 
-	Sky* const theSky = Tes->sky;
-	NiNode* const sunNode = theSky->sun->RootNode;
-	TESWeather* const weather = theSky->firstWeather;
-	TESObjectCELL* const cell = Player->parentCell;
+	Sky* const theSky = Tes ? Tes->sky : nullptr;
+	NiNode* const sunNode = (theSky && theSky->sun) ? theSky->sun->RootNode : nullptr;
+	TESWeather* const weather = theSky ? theSky->firstWeather : nullptr;
+	TESObjectCELL* const cell = Player ? Player->parentCell : nullptr;
 	// The optional passes are off until an effect asks for them below (orthoSky: UNOFFICIAL Skylighting v2, AmbientOcclusionEffect::UpdateConstants).
 	orthoRequired = orthoSkyRequired = false;
 	avglumaRequired = Effects.Debug->Enabled;	// the debug view shows the average luma
@@ -1045,42 +1084,32 @@ void ShaderManager::UpdateConstants() {
 		else if (!lockOpen && pbrHeld) pbrHeld = false;	// (PBR switched off in the menu meanwhile: its own state stands)
 	}
 
-	if (!cell) return;	// no cell (main menu, loading): nothing below has its data
+	if (!cell || !theSky) return;	// no cell or sky (main menu, loading): nothing below has its data
 
 	GameState.isExterior = !cell->IsInterior();	// (the cell's "behave like exterior" flag is not used: it is unreliable)
 	// fixes-a #43: UpdateConstants runs twice a rendered frame; the second call used to see the cell already stored and clear the
 	// flag, so every reader after it (TAA's history reset, AmbientLight, BounceLight, clouds) never saw a change. The change is
 	// worked out once per frame (FrameNumber) and held for the whole frame; the one-time work below still runs once.
-	static unsigned int cellFrame = ~0u;
-	static bool cellChangedThisFrame = false;
-	// UNOFFICIAL 2026-10-27 (user, FSR's RenderScale: "the effects jitter a bit occasionally when walking around ... vol clouds drop to a
-	// really low res pixelated version for a few frames"; their log: every jump at "cellchg"): walking over an exterior cell border
-	// changes the cell too, and every frame-to-frame history (TAA, FSR, AmbientLight, BounceLight, the clouds...) took it for a
-	// teleport and started again. isCameraCut is a cell change that really is a jump: into or out of an interior, between interiors,
-	// or the camera moved more than 512 units in one frame (fast travel, coc). The histories reset on that; isCellChanged stays for
-	// what is about the cell itself (presets, the interior balance).
-	static bool cameraCutThisFrame = false;
-	static D3DXVECTOR4 cutCamera(0.0f, 0.0f, 0.0f, 0.0f);
-	static bool cutInterior = false, cutKnown = false;
-	const bool firstCallOfFrame = TheFrameRateManager->FrameNumber != cellFrame;
+	// UNOFFICIAL 2026-10-27: isCameraCut is a cell change that really is a jump (interior boundary or >512 units).
+	const bool firstCallOfFrame = TheFrameRateManager->FrameNumber != UpdateState.cellFrame;
 	if (firstCallOfFrame) {
-		cellFrame = TheFrameRateManager->FrameNumber;
-		cellChangedThisFrame = cell != PreviousCell;
+		UpdateState.cellFrame = TheFrameRateManager->FrameNumber;
+		UpdateState.cellChangedThisFrame = cell != PreviousCell;
 		PreviousCell = cell;
 		const bool interior = cell->IsInterior();
 		const D3DXVECTOR4 camera = TheRenderManager->CameraPosition;
-		const float dx = camera.x - cutCamera.x, dy = camera.y - cutCamera.y, dz = camera.z - cutCamera.z;
-		cameraCutThisFrame = cellChangedThisFrame && (!cutKnown || interior || cutInterior || dx * dx + dy * dy + dz * dz > 512.0f * 512.0f);
-		cutCamera = camera;
-		cutInterior = interior;
-		cutKnown = true;
+		const float dx = camera.x - UpdateState.cutCamera.x, dy = camera.y - UpdateState.cutCamera.y, dz = camera.z - UpdateState.cutCamera.z;
+		UpdateState.cameraCutThisFrame = UpdateState.cellChangedThisFrame && (!UpdateState.cutKnown || interior || UpdateState.cutInterior || dx * dx + dy * dy + dz * dz > 512.0f * 512.0f);
+		UpdateState.cutCamera = camera;
+		UpdateState.cutInterior = interior;
+		UpdateState.cutKnown = true;
 		// UNOFFICIAL 2026-11-15 RT master switches ([Main.Main.RayTracing] RTInteriors / RTExteriors, RtCore::Gated): the frame's gate, from
 		// the same interior test as everything else here. A gate that changes with the helper up (a switch flipped in place; a door is a cut
 		// already) makes this frame a camera cut, so the traced histories and their raster twins' start over instead of blending old frames.
-		if (RtCore::UpdateGate(!interior)) cameraCutThisFrame = true;
+		if (RtCore::UpdateGate(!interior)) UpdateState.cameraCutThisFrame = true;
 	}
-	GameState.isCellChanged = cellChangedThisFrame;
-	GameState.isCameraCut = cameraCutThisFrame;
+	GameState.isCellChanged = UpdateState.cellChangedThisFrame;
+	GameState.isCameraCut = UpdateState.cameraCutThisFrame;
 	TemporalBackbone::Update();	// UNOFFICIAL 2026-11-01 once a frame (reads isCameraCut): FrameIndex, TemporalResolve, HistoryValid, TESR_FrameNoise
 	if (firstCallOfFrame && GameState.isCellChanged) {
 		TheSettingManager->SettingsChanged = true;	// a new cell: every effect reads its settings again
@@ -1156,25 +1185,30 @@ void ShaderManager::UpdateConstants() {
 
 	// UNOFFICIAL 2026-11-25 RealSunPath ([Shaders.ShadowsExteriors.Deferred]): save/restore vanilla sun node & directional light
 	// so switching RealSunPath 1/2 <-> 0 or entering interiors/night reverts cleanly without stale coordinates.
-	static UInt32 sunPathRev = ~0u;
-	static int realSunPathCfg = 0;
-	static bool physSunCfg = true, physSunArcCfg = true, physTwilightCfg = true;
-	static float sunNoonElevCfg = 45.0f, sunAzimuthOffCfg = 0.0f;
-	if (TheSettingManager && sunPathRev != TheSettingManager->SettingsRevision) {
-		sunPathRev = TheSettingManager->SettingsRevision;
-		realSunPathCfg = TheSettingManager->GetSettingI("Shaders.ShadowsExteriors.Deferred", "RealSunPath");
-		sunNoonElevCfg = TheSettingManager->GetSettingF("Shaders.ShadowsExteriors.Deferred", "SunNoonElevation");
-		sunAzimuthOffCfg = TheSettingManager->GetSettingF("Shaders.ShadowsExteriors.Deferred", "SunAzimuthOffset");
+	if (TheSettingManager && UpdateState.sunPathRev != TheSettingManager->SettingsRevision) {
+		UpdateState.sunPathRev = TheSettingManager->SettingsRevision;
+		UpdateState.realSunPathCfg = TheSettingManager->GetSettingI("Shaders.ShadowsExteriors.Deferred", "RealSunPath");
+		UpdateState.sunNoonElevCfg = TheSettingManager->GetSettingF("Shaders.ShadowsExteriors.Deferred", "SunNoonElevation");
+		UpdateState.sunAzimuthOffCfg = TheSettingManager->GetSettingF("Shaders.ShadowsExteriors.Deferred", "SunAzimuthOffset");
 		SettingManager::Configuration::ConfigNode node;
-		physSunCfg = TheSettingManager->Config.FillNode(&node, "Shaders.ShadowsExteriors.Deferred", "PhysicalSun") ? node.BoolValue : true;
-		physSunArcCfg = TheSettingManager->Config.FillNode(&node, "Shaders.ShadowsExteriors.Deferred", "PhysicalSunArc") ? node.BoolValue : true;
-		physTwilightCfg = TheSettingManager->Config.FillNode(&node, "Shaders.ShadowsExteriors.Deferred", "PhysicalTwilight") ? node.BoolValue : true;
+		UpdateState.physSunCfg = TheSettingManager->Config.FillNode(&node, "Shaders.ShadowsExteriors.Deferred", "PhysicalSun") ? node.BoolValue : true;
+		UpdateState.physSunArcCfg = TheSettingManager->Config.FillNode(&node, "Shaders.ShadowsExteriors.Deferred", "PhysicalSunArc") ? node.BoolValue : true;
+		UpdateState.physTwilightCfg = TheSettingManager->Config.FillNode(&node, "Shaders.ShadowsExteriors.Deferred", "PhysicalTwilight") ? node.BoolValue : true;
 	}
-	static NiPoint3 gameSunPos = {}, writtenSunPos = {};
-	static bool haveWrittenSunPos = false;
-	if (!haveWrittenSunPos || sunNode->m_localTransform.pos.x != writtenSunPos.x ||
-		sunNode->m_localTransform.pos.y != writtenSunPos.y || sunNode->m_localTransform.pos.z != writtenSunPos.z) {
-		gameSunPos = sunNode->m_localTransform.pos;
+	const int realSunPathCfg = UpdateState.realSunPathCfg;
+	const bool physSunCfg = UpdateState.physSunCfg, physSunArcCfg = UpdateState.physSunArcCfg, physTwilightCfg = UpdateState.physTwilightCfg;
+	const float sunNoonElevCfg = UpdateState.sunNoonElevCfg, sunAzimuthOffCfg = UpdateState.sunAzimuthOffCfg;
+	NiPoint3& gameSunPos = UpdateState.gameSunPos;
+	NiPoint3& writtenSunPos = UpdateState.writtenSunPos;
+	bool& haveWrittenSunPos = UpdateState.haveWrittenSunPos;
+	if (sunNode) {
+		if (!haveWrittenSunPos || sunNode->m_localTransform.pos.x != writtenSunPos.x ||
+			sunNode->m_localTransform.pos.y != writtenSunPos.y || sunNode->m_localTransform.pos.z != writtenSunPos.z) {
+			gameSunPos = sunNode->m_localTransform.pos;
+		}
+	} else {
+		gameSunPos = { 0.0f, 0.0f, 0.0f };
+		haveWrittenSunPos = false;
 	}
 	auto shiftSunVisualPos = [](NiAVObject* obj, const NiPoint3& delta) {
 		if (!obj) return;
@@ -1188,6 +1222,7 @@ void ShaderManager::UpdateConstants() {
 		}
 	};
 	auto applySunNodePos = [&](const NiPoint3& newPos) {
+		if (!sunNode) return;
 		Sun* const sunObj = theSky->sun;
 		const NiPoint3 dRoot = {
 			newPos.x - sunNode->m_localTransform.pos.x,
@@ -1224,11 +1259,12 @@ void ShaderManager::UpdateConstants() {
 	// The direction light comes from: the reverse of the game's directional light, normalised in xyz.
 	// Outdoors at night, follow the moon disc (masserMoon) with a minimum elevation floor so moonlight casts natural shadows
 	// matching the sky, while saving/restoring the engine's directionalLight vector cleanly outside that window.
-	static NiPoint3 gameLightDir = {}, writtenLightDir = {};
-	static bool haveWrittenLightDir = false;
+	NiPoint3& gameLightDir = UpdateState.gameLightDir;
+	NiPoint3& writtenLightDir = UpdateState.writtenLightDir;
+	bool& haveWrittenLightDir = UpdateState.haveWrittenLightDir;
 	NiDirectionalLight* dirLight = Tes->directionalLight;
-	if (!haveWrittenLightDir || dirLight->direction.x != writtenLightDir.x ||
-		dirLight->direction.y != writtenLightDir.y || dirLight->direction.z != writtenLightDir.z) {
+	if (dirLight && (!haveWrittenLightDir || dirLight->direction.x != writtenLightDir.x ||
+		dirLight->direction.y != writtenLightDir.y || dirLight->direction.z != writtenLightDir.z)) {
 		gameLightDir = dirLight->direction;
 	}
 	D3DXVECTOR3 moonDir;
@@ -1296,8 +1332,10 @@ void ShaderManager::UpdateConstants() {
 		}
 		sunDir = D3DXVECTOR4(moonDir.x, moonDir.y, moonDir.z, 1.0f);
 		writtenLightDir = NiPoint3(-moonDir.x, -moonDir.y, -moonDir.z);
-		dirLight->direction = writtenLightDir;
-		haveWrittenLightDir = true;
+		if (dirLight) {
+			dirLight->direction = writtenLightDir;
+			haveWrittenLightDir = true;
+		}
 	}
 	else if (realSunActive) {
 		D3DXVECTOR3 realSunShadow, realSunDisc;
@@ -1318,23 +1356,28 @@ void ShaderManager::UpdateConstants() {
 		const float discRadius = rawLenSq > 100.0f ? sqrtf(rawLenSq) : 400.0f;
 		const NiPoint3 newSunPos = { blendedDisc.x * discRadius, blendedDisc.y * discRadius, blendedDisc.z * discRadius };
 		applySunNodePos(newSunPos);
-		writtenSunPos = newSunPos;
-		haveWrittenSunPos = true;
+		if (sunNode) {
+			writtenSunPos = newSunPos;
+			haveWrittenSunPos = true;
+		}
 
 		sunPos = D3DXVECTOR4(blendedDisc.x, blendedDisc.y, blendedDisc.z, 1.0f);
 		sunDir = D3DXVECTOR4(blendedShadow.x, blendedShadow.y, blendedShadow.z, 1.0f);
 		writtenLightDir = NiPoint3(-blendedShadow.x, -blendedShadow.y, -blendedShadow.z);
-		dirLight->direction = writtenLightDir;
-		haveWrittenLightDir = true;
+		if (dirLight) {
+			dirLight->direction = writtenLightDir;
+			haveWrittenLightDir = true;
+		}
 	}
 	else {
-		if (haveWrittenLightDir) {
+		if (haveWrittenLightDir && dirLight) {
 			dirLight->direction = gameLightDir;
 			haveWrittenLightDir = false;
 		}
-		sunDir = dirLight->direction.toD3DXVEC4() * -1.0f;
+		sunDir = dirLight ? (dirLight->direction.toD3DXVEC4() * -1.0f) : D3DXVECTOR4(0.0f, 0.0f, 1.0f, 0.0f);
 		sunDir.w = 0.0f;
-		D3DXVec4Normalize(&sunDir, &sunDir);
+		if (D3DXVec4LengthSq(&sunDir) > 0.0001f) D3DXVec4Normalize(&sunDir, &sunDir);
+		else sunDir = D3DXVECTOR4(0.0f, 0.0f, 1.0f, 0.0f);
 		sunDir.w = 1.0f;
 	}
 
@@ -1881,12 +1924,16 @@ static void LoadLampShadowRecords(NiD3DPixelShaderEx* pixel, const ShaderTemplat
 			// is newer than this level's (or this level has none) says this level failed last time: start at the next one. (Deleting
 			// Cache\ExteriorLamps\Fit2 makes it try again after a template change.)
 			const std::string cache = std::string(ShadersPath) + "Cache\\";
-			while (exteriorLevel < 2) {
-				WIN32_FILE_ATTRIBUTE_DATA here = {}, next = {};
-				const bool hasHere = GetFileAttributesExA((cache + exteriorCache[exteriorLevel] + pixel->Name).c_str(), GetFileExInfoStandard, &here) != 0;
-				const bool hasNext = GetFileAttributesExA((cache + exteriorCache[exteriorLevel + 1] + pixel->Name).c_str(), GetFileExInfoStandard, &next) != 0;
-				if (!hasNext || (hasHere && CompareFileTime(&next.ftLastWriteTime, &here.ftLastWriteTime) <= 0) || !newerThanSources(next.ftLastWriteTime)) break;
-				exteriorLevel++;
+			WIN32_FILE_ATTRIBUTE_DATA here = {};
+			bool hasHere = GetFileAttributesExA((cache + exteriorCache[exteriorLevel] + pixel->Name).c_str(), GetFileExInfoStandard, &here) != 0;
+			for (int probe = exteriorLevel + 1; probe < 3; probe++) {
+				WIN32_FILE_ATTRIBUTE_DATA cand = {};
+				const bool hasCand = GetFileAttributesExA((cache + exteriorCache[probe] + pixel->Name).c_str(), GetFileExInfoStandard, &cand) != 0;
+				if (hasCand && (!hasHere || CompareFileTime(&cand.ftLastWriteTime, &here.ftLastWriteTime) > 0) && newerThanSources(cand.ftLastWriteTime)) {
+					exteriorLevel = probe;
+					here = cand;
+					hasHere = true;
+				}
 			}
 		}
 		// 2026-11-11 Puddles: a record that did not fit with the water layer is never cached, so trying it again cost ~11 s at EVERY start
@@ -2171,8 +2218,15 @@ void ShaderManager::GetNearbyLights(ShadowSceneLight* ShadowLightsList[], NiPoin
 	const D3DXVECTOR4 playerAt = Player->pos.toD3DXVEC4();
 	TimeLogger lightsClock;
 
-	// create a map of all nearby valid lights and sort them per distance to player
-	std::multimap<float, ShadowSceneLight*> rankedLamps;	// UNOFFICIAL: a multimap (two lamps with the same key used to drop one)
+	// Reused per-frame ranking vector (avoids std::multimap per-node heap allocations).
+	struct RankedLamp {
+		float key;
+		UInt32 order;
+		ShadowSceneLight* light;
+		bool occlusionHidden;
+	};
+	static std::vector<RankedLamp> rankedLamps;
+	rankedLamps.clear();
 	NiTList<ShadowSceneLight>::Entry* node = SceneNode->lights.start;
 	ShadowPool::BeginRanking();	// UNOFFICIAL 2026-10-29 ShadowPool: the shadow-casting lamps the live slots have no room for, in order
 
@@ -2180,12 +2234,9 @@ void ShaderManager::GetNearbyLights(ShadowSceneLight* ShadowLightsList[], NiPoin
 	ShadowsExteriorEffect::InteriorsStruct* lampCfg = &shadowsEffect->Settings.Interiors;	// the lamp-shadow settings
 	ShadowsExteriorEffect::ShadowStruct* shadowConsts = &shadowsEffect->Constants;
 
-	// The lights given cube-map slots last frame (filled at the end). UNOFFICIAL, with forward shadows on
-	// ([Shaders.ShadowsInteriors.Forward] LampSwitchMargin): such a lamp keeps its shadow unless another is clearly nearer,
-	// and stays while somewhat behind you. Lamps at the edge of the LightPoints cap or of the "in front" test otherwise
-	// switch in and out as you move and turn, and their shadows pop on and off.
-	static const void* previousSlots[ShadowCubeMapsMax] = {};
-	const float switchMargin = lampCfg->Forward.Enabled ? lampCfg->Forward.LampSwitchMargin : 0.0f;	// (read on change, see ShadowsExteriorEffect::UpdateSettings)
+	// The lights given cube-map slots last frame (filled at the end; cleared on camera cut, new game, and device reset).
+	const void** const previousSlots = PreviousLampSlots;
+	const float switchMargin = lampCfg->Forward.Enabled ? std::clamp(lampCfg->Forward.LampSwitchMargin, 0.0f, 0.98f) : 0.0f;	// clamped < 0.99 so incumbent key stays positive
 	auto wasCaster = [&](const ShadowSceneLight* light) {
 		if (!(switchMargin > 0.0f)) return false;
 		for (int s = 0; s < ShadowCubeMapsMax; s++) if (previousSlots[s] == light) return true;
@@ -2232,7 +2283,11 @@ void ShaderManager::GetNearbyLights(ShadowSceneLight* ShadowLightsList[], NiPoin
 	// lights as before and still counts for the darkening, as a fill light does). LogLamps lists every light's answer once.
 	const bool indoorsForward = viewTest && !GameState.isExterior;
 	const float invisibleStrength = indoorsForward ? lampCfg->Forward.InvisibleLightShadowStrength : 1.0f;
-	const bool physLights = TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Deferred", "PhysicalLights") != 0;
+	if (TheSettingManager && PhysLightsSettingRev != TheSettingManager->SettingsRevision) {
+		PhysLightsSettingRev = TheSettingManager->SettingsRevision;
+		PhysLightsSettingCached = TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Deferred", "PhysicalLights") != 0;
+	}
+	const bool physLights = PhysLightsSettingCached;
 	const bool classifyLamps = (indoorsForward && (invisibleStrength < 1.0f || lampCfg->Forward.InvisibleLightSize > 0.0f ||
 		!lampCfg->Forward.LampModelShadows || lampCfg->Forward.InvisibleShadowFromLamp > 0.0f || !LampFixtures::NoShadowWords.empty() || logLamps ||
 		lampCfg->Forward.SkipOwnFixture ||	// UNOFFICIAL 2026-11-11 (its fixture list)
@@ -2307,16 +2362,20 @@ void ShaderManager::GetNearbyLights(ShadowSceneLight* ShadowLightsList[], NiPoin
 				if (tier == 1) key += 1.0e5f;
 				else if (tier >= 2) key += 1.0e6f;
 			}
-			if (!GameState.isExterior && Occlusion::Mode == 1 && Occlusion::IsLampHidden(node->data, &lampAt.x, lampReach)) {
+			const bool occlHidden = !GameState.isExterior && Occlusion::Mode == 1 && Occlusion::IsLampHidden(node->data, &lampAt.x, lampReach);
+			if (occlHidden) {
 				key += 2.0e6f;
 			}
-			rankedLamps.insert({ key, node->data });
+			rankedLamps.push_back({ key, (UInt32)rankedLamps.size(), node->data, occlHidden });
 			note(node->data, 0, lampDistance, key, lamp);
 		}
 		else note(node->data, inFront ? 4 : 3, lampDistance, 0.0f, lamp);
 
 		node = node->next;
 	}
+	std::sort(rankedLamps.begin(), rankedLamps.end(), [](const RankedLamp& a, const RankedLamp& b) {
+		return a.key != b.key ? a.key < b.key : a.order < b.order;
+	});
 
 	// UNOFFICIAL 2026-10-30 VisibleRanking ([Shaders.ShadowsInteriors.Forward] VisibleRanking, core/LampVisibility.h): indoors with forward
 	// shadows, the lamps ranked by brightness x how much of the VISIBLE picture they light (walls hide what is behind them), measured a few
@@ -2343,46 +2402,50 @@ void ShaderManager::GetNearbyLights(ShadowSceneLight* ShadowLightsList[], NiPoin
 		}
 	}
 	if (LampVisibility::On) {
-		std::vector<LampVisibility::Want> wants;
-		wants.reserve(rankedLamps.size());
+		static std::vector<LampVisibility::Want> wants;
+		wants.clear();
+		if (wants.capacity() < rankedLamps.size()) wants.reserve(rankedLamps.size());
 		for (const auto& e : rankedLamps) {
-			NiPointLight* L = e.second->sourceLight;
+			if (e.occlusionHidden) continue;
+			NiPointLight* L = e.light->sourceLight;
 			if (!L) continue;
 			const float reach = L->Spec.r * lampCfg->LightRadiusMult;
-			if (!GameState.isExterior && Occlusion::Mode == 1 && Occlusion::IsLampHidden(e.second, &L->m_worldTransform.pos.x, reach)) continue;
-			wants.push_back({ e.second, D3DXVECTOR3(L->m_worldTransform.pos.x, L->m_worldTransform.pos.y, L->m_worldTransform.pos.z), reach });
+			wants.push_back({ e.light, D3DXVECTOR3(L->m_worldTransform.pos.x, L->m_worldTransform.pos.y, L->m_worldTransform.pos.z), reach });
 		}
 		LampVisibility::Request(wants);
 	}
 	if (visibleRanking == 1) {
 		auto inSlots = [&](const void* light) { for (int s = 0; s < ShadowCubeMapsMax; s++) if (previousSlots[s] == light) return true; return false; };
-		std::vector<std::pair<float, ShadowSceneLight*>> keyed;
-		keyed.reserve(rankedLamps.size());
-		for (const auto& e : rankedLamps) {
-			NiPointLight* L = e.second->sourceLight;
-			const float pixels = LampVisibility::Pixels(e.second);
+		for (size_t idx = 0; idx < rankedLamps.size(); idx++) {
+			RankedLamp& e = rankedLamps[idx];
+			e.order = (UInt32)idx;
+			NiPointLight* L = e.light->sourceLight;
+			const float pixels = LampVisibility::Pixels(e.light);
 			const float brightness = L ? (std::max)(0.0f, (L->Diff.r + L->Diff.g + L->Diff.b) / 3.0f * L->Dimmer) : 0.0f;
-			float key;
-			if (pixels > 0.5f) key = -brightness * pixels * (switchMargin > 0.0f && inSlots(e.second) ? 1.0f + switchMargin : 1.0f);
-			else if (pixels < 0.0f) key = 1.0e6f + e.first;	// not measured yet: after every lamp lighting something visible, in the old order
-			else key = 2.0e6f + e.first;					// lights nothing visible
-			keyed.push_back({ key, e.second });
+			if (pixels > 0.5f) e.key = -brightness * pixels * (switchMargin > 0.0f && inSlots(e.light) ? 1.0f + switchMargin : 1.0f);
+			else if (pixels < 0.0f) e.key = 1.0e6f + e.key;	// not measured yet: after every lamp lighting something visible, in the old order
+			else e.key = 2.0e6f + e.key;					// lights nothing visible
 		}
-		std::stable_sort(keyed.begin(), keyed.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+		std::sort(rankedLamps.begin(), rankedLamps.end(), [](const RankedLamp& a, const RankedLamp& b) {
+			return a.key != b.key ? a.key < b.key : a.order < b.order;
+		});
 		const float hold = ShadowHold::Seconds();
 		if (hold > 0.0f) {
 			const double now = ShadowHold::Now();
 			const int inside = (std::max)(1, lampCfg->LightPoints);
-			for (size_t k = 0; k < keyed.size() && (int)k < inside; k++) LampVisibility::Lamps[keyed[k].second].lastInside = now;
-			for (auto& k : keyed)
-				if (inSlots(k.second) && LampVisibility::Pixels(k.second) != 0.0f && now - LampVisibility::Lamps[k.second].lastInside <= hold) {
-					if (GpuTimer::Enabled && k.first > -1.0e7f) ShadowHold::StatLiveHeld++;
-					k.first -= 1.0e7f;
+			for (size_t k = 0; k < rankedLamps.size() && (int)k < inside; k++) LampVisibility::Lamps[rankedLamps[k].light].lastInside = now;
+			for (size_t k = 0; k < rankedLamps.size(); k++) {
+				RankedLamp& e = rankedLamps[k];
+				e.order = (UInt32)k;
+				if (inSlots(e.light) && LampVisibility::Pixels(e.light) != 0.0f && now - LampVisibility::Lamps[e.light].lastInside <= hold) {
+					if (GpuTimer::Enabled && e.key > -1.0e7f) ShadowHold::StatLiveHeld++;
+					e.key -= 1.0e7f;
 				}
-			std::stable_sort(keyed.begin(), keyed.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+			}
+			std::sort(rankedLamps.begin(), rankedLamps.end(), [](const RankedLamp& a, const RankedLamp& b) {
+				return a.key != b.key ? a.key < b.key : a.order < b.order;
+			});
 		}
-		rankedLamps.clear();
-		for (const auto& k : keyed) rankedLamps.insert(rankedLamps.end(), { k.first, k.second });
 	}
 
 	// Last frame's lamps cleared: positions of the tracked list (TrackedLightsMax of them, nearest first) ...
@@ -2402,7 +2465,8 @@ void ShaderManager::GetNearbyLights(ShadowSceneLight* ShadowLightsList[], NiPoin
 	const bool allSlots = PointShadowForward::UsesAllSlots(TheShaderManager->GameState.isExterior);
 	// UNOFFICIAL ExteriorLightPoints: outdoors above 12, that many lamps get shadows, every slot sampled (in batches).
 	const bool batched = PointShadowForward::ExteriorBatched(TheShaderManager->GameState.isExterior);
-	const int ShadowLightsMax = batched ? PointShadowForward::ShadowedSlots(true) : min(lampCfg->LightPoints, allSlots ? (int)ShadowCubeMapsMax : (int)ShadowCubeMapsScreen);
+	const int rawShadowLightsMax = batched ? PointShadowForward::ShadowedSlots(true) : min(lampCfg->LightPoints, allSlots ? (int)ShadowCubeMapsMax : (int)ShadowCubeMapsScreen);
+	const int ShadowLightsMax = std::clamp(rawShadowLightsMax, 0, (int)ShadowCubeMapsMax);
 	memset(BatchLightPosition, 0, sizeof(BatchLightPosition));
 	memset(BatchLightColor, 0, sizeof(BatchLightColor));
 
@@ -2427,12 +2491,12 @@ void ShaderManager::GetNearbyLights(ShadowSceneLight* ShadowLightsList[], NiPoin
 		struct Cand { const void* key; NiPointLight* light; float brightness; };
 		std::vector<Cand> cands;
 		for (auto& e : rankedLamps) {
-			NiPointLight* L = e.second->sourceLight;
+			NiPointLight* L = e.light->sourceLight;
 			if (!L || L->EffectType != NiDynamicEffect::EffectTypes::POINT_LIGHT || L->Spec.r * lampCfg->LightRadiusMult <= 10) continue;
 			// A lamp switched off for the main view (+0x110 = 0xFF: the game's view test, or FNV-Occlusion-Culling's bLampCulling
 			// when its whole reach is covered) is never a group's shadow: the next-brightest lit lamp near it takes the group.
-			if (e.second->bIsEnabled == 0xFF) continue;
-			cands.push_back({ e.second, L, (L->Diff.r + L->Diff.g + L->Diff.b) * L->Dimmer });
+			if (e.light->bIsEnabled == 0xFF) continue;
+			cands.push_back({ e.light, L, (L->Diff.r + L->Diff.g + L->Diff.b) * L->Dimmer });
 		}
 		std::stable_sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.brightness > b.brightness; });
 		const float d2max = lampCfg->Forward.ShadowClusterDistance * lampCfg->Forward.ShadowClusterDistance;
@@ -2516,7 +2580,7 @@ void ShaderManager::GetNearbyLights(ShadowSceneLight* ShadowLightsList[], NiPoin
 			continue;
 		}
 
-		NiPointLight* lamp = v->second->sourceLight;
+		NiPointLight* lamp = v->light->sourceLight;
 		if (!lamp) {
 			v++;
 			continue;
@@ -2532,12 +2596,12 @@ void ShaderManager::GetNearbyLights(ShadowSceneLight* ShadowLightsList[], NiPoin
 				static int loggedFillCount = 0;
 				if (logLamps && loggedFillCount < 64) {
 					bool seen = false;
-					for (int f = 0; f < loggedFillCount; f++) if (loggedFill[f] == v->second) seen = true;
+					for (int f = 0; f < loggedFillCount; f++) if (loggedFill[f] == v->light) seen = true;
 					if (!seen) {
-						loggedFill[loggedFillCount++] = v->second;
+						loggedFill[loggedFillCount++] = v->light;
 						const D3DXVECTOR4 at = lamp->m_worldTransform.pos.toD3DXVEC4();
 						Logger::Log("LAMP %p is a fill light (reach %.0f > FillLightRadius %.0f): it lights as before, its shadow at strength %.2f (0: none) | at %.0f %.0f %.0f, colour %.2f %.2f %.2f x %.2f",
-							v->second, lamp->Spec.r, fillLightRadius, lampCfg->Forward.FillLightShadowStrength, at.x, at.y, at.z, lamp->Diff.r, lamp->Diff.g, lamp->Diff.b, lamp->Dimmer);
+							v->light, lamp->Spec.r, fillLightRadius, lampCfg->Forward.FillLightShadowStrength, at.x, at.y, at.z, lamp->Diff.r, lamp->Diff.g, lamp->Diff.b, lamp->Dimmer);
 					}
 				}
 			}
@@ -2547,12 +2611,12 @@ void ShaderManager::GetNearbyLights(ShadowSceneLight* ShadowLightsList[], NiPoin
 				if (invisible) castsShadow = invisibleStrength > 0.0f;
 				static std::unordered_map<const void*, unsigned> loggedKind;	// light -> glow list generation it was logged for
 				if (logLamps && loggedKind.size() < 512) {
-					auto seen = loggedKind.find(v->second);
+					auto seen = loggedKind.find(v->light);
 					if (seen == loggedKind.end() || seen->second != LampFixtures::Generation) {
-						loggedKind[v->second] = LampFixtures::Generation;
+						loggedKind[v->light] = LampFixtures::Generation;
 						const D3DXVECTOR4 at = lamp->m_worldTransform.pos.toD3DXVEC4();
 						Logger::Log("LAMP %p is %s: nearest glowing mesh %.0f units (GLOW %d; FixtureDistance %.0f; %u glowing meshes in the cell)%s | at %.0f %.0f %.0f, reach %.0f, colour %.2f %.2f %.2f x %.2f",
-							v->second, invisible ? "an INVISIBLE light" : "at a lamp", LampFixtures::NearestGlow(lamp), LampFixtures::NearestGlowIndex(lamp),
+							v->light, invisible ? "an INVISIBLE light" : "at a lamp", LampFixtures::NearestGlow(lamp), LampFixtures::NearestGlowIndex(lamp),
 							lampCfg->Forward.FixtureDistance, (unsigned)LampFixtures::Glows.size(),
 							invisible ? (invisibleStrength > 0.0f ? ", its shadow at InvisibleLightShadowStrength" : ", no shadow") : "",
 							at.x, at.y, at.z, lamp->Spec.r, lamp->Diff.r, lamp->Diff.g, lamp->Diff.b, lamp->Dimmer);
@@ -2564,13 +2628,13 @@ void ShaderManager::GetNearbyLights(ShadowSceneLight* ShadowLightsList[], NiPoin
 			D3DXVECTOR4 lampPos = lamp->m_worldTransform.pos.toD3DXVEC4();
 			lampPos.w = lampReach;
 
-			if (castsShadow && !clusterMembers.empty() && std::find(clusterMembers.begin(), clusterMembers.end(), (const void*)v->second) != clusterMembers.end())
+			if (castsShadow && !clusterMembers.empty() && std::find(clusterMembers.begin(), clusterMembers.end(), (const void*)v->light) != clusterMembers.end())
 				castsShadow = false;	// UNOFFICIAL ShadowClusterEnabled: its group's brightest lamp casts the shadow
 
-			if (castsShadow && shadowSlot >= ShadowLightsMax && lampReach > 10) ShadowPool::NoteCandidate(v->second);	// UNOFFICIAL 2026-10-29 ShadowPool
+			if (castsShadow && shadowSlot >= ShadowLightsMax && lampReach > 10) ShadowPool::NoteCandidate(v->light);	// UNOFFICIAL 2026-10-29 ShadowPool
 			if (castsShadow && shadowSlot < ShadowLightsMax && lampReach > 10) {
 				// add found light to the ranked list of lights that cast shadows (slots are assigned below)
-				ShadowCasters[shadowSlot] = v->second;
+				ShadowCasters[shadowSlot] = v->light;
 
 				shadowSlot++;
 				TheShadowManager->PointLightsNum++; // Constant to track number of shadow casting lights are present
@@ -2690,7 +2754,7 @@ void ShaderManager::GetNearbyLights(ShadowSceneLight* ShadowLightsList[], NiPoin
 		if (logLamps && lampLogLines < 600) {
 			auto inSet = [](const void* const* set, int count, const void* light) { for (int s = 0; s < count; s++) if (set[s] == light) return true; return false; };
 			auto find = [&](const void* light) -> const LampNote* { for (int n = 0; n < noteCount; n++) if (notes[n].light == light) return &notes[n]; return nullptr; };
-			auto rankOf = [&](const void* light) { int r = 1; for (const auto& entry : rankedLamps) { if (entry.second == light) return r; r++; } return 0; };
+			auto rankOf = [&](const void* light) { int r = 1; for (const auto& entry : rankedLamps) { if (entry.light == light) return r; r++; } return 0; };
 			static const char* const why[] = { "outranked", "culled by the game", "off or too dim", "its light does not reach the view", "too far (8000)" };
 			for (int s = 0; s < sampledSlots && lampLogLines < 600; s++) {
 				const void* lost = previousSlots[s];
@@ -3615,6 +3679,23 @@ void FrameChain::ReleaseResources() {
 }
 
 void ShaderManager::ReleaseDefaultPoolOnReset() {
+	EndExtraCamera();
+	ExtraSave = ExtraCameraSave{};
+	memset(PreviousLampSlots, 0, sizeof(PreviousLampSlots));
+	RenderRect::End();
+	RescaleList.clear();
+	RenderRect::ClearGameRescales();
+	for (auto& kv : RescaleTemps) {
+		if (kv.second.Surface) kv.second.Surface->Release();
+		if (kv.second.Texture) kv.second.Texture->Release();
+	}
+	RescaleTemps.clear();
+	for (RescaleTemp& tmp : GameRescaleTemps) {
+		if (tmp.Surface) tmp.Surface->Release();
+		if (tmp.Texture) tmp.Texture->Release();
+	}
+	GameRescaleTemps.clear();
+
 	Chain.ReleaseResources();
 	if (FrameVertex) { FrameVertex->Release(); FrameVertex = nullptr; }
 	if (FrameVertexRect) { FrameVertexRect->Release(); FrameVertexRect = nullptr; }
@@ -3629,6 +3710,8 @@ void ShaderManager::ReleaseDefaultPoolOnReset() {
 	if (Effects.VolumetricClouds) Effects.VolumetricClouds->OnDeviceLost();
 
 	// Core and effect D3DPOOL_DEFAULT resource releases:
+	TAAEffect::ReleaseUpscaleResources();
+	Diagnostics::ReleaseDefaultPoolResources();
 	CapturedNormals::Release();
 	LinearScene::ReleaseResources();
 	ObjectMotion::ReleaseResources();

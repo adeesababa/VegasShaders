@@ -20,6 +20,12 @@ ID3D9NvrExtSampler* DxvkCompute::SamplerWrap = nullptr;
 ID3D9NvrExtSampler* DxvkCompute::SamplerPointWrap = nullptr;
 
 namespace {
+	IDirect3DDevice9* sInitDevice = nullptr;
+	ID3D9NvrExtSampler* sMipSamplers[2][4] = {};
+	UInt32 sKeepD3D9Revision = 0;
+	bool sKeepD3D9Cached = false;
+	std::vector<std::string> sKeepD3D9Names;
+
 	bool sF10Profiling = false;
 	bool sProbeProfiling = false;
 	bool sExtProfilingActive = false;
@@ -141,6 +147,34 @@ namespace {
 	TimingNvrExt sTimingProxy;
 }
 
+// Forward-declared helper to release tessellation/displacement device-bound state on re-initialization.
+static void ResetDisplaceDeviceState();
+
+void DxvkCompute::ResetDeviceState() {
+	sPipelineNames.clear();
+	sSpvTimers.clear();
+	sSpvDevice = nullptr;
+	sExtProfilingActive = false;
+
+	Drop(SamplerLinear);
+	Drop(SamplerPoint);
+	Drop(SamplerWrap);
+	Drop(SamplerPointWrap);
+	for (int a = 0; a < 2; a++)
+		for (int addr = 0; addr < 4; addr++)
+			Drop(sMipSamplers[a][addr]);
+
+	ResetDisplaceDeviceState();
+
+	sTimingProxy.Inner = nullptr;
+	Drop(Ext);
+	ExtInfo = {};
+	Failed = false;
+	sInitDevice = nullptr;
+	sKeepD3D9Cached = false;
+	sKeepD3D9Names.clear();
+}
+
 ID3D9NvrExt* DxvkCompute::Extension() {
 	if (!Ext) return nullptr;
 	sTimingProxy.Inner = Ext;
@@ -148,9 +182,14 @@ ID3D9NvrExt* DxvkCompute::Extension() {
 }
 
 void DxvkCompute::Initialize(IDirect3DDevice9* device) {
-	Ext = nullptr;
-	Failed = false;
-	if (!device) return;
+	if (device && device == sInitDevice && Ext)
+		return;
+
+	ResetDeviceState();
+	if (!device) {
+		_snprintf_s(StatusText, sizeof(StatusText), _TRUNCATE, "not initialized");
+		return;
+	}
 
 	ID3D9NvrExt* ext = nullptr;
 	if (FAILED(device->QueryInterface(__uuidof(ID3D9NvrExt), (void**)&ext)) || !ext) {
@@ -200,7 +239,8 @@ void DxvkCompute::Initialize(IDirect3DDevice9* device) {
 		return;
 	}
 
-	Ext = ext;	// keeps a device reference for the session (never disposed, like the managers)
+	Ext = ext;	// keeps a device reference; cleanly released if Initialize is called on a new device
+	sInitDevice = device;
 	_snprintf_s(StatusText, sizeof(StatusText), _TRUNCATE, "Vegas Shaders DXVK extension %u.%u on DXVK %s (push %u bytes, subgroup %u): compute paths available",
 		ExtInfo.ExtVersionMajor, ExtInfo.ExtVersionMinor, ExtInfo.DxvkVersion, ExtInfo.MaxPushBytes, ExtInfo.SubgroupSize);
 	Logger::Log("UNOFFICIAL Vegas Shaders DXVK:%s", StatusText);
@@ -272,8 +312,7 @@ ID3D9NvrExtPipeline* DxvkCompute::CreatePipeline(const char* Name, const NVR_EXT
 	ID3D9NvrExtPipeline* pipeline = nullptr;
 	HRESULT result = Ext->CreateComputePipeline(&desc, &pipeline);
 	if (FAILED(result) || !pipeline) {
-		Logger::Log("UNOFFICIAL Vegas Shaders DXVK:CreateComputePipeline(%s) failed (%08lX); DXVK's log says why", Name, result);
-		Fail("a compute pipeline was refused");
+		Logger::Log("UNOFFICIAL Vegas Shaders DXVK:CreateComputePipeline(%s) failed (%08lX); DXVK's log says why (that pass is off, the rest keep running)", Name, result);
 		return nullptr;
 	}
 	Logger::Log("UNOFFICIAL Vegas Shaders DXVK:compute pipeline %s ready (%u bindings, %u push bytes)", Name, Count, PushSize);
@@ -288,7 +327,6 @@ ID3D9NvrExtBuffer* DxvkCompute::CreateBuffer(UINT Size, UINT Flags, const char* 
 	HRESULT result = Ext->CreateBuffer(&desc, &buffer);
 	if (FAILED(result) || !buffer) {
 		Logger::Log("UNOFFICIAL Vegas Shaders DXVK:CreateBuffer(%s, %u bytes) failed (%08lX)", Name ? Name : "", Size, result);
-		Fail("a buffer could not be created");
 		return nullptr;
 	}
 	return buffer;
@@ -324,7 +362,6 @@ ID3D9NvrExtSampler* DxvkCompute::CreateSampler(NVR_EXT_FILTER Filter, NVR_EXT_AD
 	HRESULT result = Ext->CreateSampler(&desc, &sampler);
 	if (FAILED(result) || !sampler) {
 		Logger::Log("UNOFFICIAL Vegas Shaders DXVK:CreateSampler failed (%08lX)", result);
-		Fail("a sampler could not be created");
 		return nullptr;
 	}
 	return sampler;
@@ -363,8 +400,8 @@ ID3D9NvrExtPipeline* DxvkCompute::CreateGraphicsPipeline(const char* Name, const
 	ID3D9NvrExtPipeline* pipeline = nullptr;
 	HRESULT result = Ext->CreateGraphicsPipeline(&desc, &pipeline);
 	if (FAILED(result) || !pipeline) {
-		Logger::Log("UNOFFICIAL Vegas Shaders DXVK:CreateGraphicsPipeline(%s) failed (%08lX); DXVK's log says why", Name, result);
-		if (FailAll) Fail("a pass pipeline was refused");
+		(void)FailAll;
+		Logger::Log("UNOFFICIAL Vegas Shaders DXVK:CreateGraphicsPipeline(%s) failed (%08lX); DXVK's log says why (%s stays a D3D9 pass, the rest keep running)", Name, result, Name);
 		return nullptr;
 	}
 	Logger::Log("UNOFFICIAL Vegas Shaders DXVK:pass %s ready (%u bindings, %u push bytes, %u target%s)", Name, Count, PushSize, TargetCount, TargetCount == 1 ? "" : "s");
@@ -397,13 +434,24 @@ bool DxvkCompute::StencilOn() {
 }
 
 bool DxvkCompute::KeptOnD3D9(const char* Name) {
-	const char* list = TheSettingManager->SettingsMain.Main.NvrDxvkKeepD3D9;
-	if (!list[0] || !Name || !Name[0]) return false;
-	const size_t length = strlen(Name);
-	for (const char* p = list; (p = strstr(p, Name)) != nullptr; p += length) {
-		const bool startOk = p == list || p[-1] == ',' || p[-1] == ' ';
-		const bool endOk = p[length] == '\0' || p[length] == ',' || p[length] == ' ';
-		if (startOk && endOk) return true;
+	if (!Name || !Name[0] || !TheSettingManager) return false;
+	const UInt32 rev = TheSettingManager->SettingsRevision;
+	if (!sKeepD3D9Cached || sKeepD3D9Revision != rev) {
+		sKeepD3D9Cached = true;
+		sKeepD3D9Revision = rev;
+		sKeepD3D9Names.clear();
+		const char* p = TheSettingManager->SettingsMain.Main.NvrDxvkKeepD3D9;
+		while (p && *p) {
+			while (*p == ',' || *p == ' ' || *p == '\t') p++;
+			if (!*p) break;
+			const char* start = p;
+			while (*p && *p != ',' && *p != ' ' && *p != '\t') p++;
+			sKeepD3D9Names.emplace_back(start, (size_t)(p - start));
+		}
+	}
+	if (sKeepD3D9Names.empty()) return false;
+	for (const std::string& entry : sKeepD3D9Names) {
+		if (entry == Name) return true;
 	}
 	return false;
 }
@@ -631,9 +679,8 @@ ID3D9NvrExtSampler* DxvkCompute::LinearWrap() {
 
 // UNOFFICIAL 2026-10-25 (extension 1.3): see DxvkCompute.h. One sampler per kind, made on first use.
 ID3D9NvrExtSampler* DxvkCompute::MipSampler(bool Anisotropic, NVR_EXT_ADDRESS Address) {
-	static ID3D9NvrExtSampler* samplers[2][4] = {};
 	if (!Available() || ExtInfo.ExtVersionMinor < 3 || (UINT)Address > 3) return nullptr;
-	ID3D9NvrExtSampler*& s = samplers[Anisotropic ? 1 : 0][Address];
+	ID3D9NvrExtSampler*& s = sMipSamplers[Anisotropic ? 1 : 0][Address];
 	if (!s) s = CreateSampler(Anisotropic ? NVR_EXT_FILTER_ANISOTROPIC : NVR_EXT_FILTER_LINEAR_MIPMAPS, Address);
 	return s;
 }
@@ -700,7 +747,31 @@ static const float			kDisplaceFarMargin = 256.0f;	// game units past FadeEnd (th
 static float				DisplaceFarHysteresis = 0.0f;
 struct DisplaceFarRecord { bool isFar; UInt32 frame; };
 static std::unordered_map<const NiGeometry*, DisplaceFarRecord> DisplaceFarPieces;
+static UInt32				DisplaceFarLastPruneFrame = 0;
+static bool					DisplaceFarPrunedOnce = false;
 static unsigned				DisplaceFarFlips = 0;	// pieces whose choice differs from the frame before (the pop itself), for the log
+
+static void ResetDisplaceDeviceState() {
+	DxvkCompute::Drop(DisplaceInterface);
+	DisplaceQueried = false;
+	DisplaceRegistered[0] = DisplaceRegistered[1] = 0;
+	DisplaceDepthShaders = 0;
+	DisplaceShadowVs = 0;
+	DisplaceShadowPs = 0;
+	DisplaceObjRegistered[0] = DisplaceObjRegistered[1] = 0;
+	DisplaceObjSkipped = 0;
+	DisplaceSent = {};
+	DisplaceWanted = {};
+	DisplaceSentOnce = false;
+	DisplaceFar = false;
+	DisplaceSentFamily = DxvkCompute::kDisplaceLand;
+	LandPixelShaders.clear();
+	sLandLastShader = nullptr;
+	sLandLastLayers = 0;
+	DisplaceFarPieces.clear();
+	DisplaceFarLastPruneFrame = 0;
+	DisplaceFarPrunedOnce = false;
+}
 
 static void DisplaceSend(const NVR_EXT_TESS_STATE& State, unsigned Family = DxvkCompute::kDisplaceLand) {
 	// 2026-10-28 far land: one off state for every far piece, so a run of them sends nothing more
@@ -1106,7 +1177,9 @@ void DxvkCompute::DisplaceLandPass(NiGeometry* Geometry, UInt16 PassEnum, int Co
 					if (pieceFar != known->second.isFar && known->second.frame != frame) DisplaceFarFlips++;
 				}
 				DisplaceFarPieces[Geometry] = { pieceFar, frame };
-				if (DisplaceFarPieces.size() > 8192) {	// pieces long gone (cells unloaded): dropped
+				if (DisplaceFarPieces.size() > 8192 && (!DisplaceFarPrunedOnce || DisplaceFarLastPruneFrame != frame)) {	// pieces long gone (cells unloaded): dropped at most once per frame
+					DisplaceFarPrunedOnce = true;
+					DisplaceFarLastPruneFrame = frame;
 					for (auto it = DisplaceFarPieces.begin(); it != DisplaceFarPieces.end();) it = frame - it->second.frame > 600 ? DisplaceFarPieces.erase(it) : std::next(it);
 				}
 			}

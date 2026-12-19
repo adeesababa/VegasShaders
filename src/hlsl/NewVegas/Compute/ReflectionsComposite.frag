@@ -107,7 +107,7 @@ vec3 EnvironmentFresnelF0Tinted(float roughness, float NdotV, vec3 F0, vec3 f90S
     vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
     float s = clamp(1.0 - roughness, 0.0, 1.0);
     float f90Base = clamp(50.0 * dot(F0, vec3(0.3333)), 0.0, 1.0);
-    float dielF90 = f90Base * (s * s) * smoothstep(0.92, 0.25, roughness);
+    float dielF90 = f90Base * (s * s) * (1.0 - smoothstep(0.25, 0.92, roughness));
     float f90 = mix(dielF90, f90Base * s, SurfaceMetal);
     vec3 F90 = max(vec3(f90) * f90Scale, F0);
     return F0 * ab.x + F90 * ab.y;
@@ -491,7 +491,7 @@ void main() {
         ? cb.data4.w * 0.75 * smoothstep(0.08, 0.45, effRough)
         : cb.data4.w * (1.0 - SurfaceMirror) * (1.0 - SurfaceWetShare) * (SurfaceGlass ? 0.0 : 1.0) * worldMetalOcc * mix(worldDielectricOcc, 1.0, step(0.01, SurfaceMetal));
     if (SpecOccOn && specOcc > 0.0) {
-        float albedoDiv = albedoKnown ? mix(clamp(luma(albedoSample.rgb), 0.15, 1.0), 1.0, smoothstep(0.25, 0.75, SurfaceMetal)) : 1.0;
+        float albedoDiv = albedoKnown ? mix(clamp(luma(albedoSample.rgb), 0.35, 1.0), 1.0, smoothstep(0.25, 0.75, SurfaceMetal)) : 1.0;
         float surfaceLight = luma(linearize(color.rgb)) / albedoDiv;
         float reflectedLight = max(luma(reflected) * cb.layoutData.z, 1.0e-6);
         float occlusion = mix(1.0, saturate(surfaceLight / reflectedLight), specOcc);

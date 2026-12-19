@@ -48,6 +48,17 @@ namespace MaterialPayload {
 	}
 
 #ifndef MATERIAL_PAYLOAD_CPU_ONLY
+	inline void ReleaseResources() {
+		if (CapturedNormals::PayloadDummySurf) {
+			CapturedNormals::PayloadDummySurf->Release();
+			CapturedNormals::PayloadDummySurf = nullptr;
+		}
+		DxvkCompute::Drop(CapturedNormals::PayloadFillPipe);
+		CapturedNormals::PayloadFillTried = false;
+		CapturedNormals::PayloadFillFailed = false;
+		CapturedNormals::PayloadDrawn = false;
+	}
+
 	inline bool EnsureFillPipeline() {
 		if (CapturedNormals::PayloadFillPipe) return true;
 		if (CapturedNormals::PayloadFillTried || CapturedNormals::PayloadFillFailed) return false;
@@ -57,9 +68,8 @@ namespace MaterialPayload {
 			{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE, 0, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_scene
 			{ 1, 1, NVR_EXT_BIND_SAMPLED_IMAGE, 1, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_material
 			{ 1, 2, NVR_EXT_BIND_SAMPLED_IMAGE, 2, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_normals
-			{ 1, 3, NVR_EXT_BIND_SAMPLED_IMAGE, 3, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_albedo
-			{ 1, 4, NVR_EXT_BIND_SAMPLED_IMAGE, 4, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_wetFilm
-			{ 1, 5, NVR_EXT_BIND_STORAGE_IMAGE, 5, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_payload
+			{ 1, 3, NVR_EXT_BIND_SAMPLED_IMAGE, 3, NVR_EXT_VIEW_2D, FALSE, 0 }, // t_wetFilm
+			{ 1, 4, NVR_EXT_BIND_STORAGE_IMAGE, 4, NVR_EXT_VIEW_2D, TRUE,  0 }, // i_payload
 		};
 		CapturedNormals::PayloadFillPipe = DxvkCompute::CreatePipeline("MaterialPayloadFill", kBindings, _countof(kBindings), 16u, true);
 		if (!CapturedNormals::PayloadFillPipe) {
@@ -71,18 +81,19 @@ namespace MaterialPayload {
 	}
 
 	inline bool DispatchFill(IDirect3DDevice9* d, IDirect3DSurface9* sceneSurf, IDirect3DBaseTexture9* auxTex, bool syncWetnessOnly, bool allowSceneAlphaAo, bool overwriteVmOnly = false, bool reversedZ = true) {
-		if (!d || !CapturedNormals::PayloadCompiled || !CapturedNormals::MaterialPayloadSurface || !CapturedNormals::MaterialTexture || !CapturedNormals::Texture || !CapturedNormals::AlbedoTexture)
+		if (!d || !CapturedNormals::PayloadCompiled || !CapturedNormals::MaterialPayloadSurface || !CapturedNormals::MaterialTexture || !CapturedNormals::Texture)
 			return false;
 		if (!EnsureFillPipeline()) return false;
 
-		IDirect3DSurface9* rt0 = nullptr;
-		if (FAILED(d->GetRenderTarget(0, &rt0)) || !rt0) return false;
-		IDirect3DSurface9* srcScene = sceneSurf ? sceneSurf : rt0;
 		D3DSURFACE_DESC desc = {};
 		if (FAILED(CapturedNormals::MaterialPayloadSurface->GetDesc(&desc)) || desc.Width == 0u || desc.Height == 0u) {
-			rt0->Release();
 			return false;
 		}
+		IDirect3DSurface9* rt0 = nullptr;
+		if (!syncWetnessOnly) {
+			if (FAILED(d->GetRenderTarget(0, &rt0)) || !rt0) return false;
+		}
+		IDirect3DSurface9* srcScene = syncWetnessOnly ? nullptr : (sceneSurf ? sceneSurf : rt0);
 		unsigned aw = desc.Width, ah = desc.Height;
 		RenderRect::SceneRenderSize(overwriteVmOnly, CapturedNormals::VmNativeSwapped, desc.Width, desc.Height, aw, ah);
 
@@ -91,9 +102,8 @@ namespace MaterialPayload {
 			{ 0, NVR_EXT_BIND_SAMPLED_IMAGE, srcScene ? (IUnknown*)srcScene : (IUnknown*)dummyTex, 0, 0, 0, FALSE },
 			{ 1, NVR_EXT_BIND_SAMPLED_IMAGE, CapturedNormals::MaterialTexture, 0, 0, 0, FALSE },
 			{ 2, NVR_EXT_BIND_SAMPLED_IMAGE, CapturedNormals::Texture,         0, 0, 0, FALSE },
-			{ 3, NVR_EXT_BIND_SAMPLED_IMAGE, CapturedNormals::AlbedoTexture,   0, 0, 0, FALSE },
-			{ 4, NVR_EXT_BIND_SAMPLED_IMAGE, auxTex ? (IUnknown*)auxTex : (IUnknown*)dummyTex, 0, 0, 0, FALSE },
-			{ 5, NVR_EXT_BIND_STORAGE_IMAGE, CapturedNormals::MaterialPayloadSurface, 0, 0, 0, FALSE },
+			{ 3, NVR_EXT_BIND_SAMPLED_IMAGE, auxTex ? (IUnknown*)auxTex : (IUnknown*)dummyTex, 0, 0, 0, FALSE },
+			{ 4, NVR_EXT_BIND_STORAGE_IMAGE, CapturedNormals::MaterialPayloadSurface, 0, 0, 0, FALSE },
 		};
 		const UINT flags = (syncWetnessOnly ? 1u : 0u)
 		                 | (CapturedNormals::V2Compiled ? 2u : 0u)
@@ -112,25 +122,27 @@ namespace MaterialPayload {
 		disp.GroupsY      = (ah + 7u) / 8u;
 		disp.GroupsZ      = 1u;
 
-		if (!CapturedNormals::PayloadDummySurf) {
-			if (FAILED(d->CreateRenderTarget(1, 1, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &CapturedNormals::PayloadDummySurf, NULL)))
-				CapturedNormals::PayloadDummySurf = nullptr;
-		}
-		if (!CapturedNormals::PayloadDummySurf) {
-			rt0->Release();
-			return false;
-		}
+		const bool unbindRt0 = !syncWetnessOnly && (srcScene == rt0);
 		D3DVIEWPORT9 vp = {};
-		d->GetViewport(&vp);
-		const bool unbindRt0 = (srcScene == rt0);
-		if (unbindRt0) d->SetRenderTarget(0, CapturedNormals::PayloadDummySurf);
+		if (unbindRt0) {
+			if (!CapturedNormals::PayloadDummySurf) {
+				if (FAILED(d->CreateRenderTarget(1, 1, D3DFMT_A8B8G8R8, D3DMULTISAMPLE_NONE, 0, FALSE, &CapturedNormals::PayloadDummySurf, NULL)))
+					CapturedNormals::PayloadDummySurf = nullptr;
+			}
+			if (!CapturedNormals::PayloadDummySurf) {
+				if (rt0) rt0->Release();
+				return false;
+			}
+			d->GetViewport(&vp);
+			d->SetRenderTarget(0, CapturedNormals::PayloadDummySurf);
+		}
 		DxvkCompute::PreLoad(bindings, _countof(bindings));
 		const HRESULT hr = DxvkCompute::Extension()->Dispatch(&disp);
 		if (unbindRt0) {
 			d->SetRenderTarget(0, rt0);
 			d->SetViewport(&vp);
 		}
-		rt0->Release();
+		if (rt0) rt0->Release();
 		if (SUCCEEDED(hr)) CapturedNormals::PayloadDrawn = true;
 		return SUCCEEDED(hr);
 	}

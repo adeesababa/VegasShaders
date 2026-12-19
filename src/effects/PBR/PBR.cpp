@@ -34,6 +34,8 @@ void PBRShaders::RegisterConstants() {
 // The first-person model's metal strength and grey parts' metal (GreyMetal) for its pass; the world's (World, WorldGreyMetal)
 // after it. Shaders upload their constants when bound, so the one still bound from the world pass gets it directly (c34:
 // TESR_PBRMetal in Object.hlsl).
+static float sFirstPersonHandoff = 1.0f;
+
 static bool IsEnvTemplateBound() {
 	const char* name = ShaderRecordPixel::Current ? ShaderRecordPixel::Current->Name : nullptr;
 	return name && (!strcmp(name, "SLS2057.pso") || !strcmp(name, "SLS2058.pso"));
@@ -42,6 +44,7 @@ static bool IsEnvTemplateBound() {
 void PBRShaders::BeginFirstPerson(IDirect3DDevice9* Device) {
 	FirstPersonActive = true;
 	FirstPersonWeapon = false;
+	sFirstPersonHandoff = 1.0f;
 	Constants.Metal.x = MetalSettings.World;
 	Constants.Metal.y = MetalSettings.WorldGreyMetal;
 	const float reflectivity = TheShaderManager && TheShaderManager->GameState.isExterior ? ReflectivitySettings.Exterior : ReflectivitySettings.Interior;
@@ -60,11 +63,12 @@ void PBRShaders::SetFirstPersonWeapon(IDirect3DDevice9* Device, bool isWeapon) {
 		Constants.Metal.x = MetalSettings.FirstPerson;
 		Constants.Metal.y = MetalSettings.GreyMetal;
 		const ReflectionsEffect* refl = TheShaderManager ? TheShaderManager->Effects.Reflections : nullptr;
-		const float handoff = refl && refl->WeaponReflectionsActive() ? (1.0f - std::clamp(refl->Settings.RtWeapon * 0.7f, 0.0f, 0.85f)) : 1.0f;
-		Constants.MetalLook.z = MetalSettings.Reflections * reflectivity * handoff;
+		sFirstPersonHandoff = refl && refl->WeaponReflectionsActive() ? (1.0f - std::clamp(refl->Settings.RtWeapon * 0.7f, 0.0f, 0.85f)) : 1.0f;
+		Constants.MetalLook.z = MetalSettings.Reflections * reflectivity * sFirstPersonHandoff;
 	} else {
 		Constants.Metal.x = MetalSettings.World;
 		Constants.Metal.y = MetalSettings.WorldGreyMetal;
+		sFirstPersonHandoff = 1.0f;
 		Constants.MetalLook.z = MetalSettings.Reflections * reflectivity;
 	}
 	if (Device) {
@@ -76,6 +80,7 @@ void PBRShaders::SetFirstPersonWeapon(IDirect3DDevice9* Device, bool isWeapon) {
 void PBRShaders::EndFirstPerson(IDirect3DDevice9* Device) {
 	FirstPersonActive = false;
 	FirstPersonWeapon = false;
+	sFirstPersonHandoff = 1.0f;
 	Constants.Metal.x = MetalSettings.World;
 	Constants.Metal.y = MetalSettings.WorldGreyMetal;
 	const float reflectivity = TheShaderManager && TheShaderManager->GameState.isExterior ? ReflectivitySettings.Exterior : ReflectivitySettings.Interior;
@@ -282,12 +287,9 @@ void PBRShaders::UpdateSettings() {
 void PBRShaders::ApplyLinearGamma() {
 	float gamma = 1.0f;
 	if (LinearSettings.Enabled) {
-		if (TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0) {
-			gamma = 2.2f;	// PBR v2 Phase 1: lock physical linear sRGB decode/encode to 2.2 when PbrV2 is on
-		} else {
-			gamma = LinearSettings.NightGamma > 0.0f ?
-				TheShaderManager->GetTransitionValue(LinearSettings.Gamma, LinearSettings.NightGamma, LinearSettings.Gamma) : LinearSettings.Gamma;
-		}
+		const float dayGamma = TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0 ? 2.2f : LinearSettings.Gamma;
+		gamma = LinearSettings.NightGamma > 0.0f ?
+			TheShaderManager->GetTransitionValue(dayGamma, LinearSettings.NightGamma, dayGamma) : dayGamma;
 	}
 	Constants.Linear.x = gamma;
 	Constants.Linear.y = 1.0f / gamma;
@@ -370,7 +372,7 @@ void PBRShaders::UpdateConstants() {
 	IblEnvCube = (cube && reflections->Cubes.Env) ? static_cast<IDirect3DBaseTexture9*>(reflections->Cubes.Env) : nullptr;
 	const bool pbrV2Live = TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0;
 	Constants.SharpSky.w = pbrV2Live ? 1.0f : 0.0f;
-	LinearPreDecode::SoftenAmbientChroma = false;
+	LinearPreDecode::SoftenAmbientChroma = pbrV2Live && !TheShaderManager->GameState.isExterior;
 
 	// UNOFFICIAL foliage translucency (see UpdateSettings), live.
 	Constants.Translucency.x = FoliageSettings.Translucency;
@@ -457,13 +459,14 @@ void PBRShaders::UpdateConstants() {
 	// Includes/PBR.hlsl ReflectivityF0), metal's reflections of its surroundings and the env-map pass (TESR_PBREnv.w). 1 = as before.
 	const float reflectivity = TheShaderManager->GameState.isExterior ? ReflectivitySettings.Exterior : ReflectivitySettings.Interior;
 	Constants.Math.y = reflectivity - 1.0f;
-	Constants.MetalLook.z = MetalSettings.Reflections * reflectivity;
+	const float baseMetalRefl = MetalSettings.Reflections * reflectivity;
+	Constants.MetalLook.z = baseMetalRefl * ((FirstPersonActive && FirstPersonWeapon) ? sFirstPersonHandoff : 1.0f);
 	Constants.MetalLook.w = MetalSettings.DebugView ? 1.0f : (reflections ? -reflections->UnifiedIblReach() : 0.0f);
 	Constants.Env.w = reflectivity - 1.0f;
 	IblParams = D3DXVECTOR4(
 		IblEnvCube ? cubeShare : 0.0f,
 		(float)(reflections ? (reflections->cubeLevels - 1) : 7),
-		Constants.MetalLook.z,
+		baseMetalRefl,
 		1.0f / (std::max)(cubeStrength, 1.0f));
 	D3DXVECTOR4 cellAmb = TheShaderManager->ShaderConst.sunAmbient;
 	if (!TheShaderManager->GameState.isExterior && Player && Player->parentCell && Player->parentCell->IsInterior() && Player->parentCell->lighting) {
@@ -481,6 +484,9 @@ void PBRShaders::UpdateConstants() {
 		powf((std::max)(cellAmb.y, 0.0f), ambG),
 		powf((std::max)(cellAmb.z, 0.0f), ambG)
 	};
+	if (pbrV2Live && !TheShaderManager->GameState.isExterior && ambG > 1.0f) {
+		LinearPreDecode::SoftenChromaPreserveLuma(ambLin, 0.56f);
+	}
 	IblAmbient = D3DXVECTOR4(
 		ambLin[0] * ambScale,
 		ambLin[1] * ambScale,

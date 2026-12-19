@@ -382,6 +382,7 @@ namespace {
 		UINT lastRw = 0, lastRh = 0;
 		bool lastV2 = false;
 		const void* lastCell = nullptr;
+		bool lastLoading = false;
 		const char* lastUpscaler = nullptr;
 		unsigned probes = 0, minuteProbes = 0, minuteLate = 0, tripsV1 = 0, tripsNative = 0;
 		double cost = 0.0, minuteCost = 0.0;
@@ -470,6 +471,20 @@ namespace {
 
 	void RenderScaleGuardFrame(IDirect3DDevice9* device, IDirect3DSurface9* picture, unsigned frame) {
 		if (!RsGuard.on || RsGuard.failed || !device || !picture) return;
+		const void* cell = Player ? Player->parentCell : nullptr;
+		const bool loading = InterfaceManager && InterfaceManager->IsActive(Menu::kMenuType_Loading);
+		const bool cellChanged = cell != RsGuard.lastCell || (TheShaderManager && (TheShaderManager->GameState.isCellChanged || TheShaderManager->GameState.isCameraCut));
+		const bool loadingChanged = loading != RsGuard.lastLoading;
+		if (cellChanged || loadingChanged) {
+			RsGuard.lastCell = cell;
+			RsGuard.lastLoading = loading;
+			RsGuard.confirmStreak = 0;
+			RsGuard.lockedSq = false;
+			RsGuard.probeSqNext = false;
+			RsGuard.burstLeft = 20;
+			RsGuard.cooldownUntil = (std::max)(RsGuard.cooldownUntil, frame + 90u);
+			for (auto& s : RsGuard.ring) s.pending = false;
+		}
 		UINT rw = 0, rh = 0, sw = 0, sh = 0;
 		bool isV2 = false;
 		float scale = 1.0f;
@@ -479,11 +494,9 @@ namespace {
 			return;
 		}
 
-		const void* cell = Player ? Player->parentCell : nullptr;
 		const bool upscalerChanged = (upscaler != RsGuard.lastUpscaler) &&
 			(!upscaler || !RsGuard.lastUpscaler || strcmp(upscaler, RsGuard.lastUpscaler) != 0);
-		if (cell != RsGuard.lastCell || rw != RsGuard.lastRw || rh != RsGuard.lastRh || isV2 != RsGuard.lastV2 || upscalerChanged) {
-			RsGuard.lastCell = cell;
+		if (rw != RsGuard.lastRw || rh != RsGuard.lastRh || isV2 != RsGuard.lastV2 || upscalerChanged) {
 			RsGuard.lastRw = rw;
 			RsGuard.lastRh = rh;
 			RsGuard.lastV2 = isV2;
@@ -1519,10 +1532,6 @@ namespace {
 		float turn = 0.0f;
 		if (D3DXVec3LengthSq(&F.lastForward) > 0.5f) turn = acosf((std::min)(1.0f, (std::max)(-1.0f, D3DXVec3Dot(&forward, &F.lastForward)))) * 57.29578f;
 		F.lastForward = forward;
-		TESObjectCELL* cell = Player ? Player->parentCell : nullptr;
-		const bool loading = InterfaceManager && InterfaceManager->IsActive(Menu::kMenuType_Loading);
-		if (cell != F.lastCell || TheShaderManager->GameState.isCellChanged || F.wasLoading != loading) F.quietUntil = frame + 60;
-		F.lastCell = cell; F.wasLoading = loading;
 		const double now = TheFrameRateManager->Time;
 		const float ms = F.lastTime >= 0.0 ? (float)((now - F.lastTime) * 1000.0) : 0.0f;
 		F.lastTime = now;
@@ -1701,6 +1710,13 @@ void Diagnostics::OnFinalPicture(IDirect3DDevice9* device, IDirect3DSurface9* pi
 	}
 
 	SeriesEndFrame(frame, (O.flash && !F.failed) || Bt.on);	// UNOFFICIAL 2026-11-11 BeatSeries: this frame's values kept, the counters back to 0
+	{
+		// Keep cell/loading quiet window updated unconditionally (even when FlashDetect = false) so RenderScaleGuard and HistoryWatch see it.
+		TESObjectCELL* cell = Player ? Player->parentCell : nullptr;
+		const bool loading = InterfaceManager && InterfaceManager->IsActive(Menu::kMenuType_Loading);
+		if (cell != F.lastCell || TheShaderManager->GameState.isCellChanged || F.wasLoading != loading) F.quietUntil = frame + 60;
+		F.lastCell = cell; F.wasLoading = loading;
+	}
 	if (device) StagesEndFrame(device, frame);	// UNOFFICIAL 2026-11-01: this frame's stage copies, the ones of 3 frames ago read (before the detector judges that frame)
 	if (O.flash && !F.failed && device && picture) FlashFrame(device, picture, frame);
 	if (RsGuard.on && !RsGuard.failed && device && picture) RenderScaleGuardFrame(device, picture, frame);
@@ -1945,4 +1961,13 @@ std::string Diagnostics::HistoryWatchText() {
 	std::string text;
 	for (int k = 0; k < Wt.count; k++) text += (k ? " | " : "") + WatchSlotText(Wt.slots[k], false);
 	return text;
+}
+
+namespace Diagnostics {
+	void ReleaseDefaultPoolResources() {
+		ReleaseRsGuard();
+		ReleaseFlash();
+		ReleaseStages();
+		for (int k = 0; k < Wt.count; k++) WatchRelease(Wt.slots[k]);
+	}
 }

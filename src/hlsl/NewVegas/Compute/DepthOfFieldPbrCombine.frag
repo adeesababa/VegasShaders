@@ -152,8 +152,8 @@ void main() {
         vec3 tc = (cls < 0.5) ? vec3(0.08, 0.20, 0.65) :
                   (cls < 1.5) ? vec3(0.12, 0.78, 0.28) :
                   (cls < 2.5) ? vec3(0.96, 0.78, 0.12) : vec3(0.95, 0.18, 0.15);
-        // Subtle 16x16 full-res tile grid lines
-        vec2 gp = fract(gl_FragCoord.xy / 16.0);
+        // Subtle 16x16 full-res tile grid lines (derived from UV so RenderScale < 1 stays aligned with t_tile)
+        vec2 gp = fract(uv * u.tileRes.xy);
         float grid = (gp.x < 0.06 || gp.y < 0.06) ? 0.22 : 0.0;
         o_color = vec4(mix(src.rgb * 0.40, tc, 0.62) + vec3(grid), src.a);
         return;
@@ -178,9 +178,9 @@ void main() {
         float dG = PbrApertureSDF(pC * ch.g, vec2(0.5), pG);
         float dB = PbrApertureSDF(pC * ch.b, vec2(0.5), pB);
         vec3 discC = vec3(
-            smoothstep(1.02, 0.98, dR) * pR * PbrBokehRadialProfile(min(dR, 1.0), 10.0, 24.0),
-            smoothstep(1.02, 0.98, dG) * pG * PbrBokehRadialProfile(min(dG, 1.0), 10.0, 24.0),
-            smoothstep(1.02, 0.98, dB) * pB * PbrBokehRadialProfile(min(dB, 1.0), 10.0, 24.0)
+            (1.0 - smoothstep(0.98, 1.02, dR)) * pR * PbrBokehRadialProfile(min(dR, 1.0), 10.0, 24.0),
+            (1.0 - smoothstep(0.98, 1.02, dG)) * pG * PbrBokehRadialProfile(min(dG, 1.0), 10.0, 24.0),
+            (1.0 - smoothstep(0.98, 1.02, dB)) * pB * PbrBokehRadialProfile(min(dB, 1.0), 10.0, 24.0)
         ) + vec3(PbrDiffractionSpike(pC, 1.0));
 
         // Corner bokeh disc (off-axis cat-eye + pupil clipping + distortion)
@@ -189,9 +189,9 @@ void main() {
         float edG = PbrApertureSDF(pEdge * ch.g, vec2(0.95, 0.08), eG);
         float edB = PbrApertureSDF(pEdge * ch.b, vec2(0.95, 0.08), eB);
         vec3 discE = vec3(
-            smoothstep(1.02, 0.98, edR) * eR * PbrBokehRadialProfile(min(edR, 1.0), 10.0, 24.0),
-            smoothstep(1.02, 0.98, edG) * eG * PbrBokehRadialProfile(min(edG, 1.0), 10.0, 24.0),
-            smoothstep(1.02, 0.98, edB) * eB * PbrBokehRadialProfile(min(edB, 1.0), 10.0, 24.0)
+            (1.0 - smoothstep(0.98, 1.02, edR)) * eR * PbrBokehRadialProfile(min(edR, 1.0), 10.0, 24.0),
+            (1.0 - smoothstep(0.98, 1.02, edG)) * eG * PbrBokehRadialProfile(min(edG, 1.0), 10.0, 24.0),
+            (1.0 - smoothstep(0.98, 1.02, edB)) * eB * PbrBokehRadialProfile(min(edB, 1.0), 10.0, 24.0)
         ) + vec3(PbrDiffractionSpike(pEdge, 1.0));
 
         o_color = vec4(saturate(bg + discC * 0.85 + discE * 0.85), src.a);

@@ -16,7 +16,7 @@ void main() {
     float sum = 0.0;
     for (int j = 0; j < 8; j++) {
         for (int i = 0; i < 8; i++) {
-            vec2 sampleUv = ((vec2(float(i), float(j)) + 0.5) / 8.0) * cb.renderScale.xy;
+            vec2 sampleUv = clampToRectIfOn(((vec2(float(i), float(j)) + 0.5) / 8.0) * cb.renderScale.xy, cb.size.xy);
             sum += textureLod(sampler2D(t_buffer, NVR_SAMPLER(pc.linearSampler)), sampleUv, 0.0).r;
         }
     }

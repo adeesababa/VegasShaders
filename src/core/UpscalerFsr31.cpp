@@ -190,7 +190,10 @@ namespace {
 		DxvkCompute::Drop(reconstructedDepth);
 		DxvkCompute::Drop(spdAtomic);
 		DxvkCompute::Drop(frameInfo);
+		DxvkCompute::Drop(constants);
+		constantsTried = false;
 		inputWidth = inputHeight = displayWidth = displayHeight = 0;
+		firstExecution = true;
 	}
 
 	bool Fsr31Upscaler::MakePipelines(bool hdr) {
@@ -325,7 +328,7 @@ namespace {
 			In.RenderHeight > In.InputHeight || !In.DisplayWidth || !In.DisplayHeight) return Fail("an input is missing");
 		if (!MakePipelines(false)) return false;
 		if (In.Hdr && !MakePipelines(true)) return false;
-		if (!EnsureResources(In.RenderWidth, In.RenderHeight, In.DisplayWidth, In.DisplayHeight)) return Fail("its textures could not be made");
+		if (!EnsureResources(In.InputWidth, In.InputHeight, In.DisplayWidth, In.DisplayHeight)) return Fail("its textures could not be made");
 
 		ID3D9NvrExtSampler* point = DxvkCompute::PointClamp();
 		ID3D9NvrExtSampler* linear = DxvkCompute::LinearClamp();
@@ -357,8 +360,8 @@ namespace {
 		c.previousFrameRenderSize[1] = c.renderSize[1];
 		c.renderSize[0] = renderW;
 		c.renderSize[1] = renderH;
-		c.maxRenderSize[0] = renderW;
-		c.maxRenderSize[1] = renderH;
+		c.maxRenderSize[0] = (INT32)inputWidth;
+		c.maxRenderSize[1] = (INT32)inputHeight;
 		c.tanHalfFOV = In.TanHalfFovX;
 		c.viewSpaceToMetersFactor = 1.0f / In.UnitsPerMetre;
 		// setupDeviceDepthToViewSpaceDepthParams for a standard (not inverted, finite) projection with the inputs' near and far: the
@@ -409,10 +412,12 @@ namespace {
 		DxvkCompute::Extension()->ClearBuffer(reconstructedDepth, 0, 0, 0x3f800000u);
 		DxvkCompute::Extension()->ClearBuffer(spdAtomic, 0, 0, 0u);
 
-		// SPD (ffxSpdSetup over the render size): 64x64 tiles, mips = floor(log2(max side)), at most 12.
+		// SPD (ffxSpdSetup over the render size): 64x64 tiles, clamped to the allocated SPD mip count (max 6).
 		const UINT spdGroupsX = (UINT)(renderW - 1) / 64 + 1, spdGroupsY = (UINT)(renderH - 1) / 64 + 1;
 		FSR3Push push = {};
-		push.spdMips = (UInt32)(std::min)(floorf(log2f((float)(std::max)(renderW, renderH))), 12.0f);
+		const UINT maxSpdMips = spdMips ? (std::min<UINT>)((UINT)spdMips->GetLevelCount(), SpdMipCount) : SpdMipCount;
+		const UInt32 rawSpdMips = (UInt32)(std::max)(1.0f, floorf(log2f((float)(std::max)(renderW, renderH))));
+		push.spdMips = (std::min)(rawSpdMips, (UInt32)maxSpdMips);
 		push.spdNumWorkGroups = spdGroupsX * spdGroupsY;
 		push.spdRenderSize[0] = (UInt32)renderW;
 		push.spdRenderSize[1] = (UInt32)renderH;

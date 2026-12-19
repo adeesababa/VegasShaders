@@ -1,0 +1,409 @@
+From 400d200fcf44495d8dee7bb71b7eae7987ccf677 Mon Sep 17 00:00:00 2001
+From: nvr <nvr@localhost>
+Date: Sat, 19 Dec 2026 11:39:45 -0500
+Subject: [PATCH] NVR extension 1.10: validate bindless color views, indirect
+ bounds, and GPU-lifetime set1 pools
+
+---
+ src/d3d9/d3d9_nvr_bindless.cpp | 228 ++++++++++++++++++++++-----------
+ src/d3d9/d3d9_nvr_bindless.h   |  50 ++++++--
+ 2 files changed, 195 insertions(+), 83 deletions(-)
+
+diff --git a/src/d3d9/d3d9_nvr_bindless.cpp b/src/d3d9/d3d9_nvr_bindless.cpp
+index cb64e40..6f543de 100755
+--- a/src/d3d9/d3d9_nvr_bindless.cpp
++++ b/src/d3d9/d3d9_nvr_bindless.cpp
+@@ -227,8 +227,10 @@ namespace dxvk {
+         m_vkd->vkDestroyDescriptorPool(m_vkd->device(), m_set0Pool, nullptr);
+       if (m_set0Layout != VK_NULL_HANDLE)
+         m_vkd->vkDestroyDescriptorSetLayout(m_vkd->device(), m_set0Layout, nullptr);
+-      if (m_set1Pool != VK_NULL_HANDLE)
+-        m_vkd->vkDestroyDescriptorPool(m_vkd->device(), m_set1Pool, nullptr);
++      m_lastSet1Lease = nullptr;
++      m_activeSet1Lease = nullptr;
++      m_activeSet1Chunk.reset();
++      m_retiredSet1Chunks.clear();
+       if (m_set1Layout != VK_NULL_HANDLE)
+         m_vkd->vkDestroyDescriptorSetLayout(m_vkd->device(), m_set1Layout, nullptr);
+     }
+@@ -410,27 +412,12 @@ namespace dxvk {
+       return false;
+     }
+ 
+-    VkDescriptorPoolSize s1Size = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kSet1RingSize * NVR_EXT_BINDLESS_MAX_BUFFERS };
+-    VkDescriptorPoolCreateInfo s1Pci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+-    s1Pci.maxSets       = kSet1RingSize;
+-    s1Pci.poolSizeCount = 1u;
+-    s1Pci.pPoolSizes    = &s1Size;
+-
+-    if (m_vkd->vkCreateDescriptorPool(m_vkd->device(), &s1Pci, nullptr, &m_set1Pool) != VK_SUCCESS) {
+-      std::strncpy(m_info.Reason, "vkCreateDescriptorPool(set1) failed", sizeof(m_info.Reason) - 1u);
+-      return false;
+-    }
+-
+-    std::vector<VkDescriptorSetLayout> s1Layouts(kSet1RingSize, m_set1Layout);
+-    VkDescriptorSetAllocateInfo s1Ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+-    s1Ai.descriptorPool     = m_set1Pool;
+-    s1Ai.descriptorSetCount = kSet1RingSize;
+-    s1Ai.pSetLayouts        = s1Layouts.data();
+-
+-    if (m_vkd->vkAllocateDescriptorSets(m_vkd->device(), &s1Ai, m_set1Ring) != VK_SUCCESS) {
+-      std::strncpy(m_info.Reason, "vkAllocateDescriptorSets(set1) failed", sizeof(m_info.Reason) - 1u);
++    m_activeSet1Chunk = AllocSet1Chunk();
++    if (m_activeSet1Chunk == nullptr) {
++      std::strncpy(m_info.Reason, "failed to allocate set1 descriptor pool chunk", sizeof(m_info.Reason) - 1u);
+       return false;
+     }
++    m_activeSet1Lease = new Set1ChunkLease(m_activeSet1Chunk);
+ 
+     m_slots.resize(1u);
+     m_info.Supported = TRUE;
+@@ -440,6 +427,31 @@ namespace dxvk {
+     return true;
+   }
+ 
++  std::shared_ptr<D3D9NvrBindless::Set1Chunk> D3D9NvrBindless::AllocSet1Chunk() {
++    auto chunk = std::make_shared<Set1Chunk>();
++    chunk->vkd = m_vkd;
++
++    VkDescriptorPoolSize s1Size = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kSet1ChunkSize * NVR_EXT_BINDLESS_MAX_BUFFERS };
++    VkDescriptorPoolCreateInfo s1Pci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
++    s1Pci.maxSets       = kSet1ChunkSize;
++    s1Pci.poolSizeCount = 1u;
++    s1Pci.pPoolSizes    = &s1Size;
++
++    if (m_vkd->vkCreateDescriptorPool(m_vkd->device(), &s1Pci, nullptr, &chunk->pool) != VK_SUCCESS)
++      return nullptr;
++
++    std::vector<VkDescriptorSetLayout> s1Layouts(kSet1ChunkSize, m_set1Layout);
++    VkDescriptorSetAllocateInfo s1Ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
++    s1Ai.descriptorPool     = chunk->pool;
++    s1Ai.descriptorSetCount = kSet1ChunkSize;
++    s1Ai.pSetLayouts        = s1Layouts.data();
++
++    if (m_vkd->vkAllocateDescriptorSets(m_vkd->device(), &s1Ai, chunk->sets) != VK_SUCCESS)
++      return nullptr;
++
++    return chunk;
++  }
++
+   void STDMETHODCALLTYPE D3D9NvrBindless::GetBindlessInfo(NVR_EXT_BINDLESS_INFO* pInfo) {
+     if (!pInfo)
+       return;
+@@ -814,7 +826,7 @@ namespace dxvk {
+       if (!pDesc->pStorageBuffers[i])
+         return D3DERR_INVALIDCALL;
+       auto* eb = static_cast<D3D9NvrExtBuffer*>(pDesc->pStorageBuffers[i]);
+-      if (eb->IsReadback())
++      if (eb->IsReadback() || eb->GetBuffer() == nullptr)
+         return D3DERR_INVALIDCALL;
+       ssboBufs[i] = eb->GetBuffer();
+     }
+@@ -822,20 +834,41 @@ namespace dxvk {
+     Rc<DxvkBuffer> indexBuf;
+     if (pDesc->pIndexBuffer) {
+       auto* ib = static_cast<D3D9NvrExtBuffer*>(pDesc->pIndexBuffer);
+-      if (ib->IsReadback() || !(ib->GetBuffer()->info().usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT))
++      if (ib->IsReadback() || ib->GetBuffer() == nullptr
++       || !(ib->GetBuffer()->info().usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT))
+         return D3DERR_INVALIDCALL;
+       indexBuf = ib->GetBuffer();
+     }
+ 
+     auto* ind = static_cast<D3D9NvrExtBuffer*>(pDesc->pIndirectArgs);
+-    if (ind->IsReadback() || !(ind->GetBuffer()->info().usage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT))
++    if (ind->IsReadback() || ind->GetBuffer() == nullptr
++     || !(ind->GetBuffer()->info().usage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT))
++      return D3DERR_INVALIDCALL;
++
++    const uint32_t minCmdSize = (indexBuf != nullptr)
++      ? uint32_t(sizeof(VkDrawIndexedIndirectCommand))
++      : uint32_t(sizeof(VkDrawIndirectCommand));
++    const uint32_t effectiveMaxDraw = (m_info.MaxDrawIndirectCount > 0u)
++      ? std::min<uint32_t>(pDesc->MaxDrawCount, m_info.MaxDrawIndirectCount)
++      : pDesc->MaxDrawCount;
++    if ((pDesc->IndirectOffset & 3u) != 0u
++     || (pDesc->IndirectStride & 3u) != 0u
++     || pDesc->IndirectStride < minCmdSize
++     || effectiveMaxDraw == 0u) {
++      return D3DERR_INVALIDCALL;
++    }
++    const uint64_t indSize   = ind->GetSize();
++    const uint64_t indOffset = pDesc->IndirectOffset;
++    const uint64_t indNeeded = indOffset + uint64_t(effectiveMaxDraw - 1u) * uint64_t(pDesc->IndirectStride) + uint64_t(minCmdSize);
++    if (indOffset > indSize || indNeeded > indSize)
+       return D3DERR_INVALIDCALL;
+     Rc<DxvkBuffer> indirectBuf = ind->GetBuffer();
+ 
+     Rc<DxvkBuffer> countBuf;
+     if (pDesc->pCountBuffer) {
+       auto* cb = static_cast<D3D9NvrExtBuffer*>(pDesc->pCountBuffer);
+-      if (cb->IsReadback() || !(cb->GetBuffer()->info().usage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)
++      if (cb->IsReadback() || cb->GetBuffer() == nullptr
++       || !(cb->GetBuffer()->info().usage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)
+        || uint64_t(pDesc->CountOffset) + 4u > cb->GetSize() || (pDesc->CountOffset & 3u)) {
+         return D3DERR_INVALIDCALL;
+       }
+@@ -1027,8 +1060,14 @@ namespace dxvk {
+         m_vkd->vkUpdateDescriptorSets(m_vkd->device(), uint32_t(texWrites.size()), texWrites.data(), 0u, nullptr);
+       }
+ 
++      bool viewsOk = true;
+       for (uint32_t i = 0u; i < cTargetCount; i++) {
+         colorViews[i]   = cTargets[i].image->createView(cTargets[i].key);
++        if (colorViews[i] == nullptr || colorViews[i]->handle() == VK_NULL_HANDLE) {
++          Logger::err("NVR bindless: failed to create color attachment image view");
++          viewsOk = false;
++          break;
++        }
+         colorFormats[i] = cTargets[i].key.format;
+         colorLayouts[i] = cTargets[i].image->pickLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+ 
+@@ -1070,7 +1109,14 @@ namespace dxvk {
+       VkAttachmentLoadOp dsLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+       VkImageLayout dsUseLayout = cDsLayout;
+ 
+-      if (cDsImage != nullptr && cDsView != nullptr) {
++      if (viewsOk && cDsImage != nullptr && cDsView != nullptr) {
++        if (cDsView->handle() == VK_NULL_HANDLE) {
++          Logger::err("NVR bindless: depth-stencil attachment image view has null handle");
++          viewsOk = false;
++        }
++      }
++
++      if (viewsOk && cDsImage != nullptr && cDsView != nullptr) {
+         dsFormat    = cDsView->info().format;
+         dsUseLayout = cDsImage->pickLayout(cDsLayout);
+         VkImageSubresourceRange rng = cDsView->imageSubresources();
+@@ -1106,11 +1152,88 @@ namespace dxvk {
+         layoutTracks.push_back(DeferredTrack { cDsImage.ptr(), rng, dsRestore });
+       }
+ 
+-      VkPipeline vkPipe = cPipeState->GetOrCreatePipeline(
+-        colorFormats.data(), cTargetCount, dsFormat, cSamples,
+-        cCullMode, cDepthTest, cDepthWrite, cDepthCmp);
++      VkPipeline vkPipe = viewsOk
++        ? cPipeState->GetOrCreatePipeline(
++            colorFormats.data(), cTargetCount, dsFormat, cSamples,
++            cCullMode, cDepthTest, cDepthWrite, cDepthCmp)
++        : VK_NULL_HANDLE;
++
++      VkDescriptorSet s1 = VK_NULL_HANDLE;
++      if (vkPipe != VK_NULL_HANDLE && cSsboCount > 0u) {
++        Set1Slice curSlices[NVR_EXT_BINDLESS_MAX_BUFFERS] = { };
++        bool match = m_lastSet1Valid && m_lastSet1 != VK_NULL_HANDLE && m_lastSet1Lease != nullptr;
++        for (uint32_t i = 0u; i < NVR_EXT_BINDLESS_MAX_BUFFERS; i++) {
++          const DxvkBuffer* bufObj = (i < cSsboCount && cSsbos[i] != nullptr)
++            ? cSsbos[i].ptr()
++            : m_dummyBuffer.ptr();
++          DxvkResourceBufferInfo slice = bufObj->getSliceInfo();
++          curSlices[i] = Set1Slice { bufObj, slice.buffer, slice.offset, slice.size };
++          if (match && (curSlices[i].obj    != m_lastSet1Slices[i].obj
++                     || curSlices[i].buffer != m_lastSet1Slices[i].buffer
++                     || curSlices[i].offset != m_lastSet1Slices[i].offset
++                     || curSlices[i].range  != m_lastSet1Slices[i].range)) {
++            match = false;
++          }
++        }
++
++        if (match) {
++          s1 = m_lastSet1;
++          ctx->nvrTrack(m_lastSet1Lease);
++        } else {
++          m_lastSet1 = VK_NULL_HANDLE;
++          m_lastSet1Lease = nullptr;
++          m_lastSet1Valid = false;
++
++          if (m_activeSet1Chunk == nullptr || m_activeSet1Chunk->cursor >= kSet1ChunkSize) {
++            if (m_activeSet1Chunk != nullptr) {
++              m_activeSet1Lease = nullptr;
++              m_retiredSet1Chunks.push_back(std::move(m_activeSet1Chunk));
++            }
++            for (size_t i = 0u; i < m_retiredSet1Chunks.size(); i++) {
++              if (m_retiredSet1Chunks[i]->inFlight.load(std::memory_order_acquire) == 0u) {
++                m_activeSet1Chunk = std::move(m_retiredSet1Chunks[i]);
++                m_retiredSet1Chunks[i] = std::move(m_retiredSet1Chunks.back());
++                m_retiredSet1Chunks.pop_back();
++                m_activeSet1Chunk->cursor = 0u;
++                break;
++              }
++            }
++            if (m_activeSet1Chunk == nullptr)
++              m_activeSet1Chunk = AllocSet1Chunk();
++            if (m_activeSet1Chunk != nullptr)
++              m_activeSet1Lease = new Set1ChunkLease(m_activeSet1Chunk);
++          }
+ 
+-      if (vkPipe != VK_NULL_HANDLE) {
++          if (m_activeSet1Chunk != nullptr && m_activeSet1Lease != nullptr) {
++            s1 = m_activeSet1Chunk->sets[m_activeSet1Chunk->cursor++];
++            VkDescriptorBufferInfo bufInfos[NVR_EXT_BINDLESS_MAX_BUFFERS] = { };
++            VkWriteDescriptorSet writes[NVR_EXT_BINDLESS_MAX_BUFFERS] = { };
++            for (uint32_t i = 0u; i < NVR_EXT_BINDLESS_MAX_BUFFERS; i++) {
++              bufInfos[i].buffer = curSlices[i].buffer;
++              bufInfos[i].offset = curSlices[i].offset;
++              bufInfos[i].range  = curSlices[i].range;
++
++              writes[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++              writes[i].dstSet          = s1;
++              writes[i].dstBinding      = i;
++              writes[i].descriptorCount = 1u;
++              writes[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++              writes[i].pBufferInfo     = &bufInfos[i];
++            }
++            m_vkd->vkUpdateDescriptorSets(m_vkd->device(), NVR_EXT_BINDLESS_MAX_BUFFERS, writes, 0u, nullptr);
++            ctx->nvrTrack(m_activeSet1Lease);
++            m_lastSet1 = s1;
++            m_lastSet1Lease = m_activeSet1Lease;
++            for (uint32_t i = 0u; i < NVR_EXT_BINDLESS_MAX_BUFFERS; i++)
++              m_lastSet1Slices[i] = curSlices[i];
++            m_lastSet1Valid = true;
++          } else {
++            Logger::err("NVR bindless: failed to allocate set1 descriptor chunk; skipping draw");
++          }
++        }
++      }
++
++      if (vkPipe != VK_NULL_HANDLE && (cSsboCount == 0u || s1 != VK_NULL_HANDLE)) {
+         for (const auto& lt : layoutTracks)
+           lt.image->trackLayout(lt.rng, lt.layout);
+         {
+@@ -1186,48 +1309,6 @@ namespace dxvk {
+         m_vkd->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vkPipe);
+ 
+         if (cSsboCount > 0u) {
+-          Set1Slice curSlices[NVR_EXT_BINDLESS_MAX_BUFFERS] = { };
+-          bool match = m_lastSet1Valid && m_lastSet1 != VK_NULL_HANDLE;
+-          for (uint32_t i = 0u; i < NVR_EXT_BINDLESS_MAX_BUFFERS; i++) {
+-            const DxvkBuffer* bufObj = (i < cSsboCount && cSsbos[i] != nullptr)
+-              ? cSsbos[i].ptr()
+-              : m_dummyBuffer.ptr();
+-            DxvkResourceBufferInfo slice = bufObj->getSliceInfo();
+-            curSlices[i] = Set1Slice { bufObj, slice.buffer, slice.offset, slice.size };
+-            if (match && (curSlices[i].obj    != m_lastSet1Slices[i].obj
+-                       || curSlices[i].buffer != m_lastSet1Slices[i].buffer
+-                       || curSlices[i].offset != m_lastSet1Slices[i].offset
+-                       || curSlices[i].range  != m_lastSet1Slices[i].range)) {
+-              match = false;
+-            }
+-          }
+-
+-          VkDescriptorSet s1 = VK_NULL_HANDLE;
+-          if (match) {
+-            s1 = m_lastSet1;
+-          } else {
+-            s1 = m_set1Ring[m_set1Cursor++ & (kSet1RingSize - 1u)];
+-            VkDescriptorBufferInfo bufInfos[NVR_EXT_BINDLESS_MAX_BUFFERS] = { };
+-            VkWriteDescriptorSet writes[NVR_EXT_BINDLESS_MAX_BUFFERS] = { };
+-            for (uint32_t i = 0u; i < NVR_EXT_BINDLESS_MAX_BUFFERS; i++) {
+-              bufInfos[i].buffer = curSlices[i].buffer;
+-              bufInfos[i].offset = curSlices[i].offset;
+-              bufInfos[i].range  = curSlices[i].range;
+-
+-              writes[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+-              writes[i].dstSet          = s1;
+-              writes[i].dstBinding      = i;
+-              writes[i].descriptorCount = 1u;
+-              writes[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+-              writes[i].pBufferInfo     = &bufInfos[i];
+-            }
+-            m_vkd->vkUpdateDescriptorSets(m_vkd->device(), NVR_EXT_BINDLESS_MAX_BUFFERS, writes, 0u, nullptr);
+-            m_lastSet1 = s1;
+-            for (uint32_t i = 0u; i < NVR_EXT_BINDLESS_MAX_BUFFERS; i++)
+-              m_lastSet1Slices[i] = curSlices[i];
+-            m_lastSet1Valid = true;
+-          }
+-
+           VkDescriptorSet sets[2] = { m_set0, s1 };
+           m_vkd->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, cPipeState->Layout(), 0u, 2u, sets, 0u, nullptr);
+         } else {
+@@ -1308,7 +1389,8 @@ namespace dxvk {
+       ctx->nvrTrack(cPipeState);
+       for (uint32_t i = 0u; i < cTargetCount; i++) {
+         ctx->nvrTrackResource(cTargets[i].image, DxvkAccess::Write);
+-        ctx->nvrTrack(colorViews[i]);
++        if (colorViews[i] != nullptr)
++          ctx->nvrTrack(colorViews[i]);
+       }
+       if (cDsImage != nullptr && cDsView != nullptr) {
+         ctx->nvrTrackResource(cDsImage, cDepthWrite ? DxvkAccess::Write : DxvkAccess::Read);
+diff --git a/src/d3d9/d3d9_nvr_bindless.h b/src/d3d9/d3d9_nvr_bindless.h
+index 23c08a6..fc0ab4c 100755
+--- a/src/d3d9/d3d9_nvr_bindless.h
++++ b/src/d3d9/d3d9_nvr_bindless.h
+@@ -6,7 +6,9 @@
+ #include "../dxvk/dxvk_buffer.h"
+ #include "../dxvk/dxvk_image.h"
+ 
++#include <atomic>
+ #include <cstdint>
++#include <memory>
+ #include <mutex>
+ #include <unordered_map>
+ #include <vector>
+@@ -142,10 +144,37 @@ namespace dxvk {
+       VkDeviceSize range  = 0u;
+     };
+ 
+-    bool EnsureInitialized();
++    static constexpr uint32_t kSamplerCount  = 4u;
++    static constexpr uint32_t kSet1ChunkSize = 256u;
++
++    struct Set1Chunk {
++      Rc<vk::DeviceFn>      vkd;
++      VkDescriptorPool      pool = VK_NULL_HANDLE;
++      VkDescriptorSet       sets[kSet1ChunkSize] = { };
++      uint32_t              cursor = 0u;
++      std::atomic<uint32_t> inFlight = { 0u };
++
++      ~Set1Chunk() {
++        if (vkd != nullptr && pool != VK_NULL_HANDLE)
++          vkd->vkDestroyDescriptorPool(vkd->device(), pool, nullptr);
++      }
++    };
+ 
+-    static constexpr uint32_t kSamplerCount = 4u;
+-    static constexpr uint32_t kSet1RingSize = 512u;
++    class Set1ChunkLease final : public RcObject {
++    public:
++      explicit Set1ChunkLease(std::shared_ptr<Set1Chunk> chunk)
++      : m_chunk(std::move(chunk)) {
++        m_chunk->inFlight.fetch_add(1u, std::memory_order_relaxed);
++      }
++      ~Set1ChunkLease() {
++        m_chunk->inFlight.fetch_sub(1u, std::memory_order_release);
++      }
++    private:
++      std::shared_ptr<Set1Chunk> m_chunk;
++    };
++
++    bool EnsureInitialized();
++    std::shared_ptr<Set1Chunk> AllocSet1Chunk();
+ 
+     D3D9DeviceEx*         m_device = nullptr;
+     D3D9NvrExt*           m_ext = nullptr;
+@@ -161,13 +190,14 @@ namespace dxvk {
+     VkDescriptorPool      m_set0Pool   = VK_NULL_HANDLE;
+     VkDescriptorSet       m_set0       = VK_NULL_HANDLE;
+ 
+-    VkDescriptorSetLayout m_set1Layout = VK_NULL_HANDLE;
+-    VkDescriptorPool      m_set1Pool   = VK_NULL_HANDLE;
+-    VkDescriptorSet       m_set1Ring[kSet1RingSize] = { };
+-    uint32_t              m_set1Cursor = 0u;
+-    VkDescriptorSet       m_lastSet1 = VK_NULL_HANDLE;
+-    Set1Slice             m_lastSet1Slices[NVR_EXT_BINDLESS_MAX_BUFFERS] = { };
+-    bool                  m_lastSet1Valid = false;
++    VkDescriptorSetLayout                   m_set1Layout = VK_NULL_HANDLE;
++    std::shared_ptr<Set1Chunk>              m_activeSet1Chunk;
++    Rc<Set1ChunkLease>                      m_activeSet1Lease;
++    std::vector<std::shared_ptr<Set1Chunk>> m_retiredSet1Chunks;
++    VkDescriptorSet                         m_lastSet1 = VK_NULL_HANDLE;
++    Rc<Set1ChunkLease>                      m_lastSet1Lease;
++    Set1Slice                               m_lastSet1Slices[NVR_EXT_BINDLESS_MAX_BUFFERS] = { };
++    bool                                    m_lastSet1Valid = false;
+ 
+     struct RetiredSlot {
+       Rc<DxvkImage>     image;
+-- 
+2.43.0
+

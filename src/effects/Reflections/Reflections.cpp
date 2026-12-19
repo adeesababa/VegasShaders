@@ -41,7 +41,7 @@ namespace {
 	IDirect3DBaseTexture9* FdReflNormals(IDirect3DDevice9* d, IDirect3DBaseTexture9* normals) {
 		ReflectionsEffect* refl = TheShaderManager->Effects.Reflections;
 		if (!normals || !(FdIndirect::ReflectionsOn() || FdIndirect::BumpedNormalsOn() || (refl && refl->GBufferFrame()))) return normals;
-		std::string depthName = "TESR_DepthBuffer";
+		static std::string depthName = "TESR_DepthBuffer";
 		IDirect3DBaseTexture9** depth = TheTextureManager->GetTextureSlotByName(depthName);
 		return FdIndirect::ShadingNormals(d, normals, depth ? *depth : nullptr);
 	}
@@ -105,9 +105,11 @@ void ReflectionsEffect::UpdateSettings() {
 		// happens for any key, and the bench reloads them at every shot).
 		static bool lastLean = Settings.CubeLean;
 		static float lastDistance = Settings.CubeDistance;
-		if (lastLean != Settings.CubeLean || lastDistance != Settings.CubeDistance) worldCubeStale = 0x3Fu;
+		static int lastResolution = Settings.CubeResolution;
+		if (lastLean != Settings.CubeLean || lastDistance != Settings.CubeDistance || lastResolution != Settings.CubeResolution) worldCubeStale = 0x3Fu;
 		lastLean = Settings.CubeLean;
 		lastDistance = Settings.CubeDistance;
+		lastResolution = Settings.CubeResolution;
 	}
 	Settings.CubeCapture = std::clamp(TheSettingManager->GetSettingF(section, "CubeCapture"), 0.02f, 1.0f);
 	Settings.CubeFade = std::clamp(TheSettingManager->GetSettingF(section, "CubeFade"), 0.0f, 0.2f);
@@ -264,7 +266,7 @@ namespace {
 		// without HDR, the LOD dimmer, LightingScale, decoded here (linear), the game's falloff or LampFalloff's shape (Rt/RtLampLight.glsl).
 		// Before: diffuse x Dimmer unclamped, decoded in the shaders: the RT test room's lamps (dimmer 1.8-1.9) lit an out-of-view ceiling
 		// 4.5x the game's light, the "orbs" in its mirror.
-		RtReflLamps::Frame frame;
+		RtReflLamps::Frame frame = {};
 		frame.hdr = *(const bool*)0x011F941E;	// BSShaderManager::bHDR (as ManyLamps.h BuildTable)
 		if (PBRShaders* pbr = TheShaderManager->Shaders.PBR) {
 			frame.lightScale = pbr->Constants.Data.z;
@@ -298,7 +300,7 @@ namespace {
 		for (int i = 0; i < n; i++) {
 			NiPointLight* light = best[i].light;
 			const NiPoint3& p = light->m_worldTransform.pos;
-			RtReflLamps::Raw raw;
+			RtReflLamps::Raw raw = {};
 			raw.pos[0] = p.x; raw.pos[1] = p.y; raw.pos[2] = p.z; raw.reach = light->Spec.r;
 			raw.diffuse[0] = light->Diff.r; raw.diffuse[1] = light->Diff.g; raw.diffuse[2] = light->Diff.b;
 			raw.dimmer = light->Dimmer;
@@ -429,7 +431,7 @@ static void LogReflShaderFiles() {
 	// (2026-11-24) written by tools\nvr-dxvk\refl-hashes.py, which compile-compute.sh runs after every build: by hand it went stale (1.1.3 and
 	// 1.1.4 shipped 10 of these 11 old, so every log called the build's own files OLD and Install check showed 1 to fix). Edit the names only.
 	static const Want wants[] = {
-		{ "ReflectionsComposite", 0x6DA1F709u }, { "ReflectionsRTResolve", 0x5117BD6Cu }, { "ReflectionsRayGen", 0x28ED109Fu }, { "ReflectionsTemporal", 0xC328254Fu },
+		{ "ReflectionsComposite", 0x0B8C8392u }, { "ReflectionsRTResolve", 0xEDEDBA61u }, { "ReflectionsRayGen", 0x3558D9EFu }, { "ReflectionsTemporal", 0x9E9817ABu },
 		{ "ReflectionsCapture", 0x48C95434u }, { "ReflectionsFilter", 0xD2A3D198u },
 		{ "RtReflDenoiseOursReproject", 0x68822988u }, { "Rt\\ReflectionsRT", 0x5DB278C7u },
 		{ "Rt\\ReflectionsRTAlpha", 0xDE40151Fu }, { "Rt\\ReflectionsRTTex", 0x5B941841u }, { "Rt\\ReflectionsRTTexGlow", 0xCADF2215u },
@@ -497,7 +499,7 @@ bool ReflectionsEffect::RtImages() {
 		if (FAILED(device->CreateTexture(RtWidth(), RtHeight(), 1, D3DUSAGE_RENDERTARGET, i.format, D3DPOOL_DEFAULT, i.texture, NULL)) ||
 			FAILED((*i.texture)->GetSurfaceLevel(0, i.surface))) {
 			Logger::Log("UNOFFICIAL Reflections: the RT images could not be created; RT reflections are off.");
-			rtTraceFailed = true;
+			if (device->TestCooperativeLevel() == D3D_OK) rtTraceFailed = true;
 			for (auto& j : images) {
 				if (*j.surface) { (*j.surface)->Release(); *j.surface = nullptr; }
 				if (*j.texture) { (*j.texture)->Release(); *j.texture = nullptr; }
@@ -794,7 +796,7 @@ bool ReflectionsEffect::EnsureDeviceResources(IDirect3DDevice9* device) {
 		for (int f = 0; f < 6 && ok; f++) ok = SUCCEEDED(Cubes.Env->GetCubeMapSurface((D3DCUBEMAP_FACES)f, m, &Cubes.EnvFace[m][f]));
 	if (!ok) {
 		Logger::Log("UNOFFICIAL Reflections: the surroundings cube could not be created; reflections use the sky only.");
-		cubeInitFailed = true;
+		if (device->TestCooperativeLevel() == D3D_OK) cubeInitFailed = true;
 		for (int c = 0; c < 2; c++) {
 			for (UINT m = 0; m < MaxCubeLevels; m++)
 				for (int f = 0; f < 6; f++)
@@ -1302,7 +1304,7 @@ void ReflectionsEffect::RenderBuffers(IDirect3DDevice9* Device) {
 	}
 	else {
 		bool blurComputeRan = false;
-		std::string nrmName("TESR_NormalsBuffer");
+		static std::string nrmName("TESR_NormalsBuffer");
 		IDirect3DBaseTexture9** nrmSlot = TheTextureManager->GetTextureSlotByName(nrmName);
 		IDirect3DBaseTexture9* blurNormals = nrmSlot ? *nrmSlot : nullptr;
 		if (metaValidThisFrame && !rtResolved && !extBlurCompFailed && DxvkCompute::Available() && DxvkCompute::PassesOnRect() &&
@@ -1327,7 +1329,7 @@ void ReflectionsEffect::RenderBuffers(IDirect3DDevice9* Device) {
 					}
 				}
 				if (!EnsureExtDummy(Device)) {
-					extBlurCompFailed = true;
+					if (Device->TestCooperativeLevel() == D3D_OK) extBlurCompFailed = true;
 				}
 				if (!extBlurCompFailed && extBlurXPipe && extBlurYPipe && extDummySurf) {
 					const UINT aw = RenderRect::Active() ? RenderRect::Width(td.Width) : td.Width;
@@ -1388,7 +1390,7 @@ void ReflectionsEffect::RenderBuffers(IDirect3DDevice9* Device) {
 							Logger::Log("UNOFFICIAL Reflections: blur X/Y runs as LDS Vulkan compute.");
 						}
 					} else {
-						extBlurCompFailed = true;
+						if (Device->TestCooperativeLevel() == D3D_OK) extBlurCompFailed = true;
 					}
 				}
 			}
@@ -1552,7 +1554,7 @@ void ReflectionsEffect::RenderSkyPano(IDirect3DDevice9* Device) {
 					if (panoSurface[j]) { panoSurface[j]->Release(); panoSurface[j] = nullptr; }
 					if (pano[j]) { pano[j]->Release(); pano[j] = nullptr; }
 				}
-				panoFailed = true;
+				if (Device->TestCooperativeLevel() == D3D_OK) panoFailed = true;
 				return;
 			}
 	}
@@ -2466,7 +2468,7 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 				if (!extCompCompositePipe || !extPbrDfgBuf) extCompCompositeFailed = true;
 			}
 			if (!EnsureExtDummy(Device)) {
-				extCompCompositeFailed = true;
+				if (Device->TestCooperativeLevel() == D3D_OK) extCompCompositeFailed = true;
 			}
 			if (!extCompCompositeFailed && extCompCompositePipe && extPbrDfgBuf && extDummySurf) {
 				const UINT aw = RenderRect::Active() ? RenderRect::Width(curDesc.Width) : curDesc.Width;
@@ -2521,7 +2523,7 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 					}
 					return true;
 				}
-				extCompCompositeFailed = true;
+				if (Device->TestCooperativeLevel() == D3D_OK) extCompCompositeFailed = true;
 			}
 		}
 	}
@@ -2749,4 +2751,11 @@ void ReflectionsEffect::OnDeviceLost(bool /*shutdown*/) {
 	for (auto& p : extPasses) { DxvkCompute::Drop(p.Pipeline); p.Tried = false; }
 	for (auto& p : extRtPasses) { DxvkCompute::Drop(p.Pipeline); p.Tried = false; }
 	DxvkCompute::Drop(extPanoPass.Pipeline); extPanoPass.Tried = false;
+	DxvkCompute::Drop(extUniforms.Buffer); extUniforms.Size = 0; extUniforms.Tried = false;
+	DxvkCompute::Drop(extRtUniforms.Buffer); extRtUniforms.Size = 0; extRtUniforms.Tried = false;
+	ExtFailed = false;
+	haveHistory = false;
+	rtWaterFrame = 0;
+	rtRideFrame = 0xFFFFFFFF;
+	metaValidThisFrame = false;
 }

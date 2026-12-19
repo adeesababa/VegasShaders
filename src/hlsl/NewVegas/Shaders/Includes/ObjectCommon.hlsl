@@ -274,7 +274,7 @@
 #if LAMP_VECTOR_ATT_ON
     #define LAMP_ATT_SQ(distSq, dir) vanillaAttSq(dot((dir).xyz, (dir).xyz), (dir).w)
     #define LAMP_VS_DIR(tbnMat, lPos) LampVectorAtLength(mul(tbnMat, lPos), lPos)
-    float3 LampVectorAtLength(float3 t, float3 lPos) { return t * sqrt(dot(lPos, lPos) / max(dot(t, t), 1e-12f)); }
+    float3 LampVectorAtLength(float3 t, float3 lPos) { float t2 = dot(t, t); float l2 = dot(lPos, lPos); return t2 > 1e-12f ? t * sqrt(l2 / t2) : float3(0.0f, 0.0f, sqrt(max(l2, 0.0f))); }
 #else
     #define LAMP_ATT_SQ(distSq, dir) vanillaAttSq(distSq, (dir).w)
     #define LAMP_VS_DIR(tbnMat, lPos) mul(tbnMat, lPos)
@@ -762,7 +762,7 @@ float3 ApplyBarrelHeat(float3 color, float mask) {
 #ifdef OBJ_AD_PASS
     // Lighting-only passes are later modulated by the material texture.
     // Undo that modulation for the emissive term, keeping ordinary lighting intact.
-    return lerp(color, ember / materialFactor, heat * heat * 0.75f);
+    return lerp(color, ember / max(materialFactor, 1.0f / 256.0f), heat * heat * 0.75f);
 #else
     return lerp(color, ember, heat * heat * 0.75f);
 #endif

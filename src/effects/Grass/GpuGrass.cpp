@@ -106,6 +106,8 @@ namespace {
 	bool						BladeGrowFailed = false;	// a growth was refused (memory): no more tries this session
 	const UINT					kMaxBladesCap = 2097152;
 	bool						Tried = false, Off = false;
+	IDirect3DDevice9*			LastDevice = nullptr;
+	ID3D9NvrExt*				LastExt = nullptr;
 
 	// One early grass call.
 	bool		Active = false, Hooked = false, Armed = false, Replaced = false;
@@ -137,6 +139,34 @@ namespace {
 	UInt32		ReadbackTufts = 0;		// tufts uploaded in the frame whose counts are being read back
 	UInt32		ReadbackCount = 0, BadCounts = 0;
 	unsigned	ReadbackWarned = 0;
+
+	void ReleaseGpuResources() {
+		DxvkCompute::Drop(CullPipeline);
+		DxvkCompute::Drop(CountPipeline);
+		DxvkCompute::Drop(NearPipeline);
+		DxvkCompute::Drop(FarPipeline);
+		DxvkCompute::Drop(NearCasterPipeline);
+		DxvkCompute::Drop(FarCasterPipeline);
+		DxvkCompute::Drop(NearRecordsPipeline);
+		DxvkCompute::Drop(FarRecordsPipeline);
+		DxvkCompute::Drop(FrameBuf);
+		DxvkCompute::Drop(DrawBuf);
+		DxvkCompute::Drop(TuftBuf);
+		DxvkCompute::Drop(TuftDrawBuf);
+		DxvkCompute::Drop(BladeBuf);
+		DxvkCompute::Drop(ArgsBuf);
+		DxvkCompute::Drop(ReadbackBuf);
+		DxvkCompute::Drop(Geometry);
+		DxvkCompute::Drop(Scene);
+		DxvkCompute::Drop(Readback);
+		TuftCapacity = 0;
+		BladeCapacity = 0;
+		LastBlockFrame = 0;
+		ReadbackPending = false;
+		Tried = false;
+		LastDevice = nullptr;
+		LastExt = nullptr;
+	}
 
 	void TurnOff(const char* why) {
 		Off = true;
@@ -820,6 +850,12 @@ bool BeginEarly(IDirect3DDevice9* Device, bool GrassEnabled) {
 	Active = Armed = Replaced = false;
 	HaveGlobals = false;
 	Tufts.clear(); TuftDraw.clear(); Draws.clear();
+	ID3D9NvrExt* curExt = DxvkCompute::Extension();
+	if ((LastDevice && Device != LastDevice) || (LastExt && curExt != LastExt) ||
+	    (Device && LastDevice && Device->TestCooperativeLevel() != D3D_OK)) {
+		Unhook(LastDevice);
+		ReleaseGpuResources();
+	}
 	if (Off || !S.Enabled || !GrassEnabled || !Device) return false;
 	if (!DxvkCompute::Available()) {
 		static bool said = false;
@@ -830,6 +866,8 @@ bool BeginEarly(IDirect3DDevice9* Device, bool GrassEnabled) {
 	if (!TheShaderManager->GameState.isExterior) return false;
 	LogCounts();
 	if (!Ready()) return false;
+	LastDevice = Device;
+	LastExt = curExt;
 	void** table = *(void***)Device;
 	if (table[82] != (void*)&DrawHook) {
 		DWORD old = 0;

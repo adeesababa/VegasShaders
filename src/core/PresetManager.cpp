@@ -84,6 +84,8 @@ namespace {
 		"Shaders.AmbientOcclusion.FastPaths",
 		"Shaders.Debug.Main",
 		"Shaders.Skin.Debug",
+		// Player hardware / anti-aliasing / upscaler preferences (never overwritten by location presets)
+		"Shaders.TAA.Upscale", "Shaders.TAA.FSR", "Shaders.TAA.DLSS", "Shaders.TAA.Status",
 	};
 
 	// ---- small helpers -------------------------------------------------------

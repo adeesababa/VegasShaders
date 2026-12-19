@@ -222,6 +222,67 @@ namespace DeferredLamps {
 		}
 	}
 
+	inline struct CachedSettings {
+		bool valid = false;
+		UInt32 revision = 0;
+		bool live = true;
+		int debugView = 0;
+		int shadows = 1;
+		bool jitterExact = true, landLampModel = true, replaceScreenShadows = true, tiledLight = false;
+		int nvrDxvkDeferred = 1;
+		bool pbrV2 = false;
+		float precisionBias = 0.0f;
+		bool physLights = false, physFalloff = false;
+		bool lampFallExt = false, lampFallInt = false, lampFallMatch = false;
+		float lampFallVal = 0.25f, lampFallBright = 1.0f;
+		bool smoothEdges = false, magnifiedSoftness = false, evenTaps = false;
+		int smithMode = 0;
+		bool wetLampFilm = false, keepDarkening = false, darkeningBlurZero = true;
+		bool sdEnabled = true;
+		float sdBumped = 1.0f, sdCavity = 0.65f;
+	} gSettings;
+
+	inline const CachedSettings& SyncSettings() {
+		if (!TheSettingManager) return gSettings;
+		const UInt32 rev = TheSettingManager->SettingsRevision;
+		if (!gSettings.valid || gSettings.revision != rev) {
+			gSettings.revision = rev;
+			gSettings.valid = true;
+			gSettings.live = TheSettingManager->GetSettingI(kSection, "Live") != 0;
+			gSettings.debugView = TheSettingManager->GetSettingI(kSection, "DebugView");
+			gSettings.shadows = TheSettingManager->GetSettingI(kSection, "Shadows");
+			gSettings.jitterExact = TheSettingManager->GetSettingI(kSection, "JitterExact") != 0;
+			gSettings.landLampModel = TheSettingManager->GetSettingI(kSection, "LandLampModel") != 0;
+			gSettings.replaceScreenShadows = TheSettingManager->GetSettingI(kSection, "ReplaceScreenShadows") != 0;
+			gSettings.tiledLight = TheSettingManager->GetSettingI("Main.Main.Quality", "DeferredTiledLight") != 0;
+			gSettings.nvrDxvkDeferred = TheSettingManager->GetSettingI("Main.Main.Performance", "NvrDxvkDeferred");
+			gSettings.pbrV2 = TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0;
+			gSettings.precisionBias = (std::max)(TheSettingManager->GetSettingF(kSection, "PrecisionBias"), 0.0f) * 0.001f;
+			gSettings.physLights = TheSettingManager->GetSettingI(kSection, "PhysicalLights") != 0;
+			gSettings.physFalloff = gSettings.physLights && TheSettingManager->GetSettingI(kSection, "PhysicalLightsFalloff") != 0;
+			gSettings.lampFallExt = TheSettingManager->GetSettingI("Shaders.PBR.LampFalloff", "Exterior") != 0;
+			gSettings.lampFallInt = TheSettingManager->GetSettingI("Shaders.PBR.LampFalloff", "Interior") != 0;
+			gSettings.lampFallVal = std::clamp(TheSettingManager->GetSettingF("Shaders.PBR.LampFalloff", "Falloff"), 0.05f, 1.0f);
+			gSettings.lampFallBright = std::clamp(TheSettingManager->GetSettingF("Shaders.PBR.LampFalloff", "Brightness"), 0.1f, 4.0f);
+			gSettings.lampFallMatch = TheSettingManager->GetSettingI("Shaders.PBR.LampFalloff", "MatchEverywhere") != 0;
+			gSettings.smoothEdges = TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "SmoothEdges") != 0;
+			gSettings.magnifiedSoftness = TheSettingManager->GetSettingF("Shaders.ShadowsInteriors.Forward", "MagnifiedSoftness") > 0.0f;
+			gSettings.evenTaps = TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "EvenTaps") != 0;
+			gSettings.smithMode = TheSettingManager->GetSettingI("Shaders.PBR.Main", "SmithCorrelated");
+			gSettings.wetLampFilm = TheSettingManager->GetSettingI("Main.Main.Quality", "DeferredWetLampFilm") != 0;
+			gSettings.keepDarkening = TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "KeepDarkening") != 0;
+			gSettings.darkeningBlurZero = TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "DarkeningBlur") == 0;
+			const char* kShadowDetailSection = "Shaders.PBR.ShadowDetail";
+			SettingManager::Configuration::ConfigNode sdNode;
+			gSettings.sdEnabled = TheSettingManager->Config.FillNode(&sdNode, kShadowDetailSection, "Enabled") ? sdNode.BoolValue : true;
+			const float rawBumped = TheSettingManager->Config.FillNode(&sdNode, kShadowDetailSection, "BumpedSkylight") ? sdNode.FloatValue : 1.0f;
+			const float rawCavity = TheSettingManager->Config.FillNode(&sdNode, kShadowDetailSection, "MicroCavity") ? sdNode.FloatValue : 0.65f;
+			gSettings.sdBumped = std::clamp(rawBumped, 0.0f, 2.0f);
+			gSettings.sdCavity = std::clamp(rawCavity, 0.0f, 2.0f);
+		}
+		return gSettings;
+	}
+
 	// Once a frame (Render.cpp, with ManyLamps::BeginFrame).
 	inline void BeginFrame() {
 		Frame++;
@@ -230,8 +291,9 @@ namespace DeferredLamps {
 		InteriorDir.active = false;
 		ForwardBinder[0] = 0; ForwardBindsFrame = 0;
 		if (!WantedAtStartup()) { Live = false; return; }
+		const CachedSettings& cfg = SyncSettings();
 		const bool renderer = true;	// UNOFFICIAL 2026-11-14: DeferredRenderer locked to mode 2
-		Live = (renderer ? RendererLive : TheSettingManager->GetSettingI(kSection, "Live") != 0 && ManyLamps::Active() && !TheShaderManager->GameState.isExterior) &&
+		Live = (renderer ? RendererLive : cfg.live && ManyLamps::Active() && !TheShaderManager->GameState.isExterior) &&
 			!PassFailed && !CopyFailed.Blocked() && !CapturedNormals::Failed && CapturedNormals::AlbedoCompiledIn() && CapturedNormals::MaterialCompiledIn();
 		// UNOFFICIAL 2026-11-01 / 2026-11-21: per-draw 3D menu isolation (Menu3DGuard + GameShadersInMenus) keeps 3D menus
 		// outside the G-buffer span; fall back to frame-level forward only if Menu3DGuard could not be installed.
@@ -243,21 +305,21 @@ namespace DeferredLamps {
 		{	// UNOFFICIAL 2026-11-01 (core/EffectStatus.h): live this frame, or which condition kept it forward
 			static int statusSlot = -1;
 			const char* why = Live ? (renderer ? "live (the deferred renderer)" : "live (interior)") : renderer && !RendererLive ? "the deferred renderer is forward this frame" : TheShaderManager->GameState.isExterior ? "exterior (forward lamps)" : PassFailed ? "the lamp pass failed to load" : CopyFailed.failed ? "the frame copy could not be made" :
-				!TheSettingManager->GetSettingI(kSection, "Live") ? "Live off" : !ManyLamps::Active() ? "ManyLamps not active" : "needs CapturedNormals + buffers / lockpick";
+				!cfg.live ? "Live off" : !ManyLamps::Active() ? "ManyLamps not active" : "needs CapturedNormals + buffers / lockpick";
 			EffectStatus::Note(statusSlot, "DeferredLamps", Live ? EffectStatus::Drawn : EffectStatus::Skipped, why);
 		}
 		static bool missingLogged = false;
-		if (!missingLogged && TheSettingManager->GetSettingI(kSection, "Live") && (!CapturedNormals::AlbedoCompiledIn() || !CapturedNormals::MaterialCompiledIn())) {
+		if (!missingLogged && cfg.live && (!CapturedNormals::AlbedoCompiledIn() || !CapturedNormals::MaterialCompiledIn())) {
 			missingLogged = true;
 			Logger::Log("[WARNING] UNOFFICIAL DeferredLamps: needs [Main.Main.Quality] CapturedNormals + MaterialBuffer + AlbedoBuffer (restart): forward until then");
 		}
 		Unshadowed = 1;	// Shaders.ShadowsInteriors.Deferred.UnshadowedLamps locked to 1 for DeferredRenderer = 2
-		DebugView = TheSettingManager->GetSettingI(kSection, "DebugView");
-		Shadows = TheSettingManager->GetSettingI(kSection, "Shadows");
-		JitterExact = TheSettingManager->GetSettingI(kSection, "JitterExact") != 0;	// UNOFFICIAL 2026-11-16 fd-batchA (above)
-		LandLampModel = TheSettingManager->GetSettingI(kSection, "LandLampModel") != 0;
-		ReplaceScreenShadows = TheSettingManager->GetSettingI(kSection, "ReplaceScreenShadows") != 0;
-		Tiles::Live = TheSettingManager->GetSettingI("Main.Main.Quality", "DeferredTiledLight") != 0;	// UNOFFICIAL 2026-11-15 DeferredTiledLight (live)
+		DebugView = cfg.debugView;
+		Shadows = cfg.shadows;
+		JitterExact = cfg.jitterExact;	// UNOFFICIAL 2026-11-16 fd-batchA (above)
+		LandLampModel = cfg.landLampModel;
+		ReplaceScreenShadows = cfg.replaceScreenShadows;
+		Tiles::Live = cfg.tiledLight;	// UNOFFICIAL 2026-11-15 DeferredTiledLight (live)
 		if (!GpuTimer::Enabled) { StatFrames = 0; return; }
 		if (++StatFrames < 240) return;
 		const double f = (double)StatFrames;
@@ -558,7 +620,7 @@ namespace DeferredLamps {
 	inline bool ComputePossible() {
 		return !ComputeFailed && DxvkCompute::PassesOnRect() && DxvkCompute::Available() &&
 			!DxvkCompute::KeptOnD3D9("DeferredLamps") &&
-			TheSettingManager && TheSettingManager->GetSettingI("Main.Main.Performance", "NvrDxvkDeferred") != 0 &&
+			TheSettingManager && SyncSettings().nvrDxvkDeferred != 0 &&
 			ManyLamps::ListTexelsNow() == 16;
 	}
 
@@ -637,14 +699,10 @@ namespace DeferredLamps {
 		microCavity = 0.0f;
 		if (!TheShaderManager || !TheShaderManager->Shaders.PBR || !TheShaderManager->Shaders.PBR->Enabled) return false;
 		if (!TheSettingManager) return false;
-		const char* kShadowDetailSection = "Shaders.PBR.ShadowDetail";
-		SettingManager::Configuration::ConfigNode sdNode;
-		const bool sdEnabled = TheSettingManager->Config.FillNode(&sdNode, kShadowDetailSection, "Enabled") ? sdNode.BoolValue : true;
-		if (!sdEnabled) return false;
-		const float rawBumped = TheSettingManager->Config.FillNode(&sdNode, kShadowDetailSection, "BumpedSkylight") ? sdNode.FloatValue : 1.0f;
-		const float rawCavity = TheSettingManager->Config.FillNode(&sdNode, kShadowDetailSection, "MicroCavity") ? sdNode.FloatValue : 0.65f;
-		bumpedSky = std::clamp(rawBumped, 0.0f, 2.0f);
-		microCavity = std::clamp(rawCavity, 0.0f, 2.0f);
+		const CachedSettings& cfg = SyncSettings();
+		if (!cfg.sdEnabled) return false;
+		bumpedSky = cfg.sdBumped;
+		microCavity = cfg.sdCavity;
 		return bumpedSky > 0.001f || microCavity > 0.001f;
 	}
 
@@ -684,8 +742,9 @@ namespace DeferredLamps {
 		};
 
 		ComputeConstants cb = {};
+		const CachedSettings& cfg = SyncSettings();
 		const bool exterior = TheShaderManager && TheShaderManager->GameState.isExterior;
-		const bool pbrV2On = TheSettingManager && TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0;
+		const bool pbrV2On = TheSettingManager && cfg.pbrV2;
 		float intSdBumped = 0.0f, intSdCavity = 0.0f;
 		const bool intSdOn = !exterior && !Vm.on && DebugView == 0 && CapturedNormals::V2CompiledIn() &&
 			ReadIntShadowDetail(intSdBumped, intSdCavity);
@@ -753,12 +812,12 @@ namespace DeferredLamps {
 		}
 		cb.dlTable[0] = (float)ManyLamps::TableRowsNow(); cb.dlTable[1] = (float)ManyLamps::TileRow(); cb.dlTable[2] = gamma; cb.dlTable[3] = 1.0f / gamma;
 		cb.dlDebug[0] = (float)DebugView; cb.dlDebug[1] = Shadows ? 1.0f : 0.0f; cb.dlDebug[2] = ManyLamps::BinWidth / (float)ManyLamps::TileSize; cb.dlDebug[3] = ManyLamps::BinHeight / (float)ManyLamps::TileSize;
-		const float bias = (std::max)(TheSettingManager->GetSettingF(kSection, "PrecisionBias"), 0.0f) * 0.001f;
+		const float bias = cfg.precisionBias;
 		const bool linearZ = !Vm.on && DeferredDistant::CompiledIn() && (depthIsLinear || DeferredDepth::Ready());
 		cb.dlShadow[0] = (float)tileMinX; cb.dlShadow[1] = (float)tileMinY; cb.dlShadow[2] = bias; cb.dlShadow[3] = linearZ ? 1.0f : 0.0f;
 		cb.dlDepth[0] = Vm.on ? Vm.depth[0] : drawn._33;
 		cb.dlDepth[1] = Vm.on ? Vm.depth[1] : drawn._43;
-		cb.dlDepth[2] = 0.004f; cb.dlDepth[3] = 0.25f;
+		cb.dlDepth[2] = 0.0012f; cb.dlDepth[3] = 0.04f;
 
 		float fog[4] = {};
 		const bool fogExact = !Vm.on && FogCompiled() && DebugView < 2 && DeferredFog::Params(fog);
@@ -830,27 +889,31 @@ namespace DeferredLamps {
 		if (rtLampLive) flags |= 1u << 5u;
 		if (depthIsLinear) flags |= 1u << 6u;
 		if ((1.0 - NiDX9Renderer::GetSingleton()->m_fZClear) != 0.0) flags |= 1u << 7u;
-		const bool physLights = TheSettingManager->GetSettingI(kSection, "PhysicalLights") != 0;
-		const bool physFalloff = physLights && TheSettingManager->GetSettingI(kSection, "PhysicalLightsFalloff") != 0;
+		const bool physLights = cfg.physLights;
+		const bool physFalloff = cfg.physFalloff;
 		const bool legacyShaped = LampFalloffOverride ? (LampFalloffOverride[0] == '2') :
-			(TheSettingManager->GetSettingI("Shaders.PBR.LampFalloff", "Exterior") != 0 || TheSettingManager->GetSettingI("Shaders.PBR.LampFalloff", "Interior") != 0);
+			(cfg.lampFallExt || cfg.lampFallInt);
 		const bool lampShaped = legacyShaped || physFalloff;
 		if (physFalloff && !legacyShaped) {
-			const float fVal = std::clamp(TheSettingManager->GetSettingF("Shaders.PBR.LampFalloff", "Falloff"), 0.05f, 1.0f);
-			const float bright = std::clamp(TheSettingManager->GetSettingF("Shaders.PBR.LampFalloff", "Brightness"), 0.1f, 4.0f);
+			static float sCachedFallVal = -1.0f, sCachedFallNorm = 1.0f;
+			const float fVal = cfg.lampFallVal;
+			if (fVal != sCachedFallVal) {
+				sCachedFallVal = fVal;
+				sCachedFallNorm = PBRShaders::LampFalloffNorm(fVal);
+			}
 			cb.lampFalloff[0] = 1.0f;
 			cb.lampFalloff[1] = 1.0f / (fVal * fVal);
-			cb.lampFalloff[2] = PBRShaders::LampFalloffNorm(fVal) * bright;
+			cb.lampFalloff[2] = sCachedFallNorm * cfg.lampFallBright;
 			cb.lampFalloff[3] = cb.lampFalloff[3] > 0.5f ? cb.lampFalloff[3] : 1.0f;
 		}
-		const bool lampMatch = physFalloff || LampFalloffOverride != nullptr || TheSettingManager->GetSettingI("Shaders.PBR.LampFalloff", "MatchEverywhere") != 0;
+		const bool lampMatch = physFalloff || LampFalloffOverride != nullptr || cfg.lampFallMatch;
 		if (lampShaped) flags |= 1u << 8u;
 		if (lampMatch) flags |= 1u << 9u;
 		if (physLights) flags |= 1u << 29u;
-		if (TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "SmoothEdges") != 0) flags |= 1u << 10u;
-		if (TheSettingManager->GetSettingF("Shaders.ShadowsInteriors.Forward", "MagnifiedSoftness") > 0.0f) flags |= 1u << 11u;
-		if (TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "EvenTaps") != 0) flags |= 1u << 12u;
-		const int smith = TheSettingManager->GetSettingI("Shaders.PBR.Main", "SmithCorrelated");
+		if (cfg.smoothEdges) flags |= 1u << 10u;
+		if (cfg.magnifiedSoftness) flags |= 1u << 11u;
+		if (cfg.evenTaps) flags |= 1u << 12u;
+		const int smith = cfg.smithMode;
 		if (smith == 1) flags |= 1u << 13u;
 		else if (smith == 2) flags |= 1u << 14u;
 		else flags |= 1u << 15u;
@@ -880,8 +943,7 @@ namespace DeferredLamps {
 		if (pbrV2On) flags |= 1u << 24u;
 		if (!exterior) flags |= 1u << 25u;
 		const bool wetFilmLive = !Vm.on && landLive && DeferredWetness::FilmLive && DeferredWetness::FilmTexture &&
-			DebugView == 0 && (linear || fogExact) && TheSettingManager &&
-			TheSettingManager->GetSettingI("Main.Main.Quality", "DeferredWetLampFilm") != 0;
+			DebugView == 0 && (linear || fogExact) && TheSettingManager && cfg.wetLampFilm;
 		if (wetFilmLive) flags |= 1u << 26u;	// kFlagWetFilm
 		const bool vmCoatLive = Vm.on ? VmCoat::HasVmData(t.Width, t.Height) : VmCoat::HasWorldData(t.Width, t.Height);
 		if (vmCoatLive) flags |= 1u << 27u;	// kFlagVmCoat
@@ -937,10 +999,7 @@ namespace DeferredLamps {
 		const bool keepDarkFold = !AppliedKeepDarkeningThisFrame && !exterior && !Vm.on && DebugView == 0 && CapturedNormals::V2CompiledIn() &&
 			PointShadowForward::Active && TheShaderManager && TheShaderManager->Shaders.PBR && TheShaderManager->Shaders.PBR->Enabled &&
 			TheShaderManager->Effects.ShadowsInteriors && TheShaderManager->Effects.ShadowsInteriors->Enabled &&
-			hasLampBinds &&
-			TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "KeepDarkening") != 0 &&
-			TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "DarkeningBlur") == 0 &&
-			EnsureKeepDarkReady();
+			hasLampBinds && cfg.keepDarkening && cfg.darkeningBlurZero && EnsureKeepDarkReady();
 
 		ID3D9NvrExt* ext = DxvkCompute::Extension();
 		if (!skipComputeDispatch) {
@@ -1089,10 +1148,11 @@ namespace DeferredLamps {
 		DeferredBindsThisSpan = 0;
 		const InteriorDirData intDir = InteriorDir;
 		InteriorDir.active = false;
+		const CachedSettings& cfg = SyncSettings();
 		const bool exteriorCell = TheShaderManager && TheShaderManager->GameState.isExterior;
 		float applySdBumped = 0.0f, applySdCavity = 0.0f;
 		const bool intFullScreenApply = !exteriorCell && !Vm.on && DebugView == 0 && CapturedNormals::V2CompiledIn() && ComputePossible() &&
-			((TheSettingManager && TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0) || ReadIntShadowDetail(applySdBumped, applySdCavity));
+			((TheSettingManager && cfg.pbrV2) || ReadIntShadowDetail(applySdBumped, applySdCavity));
 		if (!binds && !intDir.active && !(intFullScreenApply && CapturedNormals::Drawn)) return;
 		const bool skipDraw = DebugView == 6 || MaterialRules::gDebugViewActive.load(std::memory_order_relaxed);	// the records' tangent-frame view ([Shaders.ShadowsInteriors.Forward] DebugView 6), or MaterialRules DebugView: no lamps over it
 		// any deferred handle still bound goes back to its forward one (draws after the list must light their lamps)
@@ -1114,9 +1174,7 @@ namespace DeferredLamps {
 		const bool keepDarkWanted = !exteriorCell && !Vm.on && DebugView == 0 && CapturedNormals::V2CompiledIn() &&
 			PointShadowForward::Active && TheShaderManager && TheShaderManager->Shaders.PBR && TheShaderManager->Shaders.PBR->Enabled &&
 			TheShaderManager->Effects.ShadowsInteriors && TheShaderManager->Effects.ShadowsInteriors->Enabled &&
-			TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "KeepDarkening") != 0 &&
-			TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "DarkeningBlur") == 0 &&
-			ComputePossible();
+			cfg.keepDarkening && cfg.darkeningBlurZero && ComputePossible();
 		if (!intDir.active && !intFullScreenApply && DebugView == 0 && !keepDarkWanted &&
 			ManyLamps::TableFrame == ManyLamps::FrameId && ManyLamps::ListsFrame == ManyLamps::FrameId &&
 			(ManyLamps::ActiveLamps.empty() || ManyLamps::LastFroxelEntries == 0)) {
@@ -1301,7 +1359,7 @@ namespace DeferredLamps {
 				land[1][2] = (std::min)((std::max)(terrain[0], 0.0f), 1.0f);
 				land[1][3] = g > 1.0f ? powf(s > 0.0f ? s : 0.0f, g) : s;
 				if (LandFilmPass && DeferredWetness::FilmLive && DeferredWetness::FilmTexture && DebugView == 0 && (linear || fogExact) &&
-					TheSettingManager->GetSettingI("Main.Main.Quality", "DeferredWetLampFilm") != 0) {
+					cfg.wetLampFilm) {
 					land[0][0] = 1.0f;
 					filmLive = true;
 					d->SetTexture(6, DeferredWetness::FilmTexture);
@@ -1340,7 +1398,7 @@ namespace DeferredLamps {
 		// the shadow passes: lamps 0-3, 4-7, 8-11, 12-15 of each pixel's list into the four targets (blend off), then the lighting pass reads them
 		bool vis = false;
 		// UNOFFICIAL 2026-11-01 PrecisionBias (DeferredLamps.hlsl DLShadow): the shadow lookup's push off the surface per unit of distance
-		const float bias = (std::max)(TheSettingManager->GetSettingF(kSection, "PrecisionBias"), 0.0f) * 0.001f;
+		const float bias = cfg.precisionBias;
 		if ((DebugView < 2 || DebugView == 7 || DebugView == 8) && EnsureShadowPass(t.Width, t.Height)) {	// (8, 2026-11-06: the shadow passes write its codes)
 			static GpuTimer shadowTimer("Deferred lamp shadows"), vmShadowTimer("Deferred lamp shadows (first person)");
 			GpuProfileScope shadowGpu(Vm.on ? vmShadowTimer : shadowTimer, d);
@@ -1368,7 +1426,7 @@ namespace DeferredLamps {
 		// shader's own depth, DeferredLamps.hlsl): what was drawn over it without writing the G-buffer (hair) is not lit as the surface behind.
 		// Only this draw: the shadow passes above write their own targets. The game's depth runs either way (reversed while it clears to 0).
 		const D3DXMATRIX& proj = NiDX9Renderer::GetSingleton()->projMatrix;
-		const float c11[4] = { Vm.on ? Vm.depth[0] : proj._33, Vm.on ? Vm.depth[1] : proj._43, 0.01f, 2.0f };	// DL_Depth: the depth of a view z, and the pull nearer (1 % and 2 units)
+		const float c11[4] = { Vm.on ? Vm.depth[0] : proj._33, Vm.on ? Vm.depth[1] : proj._43, 0.0012f, 0.04f };	// DL_Depth: the depth of a view z, and the pull nearer (FP16-matched)
 		d->SetPixelShaderConstantF(11, c11, 1);
 		DWORD zEnable = 0, zFunc = 0;
 		d->GetRenderState(D3DRS_ZENABLE, &zEnable); d->GetRenderState(D3DRS_ZFUNC, &zFunc);

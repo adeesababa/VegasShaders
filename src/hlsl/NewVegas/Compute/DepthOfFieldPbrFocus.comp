@@ -72,8 +72,10 @@ void main() {
 
     float raw = textureLod(sampler2D(t_worldDepth, PBR_POINT), wuv, 0.0).x;
     float vz = PbrViewZFromRaw(raw, u.depthCfg.x, u.depthCfg.y);
+    if (isnan(vz) || isinf(vz)) vz = u.depthCfg.y;
     float m = clamp(vz * MetersPerUnit, minF, maxF);
     float diopter = 1.0 / m;
+    if (isnan(diopter) || isinf(diopter)) diopter = 1.0 / maxF;
 
     // Strong center Gaussian weight (sigma ~ 0.42 of footprint) so crosshair target dominates
     float w = exp(-rNorm * rNorm * 5.2);
@@ -102,7 +104,9 @@ void main() {
             totalW += s_weight[s];
         }
 
-        float targetDiopter = clamp(totalD / max(totalW, 1.0e-5), 1.0 / maxF, 1.0 / minF);
+        float targetDiopter = (totalW > 1.0e-5 && !isnan(totalD) && !isinf(totalD) && !isnan(totalW) && !isinf(totalW))
+            ? clamp(totalD / totalW, 1.0 / maxF, 1.0 / minF)
+            : (1.0 / maxF);
         float prevDiopter = state.focusDiopter;
         float prevMeters  = state.focusMeters;
 

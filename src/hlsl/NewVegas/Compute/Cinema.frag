@@ -49,50 +49,61 @@ vec3 random(vec2 seed) {
     return texture(sampler2D(t_noise, NVR_SAMPLER(pc.noiseSamplerIndex)), (seed / 256.0 + 0.5) / pc.reciprocalResolution.xy).xyz;
 }
 
-vec4 cinema(vec2 uv) {
+vec4 cinema(vec2 uv, out bool inLetterbox) {
+    inLetterbox = false;
     // Letter box
     float aspectRatio = pc.cinemaData.x; // Ratio of the visible image (Width/Height)
     if (aspectRatio > 1.0e-4 && aspectRatio != 1.0) {
         float letterboxHeight = (1.0 - pc.reciprocalResolution.z / aspectRatio) / 2.0;
-        float depth = readDepth(uv);
-        if ((uv.y < letterboxHeight || uv.y > 1.0 - letterboxHeight) && depth > pc.cinemaSettings.w)
-            return vec4(0.0, 0.0, 0.0, 1.0);
+        if (uv.y < letterboxHeight || uv.y > 1.0 - letterboxHeight) {
+            float depth = readDepth(uv);
+            if (depth > pc.cinemaSettings.w) {
+                inLetterbox = true;
+                return vec4(0.0, 0.0, 0.0, 1.0);
+            }
+        }
     }
 
-    // Chromatic aberration
-    float time = pc.gameTime.z * 25.0;
-    vec2 chromaShift = pc.reciprocalResolution.xy * pc.cinemaSettings.z;
+    // Chromatic aberration (skip extra fetches when disabled)
     vec2 posToCenter = vec2(0.0) - expand2(uv);
-
     vec4 color = texture(sampler2D(t_rendered, NVR_SAMPLER(pc.samplerIndex)), uv);
-    color.r = texture(sampler2D(t_rendered, NVR_SAMPLER(pc.samplerIndex)), uv + posToCenter * chromaShift).r;
-    color.b = texture(sampler2D(t_rendered, NVR_SAMPLER(pc.samplerIndex)), uv - posToCenter * chromaShift).b;
+    if (abs(pc.cinemaSettings.z) > 1.0e-5) {
+        vec2 chromaShift = pc.reciprocalResolution.xy * pc.cinemaSettings.z;
+        color.r = texture(sampler2D(t_rendered, NVR_SAMPLER(pc.samplerIndex)), uv + posToCenter * chromaShift).r;
+        color.b = texture(sampler2D(t_rendered, NVR_SAMPLER(pc.samplerIndex)), uv - posToCenter * chromaShift).b;
+    }
 
-    // Film grain
+    // Film grain (skip blue-noise fetches when disabled)
     float grainAmount = pc.cinemaSettings.y * 0.01;
-    vec3 noise1 = random(uv + time * pc.reciprocalResolution.xy);
-    vec3 noise2 = random(uv - time * pc.reciprocalResolution.xy);
-    color = blendModeOverlay(vec4(0.5 + grainAmount * ((noise1.r * noise2.b * 2.0 - 0.5) / 0.5)), color);
+    if (abs(grainAmount) > 1.0e-6) {
+        float time = pc.gameTime.z * 25.0;
+        vec3 noise1 = random(uv + time * pc.reciprocalResolution.xy);
+        vec3 noise2 = random(uv - time * pc.reciprocalResolution.xy);
+        color = blendModeOverlay(vec4(0.5 + grainAmount * ((noise1.r * noise2.b * 2.0 - 0.5) / 0.5)), color);
+    }
 
     // Photoshop overlay
     float overlayStrength = pc.cinemaData.w;
-    color = mix(color, blendModeOverlay(color, color), overlayStrength);
-
-    // Vignette: HLSL smoothstep(1, 1 - softness, dist), guarded against softness == 0 div-by-zero
-    float softness = pc.cinemaData.y;
-    float intensity = pc.cinemaData.z;
-    float dist = length(posToCenter) / 2.0;
-    float vignette;
-    if (abs(softness) < 1.0e-5) {
-        vignette = (dist < 1.0) ? 1.0 : 0.0;
-    } else {
-        float e0 = 1.0;
-        float e1 = 1.0 - softness;
-        float s = clamp((dist - e0) / (e1 - e0), 0.0, 1.0);
-        vignette = s * s * (3.0 - 2.0 * s);
+    if (abs(overlayStrength) > 1.0e-6) {
+        color = mix(color, blendModeOverlay(color, color), overlayStrength);
     }
 
-    color.rgb *= vignette * intensity + (1.0 - intensity);
+    // Vignette: HLSL smoothstep(1, 1 - softness, dist), guarded against softness == 0 div-by-zero
+    float intensity = pc.cinemaData.z;
+    if (abs(intensity) > 1.0e-6) {
+        float softness = pc.cinemaData.y;
+        float dist = length(posToCenter) / 2.0;
+        float vignette;
+        if (abs(softness) < 1.0e-5) {
+            vignette = (dist < 1.0) ? 1.0 : 0.0;
+        } else {
+            float e0 = 1.0;
+            float e1 = 1.0 - softness;
+            float s = clamp((dist - e0) / (e1 - e0), 0.0, 1.0);
+            vignette = s * s * (3.0 - 2.0 * s);
+        }
+        color.rgb *= vignette * intensity + (1.0 - intensity);
+    }
 
     return vec4(color.rgb, 1.0);
 }
@@ -103,8 +114,10 @@ float gradientNoise(vec2 pixel) {
 }
 
 void main() {
-    vec4 color = cinema(uv);
-    if (pc.dither != 0) {
+    bool inLetterbox = false;
+    vec4 color = cinema(uv, inLetterbox);
+    // Never add sky dither noise on top of pure black letterbox bars.
+    if (pc.dither != 0u && !inLetterbox) {
         if (pc.skyDitherData.y > 0.0 && texture(sampler2D(t_depth, NVR_SAMPLER(pc.samplerIndex)), uv).x < 0.996) {
             o_color = color;
             return;

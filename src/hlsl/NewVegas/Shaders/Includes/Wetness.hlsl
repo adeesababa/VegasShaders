@@ -152,7 +152,7 @@ float4 PuddleMapRead(float2 world) {
     bool inNear = all(abs(un - 0.5f) < 0.5f - edge);
     float2 u = clamp(inNear ? un : uf, edge, 1.0f - edge);
     float4 m = tex2Dlod(TESR_PuddleMap, float4(u.x * 0.5f + (inNear ? 0.0f : 0.5f), u.y, 0.0f, 0.0f));
-    bool none = TESR_PuddleMapFar.w < 0.5f || any(abs(uf - 0.5f) >= 0.5f - edge);
+    bool none = TESR_PuddleMapFar.w < 0.5f || (!inNear && any(abs(uf - 0.5f) >= 0.5f - edge));
     return none ? float4(0.0f, -100000.0f, 0.5f, 0.0f) : m;
 }
 #else

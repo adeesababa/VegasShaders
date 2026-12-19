@@ -36,7 +36,7 @@ vec3 ParallaxWorldDir(vec3 worldP, vec3 worldR, float roughness) {
     float dUse = d1 > 16.0 ? d1 : d0;
     float t1 = max(dot(dir1 * dUse - pClamped, worldR), 16.0);
     vec3 paraDir = normalize(pClamped + worldR * t1);
-    float fade = smoothstep(0.70, 0.25, roughness);
+    float fade = 1.0 - smoothstep(0.25, 0.70, roughness);
     return normalize(mix(worldR, paraDir, fade));
 }
 

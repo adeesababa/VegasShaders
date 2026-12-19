@@ -255,9 +255,9 @@ vec3 DecalAlbedo(vec4 c) {
 }
 
 void TraceArcFast(vec3 O_jet, vec3 V_jet, float grav, float baseR, float tAge, float phase, float press,
-                  bool withDroplets, float minS, float hitS, float maxS, float hitFlag, vec3 hitWorldPos, vec3 arcCol,
-                  vec3 rayDir, inout float bestRayT, inout float bestHitT, inout float bestAlpha, inout vec3 bestN, inout float bestThick,
-                  inout float bestEdgeTrans, inout float bestVar, inout vec3 bestCol) {
+                  float minS, float hitS, float maxS, float hitFlag, vec3 hitWorldPos, vec3 arcCol,
+                  vec3 rayDir, inout float bestRayT, inout float bestHitT, inout float bestAlpha, inout vec3 bestN,
+                  inout vec3 bestCol) {
     const int kSteps = 14;
     vec3 pPrev = O_jet + V_jet * minS + vec3(0.0, 0.0, 0.5 * grav * minS * minS);
 
@@ -291,12 +291,8 @@ void TraceArcFast(vec3 O_jet, vec3 V_jet, float grav, float baseR, float tAge, f
                     const bool takeSurf = (tHit < bestHitT && cov > 0.35) || bestAlpha < 0.02 || (cov > bestAlpha && tHit <= bestHitT + 2.0);
                     bestAlpha = max(bestAlpha, cov);
                     if (takeSurf) {
-                        bestHitT = min(bestHitT, tHit);
+                        bestHitT = tHit;
                         bestN = SphereNormal(segDiff, rayDir, effR);
-                        bestThick = mix(1.5, 0.85, s);
-                        const float chordFrac = sqrt(max(1.0 - d2 / max(effR * effR, 1.0e-4), 0.0));
-                        bestEdgeTrans = saturate(0.28 + (1.0 - chordFrac) * 0.65 + s * 0.20);
-                        bestVar = fract(phase * 0.37 + float(k) * 0.13);
                         bestCol = arcCol;
                     }
                 }
@@ -346,8 +342,8 @@ float SampleSunShadow(vec3 worldPos, vec3 N) {
     return mix(pcf, 1.0, saturate(cb.shadowInfo.y));
 }
 
-vec3 ApplySceneExposure(vec3 linCol) {
-    if (cb.counts2.z > 0 || cb.exposureInfo.w < 0.5) return linCol;
+float ComputeSceneExposureScale() {
+    if (cb.counts2.z > 0 || cb.exposureInfo.w < 0.5) return 1.0;
     const vec4 avg = texelFetch(t_avgLuma, ivec2(0, 0), 0);
     if (cb.exposureInfo.z < 0.5) {
         const float floorValue = 1.0e-6;
@@ -357,12 +353,12 @@ vec3 ApplySceneExposure(vec3 linCol) {
         const float up = max(log(average / pivot), 0.0) + 1.0;
         const float down = max(log(pivot / average), 0.0) + 1.0;
         const float factor = up / down;
-        return mix(linCol, linCol / factor, strength);
+        return mix(1.0, 1.0 / factor, strength);
     }
     if (avg.a > 50.0) {
-        return linCol * exp2(max(cb.exposureInfo.x - avg.r, 0.0) * cb.exposureInfo.y);
+        return exp2(max(cb.exposureInfo.x - avg.r, 0.0) * cb.exposureInfo.y);
     }
-    return linCol;
+    return 1.0;
 }
 
 float FogLayerF(float z, float invThick, float baseZ) {
@@ -526,7 +522,7 @@ void EvalPointLamps(vec3 hitPos, vec3 N, vec3 V, float a2, out vec3 lampDiff, ou
     }
 }
 
-vec3 ShadeBloodLiquid(vec3 hitPos, vec3 N, vec3 rayDir, float thick, float edgeTrans, float dropVar, vec3 bloodAlb, bool bMovie) {
+vec3 ShadeBloodLiquid(vec3 hitPos, vec3 N, vec3 rayDir, vec3 bloodAlb, out float outSunVis) {
     // DecalAlbedo diffuse base (preserved from 12-09 color fix) + tight highlight-only WetGgx (r=0.14, F0=0.02).
     const vec3 toSun = normalize(cb.sunDir.xyz + vec3(0.0, 0.0, 1.0e-5));
     const vec3 sunCol = cb.sunColor.rgb * cb.sunDir.w;
@@ -536,6 +532,7 @@ vec3 ShadeBloodLiquid(vec3 hitPos, vec3 N, vec3 rayDir, float thick, float edgeT
     const vec3 skyAmb = cb.ambient.rgb + pow(max(shE, vec3(0.0)), vec3(cb.gamma.x * 0.5)) * cb.ambient.w;
     const vec3 ambSafe = max(skyAmb, vec3(0.0025, 0.0022, 0.0022));
     const float sunVis = SampleSunShadow(hitPos, N);
+    outSunVis = sunVis;
 
     const vec3 V = -rayDir;
     const float NdotV = max(dot(N, V), 1.0e-3);
@@ -564,7 +561,7 @@ mat3 EulerMat(vec3 r) {
     );
 }
 
-vec3 ShadeGibMeat(vec3 hitPos, vec3 N, vec3 rayDir, float boneMask, float varSeed, vec3 bloodCol, bool bMovie) {
+vec3 ShadeGibMeat(vec3 hitPos, vec3 N, vec3 rayDir, float boneMask, float varSeed, vec3 bloodCol, bool bMovie, out float outSunVis) {
     const vec3 toSun = normalize(cb.sunDir.xyz + vec3(0.0, 0.0, 1.0e-5));
     const vec3 sunCol = cb.sunColor.rgb * cb.sunDir.w;
     const float sheenScale = max(cb.sunColor.w, 0.0) * (1.0 - saturate(boneMask) * 0.75);
@@ -573,6 +570,7 @@ vec3 ShadeGibMeat(vec3 hitPos, vec3 N, vec3 rayDir, float boneMask, float varSee
     const vec3 skyAmb = cb.ambient.rgb + pow(max(shE, vec3(0.0)), vec3(cb.gamma.x * 0.5)) * cb.ambient.w;
     const vec3 ambSafe = max(skyAmb, vec3(0.0025, 0.0022, 0.0022));
     const float sunVis = SampleSunShadow(hitPos, N);
+    outSunVis = sunVis;
 
     const vec3 V = -rayDir;
     const float NdotV = max(dot(N, V), 1.0e-3);
@@ -666,72 +664,114 @@ void main() {
             const float minS = max(0.0, gAge - (gDur - 0.85)) * 1.15;
 
             if (maxS > minS + 0.015) {
-                vec3 pPrev = O_jet + V_stream * minS + vec3(0.0, 0.0, 0.5 * grav * minS * minS);
-                float sPrev = minS;
-                float hitS = maxS;
-                float hitFlag = 0.0;
-                vec3 hitWorldPos = vec3(0.0);
-                bool touchesTile = false;
-
-                // (2026-12-12) the hit test BloodCapture.comp pools from (see there): the world only, the start never behind, and a
-                // step may go as far behind the surface as it moved in depth
-                ivec2 cPx0;
-                float prevViewZ = 0.0;
-                bool prevBehind = false;
-                if (!ProjectWorld(pPrev, cPx0, prevViewZ)) prevViewZ = 0.0;
-
                 const float segMaxR = baseR * 2.2 * press + 2.0;
-                for (int k = 1; k <= 14; k++) {
-                    const float s = mix(minS, maxS, float(k) / 14.0);
-                    const vec3 pCur = O_jet + V_stream * s + vec3(0.0, 0.0, 0.5 * grav * s * s);
-                    vec3 pSegEnd = pCur;
-                    bool stopNow = false;
+                const float splashR = (sub == 0) ? (baseR * 0.78 * press + 4.5 * max(press, 0.6)) : 0.0;
+                const float arcRad = max(segMaxR, splashR);
+                const float dsArc = maxS - minS;
+                const vec3 pArc0 = O_jet + V_stream * minS + vec3(0.0, 0.0, 0.5 * grav * minS * minS);
+                const vec3 pArc2 = O_jet + V_stream * maxS + vec3(0.0, 0.0, 0.5 * grav * maxS * maxS);
+                // Quadratic Bezier convex hull control point P1 = 0.5*(P0+P2) - (0,0,0.25*g*ds^2)
+                const vec3 pArc1 = 0.5 * (pArc0 + pArc2) - vec3(0.0, 0.0, 0.25 * grav * dsArc * dsArc);
 
-                    ivec2 cPx;
-                    float curViewZ;
-                    if (ProjectWorld(pCur, cPx, curViewZ)) {
-                        const float surfZ = SampleSceneViewZ(cPx);
-                        if (HitsWorld(cPx)) {
-                            if (curViewZ > surfZ + 2.0) {
-                                if (!prevBehind && (curViewZ - surfZ) < 26.0 + abs(curViewZ - prevViewZ)) {
-                                    const float fracHit = saturate((surfZ - prevViewZ) / max(curViewZ - prevViewZ, 1.0e-3));
-                                    pSegEnd = mix(pPrev, pCur, fracHit);
-                                    hitS = mix(sPrev, s, fracHit);
-                                    hitFlag = 1.0;
-                                    hitWorldPos = pSegEnd;
-                                    stopNow = true;
-                                }
-                                prevBehind = true;
-                            } else {
-                                prevBehind = false;
+                // Pure-ALU conservative screen-space tile reject BEFORE the 14-step depth/material collision march
+                bool arcCouldTouchTile = false;
+                const vec3 hullCenter = (pArc0 + pArc1 + pArc2) * (1.0 / 3.0);
+                const float hullRad = max(length(pArc0 - hullCenter), max(length(pArc1 - hullCenter), length(pArc2 - hullCenter))) + arcRad;
+                if (SphereOverlapsTile(hullCenter, hullRad, tileMin, tileMax)) {
+                    bool hullAabbOk = true;
+                    vec2 q0, q1, q2;
+                    float rx0, ry0, vz0, rx1, ry1, vz1, rx2, ry2, vz2;
+                    if (ProjectPointWithRad(pArc0, arcRad, q0, rx0, ry0, vz0) &&
+                        ProjectPointWithRad(pArc1, arcRad, q1, rx1, ry1, vz1) &&
+                        ProjectPointWithRad(pArc2, arcRad, q2, rx2, ry2, vz2)) {
+                        const vec2 bMin = min(q0 - vec2(rx0, ry0), min(q1 - vec2(rx1, ry1), q2 - vec2(rx2, ry2)));
+                        const vec2 bMax = max(q0 + vec2(rx0, ry0), max(q1 + vec2(rx1, ry1), q2 + vec2(rx2, ry2)));
+                        hullAabbOk = (bMax.x >= tileMin.x && bMin.x <= tileMax.x &&
+                                      bMax.y >= tileMin.y && bMin.y <= tileMax.y);
+                    }
+                    if (hullAabbOk) {
+                        // Tight 4-chord capsule check along the parabola (exact max parabolic sag = 0.125*|g|*(ds/4)^2)
+                        const float chordPad = arcRad + 0.125 * abs(grav) * (dsArc * 0.25) * (dsArc * 0.25);
+                        vec3 cA = pArc0;
+                        for (int c = 1; c <= 4; c++) {
+                            const float sc = mix(minS, maxS, float(c) * 0.25);
+                            const vec3 cB = (c == 4) ? pArc2 : (O_jet + V_stream * sc + vec3(0.0, 0.0, 0.5 * grav * sc * sc));
+                            if (SegmentOverlapsTile(cA, cB, chordPad, tileMin, tileMax)) {
+                                arcCouldTouchTile = true;
+                                break;
                             }
+                            cA = cB;
                         }
-                        prevViewZ = curViewZ;
-                    } else {
-                        prevBehind = false;
-                    }
-
-                    if (SegmentOverlapsTile(pPrev, pSegEnd, segMaxR, tileMin, tileMax)) {
-                        touchesTile = true;
-                    }
-                    pPrev = pCur;
-                    sPrev = s;
-                    if (stopNow) break;
-                }
-
-                if (hitFlag > 0.5 && sub == 0) {
-                    if (SphereOverlapsTile(hitWorldPos, baseR * 0.78 * press + 4.5 * max(press, 0.6), tileMin, tileMax)) {
-                        touchesTile = true;
                     }
                 }
 
-                if (touchesTile) {
-                    const uint slot = atomicAdd(s_hitStreamCount, 1u);
-                    if (slot < 48u) {
-                        s_hitStreams[slot] = tid;
-                        s_streamMeta[slot] = vec4(minS, hitS, hitFlag, maxS);
-                        s_streamVel[slot] = vec4(V_stream, phase);
-                        s_streamHitPos[slot] = vec4(hitWorldPos, press);
+                if (arcCouldTouchTile) {
+                    vec3 pPrev = pArc0;
+                    float sPrev = minS;
+                    float hitS = maxS;
+                    float hitFlag = 0.0;
+                    vec3 hitWorldPos = vec3(0.0);
+                    bool touchesTile = false;
+
+                    // (2026-12-12) the hit test BloodCapture.comp pools from (see there): the world only, the start never behind, and a
+                    // step may go as far behind the surface as it moved in depth
+                    ivec2 cPx0;
+                    float prevViewZ = 0.0;
+                    bool prevBehind = false;
+                    if (!ProjectWorld(pPrev, cPx0, prevViewZ)) prevViewZ = 0.0;
+
+                    for (int k = 1; k <= 14; k++) {
+                        const float s = mix(minS, maxS, float(k) / 14.0);
+                        const vec3 pCur = O_jet + V_stream * s + vec3(0.0, 0.0, 0.5 * grav * s * s);
+                        vec3 pSegEnd = pCur;
+                        bool stopNow = false;
+
+                        ivec2 cPx;
+                        float curViewZ;
+                        if (ProjectWorld(pCur, cPx, curViewZ)) {
+                            const float surfZ = SampleSceneViewZ(cPx);
+                            if (HitsWorld(cPx)) {
+                                if (curViewZ > surfZ + 2.0) {
+                                    if (!prevBehind && (curViewZ - surfZ) < 26.0 + abs(curViewZ - prevViewZ)) {
+                                        const float fracHit = saturate((surfZ - prevViewZ) / max(curViewZ - prevViewZ, 1.0e-3));
+                                        pSegEnd = mix(pPrev, pCur, fracHit);
+                                        hitS = mix(sPrev, s, fracHit);
+                                        hitFlag = 1.0;
+                                        hitWorldPos = pSegEnd;
+                                        stopNow = true;
+                                    }
+                                    prevBehind = true;
+                                } else {
+                                    prevBehind = false;
+                                }
+                            }
+                            prevViewZ = curViewZ;
+                        } else {
+                            prevBehind = false;
+                        }
+
+                        if (SegmentOverlapsTile(pPrev, pSegEnd, segMaxR, tileMin, tileMax)) {
+                            touchesTile = true;
+                        }
+                        pPrev = pCur;
+                        sPrev = s;
+                        if (stopNow) break;
+                    }
+
+                    if (hitFlag > 0.5 && sub == 0) {
+                        if (SphereOverlapsTile(hitWorldPos, splashR, tileMin, tileMax)) {
+                            touchesTile = true;
+                        }
+                    }
+
+                    if (touchesTile) {
+                        const uint slot = atomicAdd(s_hitStreamCount, 1u);
+                        if (slot < 48u) {
+                            s_hitStreams[slot] = tid;
+                            s_streamMeta[slot] = vec4(minS, hitS, hitFlag, maxS);
+                            s_streamVel[slot] = vec4(V_stream, phase);
+                            s_streamHitPos[slot] = vec4(hitWorldPos, press);
+                        }
                     }
                 }
             }
@@ -920,9 +960,6 @@ void main() {
     float bestHitT = sceneDist;
     float bestAlpha = 0.0;
     vec3 bestN = vec3(0.0, 0.0, 1.0);
-    float bestThick = 1.0;
-    float bestEdgeTrans = 0.25;
-    float bestVar = 0.5;
     vec3 bestCol = vec3(0.0078, 0.0001, 0.0001);	// (2026-12-09: a decal albedo now, not a hue)
 
     // 1. Multi-Stream Pulsing 3D Arterial Geysers (pure ALU over tile-culled streams)
@@ -936,8 +973,8 @@ void main() {
         const vec4 sVel = s_streamVel[s];
         const vec4 sHit = s_streamHitPos[s];
         TraceArcFast(g.originAge.xyz, sVel.xyz, g.meta.x, baseR, g.originAge.w, sVel.w, sHit.w,
-                     sub == 0, sMeta.x, sMeta.y, sMeta.w, sMeta.z, sHit.xyz, DecalAlbedo(cb.geyserColor[gi]),
-                     rayDir, bestRayT, bestHitT, bestAlpha, bestN, bestThick, bestEdgeTrans, bestVar, bestCol);
+                     sMeta.x, sMeta.y, sMeta.w, sMeta.z, sHit.xyz, DecalAlbedo(cb.geyserColor[gi]),
+                     rayDir, bestRayT, bestHitT, bestAlpha, bestN, bestCol);
     }
 
     // 2. 3D Brutal Doom Gib-Explosion Bursts (tile-culled ballistic liquid globs & streaks)
@@ -985,12 +1022,8 @@ void main() {
                             const bool takeH = (tH < bestHitT && alphaH > 0.35) || bestAlpha < 0.02 || (alphaH > bestAlpha && tH <= bestHitT + 2.0);
                             bestAlpha = max(bestAlpha, alphaH);
                             if (takeH) {
-                                bestHitT = min(bestHitT, tH);
+                                bestHitT = tH;
                                 bestN = normalize(SphereNormal(diffStr, rayDir, effHeadR) + (nGlob - 0.5) * 0.18 * vDir);
-                                bestThick = 1.50;
-                                const float chordFrac = sqrt(max(1.0 - (dEllip * dEllip) / max(effHeadR * effHeadR, 1.0e-4), 0.0));
-                                bestEdgeTrans = saturate(baseThin + (1.0 - chordFrac) * 0.65);
-                                bestVar = dropVar;
                                 bestCol = stCol;
                             }
                         }
@@ -1015,12 +1048,8 @@ void main() {
                 const bool takeT = (tHit < bestHitT && alphaT > 0.35) || bestAlpha < 0.02 || (alphaT > bestAlpha && tHit <= bestHitT + 2.0);
                 bestAlpha = max(bestAlpha, alphaT);
                 if (takeT) {
-                    bestHitT = min(bestHitT, tHit);
+                    bestHitT = tHit;
                     bestN = SphereNormal(segDiff, rayDir, effTailR);
-                    bestThick = isBlobBurst ? 1.45 : 1.30;
-                    const float chordT = sqrt(max(1.0 - d2 / max(effTailR * effTailR, 1.0e-4), 0.0));
-                    bestEdgeTrans = saturate(baseThin + (1.0 - chordT) * 0.65 + (1.0 - segU) * 0.25);
-                    bestVar = dropVar;
                     bestCol = stCol;
                 }
             }
@@ -1102,12 +1131,8 @@ void main() {
                                 const bool takeTr = (tTr < bestHitT && alphaTr > 0.35) || bestAlpha < 0.02 || (alphaTr > bestAlpha && tTr <= bestHitT + 2.0);
                                 bestAlpha = max(bestAlpha, alphaTr);
                                 if (takeTr) {
-                                    bestHitT = min(bestHitT, tTr);
+                                    bestHitT = tTr;
                                     bestN = SphereNormal(diffTr, rayDir, trR);
-                                    bestThick = 1.15;
-                                    const float chordTr = sqrt(max(1.0 - td2 / max(trR * trR, 1.0e-4), 0.0));
-                                    bestEdgeTrans = saturate(0.42 + (1.0 - chordTr) * 0.58);
-                                    bestVar = Hash11(seedAbs + ftr * 19.3);
                                     bestCol = DecalAlbedo(gc.color);
                                 }
                             }
@@ -1157,48 +1182,82 @@ void main() {
     vec4 scene = imageLoad(i_scene, px);
     vec3 sLin = cb.gamma.z > 0.5 ? max(scene.rgb, vec3(0.0)) : pow(max(scene.rgb, vec3(0.0)), vec3(cb.gamma.x));
 
-    // Composite blood mist behind 3D gore streaks
-    if (mistAlpha > 0.01) {
-        const float mFade = (1.0 - smoothstep(fadeStart, fadeEnd, mistDist)) * saturate(cb.params.x);
-        const vec3 mistCol = mistSrcCol;	// (2026-12-09) the decal albedo, not the old 0.050 / 0.065 made-up colour
-        const vec3 mistW = cb.world.xyz + rayDir * mistDist;
-        const float mistVis = SampleSunShadow(mistW, vec3(0.0, 0.0, 1.0));
-        vec3 mistLampDiff, mistLampSpec;
-        EvalPointLamps(mistW, vec3(0.0, 0.0, 1.0), -rayDir, 0.0, mistLampDiff, mistLampSpec);
-        const vec3 ambScale = max(cb.ambient.rgb + cb.sunColor.rgb * (0.28 * mistVis) + mistLampDiff * 0.45, vec3(0.005));
-        vec3 mistLit = mistCol * ambScale;
-        mistLit = ApplySceneFog(mistLit, mistW, mistDist, rayDir, mistVis);
-        mistLit = cb.counts2.z > 0 ? FilmicCompress(mistLit) : ApplySceneExposure(mistLit);
-        sLin = mix(sLin, mistLit, saturate(mistAlpha * mFade));
-    }
-
-    // Composite 3D liquid geysers & flying gore streaks
+    // Shade active 3D layers once with shared per-pixel exposure scale and reused shadow visibility,
+    // then sort (mistDist, bestHitT, bestGibT) back-to-front so closer layers always occlude farther ones.
     const float solidStr = smoothstep(0.0, 0.25, cb.params.x);
-    if (bestAlpha > 0.01) {
-        const float shadeT = min(bestRayT, bestHitT);
-        const float distFade = 1.0 - smoothstep(fadeStart, fadeEnd, shadeT);
-        const float aJet = saturate(bestAlpha * distFade * solidStr);
-        if (aJet > 0.01) {
-            const vec3 jetW = cb.world.xyz + rayDir * shadeT;
-            vec3 jetLin = ShadeBloodLiquid(jetW, bestN, rayDir, bestThick, bestEdgeTrans, bestVar, bestCol, bMovie);
-            const float jetFogVis = cb.fogWind.w > 0.001 ? SampleSunShadow(jetW, bestN) : 1.0;
-            jetLin = ApplySceneFog(jetLin, jetW, shadeT, rayDir, jetFogVis);
-            jetLin = cb.counts2.z > 0 ? FilmicCompress(jetLin) : ApplySceneExposure(jetLin);
-            sLin = mix(sLin, jetLin, aJet);
-        }
-    }
+    const bool anyWorldLayer = (mistAlpha > 0.01) || (bestAlpha > 0.01) || (bestGibAlpha > 0.01);
+    if (anyWorldLayer) {
+        const float expScale = ComputeSceneExposureScale();
+        vec4 layerC[3];
+        float layerD[3];
+        layerC[0] = vec4(0.0); layerD[0] = 1.0e9;
+        layerC[1] = vec4(0.0); layerD[1] = 1.0e9;
+        layerC[2] = vec4(0.0); layerD[2] = 1.0e9;
 
-    // Composite 3D bouncing gore gib chunks (and allow chunks closer than jets to occlude cleanly)
-    if (bestGibAlpha > 0.01) {
-        const float distFadeG = 1.0 - smoothstep(fadeStart, fadeEnd, bestGibT);
-        const float aGib = saturate(bestGibAlpha * distFadeG * solidStr);
-        if (aGib > 0.01) {
-            const vec3 gibW = cb.world.xyz + rayDir * bestGibT;
-            vec3 gibLin = ShadeGibMeat(gibW, bestGibN, rayDir, bestGibBone, bestGibVar, bestGibCol, bMovie);
-            const float gibFogVis = cb.fogWind.w > 0.001 ? SampleSunShadow(gibW, bestGibN) : 1.0;
-            gibLin = ApplySceneFog(gibLin, gibW, bestGibT, rayDir, gibFogVis);
-            gibLin = cb.counts2.z > 0 ? FilmicCompress(gibLin) : ApplySceneExposure(gibLin);
-            sLin = mix(sLin, gibLin, aGib);
+        if (mistAlpha > 0.01) {
+            const float mFade = (1.0 - smoothstep(fadeStart, fadeEnd, mistDist)) * saturate(cb.params.x);
+            const float aMist = saturate(mistAlpha * mFade);
+            if (aMist > 0.01) {
+                const vec3 mistCol = mistSrcCol;	// (2026-12-09) the decal albedo, not the old 0.050 / 0.065 made-up colour
+                const vec3 mistW = cb.world.xyz + rayDir * mistDist;
+                const float mistVis = SampleSunShadow(mistW, vec3(0.0, 0.0, 1.0));
+                vec3 mistLampDiff, mistLampSpec;
+                EvalPointLamps(mistW, vec3(0.0, 0.0, 1.0), -rayDir, 0.0, mistLampDiff, mistLampSpec);
+                const vec3 ambScale = max(cb.ambient.rgb + cb.sunColor.rgb * (0.28 * mistVis) + mistLampDiff * 0.45, vec3(0.005));
+                vec3 mistLit = mistCol * ambScale;
+                mistLit = ApplySceneFog(mistLit, mistW, mistDist, rayDir, mistVis);
+                mistLit = cb.counts2.z > 0 ? FilmicCompress(mistLit) : (mistLit * expScale);
+                layerC[0] = vec4(mistLit, aMist);
+                layerD[0] = mistDist;
+            }
+        }
+
+        if (bestAlpha > 0.01) {
+            const float shadeT = bestHitT;
+            const float distFade = 1.0 - smoothstep(fadeStart, fadeEnd, shadeT);
+            const float aJet = saturate(bestAlpha * distFade * solidStr);
+            if (aJet > 0.01) {
+                const vec3 jetW = cb.world.xyz + rayDir * shadeT;
+                float jetSunVis = 1.0;
+                vec3 jetLin = ShadeBloodLiquid(jetW, bestN, rayDir, bestCol, jetSunVis);
+                jetLin = ApplySceneFog(jetLin, jetW, shadeT, rayDir, jetSunVis);
+                jetLin = cb.counts2.z > 0 ? FilmicCompress(jetLin) : (jetLin * expScale);
+                layerC[1] = vec4(jetLin, aJet);
+                layerD[1] = shadeT;
+            }
+        }
+
+        if (bestGibAlpha > 0.01) {
+            const float distFadeG = 1.0 - smoothstep(fadeStart, fadeEnd, bestGibT);
+            const float aGib = saturate(bestGibAlpha * distFadeG * solidStr);
+            if (aGib > 0.01) {
+                const vec3 gibW = cb.world.xyz + rayDir * bestGibT;
+                float gibSunVis = 1.0;
+                vec3 gibLin = ShadeGibMeat(gibW, bestGibN, rayDir, bestGibBone, bestGibVar, bestGibCol, bMovie, gibSunVis);
+                gibLin = ApplySceneFog(gibLin, gibW, bestGibT, rayDir, gibSunVis);
+                gibLin = cb.counts2.z > 0 ? FilmicCompress(gibLin) : (gibLin * expScale);
+                layerC[2] = vec4(gibLin, aGib);
+                layerD[2] = bestGibT;
+            }
+        }
+
+        // 3-element descending sort (farthest first -> nearest last)
+        if (layerD[0] < layerD[1]) {
+            float td = layerD[0]; layerD[0] = layerD[1]; layerD[1] = td;
+            vec4 tc = layerC[0]; layerC[0] = layerC[1]; layerC[1] = tc;
+        }
+        if (layerD[1] < layerD[2]) {
+            float td = layerD[1]; layerD[1] = layerD[2]; layerD[2] = td;
+            vec4 tc = layerC[1]; layerC[1] = layerC[2]; layerC[2] = tc;
+        }
+        if (layerD[0] < layerD[1]) {
+            float td = layerD[0]; layerD[0] = layerD[1]; layerD[1] = td;
+            vec4 tc = layerC[0]; layerC[0] = layerC[1]; layerC[1] = tc;
+        }
+        for (int li = 0; li < 3; li++) {
+            if (layerC[li].a > 0.01) {
+                sLin = mix(sLin, layerC[li].rgb, layerC[li].a);
+            }
         }
     }
 
@@ -1206,8 +1265,6 @@ void main() {
     if (lensCount > 0) {
         const vec2 localUv = (vpos - cb.cam[3].zw) * cb.cam[3].xy;
         float beadThick = 0.0;
-        float beadAge = 0.0;
-        vec2 beadGrad = vec2(0.0);
         vec3 beadCol = vec3(0.0078, 0.0001, 0.0001);	// decal albedo
         float trailThick = 0.0;
         vec3 trailCol = vec3(0.0078, 0.0001, 0.0001);	// decal albedo
@@ -1251,8 +1308,6 @@ void main() {
                         const float core0 = max(tex0.r * 1.10, tex0.b * 1.15) * fadeOut;
                         if (core0 > beadThick) {
                             beadThick = core0;
-                            beadAge = life;
-                            beadGrad = -normalize(dv0 + vec2(1e-5)) * clamp(length(u0), 0.15, 1.0);
                             beadCol = DecalAlbedo(d.color);
                         }
                         const float t0 = tex0.g * 0.42 * fadeOut;
@@ -1274,8 +1329,6 @@ void main() {
                         const float beadTex = clamp(tex1.r * 1.35, 0.0, 1.0) * fadeOut;
                         if (beadTex > beadThick) {
                             beadThick = beadTex;
-                            beadAge = life;
-                            beadGrad = -normalize(dv + vec2(1e-5)) * clamp(length(u1), 0.15, 1.0);
                             beadCol = DecalAlbedo(d.color);
                         }
                     }
@@ -1290,8 +1343,6 @@ void main() {
                     const float thick = dom * fadeOut;
                     if (thick > beadThick) {
                         beadThick = thick;
-                        beadAge = life;
-                        beadGrad = -normalize(dv + vec2(1e-5)) * normR;
                         beadCol = DecalAlbedo(d.color);
                     }
                 }
@@ -1310,8 +1361,6 @@ void main() {
                         const float sThick = sqrt(max(0.0, 1.0 - normS * normS)) * 0.80 * fadeOut;
                         if (sThick > beadThick) {
                             beadThick = sThick;
-                            beadAge = life;
-                            beadGrad = -normalize(sdv + vec2(1e-5)) * normS;
                             beadCol = DecalAlbedo(d.color);
                         }
                     }

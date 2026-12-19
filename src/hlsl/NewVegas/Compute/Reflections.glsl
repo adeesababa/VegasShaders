@@ -192,7 +192,7 @@ vec3 toWorld(vec2 tex) {
     return v;
 }
 
-// (smoothstep: every call in this effect has edge0 < edge1, where GLSL's is HLSL's formula.)
+// (smoothstep: GLSL requires edge0 < edge1 — descending transitions must use 1.0 - smoothstep(lo, hi, x).)
 // HLSL fmod: x - y * trunc(x / y)
 float fmodHlsl(float x, float y) { return x - y * trunc(x / y); }
 
@@ -516,7 +516,8 @@ bool GBufferRecordAt(vec2 uv) {
     float z = readDepthLod(uv);
     if (!(c.a > 0.99) || z >= farZ * 0.99) return false;
     float d = length(ViewPosition(uv, z));
-    return abs(c.b - d) <= d * cb.gbuffer.y + cb.gbuffer.z;
+    float distTol = c.b > d ? (d * 0.0012 + 0.04) : (d * 0.004 + 0.20);
+    return abs(c.b - d) <= distTol;
 }
 vec4 GBufferMaterial(vec2 uv) {
     vec4 m = textureLod(sampler2D(t_matbuf, POINT_S), uv, 0.0);
@@ -871,7 +872,7 @@ vec3 EnvironmentFresnelF0(float roughness, float NdotV, vec3 F0) {
     vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
     float s = clamp(1.0 - roughness, 0.0, 1.0);
     float f90Base = clamp(50.0 * dot(F0, vec3(0.3333)), 0.0, 1.0);
-    float dielF90 = f90Base * (s * s) * smoothstep(0.92, 0.25, roughness);
+    float dielF90 = f90Base * (s * s) * (1.0 - smoothstep(0.25, 0.92, roughness));
     float f90 = mix(dielF90, f90Base * s, SurfaceMetal);
     vec3 F90 = max(vec3(f90), F0);
     return F0 * ab.x + F90 * ab.y;

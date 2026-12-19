@@ -86,7 +86,7 @@ vec2 Unpack2(float p) {
 }
 
 vec2 OctEncode(vec3 n) {
-    n /= abs(n.x) + abs(n.y) + abs(n.z);
+    n /= max(abs(n.x) + abs(n.y) + abs(n.z), 1.0e-6);
     vec2 s = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
     vec2 e = n.z >= 0.0 ? n.xy : (1.0 - abs(n.yx)) * s;
     return e * 0.5 + 0.5;
@@ -108,9 +108,11 @@ vec3 LastFrame(vec3 position) {
 }
 
 float DepthTolerance(vec3 position, vec3 normal) {
-    float facing = max(abs(dot(normal, normalize(position))), 0.05);
+    float posLen = length(position);
+    vec3 viewDir = posLen > 1.0e-5 ? position / posLen : vec3(0.0, 0.0, 1.0);
+    float facing = clamp(abs(dot(normal, viewDir)), 0.05, 1.0);
     float texel = 2.0 * cb.bounceLayout.z / cb.projectionTransform[0][0];
-    return position.z * (0.03 + 2.0 * texel * sqrt(1.0 - facing * facing) / facing) + 4.0;
+    return position.z * (0.03 + 2.0 * texel * sqrt(max(1.0 - facing * facing, 0.0)) / facing) + 4.0;
 }
 
 // Clamp rect UVs to the active rendered region so edge taps never read unrendered garbage.

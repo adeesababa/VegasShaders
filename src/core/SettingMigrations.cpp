@@ -19,10 +19,10 @@ void SettingManager::Configuration::UpdateOldDefaults() {
 	std::string changed;
 	auto replace = [&](const char* section, const char* key, double oldDefault, double newDefault, bool integer) {
 		tomlValue* saved = UserSection(section);
-		if (!saved || !saved->contains(key)) return;
+		if (!saved || !saved->is_table() || !saved->contains(key)) return;
 		const tomlValue& value = saved->at(key);
-		const bool isOld = value.is_integer() ? (double)value.as_integer() == oldDefault :
-			value.is_floating() && value.as_floating() == oldDefault;
+		const bool isOld = value.is_integer() ? fabs((double)value.as_integer() - oldDefault) < 1e-4 :
+			value.is_floating() && fabs(value.as_floating() - oldDefault) < 1e-4;
 		if (!isOld) return;
 		if (integer) (*saved)[key] = (int)newDefault;
 		else (*saved)[key] = newDefault;
@@ -303,7 +303,7 @@ void SettingManager::Configuration::UpdateOldDefaults() {
 			anySaved = true;
 			const tomlValue& value = saved->at(k.key);
 			const double v = value.is_integer() ? (double)value.as_integer() : value.is_floating() ? value.as_floating() : -1.0e9;
-			if (v != k.oldDefault) { touched = &k; break; }
+			if (fabs(v - k.oldDefault) >= 1e-4) { touched = &k; break; }
 		}
 		if (touched) {
 			Logger::Log("UNOFFICIAL settings: this build's new daylight look was NOT applied, because your saved %s.%s is your own value. To try it: "
@@ -347,7 +347,8 @@ void SettingManager::Configuration::UpdateOldDefaults() {
 			if (!saved || !saved->contains(key)) return true;	// never saved: the new default applies by itself
 			const tomlValue& value = saved->at(key);
 			if (wantBool) return value.is_boolean() && value.as_boolean() == boolValue;
-			return (value.is_integer() && (double)value.as_integer() == number) || (value.is_floating() && value.as_floating() == number);
+			return (value.is_integer() && fabs((double)value.as_integer() - number) < 1e-4) ||
+				(value.is_floating() && fabs(value.as_floating() - number) < 1e-4);
 		};
 		auto setBool = [&](const char* section, const char* key) {
 			tomlValue* saved = UserSection(section);
@@ -562,7 +563,8 @@ void SettingManager::Configuration::UpdateOldDefaults() {
 		StringList steps;
 		StorageKeys("Shaders.ShadowsExteriors.Forms", &steps);
 		const tomlValue* formsDefaults = FindSection(&DefaultConfig, &steps);
-		if (nearForms && exteriors && formsDefaults && formsDefaults->is_table() && (!forms || forms->as_table().empty())) {
+		const bool formsEmpty = !forms || (forms->is_table() && forms->as_table().empty());
+		if (nearForms && nearForms->is_table() && exteriors && exteriors->is_table() && formsDefaults && formsDefaults->is_table() && formsEmpty) {
 			tomlValue::table_type carried;
 			for (const auto& [key, value] : nearForms->as_table())
 				if (formsDefaults->contains(key) && !value.is_table()) carried[key] = value;
@@ -656,9 +658,9 @@ void SettingManager::Configuration::UpdateOldDefaults() {
 		replace("Shaders.PBR.Metal", "Roughness", 0.35, 0.28, false);
 		replace("Shaders.PBR.Metal", "Reflections", 0.6, 1.0, false);
 		tomlValue* metal = UserSection("Shaders.PBR.Metal");
-		if (metal && metal->contains("PolishedRoughness")) {
+		if (metal && metal->is_table() && metal->contains("PolishedRoughness")) {
 			const tomlValue& pr = metal->at("PolishedRoughness");
-			if (pr.is_floating() && pr.as_floating() == 0.18) {
+			if (pr.is_floating() && fabs(pr.as_floating() - 0.18) < 1e-4) {
 				(*metal)["PolishedRoughness"] = 0.14;
 				changed += std::string(changed.empty() ? "" : ", ") + "Shaders.PBR.Metal.PolishedRoughness 0.18 -> 0.14";
 			}
@@ -781,7 +783,7 @@ void SettingManager::Configuration::UpdateOldDefaults() {
 		moveBoolTrue104("Main.Main.ReducedQuality", "CachedDistantShadows");
 		moveBoolTrue104("Main.Main.Performance", "CubeFaceCopySkip");
 		moveFloat104("Main.Main.ReducedQuality", "LampShadowMoveTolerance", 0.0, 6.0);
-		moveInt104("Shaders.Terrain.Parallax", "MaxDistance", 2048, 1280);
+		// Note: step 111 restored Shaders.Terrain.Parallax.MaxDistance default to 2048, so do not downgrade 2048 -> 1280 here.
 		moveFloat104("Shaders.Grass.LOD", "MinPixels", 3.0, 4.5);
 	}
 	// 105 (2026-11-30, indoor shadow flicker fix): restore LightPoints 24, DrawDistance 4000, and PointShadowInterval 1
@@ -827,11 +829,22 @@ void SettingManager::Configuration::UpdateOldDefaults() {
 			}
 			if (parentTable && parentTable->is_table()) { (*parentTable)["Main"] = toml::table(); snow = UserSection("Shaders.SnowAccumulation.Main"); }
 		}
-		if (wetWorld && wetWorld->is_table() && snow && snow->is_table()) {
-			for (const char* key : { "PersistentMapSize", "PersistentMapResolution", "PersistentDebugView" }) {
-				if (!wetWorld->contains(key) || snow->contains(key)) continue;
-				(*snow)[key] = wetWorld->at(key);
-				changed += std::string(changed.empty() ? "" : ", ") + "Shaders.WetWorld.Main." + key + " -> Shaders.SnowAccumulation.Main." + key;
+		bool handoffOk = true;
+		if (wetWorld && wetWorld->is_table()) {
+			bool hasPersistentKeys = false;
+			for (const char* key : { "PersistentMapSize", "PersistentMapResolution", "PersistentDebugView" })
+				if (wetWorld->contains(key)) { hasPersistentKeys = true; break; }
+			if (hasPersistentKeys) {
+				if (snow && snow->is_table()) {
+					for (const char* key : { "PersistentMapSize", "PersistentMapResolution", "PersistentDebugView" }) {
+						if (!wetWorld->contains(key) || snow->contains(key)) continue;
+						(*snow)[key] = wetWorld->at(key);
+						changed += std::string(changed.empty() ? "" : ", ") + "Shaders.WetWorld.Main." + key + " -> Shaders.SnowAccumulation.Main." + key;
+					}
+				} else {
+					handoffOk = false;
+					Logger::Log("[WARNING] UNOFFICIAL settings: could not hand off [Shaders.WetWorld.Main] persistent map keys to [Shaders.SnowAccumulation.Main]; keeping [Shaders.WetWorld].");
+				}
 			}
 		}
 		tomlValue* wetWorldStatus = UserSection("Shaders.WetWorld.Status");
@@ -848,7 +861,7 @@ void SettingManager::Configuration::UpdateOldDefaults() {
 			moveBool("Shaders.Puddles.Status", "Enabled", false, true);
 		}
 		tomlValue* shaders = UserSection("Shaders");
-		if (shaders && shaders->is_table() && shaders->contains("WetWorld")) {
+		if (handoffOk && shaders && shaders->is_table() && shaders->contains("WetWorld")) {
 			shaders->as_table().erase("WetWorld");
 			changed += std::string(changed.empty() ? "" : ", ") + "the [Shaders.WetWorld] settings removed (WetWorld is gone: Wetness Effects and Puddles are the rain wetness)";
 		}
@@ -890,6 +903,17 @@ void SettingManager::Configuration::UpdateOldDefaults() {
 	if (version < 111) {
 		replace("Shaders.ShadowsInteriors.Main", "NearFade", 0.0, 12.0, false);
 		replace("Shaders.Terrain.Parallax", "MaxDistance", 9392.0, 2048.0, true);
+		if (version >= 104) {
+			// Restore step 104's temporary 1280 default back to 2048 for configs saved between versions 104 and 110.
+			if (tomlValue* tp = UserSection("Shaders.Terrain.Parallax"); tp && tp->is_table() && tp->contains("MaxDistance")) {
+				const tomlValue& cur = tp->at("MaxDistance");
+				const double v = cur.is_integer() ? (double)cur.as_integer() : (cur.is_floating() ? cur.as_floating() : -1.0e9);
+				if (fabs(v - 1280.0) < 1e-4) {
+					(*tp)["MaxDistance"] = 2048;
+					changed += std::string(changed.empty() ? "" : ", ") + "Shaders.Terrain.Parallax.MaxDistance 1280 -> 2048";
+				}
+			}
+		}
 		replace("Shaders.TAA.FSR", "ReactiveMask", 0.0, 0.65, false);
 
 		struct LookEntry { const char* section; const char* key; double from; double to; bool integer; };

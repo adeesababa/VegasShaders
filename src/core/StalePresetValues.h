@@ -72,6 +72,8 @@ namespace StalePresetValues {
 		// 80, second part: anti-aliasing (the player's PC, not a look) and the less-repeating ground (a fix for visible tiling)
 		{ "Shaders.TAA.Status", "Enabled", 0.0f, 80, true }, { "Shaders.TAA.FSR", "Enabled", 0.0f, 80, true },
 		{ "Shaders.TAA.FSR", "Sharpness", 0.0f, 80, true }, { "Shaders.TAA.FSR", "RenderScale", 1.0f, 80, true },
+		{ "Shaders.TAA.Upscale", "RenderScale", 1.0f, 112, true }, { "Shaders.TAA.Upscale", "Upscaler", 0.0f, 111, true },
+		{ "Shaders.TAA.DLSS", "RenderScale", 1.0f, 112, true }, { "Shaders.TAA.DLSS", "Enabled", 0.0f, 80, true },
 		{ "Shaders.Terrain.Variation", "Enabled", 0.0f, 80 },
 		{ "Main.Main.Quality", "CapturedGrass", 0.0f, 81 },
 		{ "Main.Main.Misc", "GameShaderPairRepair", 0.0f, 82 },

@@ -168,13 +168,14 @@ float CloudDensity(vec3 p, float h, float lod, bool cheap, bool towers) {
         if (h >= 1.0 && storm <= 0.0) return 0.0;
         type += tower * (1.0 - type);
     }
+    float top = mix(0.45, 1.0, type);
+    if (h >= top && storm <= 0.0) return 0.0;
     vec3 s = p / ShapeTile;
     s += (MIP_LOD3(t_noise, s * 0.5, lod).rga - 0.5) * (0.15 * cb.look.z * mix(1.0, 0.4, Cumulus));
     float shape = MIP_LOD3(t_shape, s, lod + cb.look.y).r;
     float base = saturate(Remap(shape * HeightProfile(h, hb, type), 1.0 - local, 1.0, 0.0, 1.0)) * local;
     float stormCloud = towers ? saturate((storm - 0.5 * (1.0 - shape)) * 2.0) : 0.0;
     {
-        float top = mix(0.45, 1.0, type);
         float rise = saturate(h / top);
         float threshold = mix(1.0 - local, 1.0, 0.9 * rise * (1.0 - 0.5 * tower));
         float core = saturate(Remap(shape, threshold, 1.0, 0.0, 1.0));

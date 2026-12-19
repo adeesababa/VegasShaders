@@ -13,7 +13,7 @@
 // (the .spv next to this file is what NVR loads: Shaders\NewVegasReloaded\Compute\AvgLuma.spv)
 //
 // Dispatch (core/DxvkCompute.h, effects/AvgLuma.cpp):
-//   phase 0: groups (ceil(w/16), ceil(h/16)): one partial sum per 16x16 tile
+//   phase 0: groups (ceil(w/32), ceil(h/32)): one 16x16 tile over stride-2 grid (32x32 screen pixels per group)
 //   phase 1: one group: sum of partials, then the pass's per-frame logic; writes StateOut (32 bytes)
 //   then NVR copies StateOut.packed (8 bytes at offset 16) into the 1x1 RGBA16F texture.
 

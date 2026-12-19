@@ -189,29 +189,37 @@ float MicroShadowTerm(float3 N, float3 L) {
 
 void RmaosRead(float2 uv) {
     float2 dx = ddx(uv), dy = ddy(uv);
-    [branch] if (RMAOS_ACTIVE) {
-        RmaosValue = tex2Dgrad(NVR_RmaosMap, uv, dx, dy);
-        #if defined(MATERIAL_RULES) && !defined(NVR_SLOT_TIGHT)
-            if (TESR_MaterialRule.x > 0.0f && TESR_MaterialRule.y <= 0.0f) {
-                if (RmaosValue.g > 0.10f && RmaosValue.g < 0.62f && TESR_MaterialRough.x > 0.0f)
-                    RmaosValue.r = max(RmaosValue.r, TESR_MaterialRough.x * 0.85f);
-                RmaosValue.g *= smoothstep(0.58f, 0.75f, RmaosValue.g);
-            }
-        #endif
-        #ifdef RMAOS_SPEC
-            RmaosSpecular = RMAOS_FADING ? lerp(1.0f, RmaosValue.a, NVR_Rmaos.x) : RmaosValue.a;	// (FadeIn: from the plain 0.04)
-        #endif
-        #ifdef MICRO_SHADOW_ACTIVE
-            // 2026-11-04 (user: "no visible change between 0-1 or 1-2"): the formula only bites below an occlusion of about 0.7, and
-            // generated maps are mostly lighter; Strength above 1 deepens the map's occlusion (2: twice as far from white) before it.
-            MicroShadowAO = saturate(1.0f - (1.0f - RmaosValue.b) * TESR_MicroShadow.x * max(NVR_Rmaos.y, 0.0f) * (RMAOS_FADING ? NVR_Rmaos.x : 1.0f));
+    #if defined(ENV_FROM_DATA) && !defined(ENV_NO_MASK)
+        const bool envMaskOnly = !RMAOS_ACTIVE && (NVR_EnvData.z > 0.5f);
+    #else
+        const bool envMaskOnly = false;
+    #endif
+    [branch] if (RMAOS_ACTIVE || envMaskOnly) {
+        const float4 mapVal = tex2Dgrad(NVR_RmaosMap, uv, dx, dy);
+        if (RMAOS_ACTIVE) {
+            RmaosValue = mapVal;
+            #if defined(MATERIAL_RULES) && !defined(NVR_SLOT_TIGHT)
+                if (TESR_MaterialRule.x > 0.0f && TESR_MaterialRule.y <= 0.0f) {
+                    if (RmaosValue.g > 0.10f && RmaosValue.g < 0.62f && TESR_MaterialRough.x > 0.0f)
+                        RmaosValue.r = max(RmaosValue.r, TESR_MaterialRough.x * 0.85f);
+                    RmaosValue.g *= smoothstep(0.58f, 0.75f, RmaosValue.g);
+                }
+            #endif
+            #ifdef RMAOS_SPEC
+                RmaosSpecular = RMAOS_FADING ? lerp(1.0f, RmaosValue.a, NVR_Rmaos.x) : RmaosValue.a;	// (FadeIn: from the plain 0.04)
+            #endif
+            #ifdef MICRO_SHADOW_ACTIVE
+                // 2026-11-04 (user: "no visible change between 0-1 or 1-2"): the formula only bites below an occlusion of about 0.7, and
+                // generated maps are mostly lighter; Strength above 1 deepens the map's occlusion (2: twice as far from white) before it.
+                MicroShadowAO = saturate(1.0f - (1.0f - RmaosValue.b) * TESR_MicroShadow.x * max(NVR_Rmaos.y, 0.0f) * (RMAOS_FADING ? NVR_Rmaos.x : 1.0f));
+            #endif
+        }
+        #if defined(ENV_FROM_DATA) && !defined(ENV_NO_MASK)
+        else {
+            RmaosValue.g = mapVal.r;	// UNOFFICIAL 2026-11-09 FromGameData: the _m mask (no map then)
+        }
         #endif
     }
-    #ifdef ENV_FROM_DATA
-        #ifndef ENV_NO_MASK
-        [branch] if (NVR_EnvData.z > 0.5f) RmaosValue.g = tex2Dgrad(NVR_RmaosMap, uv, dx, dy).r;	// UNOFFICIAL 2026-11-09 FromGameData: the _m mask (no map then)
-        #endif
-    #endif
 }
 
 // The ambient light's share the map's occlusion leaves (1 without a map). Supports AOScale > 1.0 cleanly via power curve.
@@ -610,7 +618,10 @@ float getMetalStrength() {
     return TESR_PBRMetal.x;
 }
 
-float getDerivedMetallicGuess(float specMask, float greyness) {
+float getDerivedMetallicGuess(float specMask, float3 albedo) {
+    float peak = max(max(albedo.r, albedo.g), albedo.b);
+    float chroma = (peak - min(min(albedo.r, albedo.g), albedo.b)) / max(peak, 0.001f);
+    float greyness = 1.0f - smoothstep(TESR_PBRMetal.z, max(TESR_PBRMetal.w, TESR_PBRMetal.z + 0.001f), chroma);
     #ifdef MATERIAL_RULES
         // A rule's "full" metal (2.0) is metal whatever its colour; "mask" metal (1.0) follows the gloss mask without chroma gate; else guess.
         [branch] if (TESR_MaterialRule.x > 0.0f)
@@ -622,15 +633,12 @@ float getDerivedMetallicGuess(float specMask, float greyness) {
 }
 
 float getDerivedMetallic(float specMask, float3 albedo) {
-    float peak = max(max(albedo.r, albedo.g), albedo.b);
-    float chroma = (peak - min(min(albedo.r, albedo.g), albedo.b)) / max(peak, 0.001f);
-    float greyness = 1.0f - smoothstep(TESR_PBRMetal.z, max(TESR_PBRMetal.w, TESR_PBRMetal.z + 0.001f), chroma);
     float m = 0.0f;
     #ifdef RMAOS
         // UNOFFICIAL 2026-10-28 MetalFromMap (c220 w): only then the map's metal. a tester: "metal in pbr doesn't seem to do anything anymore" --
         // NVR's generated maps carry the metal guess baked at World 0.5, so on every object with a map the Metal sliders did nothing.
         [branch] if (RMAOS_ACTIVE && NVR_Rmaos.w > 0.5f) {
-            m = RMAOS_FADING ? lerp(getDerivedMetallicGuess(specMask, greyness), RmaosValue.g, NVR_Rmaos.x) : RmaosValue.g;
+            m = RMAOS_FADING ? lerp(getDerivedMetallicGuess(specMask, albedo), RmaosValue.g, NVR_Rmaos.x) : RmaosValue.g;
         } else
     #endif
     {
@@ -645,10 +653,10 @@ float getDerivedMetallic(float specMask, float3 albedo) {
                 const float envMetal = saturate(NVR_EnvData.y * (ENV_HAS_MASK ? RmaosValue.g : lerp(specMask, 1.0f, NVR_EnvData.w))) * TESR_PBRMetal.x;
                 m = RMAOS_ACTIVE ? (RMAOS_FADING ? lerp(envMetal, RmaosValue.g, NVR_Rmaos.x) : RmaosValue.g) : envMetal;
             } else {
-                m = getDerivedMetallicGuess(specMask, greyness);
+                m = getDerivedMetallicGuess(specMask, albedo);
             }
         #else
-            m = getDerivedMetallicGuess(specMask, greyness);
+            m = getDerivedMetallicGuess(specMask, albedo);
         #endif
     }
     #if !defined(NVR_LIGHT_DEFERRED)
@@ -775,20 +783,21 @@ float3 getSurfaceIBL(float3 ambient, float3 f0, float roughness, float NdotV, fl
             float omv = saturate(1.0f - NdotV);
             float graze = pow(omv, 1.15f);
             float3 c = saturate(metalF0);
+            float lum = max(dot(c, float3(0.2126f, 0.7152f, 0.0722f)), 1.0e-4f);
+            float darkFade = saturate(lum / 0.08f);
             float fMax = max(c.r, max(c.g, c.b));
             float fMin = min(c.r, min(c.g, c.b));
             float sat = (fMax - fMin) / max(fMax, 1.0e-4f);
             float satMask = smoothstep(0.10f, 0.40f, sat);
-            float ang = -0.95f * pearl * (0.20f + 0.80f * graze);
+            float ang = -0.95f * pearl * graze;
             float ca = cos(ang), sa = sin(ang);
             const float3 k = 0.57735027f.xxx;
             float3 hueShifted = c * ca + cross(k, c) * sa + k * dot(k, c) * (1.0f - ca);
             float3 filmWave = 0.50f + 0.50f * cos(omv * 5.2f + float3(0.0f, 2.094395f, 4.18879f));
-            float lum = max(dot(c, float3(0.2126f, 0.7152f, 0.0722f)), 0.14f);
-            float3 thinFilm = lerp(c, lum * (0.35f + 1.15f * filmWave), saturate(0.22f + 0.78f * graze));
-            metalF0 = lerp(metalF0, saturate(lerp(thinFilm, hueShifted, satMask)), pearl);
+            float3 thinFilm = lerp(c, lum * (0.35f + 1.15f * filmWave), saturate(graze));
+            metalF0 = lerp(metalF0, saturate(lerp(thinFilm, hueShifted, satMask)), pearl * darkFade);
             float pTop = max(metalF0.r, max(metalF0.g, metalF0.b));
-            pearlF90 = lerp(1.0f.xxx, saturate(metalF0 / max(pTop, 0.25f)), pearl * 0.75f);
+            pearlF90 = lerp(1.0f.xxx, saturate(metalF0 / max(pTop, 0.25f)), pearl * darkFade * 0.75f);
         }
     #endif
     float skySharpness = 1.0f - saturate(metalRough);

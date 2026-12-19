@@ -75,18 +75,22 @@ void main() {
     const ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= pc.activeSize.x || px.y >= pc.activeSize.y) return;
 
-    const vec3 srcRgb = (pc.inPlace != 0u) ? imageLoad(i_dst, px).rgb : texelFetch(t_src, px, 0).rgb;
+    const vec4 src = (pc.inPlace != 0u) ? imageLoad(i_dst, px) : texelFetch(t_src, px, 0);
+    const vec3 srcRgb = src.rgb;
     const vec3 linearColour = linearize(srcRgb);
 
     if (pc.mode != 0u) {
         const vec4 state = texelFetch(t_avgLuma, ivec2(0, 0), 0);
         vec3 corrected = linearColour;
+        // AvgLumaGT7 stores colour temperature in mired (1e6 / T, range 100..400 for 2500..10000 K; classic AvgLuma writes 1.0).
         if (state.a > 50.0) {
-            const float T = 1.0e6 / state.a;
+            const float T = clamp(1.0e6 / max(state.a, 50.0), 2500.0, 10000.0);
             corrected = gt7WhiteBalance(corrected, gt7WhiteXY(T, pc.gt7Params.w), pc.gt7Params.y);
-            corrected *= exp2(max(pc.gt7Params.z - state.r, 0.0) * pc.gt7Params.x);
+            corrected *= exp2(clamp(max(pc.gt7Params.z - state.r, 0.0) * pc.gt7Params.x, 0.0, 16.0));
         }
-        imageStore(i_dst, px, vec4(delinearize(max(corrected, vec3(0.0))), 1.0));
+        vec3 outRgb = delinearize(max(corrected, vec3(0.0)));
+        if (any(isnan(outRgb)) || any(isinf(outRgb))) outRgb = srcRgb;
+        imageStore(i_dst, px, vec4(outRgb, src.a));
         return;
     }
 
@@ -100,5 +104,7 @@ void main() {
     const float factor = up / down;
 
     const vec3 corrected = mix(linearColour, linearColour / factor, strength);
-    imageStore(i_dst, px, vec4(delinearize(corrected), 1.0));
+    vec3 outRgb = delinearize(max(corrected, vec3(0.0)));
+    if (any(isnan(outRgb)) || any(isinf(outRgb))) outRgb = srcRgb;
+    imageStore(i_dst, px, vec4(outRgb, src.a));
 }

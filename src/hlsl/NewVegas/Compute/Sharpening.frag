@@ -46,24 +46,26 @@ void main() {
     o_color = color;
 
     // depth falloff (Offset <= 0: no sharpening)
-    const float maxDepth = pc.sharpeningData.z * 1000.0;
+    float maxDepth = pc.sharpeningData.z * 1000.0;
     if (maxDepth <= 0.0) return;
-    const float falloff = pow(saturate((maxDepth - readDepth(uv)) / maxDepth), falloffExponent);
+    float falloffLin = saturate((maxDepth - readDepth(uv)) / maxDepth);
+    float falloffSq = falloffLin * falloffLin;
+    float falloff = falloffSq * falloffSq;
     if (falloff <= 0.0) return;
 
     //  a b c   (approximate gamma-2.0 linear input, matching AMD ffx_cas.h CasInput)
     //  d e f
     //  g h i
-    const vec3 a = casTap(vec2(-1.0, -1.0));
-    const vec3 b = casTap(vec2( 0.0, -1.0));
-    const vec3 c = casTap(vec2( 1.0, -1.0));
-    const vec3 d = casTap(vec2(-1.0,  0.0));
-    const vec3 eRaw = saturate(color.rgb);
-    const vec3 e = eRaw * eRaw;
-    const vec3 f = casTap(vec2( 1.0,  0.0));
-    const vec3 g = casTap(vec2(-1.0,  1.0));
-    const vec3 h = casTap(vec2( 0.0,  1.0));
-    const vec3 i = casTap(vec2( 1.0,  1.0));
+    vec3 a = casTap(vec2(-1.0, -1.0));
+    vec3 b = casTap(vec2( 0.0, -1.0));
+    vec3 c = casTap(vec2( 1.0, -1.0));
+    vec3 d = casTap(vec2(-1.0,  0.0));
+    vec3 eRaw = saturate(color.rgb);
+    vec3 e = eRaw * eRaw;
+    vec3 f = casTap(vec2( 1.0,  0.0));
+    vec3 g = casTap(vec2(-1.0,  1.0));
+    vec3 h = casTap(vec2( 0.0,  1.0));
+    vec3 i = casTap(vec2( 1.0,  1.0));
 
     // soft min and max: the cross's plus the full 3x3's (CAS_BETTER_DIAGONALS), so each lies in 0..2
     vec3 mn = min(min(min(d, e), min(f, b)), h);
@@ -72,10 +74,10 @@ void main() {
     mx += max(max(max(mx, a), max(c, g)), i);
 
     // per-channel headroom to the signal limits over the max, then shaped (sqrt), matching ffx_cas.h
-    const vec3 amp = sqrt(saturate(min(mn, 2.0 - mx) / max(mx, vec3(1.0e-5))));
-    const float peak = -1.0 / mix(8.0, 5.0, saturate(pc.sharpeningData.x));
-    const vec3 w = amp * peak;
-    const vec3 sharpened = sqrt(saturate(((b + d + f + h) * w + e) / (1.0 + 4.0 * w)));
+    vec3 amp = sqrt(saturate(min(mn, 2.0 - mx) / max(mx, vec3(1.0e-5))));
+    float peak = -1.0 / mix(8.0, 5.0, saturate(pc.sharpeningData.x));
+    vec3 w = amp * peak;
+    vec3 sharpened = sqrt(saturate(((b + d + f + h) * w + e) / (1.0 + 4.0 * w)));
 
     o_color = vec4(mix(color.rgb, sharpened, falloff), color.a);
 }

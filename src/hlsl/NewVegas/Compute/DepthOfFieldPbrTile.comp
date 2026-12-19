@@ -26,9 +26,11 @@ shared float s_maxDepth[64];
 
 void reduceTile() {
     ivec2 tile = ivec2(gl_WorkGroupID.xy);
-    ivec2 halfSize = ivec2(u.halfRes.xy);
+    // Clamp probe coordinates to active half-res bounds intersected with physical texture size
+    // (note: pc.dimX/dimY in Phase 0 carry tile dimensions pbrTileW/pbrTileH, not half-res dimensions).
+    ivec2 activeHalf = min(ivec2(u.halfRes.xy + 0.5), textureSize(sampler2D(t_in, PBR_POINT), 0));
     ivec2 p = tile * 8 + ivec2(gl_LocalInvocationID.xy);
-    ivec2 pcClamped = min(p, max(halfSize - ivec2(1), ivec2(0)));
+    ivec2 pcClamped = clamp(p, ivec2(0), max(activeHalf - ivec2(1), ivec2(0)));
 
     vec4 cd = texelFetch(sampler2D(t_in, PBR_POINT), pcClamped, 0);
     float locNear = cd.x;

@@ -32,7 +32,7 @@ void main() {
     vec3 normals = vec3(0.0);
     float count = 0.0;
     float faceShare = 0.0;
-    if (cb.gridStep.z > 0.5) {
+    if (cb.gridStep.z > 0.5 && cb.gridData.z > 1e-5) {
         vec4 centre = cb.gridToSun * vec4(low + 0.5 * size, 1.0);   // mul(v, NVR_GridToSun)
         vec2 centreUV = vec2(centre.x * 0.5 + 0.5, 0.5 - centre.y * 0.5);
         float span = 1.75 * size / cb.gridData.z;
@@ -49,11 +49,16 @@ void main() {
                     vec3 p = SunMapPosition(uv, depth);
                     vec3 inCell = p - low;
                     if (any(lessThan(inCell, vec3(0.0))) || any(greaterThanEqual(inCell, vec3(size)))) continue;
-                    vec3 px1 = SunMapPosition(uv + vec2(px.x, 0.0), pointLod(t_sunDepth, uv + vec2(px.x, 0.0)).r);
-                    vec3 py1 = SunMapPosition(uv + vec2(0.0, px.y), pointLod(t_sunDepth, uv + vec2(0.0, px.y)).r);
-                    vec3 n = cross(px1 - p, py1 - p);
-                    float len = length(n);
-                    n = len > 1e-4 ? n / len : vec3(0.0, 0.0, 1.0);
+                    float depthX = pointLod(t_sunDepth, uv + vec2(px.x, 0.0)).r;
+                    float depthY = pointLod(t_sunDepth, uv + vec2(0.0, px.y)).r;
+                    vec3 n = vec3(0.0, 0.0, 1.0);
+                    if (depthX < 0.9999 && depthY < 0.9999) {
+                        vec3 px1 = SunMapPosition(uv + vec2(px.x, 0.0), depthX);
+                        vec3 py1 = SunMapPosition(uv + vec2(0.0, px.y), depthY);
+                        n = cross(px1 - p, py1 - p);
+                        float len = length(n);
+                        n = len > 1e-4 ? n / len : vec3(0.0, 0.0, 1.0);
+                    }
                     n *= dot(n, cb.sunDirection.xyz) < 0.0 ? -1.0 : 1.0;
                     vec3 albedo = cb.gridData.w > 0.5 ? pow(pointLod(t_sunColor, uv).rgb, vec3(2.2)) : GridGroundColor;
                     vec3 light = albedo * cb.gridLight.rgb;

@@ -66,15 +66,13 @@ float hazeNoise(vec2 p, float period, float seed) {
 }
 
 void main() {
-    vec3 color = texture(sampler2D(t_rendered, NVR_SAMPLER(pc.linearIndex)), uv).rgb;
-
     float startDistance = pc.heatHazeData.y;
     float fullDistance = pc.heatHazeData.z;
 
     float depth = readDepth(uv);
     float distanceFactor = smoothstep(startDistance, fullDistance, depth);
     if (distanceFactor <= 0.0) {
-        o_color = vec4(color, 1.0);
+        o_color = vec4(texture(sampler2D(t_rendered, NVR_SAMPLER(pc.linearIndex)), uv).rgb, 1.0);
         return;
     }
 
@@ -83,7 +81,7 @@ void main() {
     float horizon = 1.0 - smoothstep(0.0, pc.heatHazeData.w, abs(dir.z));
     float amount = pc.heatHazeData.x * distanceFactor * horizon;
     if (amount <= 1e-6) {
-        o_color = vec4(color, 1.0);
+        o_color = vec4(texture(sampler2D(t_rendered, NVR_SAMPLER(pc.linearIndex)), uv).rgb, 1.0);
         return;
     }
 
@@ -100,8 +98,7 @@ void main() {
     // Refuse a fetch that lands on something near: it would smear that object into the haze.
     vec2 sampleUV = uv + offset;
     if (readDepth(sampleUV) < startDistance) {
-        o_color = vec4(color, 1.0);
-        return;
+        sampleUV = uv;
     }
 
     o_color = vec4(texture(sampler2D(t_rendered, NVR_SAMPLER(pc.linearIndex)), sampleUV).rgb, 1.0);

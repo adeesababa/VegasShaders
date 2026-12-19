@@ -82,10 +82,12 @@ bool FlagResetTemporal()  { return (PbrFlags() & 8u)  != 0u; }
 bool FlagScatterEnabled() { return (PbrFlags() & 16u) != 0u; }
 
 float PbrViewZFromRaw(float raw, float nearZ, float farZ) {
+    if (isnan(raw) || isinf(raw)) return farZ;
     float span = farZ - nearZ;
     float vz = u.depthCfg.w > 0.5
         ? (nearZ * farZ / max(nearZ + raw * span, 1.0e-6))
         : (nearZ * farZ / max(farZ - raw * span, 1.0e-6));
+    if (isnan(vz) || isinf(vz)) vz = farZ;
     return clamp(vz, nearZ, farZ);
 }
 
@@ -97,7 +99,9 @@ bool PbrIsViewModelRaw(float vmRaw) {
 void PbrSampleDepth(texture2D t_combinedDepth, texture2D t_vmDepth, vec2 uv,
                     out float depthUnits, out bool isVm, out float vmUnits) {
     vec2 duv = clamp(uv - u.jitter.xy, vec2(0.0), vec2(1.0));
-    depthUnits = textureLod(sampler2D(t_combinedDepth, PBR_POINT), duv, 0.0).x * u.depthCfg.y;
+    float rawDepth = textureLod(sampler2D(t_combinedDepth, PBR_POINT), duv, 0.0).x;
+    if (isnan(rawDepth) || isinf(rawDepth)) rawDepth = 1.0;
+    depthUnits = clamp(rawDepth, 0.0, 1.0) * u.depthCfg.y;
     vec2 vuv = clamp(duv * u.worldRect.zw, vec2(0.0), max(u.worldRect.zw, vec2(1.0e-4)));
     float vmRaw = textureLod(sampler2D(t_vmDepth, PBR_POINT), vuv, 0.0).x;
     isVm = PbrIsViewModelRaw(vmRaw);
@@ -248,7 +252,7 @@ float PbrApertureSDF(vec2 p, vec2 screenUV, out float pupilVis) {
     if (clipAmt > 0.001 && edgeR > 0.04) {
         float shift = clipAmt * 0.58 * saturate(edgeR);
         float dClip = length(p + radAxis * shift);
-        pupilVis = smoothstep(1.04, 0.90, dClip);
+        pupilVis = 1.0 - smoothstep(0.90, 1.04, dClip);
     }
 
     // 4. Rotate into diaphragm blade frame & evaluate curved polygonal distance.
@@ -298,7 +302,7 @@ float PbrBokehRadialProfile(float d, float signedCoC, float radiusPx) {
     // Concentric aspheric onion-ring modulation (only visible on out-of-focus discs > 3 px)
     float onionAmt = u.aberrations.z * smoothstep(3.0, 9.0, radiusPx);
     if (onionAmt > 0.001) {
-        float env = smoothstep(0.10, 0.30, d) * smoothstep(1.0, 0.86, d);
+        float env = smoothstep(0.10, 0.30, d) * (1.0 - smoothstep(0.86, 1.0, d));
         prof *= 1.0 + onionAmt * 0.28 * sin(d * 25.13274) * env;
     }
     return max(prof, 0.04);
@@ -359,7 +363,7 @@ vec2 PbrGatherApertureOffset(float r, float theta, vec2 uv, out float tapWeight)
         if (clipAmt > 0.001) {
             float shift = clipAmt * 0.58 * saturate(edgeR);
             float dClip = length(dir + radAxis * shift);
-            tapWeight *= smoothstep(1.06, 0.88, dClip);
+            tapWeight *= 1.0 - smoothstep(0.88, 1.06, dClip);
         }
 
         float distAmt = u.aberrations.w;

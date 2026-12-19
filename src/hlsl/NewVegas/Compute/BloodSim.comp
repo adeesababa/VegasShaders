@@ -62,7 +62,7 @@ float MicroRough(vec2 worldXY) {
 
 // Strictly antisymmetric flux F(p -> q): ComputeEdge(p, q, dir) == -ComputeEdge(q, p, -dir)
 void ComputeEdge(
-    vec4 fp, vec4 gp, vec2 wp,
+    vec4 fp, vec4 gp, vec2 wp, float roughP,
     vec4 fq, vec4 gq, vec2 wq,
     vec2 dir,
     out float outFlux, out float outAgeDonor
@@ -79,7 +79,6 @@ void ComputeEdge(
     const vec4 fR = pDonor ? fq : fp;
     const vec4 gD = pDonor ? gp : gq;
     const vec4 gR = pDonor ? gq : gp;
-    const vec2 wR = pDonor ? wq : wp;
 
     outAgeDonor = fD.g;
 
@@ -96,7 +95,11 @@ void ComputeEdge(
 
     // Capillary contact-angle pinning on dry floor + deterministic micro-roughness lobes
     const float dryR = 1.0 - smoothstep(0.0, 0.055, fR.r);
-    const float pinThresh = cb.simParams2.x * dryR * (0.35 + 1.30 * MicroRough(wR));
+    float pinThresh = 0.0;
+    if (dryR > 1.0e-4) {
+        const float roughR = pDonor ? MicroRough(wq) : roughP;
+        pinThresh = cb.simParams2.x * dryR * (0.35 + 1.30 * roughR);
+    }
     const float effDH = min(max(abs(dH) - pinThresh, 0.0), 6.0);
     if (effDH <= 1.0e-6) {
         outFlux = 0.0;
@@ -129,6 +132,14 @@ void main() {
     const ivec2 base = ivec2((slot & 7) * 128, (slot >> 3) * 128);
     const ivec2 ac = base + ivec2(tx, ty);
 
+    // Sleeping/settled patch fast-path (matching BloodCapture.comp flag bit 1)
+    const uint flags = uint(max(p.meta.z, 0.0) + 0.5);
+    if ((flags & 2u) != 0u) {
+        imageStore(i_groundOut, ac, imageLoad(i_groundIn, ac));
+        imageStore(i_fluidOut, ac, imageLoad(i_fluidIn, ac));
+        return;
+    }
+
     const float ts = p.origin.w;
     const vec2 wC = p.origin.xy + (vec2(tx, ty) + 0.5) * ts;
     const vec2 wL = p.origin.xy + (vec2(max(tx - 1, 0), ty) + 0.5) * ts;
@@ -147,22 +158,27 @@ void main() {
     const vec4 gD = imageLoad(i_groundIn, acD);
     const vec4 gU = imageLoad(i_groundIn, acU);
 
-    // Confidence-weighted harmonic ground inpainting + gentle bilateral micro-smoothing on captured ground
+    // Confidence-weighted harmonic ground inpainting + bounded bilateral smoothing on recently updated ground
+    // (gated on recency g.a > 0.05 to prevent infinite low-pass terrain erosion once ground capture settles)
+    const float maxNeighA = max(max(gL.a, gR.a), max(gD.a, gU.a));
     if (gC.g < 0.95) {
-        const float w0 = max(gL.g, 0.0) * (gL.b > 0.55 ? 1.0 : 0.15);
-        const float w1 = max(gR.g, 0.0) * (gR.b > 0.55 ? 1.0 : 0.15);
-        const float w2 = max(gD.g, 0.0) * (gD.b > 0.55 ? 1.0 : 0.15);
-        const float w3 = max(gU.g, 0.0) * (gU.b > 0.55 ? 1.0 : 0.15);
-        const float wSum = w0 + w1 + w2 + w3;
-        const float maxConf = max(max(gL.g, gR.g), max(gD.g, gU.g));
-        if (wSum > 1.0e-4 && maxConf > gC.g) {
-            const float avgZ = (gL.r * w0 + gR.r * w1 + gD.r * w2 + gU.r * w3) / wSum;
-            const float avgNz = (gL.b * w0 + gR.b * w1 + gD.b * w2 + gU.b * w3) / wSum;
-            gC.r = mix(gC.r, avgZ, 0.45);
-            gC.b = mix(gC.b, avgNz, 0.45);
-            gC.g = min(0.88, max(gC.g, maxConf * 0.96));
+        if (gC.a > 0.05 || maxNeighA > 0.05) {
+            const float w0 = max(gL.g, 0.0) * (gL.b > 0.55 ? 1.0 : 0.15);
+            const float w1 = max(gR.g, 0.0) * (gR.b > 0.55 ? 1.0 : 0.15);
+            const float w2 = max(gD.g, 0.0) * (gD.b > 0.55 ? 1.0 : 0.15);
+            const float w3 = max(gU.g, 0.0) * (gU.b > 0.55 ? 1.0 : 0.15);
+            const float wSum = w0 + w1 + w2 + w3;
+            const float maxConf = max(max(gL.g, gR.g), max(gD.g, gU.g));
+            if (wSum > 1.0e-4 && maxConf > gC.g) {
+                const float avgZ = (gL.r * w0 + gR.r * w1 + gD.r * w2 + gU.r * w3) / wSum;
+                const float avgNz = (gL.b * w0 + gR.b * w1 + gD.b * w2 + gU.b * w3) / wSum;
+                gC.r = mix(gC.r, avgZ, 0.45);
+                gC.b = mix(gC.b, avgNz, 0.45);
+                gC.g = min(0.88, max(gC.g, maxConf * 0.96));
+                gC.a = max(gC.a, maxNeighA * 0.92);
+            }
         }
-    } else if (gC.b > 0.60) {
+    } else if (gC.b > 0.60 && gC.a > 0.05) {
         const float bw0 = (gL.g > 0.70 && gL.b > 0.60 && abs(gL.r - gC.r) < 2.2) ? 1.0 : 0.0;
         const float bw1 = (gR.g > 0.70 && gR.b > 0.60 && abs(gR.r - gC.r) < 2.2) ? 1.0 : 0.0;
         const float bw2 = (gD.g > 0.70 && gD.b > 0.60 && abs(gD.r - gC.r) < 2.2) ? 1.0 : 0.0;
@@ -181,13 +197,18 @@ void main() {
     const vec4 fD = imageLoad(i_fluidIn, acD);
     const vec4 fU = imageLoad(i_fluidIn, acU);
 
+    // Hoist center MicroRough once when C is dry and at least one neighbor has fluid
+    const float dryC = 1.0 - smoothstep(0.0, 0.055, fC.r);
+    const float roughC = (dryC > 1.0e-4 && (fL.r > 1.0e-5 || fR.r > 1.0e-5 || fD.r > 1.0e-5 || fU.r > 1.0e-5))
+        ? MicroRough(wC) : 0.0;
+
     float fluxL = 0.0, fluxR = 0.0, fluxD = 0.0, fluxU = 0.0;
     float ageL = 0.0, ageR = 0.0, ageD = 0.0, ageU = 0.0;
 
-    if (tx > 0)   ComputeEdge(fC, gC, wC, fL, gL, wL, vec2(-1.0,  0.0), fluxL, ageL);
-    if (tx < 127) ComputeEdge(fC, gC, wC, fR, gR, wR, vec2( 1.0,  0.0), fluxR, ageR);
-    if (ty > 0)   ComputeEdge(fC, gC, wC, fD, gD, wD, vec2( 0.0, -1.0), fluxD, ageD);
-    if (ty < 127) ComputeEdge(fC, gC, wC, fU, gU, wU, vec2( 0.0,  1.0), fluxU, ageU);
+    if (tx > 0)   ComputeEdge(fC, gC, wC, roughC, fL, gL, wL, vec2(-1.0,  0.0), fluxL, ageL);
+    if (tx < 127) ComputeEdge(fC, gC, wC, roughC, fR, gR, wR, vec2( 1.0,  0.0), fluxR, ageR);
+    if (ty > 0)   ComputeEdge(fC, gC, wC, roughC, fD, gD, wD, vec2( 0.0, -1.0), fluxD, ageD);
+    if (ty < 127) ComputeEdge(fC, gC, wC, roughC, fU, gU, wU, vec2( 0.0,  1.0), fluxU, ageU);
 
     // Positive flux means fluid leaves C; negative means fluid enters C
     const float netFlux = -(fluxL + fluxR + fluxD + fluxU);
@@ -203,26 +224,33 @@ void main() {
     float deposit = 0.0;
     vec2 addVel = vec2(0.0);
     const int emitCount = int(cb.simParams2.w + 0.5);
-    const float jitter = 0.78 + 0.44 * MicroRough(wC * 1.4);
-    for (int i = 0; i < emitCount; i++) {
-        const Emitter e = cb.emitters[i];
-        if (int(e.velRate.w + 0.5) != slot) continue;
-        vec2 delta = wC - e.posRad.xy;
-        const float r = max(e.posRad.w, 0.5);
-        const float evLen = length(e.velRate.xy);
-        if (evLen > 2.0) {
-            const vec2 eDir = e.velRate.xy / evLen;
-            const float along = dot(delta, eDir);
-            const vec2 perp = delta - eDir * along;
-            delta = perp + eDir * (along / (1.0 + min(evLen * 0.038, 0.55)));
-        }
-        const float d = length(delta);
-        if (d < r && gC.b > 0.48) {
-            const float u = 1.0 - (d * d) / (r * r);
-            const float edgeLobe = smoothstep(0.05, 0.55, u + (jitter - 1.0) * 0.55);
-            const float k = u * u * jitter * mix(edgeLobe, 1.0, u);
-            deposit += e.velRate.z * k * cb.simParams.x;
-            addVel += e.velRate.xy * k;
+    if (emitCount > 0) {
+        bool haveJitter = false;
+        float jitter = 1.0;
+        for (int i = 0; i < emitCount; i++) {
+            const Emitter e = cb.emitters[i];
+            if (int(e.velRate.w + 0.5) != slot) continue;
+            vec2 delta = wC - e.posRad.xy;
+            const float r = max(e.posRad.w, 0.5);
+            const float evLen = length(e.velRate.xy);
+            if (evLen > 2.0) {
+                const vec2 eDir = e.velRate.xy / evLen;
+                const float along = dot(delta, eDir);
+                const vec2 perp = delta - eDir * along;
+                delta = perp + eDir * (along / (1.0 + min(evLen * 0.038, 0.55)));
+            }
+            const float d = length(delta);
+            if (d < r && gC.b > 0.48) {
+                if (!haveJitter) {
+                    jitter = 0.78 + 0.44 * MicroRough(wC * 1.4);
+                    haveJitter = true;
+                }
+                const float u = 1.0 - (d * d) / (r * r);
+                const float edgeLobe = smoothstep(0.05, 0.55, u + (jitter - 1.0) * 0.55);
+                const float k = u * u * jitter * mix(edgeLobe, 1.0, u);
+                deposit += e.velRate.z * k * cb.simParams.x;
+                addVel += e.velRate.xy * k;
+            }
         }
     }
 

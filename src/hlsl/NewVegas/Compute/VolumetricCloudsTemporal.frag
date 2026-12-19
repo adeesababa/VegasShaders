@@ -35,12 +35,10 @@ void main() {
     }
     bool fresh = all(equal(vpos - block * 2.0, cb.blocks.zw));
     vec3 dir = normalize(toWorld(coord));
-    vec3 previousDir = dir;
-    if (Sharpness > 0.0) {
-        vec3 camera = cb.cameraPosition.xyz * MetresPerUnit;
-        float reach = ShellDistance(dir.z, max(Base + 0.4 * BaseThickness - camera.z, 50.0));
-        previousDir = dir * reach + vec3(cb.motion.xy, 0.0);
-    }
+    // Always reproject with camera + wind motion delta even when Sharpness == 0 (Sharpness only switches Catmull-Rom vs bilinear).
+    vec3 camera = cb.cameraPosition.xyz * MetresPerUnit;
+    float reach = ShellDistance(dir.z, max(Base + 0.4 * BaseThickness - camera.z, 50.0));
+    vec3 previousDir = dir * reach + vec3(cb.motion.xy, 0.0);
     vec4 clip = cb.prevViewProj * vec4(previousDir, 0.0);     // HLSL mul(float4(previousDir, 0.0), TESR_CloudsPrevViewProj)
     float weight = cb.cloudLayout.z;
     if (clip.w <= 0.0 || weight <= 0.0) { o_color = current; return; }

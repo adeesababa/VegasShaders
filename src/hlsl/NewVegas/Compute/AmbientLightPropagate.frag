@@ -23,6 +23,7 @@ void main() {
     vec4 sh = vec4(0.0);
     vec4 colour = vec4(0.0);
     vec4 blocker = pointLod(t_geometry, uvIn);
+    bool useColor = cb.gridData.w > 0.5;
     for (int k = 0; k < 6; k++) {
         vec3 axis = k == 0 ? vec3(1, 0, 0) : k == 1 ? vec3(-1, 0, 0) : k == 2 ? vec3(0, 1, 0) : k == 3 ? vec3(0, -1, 0) : k == 4 ? vec3(0, 0, 1) : vec3(0, 0, -1);
         vec3 neighbour = cell - axis;
@@ -31,12 +32,14 @@ void main() {
         float sent = max(dot(from, ShBasis(axis)), 0.0);
         sent *= 1.0 - saturate(dot(blocker.xyz, abs(axis)) * cb.gridStep.y);
         sh += CosineLobe(axis) * (sent * cb.gridData.y);
-        vec4 fromColour = pointLod(t_waveColor, CellUV(neighbour, level));
-        colour += vec4(fromColour.rgb / max(fromColour.a, 1e-5), 1.0) * (sent * cb.gridData.y);
+        if (useColor) {
+            vec4 fromColour = pointLod(t_waveColor, CellUV(neighbour, level));
+            colour += vec4(fromColour.rgb / max(fromColour.a, 1e-5), 1.0) * (sent * cb.gridData.y);
+        }
     }
     bool firstStep = ((pc.variant & 1u) != 0u) || (cb.gridStep.x > 0.5);
     o_wave = sh;
     o_accum = (firstStep ? vec4(0.0) : linearLod(t_accum, uvIn)) + sh;
     o_waveColor = colour;
-    o_accumColor = linearLod(t_accumColor, uvIn) + colour;
+    o_accumColor = useColor ? ((firstStep ? vec4(0.0) : linearLod(t_accumColor, uvIn)) + colour) : vec4(0.0);
 }

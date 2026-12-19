@@ -404,6 +404,8 @@ namespace {
 		// (review 2026-10-30: with RR wanted the helper is polled here too, so a helper that died is seen before the RT point, not halfway
 		// through the frame's effects; nothing more with RR off)
 		void				RrFrameBegin() {
+			const bool loadingNow = InterfaceManager && InterfaceManager->IsActive(Menu::kMenuType_Loading);
+			InterlockedExchange(&loadingHint, loadingNow ? 1 : 0);
 			if (rr.Wanted && (state == Starting || state == Running)) Poll();
 			frameStamp++;	// (ExchangeWatch: a frame without an exchange in between is a gap)
 			rrLastRan = rrRanThisFrame;
@@ -445,6 +447,7 @@ namespace {
 		volatile LONG64	lastRecorded = 0;			// read by the watchdog thread
 		volatile LONG	watchStop = 0;
 		volatile LONG	tripped = 0;
+		volatile LONG	loadingHint = 0;			// 1 while a loading screen is active (extends watchdog timeout)
 		char		tripReason[160] = {};
 		UInt32		reported = 0;
 		UInt32		lastSerial = 0;
@@ -526,10 +529,16 @@ namespace {
 			if (FAILED(d->outputReady->GetCompletedValue(&done))) continue;
 			const LONG64 recorded = InterlockedCompareExchange64(&d->lastRecorded, 0, 0);
 			const ULONGLONG now = GetTickCount64();
+			const bool isLoading = InterlockedCompareExchange(&d->loadingHint, 0, 0) != 0;
+			const ULONGLONG timeoutMs = d->helperFailTest == 3 ? 3000ull : (isLoading ? 30000ull : 10000ull);
 			if (done != lastValue || (LONG64)done >= recorded) { lastValue = done; lastProgress = now; }
-			else if (now - lastProgress > 3000) { why = "no frame came back from the helper for 3 seconds"; break; }
+			else if (now - lastProgress > timeoutMs) {
+				why = d->helperFailTest == 3 ? "no frame came back from the helper for 3 seconds" :
+					(isLoading ? "no frame came back from the helper for 30 seconds during loading" : "no frame came back from the helper for 10 seconds");
+				break;
+			}
 		}
-		if (!why) return 0;
+		if (!why || InterlockedCompareExchange(&d->watchStop, 0, 0)) return 0;
 		// The game's GPU queue may be waiting for a frame the helper will never finish: end the helper, then release the wait.
 		strncpy_s(d->tripReason, why, _TRUNCATE);
 		TerminateProcess(d->process, 1);
@@ -761,6 +770,7 @@ namespace {
 		InterlockedExchange64(&lastRecorded, 0);
 		InterlockedExchange(&watchStop, 0);
 		InterlockedExchange(&tripped, 0);
+		InterlockedExchange(&loadingHint, 0);
 		watchdog = CreateThread(nullptr, 64 * 1024, WatchdogMain, this, 0, nullptr);
 		if (!watchdog) return TurnOff("its watchdog thread could not be started");
 		startTick = GetTickCount64();
@@ -782,7 +792,8 @@ namespace {
 		if (why && state != Idle && state != Off) Logger::Log("UNOFFICIAL Vegas Shaders DXVK: DLSS helper stopped: %s.", why);
 		if (watchdog) {
 			InterlockedExchange(&watchStop, 1);
-			WaitForSingleObject(watchdog, 3000);
+			// Join watchdog completely before closing process/fence handles so WatchdogMain can never race on them.
+			WaitForSingleObject(watchdog, INFINITE);
 			CloseHandle(watchdog);
 			watchdog = nullptr;
 		}
@@ -830,6 +841,8 @@ namespace {
 	}
 
 	void DlssUpscaler::Poll() {
+		const bool loadingNow = InterfaceManager && InterfaceManager->IsActive(Menu::kMenuType_Loading);
+		InterlockedExchange(&loadingHint, loadingNow ? 1 : 0);
 		LogHelperMessage();
 		if (state == Starting) {
 			const UInt32 helperState = shared->state;

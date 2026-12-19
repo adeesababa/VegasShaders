@@ -167,6 +167,7 @@ bool IsDebugView() { return cb.dsCtrl.x > 0.5; }
 #include "MaterialPayload.glsl"
 
 shared uint s_wgAnySurface;
+shared uint s_wgNeedsCav;
 shared vec4 s_cavP[10][10];    // xyz = N - Nw, w = camDist (< 0 invalid)
 shared vec3 s_cavNw[10][10];   // smooth normal Nw
 
@@ -292,7 +293,10 @@ float PbrV2MicroRough(float baseRough, float pixelCav, float albLum, float metal
     const float cavDelta = (pixelCav < 1.0)
         ? (1.0 - pixelCav) * 0.30
         : (hasSpecBit ? -min(pixelCav - 1.0, 0.45) * 0.12 : 0.0);
-    return clamp(baseRough + cavDelta, 0.04, 1.0);
+    const float grimeDelta = (hasSpecBit && metal < 0.25)
+        ? (1.0 - smoothstep(0.015, 0.09, albLum)) * smoothstep(0.55, 0.85, baseRough) * 0.06 * (1.0 - metal)
+        : 0.0;
+    return clamp(baseRough + cavDelta + grimeDelta, 0.04, 1.0);
 }
 
 vec3 GetSunLightingModel(float specular, vec3 toSun, vec3 radiance, vec3 toEye, vec3 N, vec3 baseColor, float rawR, float roughScale, float metal, float specF0Diel, float specFade, float pixelCav) {
@@ -490,28 +494,30 @@ vec3 FDSkinSunTransmission(vec3 P, vec3 Ngeo, vec3 V, vec3 L, vec3 albedo, vec3 
         const float texelWorld = 2.0 * max(cb.charShadowCenter.w, 1.0) * texel;
         const float shrink = min(1.25 * texelWorld, 0.6);
         vec4 cs = cb.charShadowCameraToLight * vec4(P - Nperp * shrink, 1.0);
-        cs.xyz /= cs.w;
-        if (max(abs(cs.x), abs(cs.y)) < 0.95 && cs.z > 0.0 && cs.z < 1.0) {
-            const vec2 uv = vec2(cs.x * 0.5 + 0.5, cs.y * -0.5 + 0.5);
-            const vec2 lo = vec2(texel * 0.5);
-            const vec2 hi = vec2(1.0 - texel * 0.5);
-            const vec2 p = uv / texel - 0.5;
-            const vec2 base = floor(p);
-            const vec2 f = p - base;
-            const vec2 uv0 = (base + 0.5) * texel;
-            const float d00 = textureLod(sampler2D(t_charShadowMap, NVR_SAMPLER(pc.pointSampler)), clamp(uv0, lo, hi), 0.0).x;
-            const float d10 = textureLod(sampler2D(t_charShadowMap, NVR_SAMPLER(pc.pointSampler)), clamp(uv0 + vec2(texel, 0.0), lo, hi), 0.0).x;
-            const float d01 = textureLod(sampler2D(t_charShadowMap, NVR_SAMPLER(pc.pointSampler)), clamp(uv0 + vec2(0.0, texel), lo, hi), 0.0).x;
-            const float d11 = textureLod(sampler2D(t_charShadowMap, NVR_SAMPLER(pc.pointSampler)), clamp(uv0 + vec2(texel, texel), lo, hi), 0.0).x;
-            if (min(min(d00, d10), min(d01, d11)) < 0.9999) {
-                const float worldPerDepth = 1.0 / max(length(vec3(cb.charShadowCameraToLight[0][2], cb.charShadowCameraToLight[1][2], cb.charShadowCameraToLight[2][2])), 1.0e-6);
-                const float tBias = clamp(0.5 * texelWorld, 0.12, 0.40);
-                const vec3 t00 = FDSkinThroughTap(cs.z, d00, worldPerDepth, tBias, d);
-                const vec3 t10 = FDSkinThroughTap(cs.z, d10, worldPerDepth, tBias, d);
-                const vec3 t01 = FDSkinThroughTap(cs.z, d01, worldPerDepth, tBias, d);
-                const vec3 t11 = FDSkinThroughTap(cs.z, d11, worldPerDepth, tBias, d);
-                through = mix(mix(t00, t10, f.x), mix(t01, t11, f.x), f.y);
+        if (cs.w > 0.0) {
+            cs.xyz /= cs.w;
+            if (max(abs(cs.x), abs(cs.y)) < 0.95 && cs.z > 0.0 && cs.z < 1.0) {
                 usedCharMap = true;
+                const vec2 uv = vec2(cs.x * 0.5 + 0.5, cs.y * -0.5 + 0.5);
+                const vec2 lo = vec2(texel * 0.5);
+                const vec2 hi = vec2(1.0 - texel * 0.5);
+                const vec2 p = uv / texel - 0.5;
+                const vec2 base = floor(p);
+                const vec2 f = p - base;
+                const vec2 uv0 = (base + 0.5) * texel;
+                const float d00 = textureLod(sampler2D(t_charShadowMap, NVR_SAMPLER(pc.pointSampler)), clamp(uv0, lo, hi), 0.0).x;
+                const float d10 = textureLod(sampler2D(t_charShadowMap, NVR_SAMPLER(pc.pointSampler)), clamp(uv0 + vec2(texel, 0.0), lo, hi), 0.0).x;
+                const float d01 = textureLod(sampler2D(t_charShadowMap, NVR_SAMPLER(pc.pointSampler)), clamp(uv0 + vec2(0.0, texel), lo, hi), 0.0).x;
+                const float d11 = textureLod(sampler2D(t_charShadowMap, NVR_SAMPLER(pc.pointSampler)), clamp(uv0 + vec2(texel, texel), lo, hi), 0.0).x;
+                if (min(min(d00, d10), min(d01, d11)) < 0.9999) {
+                    const float worldPerDepth = 1.0 / max(length(vec3(cb.charShadowCameraToLight[0][2], cb.charShadowCameraToLight[1][2], cb.charShadowCameraToLight[2][2])), 1.0e-6);
+                    const float tBias = clamp(0.5 * texelWorld, 0.12, 0.40);
+                    const vec3 t00 = FDSkinThroughTap(cs.z, d00, worldPerDepth, tBias, d);
+                    const vec3 t10 = FDSkinThroughTap(cs.z, d10, worldPerDepth, tBias, d);
+                    const vec3 t01 = FDSkinThroughTap(cs.z, d01, worldPerDepth, tBias, d);
+                    const vec3 t11 = FDSkinThroughTap(cs.z, d11, worldPerDepth, tBias, d);
+                    through = mix(mix(t00, t10, f.x), mix(t01, t11, f.x), f.y);
+                }
             }
         }
     }
@@ -520,25 +526,27 @@ vec3 FDSkinSunTransmission(vec3 P, vec3 Ngeo, vec3 V, vec3 L, vec3 albedo, vec3 
         const float texelWorld = 4.0 * cb.shadowNearCenter.w * texW;
         const float shrink = min(1.25 * texelWorld, 1.0);
         vec4 ls = cb.shadowNear * vec4(P - Nperp * shrink, 1.0);
-        ls.xyz /= ls.w;
-        const vec2 uv = vec2(ls.x * 0.5 + 0.5, ls.y * -0.5 + 0.5) * 0.5;
-        const vec2 lo = vec2(texW * 0.5);
-        const vec2 hi = vec2(0.5 - texW * 0.5);
-        const vec2 p = uv / texW - 0.5;
-        const vec2 base = floor(p);
-        const vec2 f = p - base;
-        const vec2 uv0 = (base + 0.5) * texW;
-        const float d00 = textureLod(sampler2D(t_shadowAtlas, NVR_SAMPLER(pc.pointSampler)), clamp(uv0, lo, hi), 0.0).x;
-        const float d10 = textureLod(sampler2D(t_shadowAtlas, NVR_SAMPLER(pc.pointSampler)), clamp(uv0 + vec2(texW, 0.0), lo, hi), 0.0).x;
-        const float d01 = textureLod(sampler2D(t_shadowAtlas, NVR_SAMPLER(pc.pointSampler)), clamp(uv0 + vec2(0.0, texW), lo, hi), 0.0).x;
-        const float d11 = textureLod(sampler2D(t_shadowAtlas, NVR_SAMPLER(pc.pointSampler)), clamp(uv0 + vec2(texW, texW), lo, hi), 0.0).x;
-        const float worldPerDepth = 1.0 / max(length(vec3(cb.shadowNear[0][2], cb.shadowNear[1][2], cb.shadowNear[2][2])), 1.0e-6);
-        const float tBias = clamp(0.35 * texelWorld, 0.18, 0.55);
-        const vec3 t00 = FDSkinThroughTap(ls.z, d00, worldPerDepth, tBias, d);
-        const vec3 t10 = FDSkinThroughTap(ls.z, d10, worldPerDepth, tBias, d);
-        const vec3 t01 = FDSkinThroughTap(ls.z, d01, worldPerDepth, tBias, d);
-        const vec3 t11 = FDSkinThroughTap(ls.z, d11, worldPerDepth, tBias, d);
-        through = mix(mix(t00, t10, f.x), mix(t01, t11, f.x), f.y);
+        if (ls.w > 0.0) {
+            ls.xyz /= ls.w;
+            const vec2 uv = vec2(ls.x * 0.5 + 0.5, ls.y * -0.5 + 0.5) * 0.5;
+            const vec2 lo = vec2(texW * 0.5);
+            const vec2 hi = vec2(0.5 - texW * 0.5);
+            const vec2 p = uv / texW - 0.5;
+            const vec2 base = floor(p);
+            const vec2 f = p - base;
+            const vec2 uv0 = (base + 0.5) * texW;
+            const float d00 = textureLod(sampler2D(t_shadowAtlas, NVR_SAMPLER(pc.pointSampler)), clamp(uv0, lo, hi), 0.0).x;
+            const float d10 = textureLod(sampler2D(t_shadowAtlas, NVR_SAMPLER(pc.pointSampler)), clamp(uv0 + vec2(texW, 0.0), lo, hi), 0.0).x;
+            const float d01 = textureLod(sampler2D(t_shadowAtlas, NVR_SAMPLER(pc.pointSampler)), clamp(uv0 + vec2(0.0, texW), lo, hi), 0.0).x;
+            const float d11 = textureLod(sampler2D(t_shadowAtlas, NVR_SAMPLER(pc.pointSampler)), clamp(uv0 + vec2(texW, texW), lo, hi), 0.0).x;
+            const float worldPerDepth = 1.0 / max(length(vec3(cb.shadowNear[0][2], cb.shadowNear[1][2], cb.shadowNear[2][2])), 1.0e-6);
+            const float tBias = clamp(0.35 * texelWorld, 0.18, 0.55);
+            const vec3 t00 = FDSkinThroughTap(ls.z, d00, worldPerDepth, tBias, d);
+            const vec3 t10 = FDSkinThroughTap(ls.z, d10, worldPerDepth, tBias, d);
+            const vec3 t01 = FDSkinThroughTap(ls.z, d01, worldPerDepth, tBias, d);
+            const vec3 t11 = FDSkinThroughTap(ls.z, d11, worldPerDepth, tBias, d);
+            through = mix(mix(t00, t10, f.x), mix(t01, t11, f.x), f.y);
+        }
     }
     return albedo * through * (farSide * back * sunFade * cb.skinMaterial.w) * light;
 }
@@ -931,7 +939,7 @@ float DSTerrainShadow(vec3 P) {
 float GetOldSunShadowPass(vec3 P, vec3 Nw, bool skinPx, out float covered) {
     float nDL = dot(Nw, cb.shadowCrossFade.yzw);
     float offS = saturate(1.0 - nDL);
-    float grazeBoost = 1.0 + 1.35 * smoothstep(0.25, 0.04, nDL);
+    float grazeBoost = 1.0 + 1.35 * (1.0 - smoothstep(0.04, 0.25, nDL));
     vec4 rad = vec4(cb.shadowOldNearCenter.w, cb.shadowOldMiddleCenter.w, cb.shadowOldFarCenter.w, cb.shadowOldLodCenter.w);
     vec4 tw = 4.0 * rad * max(cb.shadowBlur.x, 1.0 / 16384.0);
     vec4 offD = offS * 1.5 * grazeBoost * tw;
@@ -1028,7 +1036,7 @@ float GetSunShadowMaps(vec3 P, vec3 Nw, bool skinPx) {
     }
     float nDL = dot(Nw, cb.smoothedSunDir.xyz);
     float offS = saturate(1.0 - nDL);
-    float grazeBoost = 1.0 + 1.35 * smoothstep(0.25, 0.04, nDL);
+    float grazeBoost = 1.0 + 1.35 * (1.0 - smoothstep(0.04, 0.25, nDL));
     vec4 rad = vec4(cb.shadowNearCenter.w, cb.shadowMiddleCenter.w, cb.shadowFarCenter.w, cb.shadowLodCenter.w);
     vec4 tw = 4.0 * rad * max(cb.shadowBlur.x, 1.0 / 16384.0);
     vec4 offD = offS * 1.5 * grazeBoost * tw;
@@ -1148,18 +1156,25 @@ void RtSunForwardLookup(vec3 P, out float tracedVis, out float weight, out bool 
 }
 
 float GetSunShadow(vec3 P, vec3 Nw, bool skinPx) {
+    const float horizonFade = 1.0 - smoothstep(0.02, 0.085, cb.smoothedSunDir.z);
     if (!HasFlag(kFlagViewModel) && HasFlag(kFlagRtSunLookup) && HasFlag(kFlagRtSunFirst)) {
         if (cb.rtSunData.x > 0.0 && cb.shadowForwardData.x == 0.0 && cb.rtSunData.y >= 0.0) {
             float tracedVis, weight; bool rawSeen;
             RtSunForwardLookup(P, tracedVis, weight, rawSeen);
-            if (weight >= 1.0) return mix(tracedVis, 1.0, saturate(cb.shadowFade.x));
+            if (weight >= 1.0) {
+                float rtSh = tracedVis;
+                if ((rtSh > 0.001 || cb.charShadowData.w > 1.5) && HasFlag(kFlagCharShadowMap) && cb.charShadowData.w > 0.0) {
+                    rtSh = CharacterMapShadow(P, Nw, dot(Nw, cb.smoothedSunDir.xyz), rtSh);
+                }
+                return mix(rtSh, 1.0, max(saturate(cb.shadowFade.x), horizonFade));
+            }
         }
     }
     float sh = GetSunShadowMaps(P, Nw, skinPx);
     if (!HasFlag(kFlagViewModel) && HasFlag(kFlagRtSunLookup) && cb.rtSunData.x > 0.0 && cb.shadowForwardData.x == 0.0) {
         float tracedVis, weight; bool rawSeen;
         RtSunForwardLookup(P, tracedVis, weight, rawSeen);
-        float traced = mix(tracedVis, 1.0, saturate(cb.shadowFade.x));
+        float traced = mix(tracedVis, 1.0, max(saturate(cb.shadowFade.x), horizonFade));
         sh = mix(sh, traced, weight);
         if (cb.rtSunData.y < 0.0) sh = rawSeen ? saturate((cb.rtSunData.x - dot(vec4(P, 1.0), cb.rtSunRowW)) / (0.15 * cb.rtSunData.x)) : 0.0;
     }
@@ -1209,7 +1224,10 @@ void main() {
     bool preDecoded = false;
 
     if (ldsCavActive) {
-        if (gl_LocalInvocationIndex == 0u) s_wgAnySurface = 0u;
+        if (gl_LocalInvocationIndex == 0u) {
+            s_wgAnySurface = 0u;
+            s_wgNeedsCav = 0u;
+        }
         barrier();
         bool alive = false;
         if (inBounds) {
@@ -1231,6 +1249,12 @@ void main() {
                 preDecoded = true;
                 s_cavP[sy][sx] = vec4(preN - preNw, normals.b);
                 s_cavNw[sy][sx] = preNw;
+                const float mModel = FDModel(m.r);
+                const bool mFoliage = HasFlag(kFlagFoliageEnabled) && m.b > 1.5 && albedo.a < 1.0005;
+                const bool mSkin = HasFlag(kFlagSkinEnabled) && normals.a > kFdSkinCodeMin && abs(mModel - 6.0) < 0.5;
+                const bool mCavSkip = mSkin || mFoliage || abs(mModel - 8.0) < 0.5 || abs(mModel - 5.0) < 0.5 || abs(mModel - 7.0) < 0.5 ||
+                    abs(mModel - 9.0) < 0.5 || abs(mModel - 10.0) < 0.5 || FDFarLand(m.r) > 0.5 || normals.b >= 14000.0;
+                if (!mCavSkip) atomicOr(s_wgNeedsCav, 1u);
             } else {
                 s_cavP[sy][sx] = vec4(0.0, 0.0, 0.0, -1.0);
                 s_cavNw[sy][sx] = vec3(0.0);
@@ -1239,9 +1263,12 @@ void main() {
             s_cavP[sy][sx] = vec4(0.0, 0.0, 0.0, -1.0);
             s_cavNw[sy][sx] = vec3(0.0);
         }
-        const ivec2 wgOrigin = cb.viewport.xy + ivec2(gl_WorkGroupID.xy) * 8;
-        LoadCavityHalo(wgOrigin, vpMin, vpMax);
         barrier();
+        if (s_wgNeedsCav != 0u) {
+            const ivec2 wgOrigin = cb.viewport.xy + ivec2(gl_WorkGroupID.xy) * 8;
+            LoadCavityHalo(wgOrigin, vpMin, vpMax);
+            barrier();
+        }
         if (!alive) return;
     } else {
         albedo = texelFetch(t_albedo, px, 0);
@@ -1276,11 +1303,10 @@ void main() {
     // (matches DeferredLamps.comp:1156-1169 so depth-writing forward draws like visored helmets,
     // blended armor, forward skin, and 4844 hair cleanly occlude stale G-buffer records behind them).
     const float pulledZ = max(storedZ * (1.0 - cb.dsDepth.z) - cb.dsDepth.w, 1.0);
-    const float gbufProjZ = clamp(cb.dsDepth.x + cb.dsDepth.y / pulledZ, 0.0, 1.0);
     if (HasFlag(kFlagDepthIsLinear)) {
-        const float sceneProjZ = rawDepth > 1.0e-4 ? clamp(cb.dsDepth.x + cb.dsDepth.y / rawDepth, 0.0, 1.0) : (HasFlag(kFlagReversedZ) ? 0.0 : 1.0);
-        if (HasFlag(kFlagReversedZ) ? (gbufProjZ < sceneProjZ) : (gbufProjZ > sceneProjZ)) return;
+        if (rawDepth > 1.0e-4 && pulledZ > rawDepth) return;
     } else {
+        const float gbufProjZ = clamp(cb.dsDepth.x + cb.dsDepth.y / pulledZ, 0.0, 1.0);
         if (HasFlag(kFlagReversedZ) ? (gbufProjZ < rawDepth) : (gbufProjZ > rawDepth)) return;
     }
 
@@ -1288,7 +1314,7 @@ void main() {
     if (cb.dsCtrl.y > 0.5) {
         const float linearZ = HasFlag(kFlagDepthIsLinear) ? rawDepth : DDViewZ(rawDepth, cb.dd[2].w, cb.dd[4].w);
         const bool distClamped = normals.b >= 64000.0 && linearZ > 60000.0;
-        if (!HasFlag(kFlagDepthAgree) || distClamped || abs(linearZ - storedZ) <= storedZ * (1.0 / 512.0) + 0.5) {
+        if (!HasFlag(kFlagDepthAgree) || distClamped || abs(linearZ - storedZ) <= storedZ * 0.0012 + 0.04) {
             viewZ = linearZ;
         }
     }
@@ -1390,6 +1416,8 @@ void main() {
     if (skinPx || foliage) {
         if (skinPx) {
             light = sunLin;
+            const bool skinBacklit = (dot(N, L) < -0.35 && dot(Nw, L) < -0.35);
+            wantsSun = (dot(light, vec3(1.0)) > 0.0) && (IsDebugView() || !skinBacklit || (cb.skinSSS.w <= 0.5 && cb.skinMaterial.w > 0.0));
         } else {
             const vec3 hueF = sunLin / max(dot(sunLin, vec3(0.2126, 0.7152, 0.0722)), 1.0e-8);
             light = albedo.rgb * hueF * FoliageSunWeightOf(m.b) + (grassF ? hueF * FoliageHighlightOf(FDFoliageHighlightEnc(m.g)) : vec3(0.0));
@@ -1411,8 +1439,8 @@ void main() {
                     light += albedo.rgb * st * sunLin * tt;
                 }
             }
+            wantsSun = dot(light, vec3(1.0)) > 0.0;
         }
-        wantsSun = dot(light, vec3(1.0)) > 0.0;
     } else {
         if (mSssActive && isExt && L.z > 0.02 && metal < 0.35) {
             const vec3 effSunSss = land ? sunLand : sunLin;
@@ -1425,7 +1453,7 @@ void main() {
         wantsSun = (dot(N, effSunDir) > -0.02) || (dot(Nw, effSunDir) > 0.0) || hasBacklitSss || (filmGloss > 0.001) || hasVmFlake || IsDebugView();
     }
 
-    float shadow = 1.0;
+    float shadow = (skinPx && !wantsSun) ? 0.0 : 1.0;
     if (wantsSun) {
         if (cb.dsCtrl.z > 0.5) {
             shadow = GetSunShadow(P, foliage ? Nw : ShadowFacingNormal(Nw, P), skinPx);
@@ -1435,7 +1463,7 @@ void main() {
                 if (cloudStrength > 0.0) shadow *= DSCloudSunAt(P, cloudStrength);
             }
             if (HasFlag(kFlagSSShadows) && dot(N, L) >= 0.0) {
-                const float sss = texelFetch(t_sssMask, localPx, 0).r;
+                const float sss = texelFetch(t_sssMask, px, 0).r;
                 const float sssFade = max(saturate(cb.shadowFade.x), 1.0 - smoothstep(0.06, 0.18, cb.smoothedSunDir.z));
                 shadow *= mix(sss, 1.0, sssFade);
             }
@@ -1546,7 +1574,7 @@ void main() {
             const vec3 bounceDir = normalize(vec3(-L.x, -L.y, -0.35));
             const float oppLobe = clamp(dot(skinNsoft, bounceDir), 0.0, 1.0);
             const float groundLobe = clamp(0.55 - 0.55 * skinNsoft.z, 0.0, 1.0);
-            const float wbStr = max(cb.dsShadowDetail.y, 0.65);
+            const float wbStr = cb.dsShadowDetail.y;
             light += albedo.rgb * skinSun * vec3(1.0, 0.76, 0.56) * ((0.60 * oppLobe + 0.40 * groundLobe) * sunElev * shadowGate * 0.16 * wbStr);
             light += albedo.rgb * vec3(0.20, 0.11, 0.08) * (luma(skinSun) * sunElev * (1.0 - litFace) * 0.16);
         }
@@ -1688,11 +1716,11 @@ void main() {
                 const float reflCov = clamp(cb.pbrReflHandoff.x * reflDistFade * roughCurve, 0.0, 1.0);
                 reflKeep = 1.0 - reflCov;
             }
-            const float intPolished = smoothstep(0.55, 0.15, rV2) * smoothstep(0.25, 0.70, effMetal);
-            const float intMetalGate = mix(smoothstep(0.75, 0.28, rV2), 1.0, intPolished);
+            const float intPolished = (1.0 - smoothstep(0.15, 0.55, rV2)) * smoothstep(0.25, 0.70, effMetal);
+            const float intMetalGate = mix(1.0 - smoothstep(0.28, 0.75, rV2), 1.0, intPolished);
             const float metalScaleIbl = cb.pbrIbl.z * reflKeep * (isExt ? 1.0 : intMetalGate);
-            const float extDielGate = smoothstep(0.92, 0.22, rV2) * mix(0.32, 0.85, directVis);
-            const float dielScaleIbl = cb.pbrAmb.w * reflKeep * (isExt ? extDielGate : (smoothstep(0.85, 0.18, rV2) * 0.65));
+            const float extDielGate = (1.0 - smoothstep(0.22, 0.92, rV2)) * mix(0.20, 0.75, directVis);
+            const float dielScaleIbl = cb.pbrAmb.w * reflKeep * (isExt ? extDielGate : ((1.0 - smoothstep(0.18, 0.85, rV2)) * 0.38));
             const vec3 envSpecIbl = PbrV2IblEnvSpec(v2Ibl, rV2);
             const float specHorizon = PbrHorizonOcc(reflect(-V, N), Nw);
             const float specOccV2 = PbrSpecularOcc(v2Ibl.s.NdotV, ao, rV2);

@@ -52,7 +52,7 @@ namespace CapturedNormals {
 	inline int Recreations = 0;
 	inline UInt32 RecreationsSince = 0;	// UNOFFICIAL 2026-11-02 RetryFailedEffects: LiveFrames when the Recreations window began
 	inline FailOnce::Latch MakeFail{ "CapturedNormals target" };	// a target that could not be made, or the thrash stop below (not the self-check)
-	inline D3DXVECTOR4 Data = { 0.0f, 0.004f, 0.25f, 0.5f };	// TESR_CapturedNormalsData: x 1 = holds this frame's, y z the distance match's share and units, w the least cosine to the depth normal (CapturedNormalAgrees)
+	inline D3DXVECTOR4 Data = { 0.0f, 0.0012f, 0.04f, 0.5f };	// TESR_CapturedNormalsData: x 1 = holds this frame's, y z the distance match's share and units, w the least cosine to the depth normal (CapturedNormalAgrees)
 	inline std::unordered_set<IDirect3DPixelShader9*> Writers;	// the templates' pixel shaders compiled with CAPTURED_NORMALS_ON (ShaderRecord)
 	inline IDirect3DPixelShader9* LastPS = nullptr;  inline bool LastWriter = false;
 	inline UInt32 Frames = 0, Writes = 0, Masked = 0, Unbinds = 0;
@@ -439,6 +439,17 @@ namespace CapturedNormals {
 			D3DBLEND_ONE, D3DBLEND_ZERO, D3DBLENDOP_ADD, FALSE, FALSE, D3DFILL_SOLID, 0u };
 		static const D3DSAMPLERSTATETYPE kSS[] = { D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER, D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_SRGBTEXTURE };
 		static const DWORD kWantSS[] = { D3DTEXF_POINT, D3DTEXF_POINT, D3DTEXF_NONE, D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP, FALSE };
+		D3DVIEWPORT9 prevVp = {};
+		const bool havePrevVp = SUCCEEDED(d->GetViewport(&prevVp));
+		DWORD prevRS[sizeof(kRS) / sizeof(kRS[0])] = {};
+		bool havePrevRS[sizeof(kRS) / sizeof(kRS[0])] = {};
+		for (unsigned i = 0; i < sizeof(kRS) / sizeof(kRS[0]); i++)
+			havePrevRS[i] = SUCCEEDED(d->GetRenderState(kRS[i], &prevRS[i]));
+		DWORD prevSS[5][sizeof(kSS) / sizeof(kSS[0])] = {};
+		bool havePrevSS[5][sizeof(kSS) / sizeof(kSS[0])] = {};
+		for (DWORD s = 0; s < 5; s++)
+			for (unsigned i = 0; i < sizeof(kSS) / sizeof(kSS[0]); i++)
+				havePrevSS[s][i] = SUCCEEDED(d->GetSamplerState(s, kSS[i], &prevSS[s][i]));
 		auto recordStates = [&](bool withViewport) -> IDirect3DStateBlock9* {
 			if (FAILED(d->BeginStateBlock())) return nullptr;
 			if (withViewport) {
@@ -454,6 +465,13 @@ namespace CapturedNormals {
 		};
 		PassSavedSB = recordStates(true);
 		PassApplySB = PassSavedSB ? recordStates(false) : nullptr;
+		// Restore device state cleanly so state-block recording never leaks into the caller's live pipeline state.
+		for (DWORD s = 0; s < 5; s++)
+			for (unsigned i = 0; i < sizeof(kSS) / sizeof(kSS[0]); i++)
+				if (havePrevSS[s][i]) d->SetSamplerState(s, kSS[i], prevSS[s][i]);
+		for (unsigned i = 0; i < sizeof(kRS) / sizeof(kRS[0]); i++)
+			if (havePrevRS[i]) d->SetRenderState(kRS[i], prevRS[i]);
+		if (havePrevVp) d->SetViewport(&prevVp);
 		SharedDrawState::T = savedT;
 		if (!PassSavedSB || !PassApplySB) {
 			ReleasePassStateBlocks();
@@ -702,7 +720,7 @@ namespace CapturedNormals {
 				"    float3 vp = float3((s.x * 2.0f - 1.0f) * P.x, (1.0f - s.y * 2.0f) * P.y, 1.0f) * z;"
 				"    float dist = length(vp);"
 				"    float4 c = tex2Dlod(C, float4(uv, 0.0f, 0.0f));"
-				"    if (c.a > 0.5f && c.b < 59000.0f && abs(c.b - dist) > (c.b > dist ? (dist * 0.003f + 0.15f) : (dist * 0.006f + 0.30f))) clip(-1.0f);"
+				"    if (c.a > 0.5f && c.b < 59000.0f && abs(c.b - dist) > (c.b > dist ? (dist * 0.0012f + 0.04f) : (dist * 0.004f + 0.20f))) clip(-1.0f);"
 				"  }"
 				"  float4 m = tex2D(M, uv); clip(m.r - 0.5);"
 				"  float b = m.b < -1.99 && m.b > -3.01 ? -2.0 - m.b : m.b; clip(b);"
@@ -1043,7 +1061,7 @@ namespace CapturedNormals {
 				"  n.xy += float2(n.x >= 0.0f ? -t : t, n.y >= 0.0f ? -t : t); n = normalize(n);"
 				"  float3 nv = normalize(mul(n, (float3x3)V));"
 				"  float d = length(vp);"
-				"  float distTol = vm ? (d * max(G.x, 0.12f) + max(G.y, 4.0f)) : (d * G.x + G.y);"
+				"  float distTol = vm ? (d * max(G.x, 0.12f) + max(G.y, 4.0f)) : (c.b > d ? (d * G.x + G.y) : (d * 0.004f + 0.20f));"
 				"  clip(c.a > 0.99f && abs(c.b - d) <= distTol && (dot(nv, fn) > G.z || grass > 0.5f || vm) && z < P.z * 0.99f ? 1.0f : -1.0f);"
 				"  return float4(nv * 0.5f + 0.5f, 1.0f); }";
 			// UNOFFICIAL 2026-11-14 GBufferV2: there the grass's mark is g = 4.5 (kGrassMarkV2) and "written" is the class (r), a being a normal's y
@@ -1148,7 +1166,7 @@ namespace CapturedNormals {
 			return false;
 		}
 		if (PayloadCompiledIn()) {
-			if (!ensurePairFmt(VmNativePayloadTex, VmNativePayloadSurf, D3DFMT_A8R8G8B8)) {
+			if (!ensurePairFmt(VmNativePayloadTex, VmNativePayloadSurf, D3DFMT_A8B8G8R8)) {
 				releasePair(VmNativePayloadTex, VmNativePayloadSurf);
 			} else {
 				ClearSurface(d, VmNativePayloadSurf, w, h, D3DCOLOR_ARGB(0, 0, 0, 0), true);
@@ -1268,7 +1286,7 @@ namespace CapturedNormals {
 			}
 		}
 		if (ok && MaterialCompiled && AlbedoCompiled && PayloadCompiledIn()) {
-			bool made = SUCCEEDED(d->CreateTexture(t.Width, t.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &MaterialPayloadTexture, NULL)) &&
+			bool made = SUCCEEDED(d->CreateTexture(t.Width, t.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8B8G8R8, D3DPOOL_DEFAULT, &MaterialPayloadTexture, NULL)) &&
 				SUCCEEDED(MaterialPayloadTexture->GetSurfaceLevel(0, &MaterialPayloadSurface));
 			if (!made) {
 				Logger::Log("[WARNING] MaterialPayload: could not make its %ux%u RGBA8 target: falling back to G-buffer decode", t.Width, t.Height);

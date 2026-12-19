@@ -56,6 +56,7 @@ struct PbrSurf {
     vec3  f0;
     vec3  specScale;  // multi-scatter: 1 + F0 (1 / Ess - 1)
     vec3  envSpec;    // the highlight's whole directional albedo, multi-scatter in: what an even environment sends back
+    vec3  dfg;        // cached PbrDfg(NdotV, rough) for split-sum IBL reuse
     float alpha;
     float a2;
     float NdotV;
@@ -76,12 +77,13 @@ PbrSurf PbrSetup(vec3 albedo, vec3 f0, float metal, float rough, float NdotVraw)
     s.f0 = f0;
     s.f90 = clamp(50.0 * max(f0.x, max(f0.y, f0.z)), 0.0, 1.0);
     s.visVBase = sqrt(max(s.NdotV * s.NdotV * (1.0 - s.a2) + s.a2, 0.0));
-    float g = clamp((1.0 / 18.0) * log2(max(2.0 / max(s.a2, 1.0e-5) - 1.0, 1.0)), 0.0, 1.0);
+    float g = clamp((1.0 / 18.0) * log2(max(2.0 / max(s.a2, kPbrMinAlpha * kPbrMinAlpha) - 1.0, 1.0)), 0.0, 1.0);
     s.chanFdV = 1.0 - 0.75 * PbrPow5(1.0 - s.NdotV);
     s.chanFdMix = clamp(2.2 * g - 0.5, 0.0, 1.0);
     s.chanFbScale = (34.5 * g - 59.0) * g + 24.5;
     s.chanFbExp = -max(73.2 * g - 21.2, 8.9);
     vec3 dfg = PbrDfg(s.NdotV, rough);
+    s.dfg = dfg;
     float ess = max(dfg.x + dfg.y, 1.0e-3);
     s.specScale = vec3(1.0) + f0 * (1.0 / ess - 1.0);
     s.envSpec = (f0 * dfg.x + vec3(s.f90 * dfg.y)) * s.specScale;

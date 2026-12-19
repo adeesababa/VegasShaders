@@ -20,7 +20,9 @@ void main() {
             vec2 sampleUv = clampToRectIfOn(clamp(ruv + (vec2(float(i), float(j)) - 1.5) * 4.0 * cb.size.zw, vec2(0.0), vec2(1.0)), cb.size.zw);
             vec3 c = textureLod(sampler2D(t_rendered, NVR_SAMPLER(pc.linearSampler)), sampleUv, 0.0).rgb;
             float y = luma(pows(max(c, vec3(0.0)), cb.toneMapping.w));
-            y = (abs(y) < 65504.0 && !isnan(y)) ? y : 0.0;
+            // Keep NaN/non-positive at 0, but clamp saturated/infinite bright pixels to the bright ceiling instead of folding them to black.
+            if (isnan(y) || y <= 0.0) y = 0.0;
+            else if (isinf(y) || y > 65504.0) y = 65504.0;
             sum += log2(max(y, 1.0e-4));
         }
     }

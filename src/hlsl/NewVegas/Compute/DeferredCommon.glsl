@@ -109,18 +109,19 @@ vec3 HueShift(vec3 c, float angle) {
 vec3 ApplyPearlescence(vec3 col, float NdotV, float pearl, float metal) {
     if (pearl <= 0.001 || metal <= 0.05) return col;
     vec3 c = clamp(col, vec3(0.0), vec3(1.0));
+    float lum = max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 1.0e-4);
+    float darkFade = clamp(lum / 0.08, 0.0, 1.0);
     float fMax = max(c.r, max(c.g, c.b));
     float fMin = min(c.r, min(c.g, c.b));
     float sat = (fMax - fMin) / max(fMax, 1.0e-4);
     float satMask = smoothstep(0.10, 0.40, sat);
     float omv = clamp(1.0 - NdotV, 0.0, 1.0);
     float graze = pow(omv, 1.15);
-    vec3 hueShifted = HueShift(c, -0.95 * pearl * (0.20 + 0.80 * graze));
+    vec3 hueShifted = HueShift(c, -0.95 * pearl * graze);
     vec3 filmWave = 0.50 + 0.50 * cos(omv * 5.2 + vec3(0.0, 2.094395, 4.18879));
-    float lum = max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 0.14);
-    vec3 thinFilm = mix(c, lum * (0.35 + 1.15 * filmWave), clamp(0.22 + 0.78 * graze, 0.0, 1.0));
+    vec3 thinFilm = mix(c, lum * (0.35 + 1.15 * filmWave), clamp(graze, 0.0, 1.0));
     vec3 pearlCol = mix(thinFilm, hueShifted, satMask);
-    return mix(col, clamp(pearlCol, vec3(0.0), vec3(1.0)), pearl * smoothstep(0.05, 0.40, metal));
+    return mix(col, clamp(pearlCol, vec3(0.0), vec3(1.0)), pearl * darkFade * smoothstep(0.05, 0.40, metal));
 }
 
 vec3 PearlF90Tint(vec3 metalCol, float pearl, float metal) {
@@ -230,12 +231,13 @@ PbrV2Pixel PbrV2Setup(vec3 graded, float metal, float r, float dielF0, vec3 N, v
     p.s.a2 = p.s.alpha * p.s.alpha;
     p.s.f0 = f0;
     p.s.visVBase = sqrt(max(p.s.NdotV * p.s.NdotV * (1.0 - p.s.a2) + p.s.a2, 0.0));
-    const float g = clamp((1.0 / 18.0) * log2(max(2.0 / max(p.s.a2, 1.0e-5) - 1.0, 1.0)), 0.0, 1.0);
+    const float g = clamp((1.0 / 18.0) * log2(max(2.0 / max(p.s.a2, kPbrMinAlpha * kPbrMinAlpha) - 1.0, 1.0)), 0.0, 1.0);
     p.s.chanFdV = 1.0 - 0.75 * PbrPow5(1.0 - p.s.NdotV);
     p.s.chanFdMix = clamp(2.2 * g - 0.5, 0.0, 1.0);
     p.s.chanFbScale = (34.5 * g - 59.0) * g + 24.5;
     p.s.chanFbExp = -max(73.2 * g - 21.2, 8.9);
     const vec3 dfg = PbrDfg(p.s.NdotV, r);
+    p.s.dfg = dfg;
     const float ess = max(dfg.x + dfg.y, 1.0e-3);
     p.s.specScale = vec3(1.0) + f0 * (1.0 / ess - 1.0);
     const float f0Max = max(f0.x, max(f0.y, f0.z));
@@ -279,7 +281,7 @@ vec3 PbrV2MatchEnvCube(vec3 localEnv, vec4 sharp, vec4 coarse, float cubeWeight,
 // prevents rough matte surfaces (r = 0.75..0.95) from picking up a bright grey milky film from
 // a single room-wide probe, while keeping glossy dielectrics and all metals rich and crisp.
 vec3 PbrV2IblEnvSpec(PbrV2Pixel p, float rough) {
-    const vec2 dfg = PbrDfg(p.s.NdotV, rough).xy;
+    const vec2 dfg = p.s.dfg.xy;
     const float s = clamp(1.0 - rough, 0.0, 1.0);
     const float f0Max = max(p.s.f0.x, max(p.s.f0.y, p.s.f0.z));
     const float f0Avg = dot(p.s.f0, vec3(0.3333333));
@@ -287,7 +289,7 @@ vec3 PbrV2IblEnvSpec(PbrV2Pixel p, float rough) {
     const float dielF90 = f90Base * (s * s);
     const float metalF90 = mix(f0Max, f90Base, s * s * smoothstep(0.03, 0.25, f0Max));
     const vec3 F90 = max(vec3(mix(dielF90, metalF90, p.metal)), p.s.f0);
-    const float roughDamp = mix(smoothstep(0.95, 0.25, rough), smoothstep(0.95, 0.45, rough), p.metal);
+    const float roughDamp = mix(1.0 - smoothstep(0.25, 0.95, rough), 1.0 - smoothstep(0.45, 0.95, rough), p.metal);
     return (p.s.f0 * dfg.x + F90 * dfg.y) * p.s.specScale * roughDamp;
 }
 vec3 PbrV2EvalIblSpecWithEnv(PbrV2Pixel p, vec3 envSpecIbl, vec3 N, vec3 Nw, vec3 V, float rough, float metal, float ao, vec3 envRad, float reflScale,
@@ -354,8 +356,8 @@ vec3 EvalChameleonColor(vec3 baseCol, float angleCos, float chameleonAmt, float 
 
     const vec3 fbMid  = HueShift(baseCol, -1.10);
     const vec3 fbFlop = HueShift(baseCol, -2.15);
-    const float midScale  = clamp(baseMax * 1.45 + 0.25, 0.22, 1.25);
-    const float flopScale = clamp(baseMax * 1.35 + 0.22, 0.18, 1.15);
+    const float midScale  = clamp(baseMax * 1.45, 0.0, 1.25);
+    const float flopScale = clamp(baseMax * 1.35, 0.0, 1.15);
 
     const vec3 sectorMid = (vec3(0.62, 0.045, 0.48) * redW + vec3(0.03, 0.54, 0.72) * grnW + vec3(0.46, 0.07, 0.62) * bluW) * midScale + fbMid * (fbW * 1.15);
     const vec3 sectorFlop = (vec3(0.06, 0.09, 0.56) * redW + vec3(0.28, 0.07, 0.68) * grnW + vec3(0.68, 0.42, 0.07) * bluW) * flopScale + fbFlop * (fbW * 1.08);
@@ -380,7 +382,7 @@ PbrV2Pixel PbrV2SetupCoat(vec3 graded, float metal, float r, float dielF0, vec3 
         p.metalCol = chamBase;
         if (metal > 0.001) {
             const vec3 f0 = ReflectivityF0Rough(mix(vec3(dielF0), chamBase, metal), r);
-            const vec3 dfg = PbrDfg(p.s.NdotV, r);
+            const vec3 dfg = p.s.dfg;
             const float ess = max(dfg.x + dfg.y, 1.0e-3);
             p.s.f0 = f0;
             p.s.specScale = vec3(1.0) + f0 * (1.0 / ess - 1.0);
@@ -414,9 +416,10 @@ vec3 EvalVmFlakeNormal(vec3 ray, vec3 dRayDx, vec3 dRayDy, vec3 N, vec3 Nw, vec4
 
 vec3 VmFlakeF0(vec3 graded, float seed, float foilSharp, float angleCos, float chameleonAmt) {
     const vec3 phaseCol = EvalChameleonColor(graded, clamp(angleCos + (seed - 0.5) * 0.45, 0.0, 1.0), chameleonAmt, 1.0);
-    const vec3 baseTint = clamp(phaseCol * 1.45 + (phaseCol * 0.25 + vec3(0.06)) * foilSharp, vec3(0.14), vec3(1.0));
-    const vec3 secondTint = mix(baseTint, clamp(phaseCol * 1.35 + vec3(0.18), vec3(0.18), vec3(1.0)), smoothstep(0.32, 0.72, seed) * 0.45);
-    const vec3 whiteGlint = mix(vec3(0.94, 0.98, 1.0), vec3(1.0, 0.95, 0.86), smoothstep(0.0, 0.35, graded.r - graded.b));
+    const float pLum = clamp(dot(phaseCol, vec3(0.2126, 0.7152, 0.0722)) / 0.08, 0.0, 1.0);
+    const vec3 baseTint = clamp(phaseCol * 1.45 + (phaseCol * 0.25 + vec3(0.06 * pLum)) * foilSharp, vec3(0.0), vec3(1.0));
+    const vec3 secondTint = mix(baseTint, clamp(phaseCol * 1.35 + vec3(0.18 * pLum), vec3(0.0), vec3(1.0)), smoothstep(0.32, 0.72, seed) * 0.45);
+    const vec3 whiteGlint = mix(vec3(0.94, 0.98, 1.0), vec3(1.0, 0.95, 0.86), smoothstep(0.0, 0.35, graded.r - graded.b)) * pLum;
     return mix(secondTint, whiteGlint, smoothstep(0.62, 0.95, seed) * mix(0.55, 0.88, foilSharp));
 }
 

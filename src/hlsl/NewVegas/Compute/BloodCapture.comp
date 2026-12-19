@@ -144,66 +144,83 @@ void main() {
         return;
     }
 
-    // 3D depth-buffer collision test for active arterial geysers (uniform control flow for barrier)
-    if (cb.counts.y > 0 && cb.simDt.x > 1.0e-5) {
-        if (gl_LocalInvocationIndex < uint(cb.counts.y)) {
+    // 3D depth-buffer collision test for active arterial geysers (uniform control flow for barrier).
+    // Pre-check each geyser's exact XY trajectory AABB against this 8x8 tile + color match before marching
+    // so non-overlapping workgroups/patches skip all 16 depth fetches.
+    const int geyserN = min(cb.counts.y, 16);
+    if ((flags0 & 1) == 0 && geyserN > 0 && cb.simDt.x > 1.0e-5) {
+        const float wgSpan = 8.0 * p0.origin.w;
+        const vec2 wgMin = p0.origin.xy + vec2(gl_WorkGroupID.xy) * wgSpan;
+        const vec2 wgMax = wgMin + vec2(wgSpan);
+        const float xyPad = (cb.counts.z > 0 ? 9.5 : 7.0) + 40.0; // deposit radius + wall offset + depth-step slack
+        if (gl_LocalInvocationIndex < uint(geyserN)) {
             const uint idx = gl_LocalInvocationIndex;
             s_hitPos[idx] = vec4(0.0);
             s_hitVel[idx] = vec4(0.0);
-            const GeyserInfo gInf = cb.geysers[idx];
-            const vec3 O_jet = gInf.originAge.xyz;
-            const vec3 V_jet = gInf.velPress.xyz;
-            const float grav = gInf.meta.x;
+            const vec3 colDiff = abs(cb.patchColor[activeIdx].rgb - cb.geyserColor[idx].rgb);
+            if ((colDiff.r + colDiff.g + colDiff.b) < 0.25) {
+                const GeyserInfo gInf = cb.geysers[idx];
+                const vec3 O_jet = gInf.originAge.xyz;
+                const vec3 V_jet = gInf.velPress.xyz;
+                const float grav = gInf.meta.x;
 
-            const float gAge = gInf.originAge.w;
-            const float gDur = max(gInf.meta.w, 2.0);
-            const float maxS = min(0.92, gAge * 1.15);
-            const float minS = max(0.0, gAge - (gDur - 0.85)) * 1.15;
+                const float gAge = gInf.originAge.w;
+                const float gDur = max(gInf.meta.w, 2.0);
+                const float maxS = min(0.92, gAge * 1.15);
+                const float minS = max(0.0, gAge - (gDur - 0.85)) * 1.15;
 
-            if (maxS > minS + 0.02) {
-                // (2026-12-12, owner: the spurts "clip through whatever [they] contact instead of pooling up there") the stream hits
-                // the first ground or static object it passes behind (BloodJets.comp draws it to the same point): bodies and other
-                // actors are looked past, not hit (they were the reason the first two steps were skipped, and that skip let a
-                // downward leg spurt start inside the ground and never hit it); the start is never counted as behind anything; and a
-                // step may go as far behind the surface as it moved in depth (a fast fall seen from above stepped past the old 28).
-                // A wall hit pools at the wall's foot (s_hitVel.w = 1: the deposit takes the floor below it).
-                float prevViewZ = 0.0;
-                bool prevBehind = false;
-                {
-                    ivec2 cPx0;
-                    const vec3 pInit = O_jet + V_jet * minS + vec3(0.0, 0.0, 0.5 * grav * minS * minS);
-                    if (!ProjectWorld(pInit, cPx0, prevViewZ)) prevViewZ = 0.0;
-                }
+                if (maxS > minS + 0.02) {
+                    const vec2 pStartXY = O_jet.xy + V_jet.xy * minS;
+                    const vec2 pEndXY   = O_jet.xy + V_jet.xy * maxS;
+                    const vec2 gMinXY   = min(pStartXY, pEndXY) - vec2(xyPad);
+                    const vec2 gMaxXY   = max(pStartXY, pEndXY) + vec2(xyPad);
+                    if (gMaxXY.x >= wgMin.x && gMinXY.x <= wgMax.x &&
+                        gMaxXY.y >= wgMin.y && gMinXY.y <= wgMax.y) {
+                        // (2026-12-12, owner: the spurts "clip through whatever [they] contact instead of pooling up there") the stream hits
+                        // the first ground or static object it passes behind (BloodJets.comp draws it to the same point): bodies and other
+                        // actors are looked past, not hit (they were the reason the first two steps were skipped, and that skip let a
+                        // downward leg spurt start inside the ground and never hit it); the start is never counted as behind anything; and a
+                        // step may go as far behind the surface as it moved in depth (a fast fall seen from above stepped past the old 28).
+                        // A wall hit pools at the wall's foot (s_hitVel.w = 1: the deposit takes the floor below it).
+                        float prevViewZ = 0.0;
+                        bool prevBehind = false;
+                        {
+                            ivec2 cPx0;
+                            const vec3 pInit = O_jet + V_jet * minS + vec3(0.0, 0.0, 0.5 * grav * minS * minS);
+                            if (!ProjectWorld(pInit, cPx0, prevViewZ)) prevViewZ = 0.0;
+                        }
 
-                for (int k = 1; k <= 16; k++) {
-                    const float s = mix(minS, maxS, float(k) / 16.0);
-                    const vec3 pCur = O_jet + V_jet * s + vec3(0.0, 0.0, 0.5 * grav * s * s);
-                    ivec2 cPx;
-                    float curViewZ;
-                    if (ProjectWorld(pCur, cPx, curViewZ)) {
-                        const float surfZ = SampleSceneViewZ(cPx);
-                        if (IsStaticOrLand(cPx)) {
-                            const float reach = 28.0 + abs(curViewZ - prevViewZ);
-                            if (curViewZ > surfZ + 2.0) {
-                                if (!prevBehind && (curViewZ - surfZ) < reach) {
-                                    vec3 hitW = ReconstructWorld(cPx);
-                                    const vec3 hitN = WSDecode(texelFetch(t_normals, cPx, 0).rg);
-                                    const bool wall = hitN.z < 0.48;
-                                    if (wall) hitW.xy += hitN.xy * 4.5;
-                                    const float beat = max(0.0, sin(gInf.originAge.w * 11.8 + gInf.meta.z));
-                                    const float rate = 0.72 * cb.simDt.y * gInf.velPress.w * (0.28 + 0.85 * beat * beat) * cb.simDt.x;
-                                    s_hitPos[idx] = vec4(hitW, rate);
-                                    s_hitVel[idx] = vec4(clamp(V_jet.xy * 0.12, -14.0, 14.0), cb.counts.z > 0 ? 9.5 : 7.0, wall ? 1.0 : 0.0);
-                                    break;
+                        for (int k = 1; k <= 16; k++) {
+                            const float s = mix(minS, maxS, float(k) / 16.0);
+                            const vec3 pCur = O_jet + V_jet * s + vec3(0.0, 0.0, 0.5 * grav * s * s);
+                            ivec2 cPx;
+                            float curViewZ;
+                            if (ProjectWorld(pCur, cPx, curViewZ)) {
+                                const float surfZ = SampleSceneViewZ(cPx);
+                                if (IsStaticOrLand(cPx)) {
+                                    const float reach = 28.0 + abs(curViewZ - prevViewZ);
+                                    if (curViewZ > surfZ + 2.0) {
+                                        if (!prevBehind && (curViewZ - surfZ) < reach) {
+                                            vec3 hitW = ReconstructWorld(cPx);
+                                            const vec3 hitN = WSDecode(texelFetch(t_normals, cPx, 0).rg);
+                                            const bool wall = hitN.z < 0.48;
+                                            if (wall) hitW.xy += hitN.xy * 4.5;
+                                            const float beat = max(0.0, sin(gInf.originAge.w * 11.8 + gInf.meta.z));
+                                            const float rate = 0.72 * cb.simDt.y * gInf.velPress.w * (0.28 + 0.85 * beat * beat) * cb.simDt.x;
+                                            s_hitPos[idx] = vec4(hitW, rate);
+                                            s_hitVel[idx] = vec4(clamp(V_jet.xy * 0.12, -14.0, 14.0), cb.counts.z > 0 ? 9.5 : 7.0, wall ? 1.0 : 0.0);
+                                            break;
+                                        }
+                                        prevBehind = true;
+                                    } else {
+                                        prevBehind = false;
+                                    }
                                 }
-                                prevBehind = true;
+                                prevViewZ = curViewZ;
                             } else {
                                 prevBehind = false;
                             }
                         }
-                        prevViewZ = curViewZ;
-                    } else {
-                        prevBehind = false;
                     }
                 }
             }
@@ -271,10 +288,10 @@ void main() {
     imageStore(i_groundOut, ac, g);
 
     // Deposit collided 3D geyser blood directly onto the thin-film fluid atlas where streams strike geometry
-    if ((flags & 1) == 0 && cb.counts.y > 0 && cb.simDt.x > 1.0e-5 && g.b > 0.45) {
+    if ((flags & 1) == 0 && geyserN > 0 && cb.simDt.x > 1.0e-5 && g.b > 0.45) {
         float addH = 0.0;
         vec2 addV = vec2(0.0);
-        for (int i = 0; i < cb.counts.y; i++) {
+        for (int i = 0; i < geyserN; i++) {
             const vec4 hp = s_hitPos[i];
             if (hp.w <= 1.0e-5) continue;
             const vec3 colDiff = abs(cb.patchColor[activeIdx].rgb - cb.geyserColor[i].rgb);

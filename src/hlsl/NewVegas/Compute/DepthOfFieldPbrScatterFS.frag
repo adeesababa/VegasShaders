@@ -45,13 +45,13 @@ void main() {
         float profG = PbrBokehRadialProfile(min(dG, 1.0), i_cocFull, rHalf * 2.0);
         float profB = PbrBokehRadialProfile(min(dB, 1.0), i_cocFull, rHalf * 2.0);
 
-        cov.r = smoothstep(1.0 + aa, 1.0 - aa, dR) * pR * profR;
-        cov.g = smoothstep(1.0 + aa, 1.0 - aa, dG) * pupilG * profG;
-        cov.b = smoothstep(1.0 + aa, 1.0 - aa, dB) * pB * profB;
+        cov.r = (1.0 - smoothstep(1.0 - aa, 1.0 + aa, dR)) * pR * profR;
+        cov.g = (1.0 - smoothstep(1.0 - aa, 1.0 + aa, dG)) * pupilG * profG;
+        cov.b = (1.0 - smoothstep(1.0 - aa, 1.0 + aa, dB)) * pB * profB;
     } else {
         dG = PbrApertureSDF(i_local, i_screenUV, pupilG);
         float prof = PbrBokehRadialProfile(min(dG, 1.0), i_cocFull, rHalf * 2.0);
-        float c = smoothstep(1.0 + aa, 1.0 - aa, dG) * pupilG * prof;
+        float c = (1.0 - smoothstep(1.0 - aa, 1.0 + aa, dG)) * pupilG * prof;
         cov = vec3(c);
     }
 
@@ -64,7 +64,10 @@ void main() {
     // A far-field highlight (i_cocFull > 0) must be occluded by any nearer, sharper foreground object!
     float occ = 1.0;
     if (i_cocFull > 0.0) {
-        ivec2 hp = clamp(ivec2(gl_FragCoord.xy), ivec2(0), max(ivec2(u.halfRes.xy) - ivec2(1), ivec2(0)));
+        // Derive half-res texel index from sprite UV + local offset rather than raw gl_FragCoord so RenderScale < 1 stays aligned.
+        float quadR = min(rHalf, max(u.lens.w * 0.55, 8.0));
+        vec2 fragUV = clamp(i_screenUV + (i_local * quadR) * u.halfRes.zw, vec2(0.0), vec2(1.0));
+        ivec2 hp = clamp(ivec2(fragUV * u.halfRes.xy), ivec2(0), max(ivec2(u.halfRes.xy + 0.5) - ivec2(1), ivec2(0)));
         vec4 dstCD = texelFetch(sampler2D(t_cocDepth, PBR_POINT), hp, 0);
         float dstMinDepthM = dstCD.z;
         float dstMaxCoC = max(dstCD.x, dstCD.y);

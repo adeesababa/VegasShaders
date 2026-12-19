@@ -99,8 +99,20 @@ namespace GunFXStrand {
 	struct SmokePoint { V3 pos, vel, gunDir, kick; float born, life, r0, r1, grow, strength, opacity, fadeIn, fadeStart, fadeEnd, seed, tex, side, stir, spread; bool link, frayed, unzipped, clear; };
 	inline const int ChainMax = 96;
 	inline const char* const ChainNames[ChainCount] = { "heat smoke", "trail", "puff", "ejection" };
-	struct SmokeChain { SmokePoint p[ChainMax]; int count; float lastEmit; bool emitting; };
-	inline SmokeChain Chains[ChainCount] = {};
+	struct SmokeChain {
+		SmokePoint* p = nullptr;
+		int cap = 0;
+		int count = 0;
+		float lastEmit = 0.0f;
+		bool emitting = false;
+		void Clear() { count = 0; lastEmit = 0.0f; emitting = false; }
+	};
+	template <int Cap>
+	struct FixedSmokeChain : SmokeChain {
+		SmokePoint storage[Cap] = {};
+		FixedSmokeChain() { p = storage; cap = Cap; }
+	};
+	inline FixedSmokeChain<ChainMax> Chains[ChainCount];
 	// Where a chain emits this frame, and how.
 	struct SmokeSource {
 		bool on;           // emitting
@@ -138,6 +150,17 @@ namespace GunFXStrand {
 	// the direction you aim (flat) with its right-hand side, for the heat smoke and trail's drift. Set by the main loop.
 	inline bool VolumeGunOn = false;
 	inline V3 VolumeGunMuzzle = {}, VolumeGunBack = {}, VolumeAimForward = {}, VolumeAimRight = {};
+	// Cheap conservative bounding-sphere reject before evaluating the voxel GunSurface SDF.
+	inline bool PointNearGunBounds(const V3& p, float margin) {
+		const float gunLen = Settings.volumeGunLength > 64.0f ? Settings.volumeGunLength : 64.0f;
+		const float half = 0.5f * gunLen;
+		const float cx = VolumeGunMuzzle.x + VolumeGunBack.x * half;
+		const float cy = VolumeGunMuzzle.y + VolumeGunBack.y * half;
+		const float cz = VolumeGunMuzzle.z + VolumeGunBack.z * half;
+		const float dx = p.x - cx, dy = p.y - cy, dz = p.z - cz;
+		const float reach = half + (Settings.volumeGunRadius * 4.0f > 36.0f ? Settings.volumeGunRadius * 4.0f : 36.0f) + margin;
+		return (dx * dx + dy * dy + dz * dz) <= reach * reach;
+	}
 	// How far inside the barrel (behind the muzzle node) the heat smoke and trail start, so they flow out of its end.
 	inline float VolumeMuzzleDepth = 0.0f;
 	// How the gun moves, smoothed over about 0.3 s: firing kicks the gun model back and up and springs it forward several
@@ -292,9 +315,10 @@ namespace GunFXStrand {
 	}
 
 	inline void EmitSmoke(SmokeChain& c, const SmokeSource& src, const VolLook& v) {
-		if (c.count == ChainMax) {                 // full: drop the oldest point
-			memmove(&c.p[0], &c.p[1], sizeof(SmokePoint) * (ChainMax - 1));
-			c.count--;
+		if (c.cap <= 0) return;
+		if (c.count >= c.cap) {                 // full: drop the oldest point
+			if (c.cap > 1) memmove(&c.p[0], &c.p[1], sizeof(SmokePoint) * (c.cap - 1));
+			c.count = c.cap - 1;
 			c.p[0].link = false;
 		}
 		SmokePoint& s = c.p[c.count];
@@ -356,7 +380,7 @@ namespace GunFXStrand {
 	// has one chance ([Volume] fTendrils) and at most 8 tendrils exist at once, so the cost stays tiny. They drift, flow
 	// around you and the gun, and are drawn like the rest of the smoke.
 	inline const int TendrilMax = 8, TendrilPoints = 4;
-	inline SmokeChain Tendrils[TendrilMax] = {};
+	inline FixedSmokeChain<TendrilPoints> Tendrils[TendrilMax];
 	inline VolLook TendrilLook[TendrilMax] = {};
 	inline bool TendrilDrift[TendrilMax] = {};
 	inline void SpawnTendril(const SmokePoint& parent, float parentRadius, V3 dir, const VolLook& look, bool drift) {
@@ -429,7 +453,7 @@ namespace GunFXStrand {
 	// as you move forward (the muzzle is ahead of you), flows back past the gun's side as one stream instead: split, one arm
 	// had to cross the middle of your view and the two arms kept restarting (a flicker).
 	inline const float UnzipAge = 1.0f;
-	inline SmokeChain Twins[2] = {};                  // the second arms of the heat smoke and the trail
+	inline FixedSmokeChain<ChainMax> Twins[2];                  // the second arms of the heat smoke and the trail
 	inline float ZipSide[2] = { 1.0f, 1.0f };         // the side the original strand goes to in this walk-through
 	inline float ZipLast[2] = { -10.0f, -10.0f };     // when a point last unzipped (a new walk-through after 0.5 s)
 	inline float TwinParent[2] = { -1.0f, -1.0f };    // birth time of the last twin's original (to link the next twin to it)
@@ -450,9 +474,9 @@ namespace GunFXStrand {
 		s.vel.y += rightY * fan;
 		s.vel.z += rightZ * fan;
 		SmokeChain& t = Twins[z];
-		if (t.count == ChainMax) {                    // full: drop the oldest twin
-			memmove(&t.p[0], &t.p[1], sizeof(SmokePoint) * (ChainMax - 1));
-			t.count--;
+		if (t.count >= t.cap) {                    // full: drop the oldest twin
+			if (t.cap > 1) memmove(&t.p[0], &t.p[1], sizeof(SmokePoint) * (t.cap - 1));
+			t.count = t.cap - 1;
 			t.p[0].link = false;
 		}
 		SmokePoint& w = t.p[t.count];
@@ -498,6 +522,7 @@ namespace GunFXStrand {
 		const float speed = sqrtf(VolumePlayerVel.x * VolumePlayerVel.x + VolumePlayerVel.y * VolumePlayerVel.y);
 		const float moving = speed < 20.0f ? 0.0f : speed > 80.0f ? 1.0f : (speed - 20.0f) / 60.0f;
 		if (moving <= 0.0f) return 1.0f;
+		if (!PointNearGunBounds(p, 16.0f)) return 1.0f;
 		V3 n;
 		const float d = GunSurface(p, &n);
 		const float nearGun = d <= 4.0f ? 1.0f : d >= 16.0f ? 0.0f : (16.0f - d) / 12.0f;
@@ -698,9 +723,10 @@ namespace GunFXStrand {
 				const bool inBore = fb > 0.0f && fb < VolumeMuzzleDepth + 0.5f && fr.x * fr.x + fr.y * fr.y + fr.z * fr.z < 2.25f;
 				const bool tip = inBore || fm.x * fm.x + fm.y * fm.y + fm.z * fm.z < (2.0f + r) * (2.0f + r);
 				if (tip && age <= 0.1f) continue;
+				const float keep = 0.6f * r;
+				if (!PointNearGunBounds(s.pos, 1.3f * keep + 2.0f)) continue;
 				V3 n;
 				const float sd = GunSurface(s.pos, &n);
-				const float keep = 0.6f * r;
 				if (zip && Settings.volumeUnzip && age >= UnzipAge && gunSpeed > 40.0f && !s.unzipped && sd < 1.3f * keep + 1.0f)
 					Unzip(c, i, zip, fm.x * right.x + fm.y * right.y + fm.z * right.z, keep + 1.0f, right.x, right.y, right.z);
 				if (sd >= keep || (n.x == 0.0f && n.y == 0.0f && n.z == 0.0f)) continue;
@@ -804,6 +830,10 @@ namespace GunFXStrand {
 			if (ShapeOn) {                                                 // the real shape: inside it a quarter, half or three quarters along
 				const V3& p0 = c.p[i - 1].pos;
 				const V3& p1 = c.p[i].pos;
+				const V3 segMid = { 0.5f * (p0.x + p1.x), 0.5f * (p0.y + p1.y), 0.5f * (p0.z + p1.z) };
+				const float sdx = p1.x - p0.x, sdy = p1.y - p0.y, sdz = p1.z - p0.z;
+				const float segHalf = 0.5f * sqrtf(sdx * sdx + sdy * sdy + sdz * sdz);
+				if (!PointNearGunBounds(segMid, segHalf)) continue;
 				bool through = false;
 				for (int k = 1; k <= 3 && !through; k++) {
 					const float w = 0.25f * k;
@@ -1142,9 +1172,9 @@ namespace GunFXStrand {
 				// The gun's real shape: air meeting its surface stops going into it and turns along it (nearer the surface,
 				// more; out to about four times fGunRadius), and in front of a sweep it goes round the way the smoke goes
 				// (WayRound), so smoke parts round the barrel, the sights and the magazine before they reach it.
-				V3 n;
-				const float dist = GunSurface(s.pos, &n);
 				const float L = Settings.volumeGunRadius > 0.5f ? Settings.volumeGunRadius : 0.5f;
+				V3 n = {};
+				const float dist = PointNearGunBounds(s.pos, 4.0f * L) ? GunSurface(s.pos, &n) : 1e3f;
 				if (dist < 4.0f * L && (n.x != 0.0f || n.y != 0.0f || n.z != 0.0f)) {
 					const V3 U = { VolumeWind.x - VolumeGunVel.x, VolumeWind.y - VolumeGunVel.y, -VolumeGunVel.z };   // the air past the gun
 					const float u = sqrtf(U.x * U.x + U.y * U.y + U.z * U.z);
@@ -1415,7 +1445,7 @@ namespace GunFXStrand {
 	// body and the gun stir and part them). [Volume] fHaze: how much each shot leaves (0 = none), fHazeLife (seconds indoors),
 	// fHazeSize (a blob's radius when grown, game units).
 	inline const int HazeMax = 40;
-	inline SmokeChain Haze = {};
+	inline FixedSmokeChain<HazeMax> Haze;
 	inline void UpdateHaze(float dt) {
 		VolLook look = {};
 		look.size = Settings.volumeHazeSize / 1.6f;               // EmitSmoke widens by fExpand (1.6 by default) to its full size
@@ -1630,10 +1660,10 @@ namespace GunFXStrand {
 
 	// Everything gone (a load, a cell change, GunFX switched off).
 	inline void Reset() {
-		for (int k = 0; k < ChainCount; k++) Chains[k] = SmokeChain{};
-		for (int z = 0; z < 2; z++) { Twins[z] = SmokeChain{}; ZipLast[z] = -10.0f; TwinParent[z] = -1.0f; }
-		for (int t = 0; t < TendrilMax; t++) Tendrils[t] = SmokeChain{};
-		Haze = SmokeChain{};
+		for (int k = 0; k < ChainCount; k++) Chains[k].Clear();
+		for (int z = 0; z < 2; z++) { Twins[z].Clear(); ZipLast[z] = -10.0f; TwinParent[z] = -1.0f; }
+		for (int t = 0; t < TendrilMax; t++) Tendrils[t].Clear();
+		Haze.Clear();
 		for (int k = 0; k < ChainCount; k++) VolumeBursts[k] = SmokeBurst{};
 		for (int b = 0; b < BulletMax; b++) Bullets[b] = Bullet{};
 		VortexCount = 0;
@@ -1874,7 +1904,10 @@ namespace GunFXStrand {
 		for (int l = 0; l < 6; l++) { lists[l].clear(); joined[l].clear(); }
 		auto chainList = [](int k) { return k == ChainHeat ? 0 : k == ChainTrail ? 1 : k == ChainPuff ? 4 : k == ChainEject ? 5 : k < ChainCount + 2 ? 2 : 3; };
 		for (int k = 0; k < ChainCount + 2 + TendrilMax + 1; k++) {
-			const SmokeChain& c = k < ChainCount ? Chains[k] : k < ChainCount + 2 ? Twins[k - ChainCount] : k < ChainCount + 2 + TendrilMax ? Tendrils[k - ChainCount - 2] : Haze;
+			const SmokeChain& c = k < ChainCount ? static_cast<const SmokeChain&>(Chains[k])
+				: k < ChainCount + 2 ? static_cast<const SmokeChain&>(Twins[k - ChainCount])
+				: k < ChainCount + 2 + TendrilMax ? static_cast<const SmokeChain&>(Tendrils[k - ChainCount - 2])
+				: static_cast<const SmokeChain&>(Haze);
 			const bool burst = (k == ChainPuff || k == ChainEject);
 			const float pillows = burst ? Settings.volumePillows : 0.0f;
 			const float streaks = burst ? 0.0f : Settings.volumeStreaks;

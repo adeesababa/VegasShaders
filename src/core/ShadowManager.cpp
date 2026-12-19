@@ -1007,11 +1007,15 @@ void ShadowManager::AccumObject(NiAVObject* Object, ShadowsExteriorEffect::Forms
 
 	// UNOFFICIAL 2026-10-17 Skylighting v2 (CleanMap): in the ortho map, geometry that is only alpha BLENDED (no alpha test) does not
 	// block the sky: effect meshes (Goodsprings' FXDustWhirlWind01 over the road), glass, smoke cards. Set only around that map.
-	// Also skip non-skinned blend-only meshes on CharacterShadowMap so melee trails/FX do not flash solid shadows while skinned hair stays.
+	// On CharacterShadowMap (SkipNonSkinnedBlendOnly), only skip non-lit FX meshes (e.g. melee trails) so rigid lit armor/helmets
+	// with blend-only visors still route into AlphaShadowRenderPass (visor clips, opaque helmet shell casts shadow & occludes hair).
 	if (OrthoSkipBlendOnly || (SkipNonSkinnedBlendOnly && !geo->skinInstance)) {
 		NiAlphaProperty* alpha = (NiAlphaProperty*)geo->GetProperty(NiProperty::PropertyType::kType_Alpha);
-		if (alpha && (alpha->flags & NiAlphaProperty::AlphaFlags::ALPHA_BLEND_MASK) && !(alpha->flags & NiAlphaProperty::AlphaFlags::TEST_ENABLE_MASK))
-			return;
+		if (alpha && (alpha->flags & NiAlphaProperty::AlphaFlags::ALPHA_BLEND_MASK) && !(alpha->flags & NiAlphaProperty::AlphaFlags::TEST_ENABLE_MASK)) {
+			if (OrthoSkipBlendOnly) return;
+			BSShaderProperty* shade = static_cast<BSShaderProperty*>(geo->GetProperty(NiProperty::kType_Shade));
+			if (!shade || !shade->IsLightingProperty()) return;
+		}
 	}
 	// Each caster goes to the first pass that accepts it; the opaque pass takes whatever is left.
 	if (skinnedGeoPass->AccumObject(geo) || speedTreePass->AccumObject(geo))

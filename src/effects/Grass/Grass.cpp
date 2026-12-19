@@ -14,6 +14,10 @@
 #include "../../core/DeferredLamps.h"
 #include "../../core/GpuDrivenWorld.h"
 
+namespace GrassNormalMaps {
+	static void CheckDeviceReset();
+}
+
 void GrassShaders::RegisterConstants() {
 	TheShaderManager->RegisterConstant("TESR_GrassScale", &Constants.Scale);
 	PlantWind::RegisterConstants();	// UNOFFICIAL 2026-10-20: the SpeedTree leaves' share of the plant wind (TESR_PlantLeafWind*)
@@ -122,7 +126,15 @@ void GrassShaders::UpdateSettings() {
 // LightPosition with colours after them). A light's sphere edge counts, not its centre: a big lamp farther off can light more of the
 // grass in view.
 void GrassShaders::UpdateLights() {
+	// UpdateConstants() runs twice per frame (scene start + post-process); guard by frame number so
+	// we never walk & sort ShadowSceneNode::lights or query the flashlight map twice in one frame.
+	static UInt32 sLastLightsFrame = 0xFFFFFFFFu;
+	static bool sLastDeferred = false;
 	const bool deferredGrassLamps = DeferredRenderer::Live && DeferredLamps::ComputePossible() && CapturedNormals::V2CompiledIn();
+	const UInt32 curFrame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0xFFFFFFFFu;
+	if (curFrame != 0xFFFFFFFFu && curFrame == sLastLightsFrame && deferredGrassLamps == sLastDeferred) return;
+	sLastLightsFrame = curFrame;
+	sLastDeferred = deferredGrassLamps;
 	Constants.LightData = D3DXVECTOR4(0.0f, Lights.Strength, deferredGrassLamps ? 1.0f : 0.0f, 0.0f);
 	// UNOFFICIAL 2026-11-04 the deferred flashlight: the G-buffer holds no grass, so the grass shaders light it by the same beam themselves
 	// (its shadow below), whether or not the lamps are on. At 0.375 of the beam's light, fixed (user 2026-11-04: 1 looked twice as bright as
@@ -257,6 +269,14 @@ void GrassShaders::UpdateConstants() {
 	Constants.Brightness.y = NightBrightness + (1.0f - NightBrightness) * day;
 
 	UpdateLights();
+	if (TheRenderManager) {
+		static UInt32 sLastResetCheckFrame = 0xFFFFFFFFu;
+		const UInt32 cf = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0xFFFFFFFFu;
+		if (cf == 0xFFFFFFFFu || cf != sLastResetCheckFrame) {
+			sLastResetCheckFrame = cf;
+			GrassNormalMaps::CheckDeviceReset();
+		}
+	}
 
 	if (s.Debug && (DebugClock += max(dt, 0.0f)) >= 2.0f) {
 		DebugClock = 0.0f;
@@ -335,8 +355,31 @@ namespace GrassNormalMaps {
 	struct Entry { std::string Path; IDirect3DTexture9* Map; };
 	static std::unordered_map<std::string, IDirect3DTexture9*> ByPath;
 	static std::unordered_map<const NiSourceTexture*, Entry> ByTexture;
+	static IDirect3DDevice9* CachedDevice = nullptr;
+
+	static void ReleaseAll() {
+		for (auto& kv : ByPath) {
+			if (kv.second) {
+				GpuDrivenWorld::ForgetRawTexture(kv.second);
+				kv.second->Release();
+			}
+		}
+		ByPath.clear();
+		ByTexture.clear();
+		CachedDevice = nullptr;
+	}
+
+	static void CheckDeviceReset() {
+		if (!CachedDevice) return;
+		IDirect3DDevice9* dev = TheRenderManager ? TheRenderManager->device : nullptr;
+		if (!dev || dev != CachedDevice || dev->TestCooperativeLevel() != D3D_OK) {
+			ReleaseAll();
+		}
+	}
 
 	static IDirect3DTexture9* LoadFromGame(const char* Path) {
+		IDirect3DDevice9* dev = TheRenderManager ? TheRenderManager->device : nullptr;
+		if (!dev) return nullptr;
 		typedef void* (__cdecl* GetFileFn)(const char*, UInt32, UInt32, UInt32);
 		typedef UInt32 (__cdecl* ReadFn)(void*, void*, UInt32, UInt32*, UInt32);
 		void* File = ((GetFileFn)0xAFDF20)(Path, 0, 0x4000, 2);
@@ -350,11 +393,12 @@ namespace GrassNormalMaps {
 				std::vector<UInt8> Data(Size);
 				UInt32 ComponentSize = 1;
 				const UInt32 Read = (*(ReadFn*)((UInt8*)File + 0x08))(File, Data.data(), Size, &ComponentSize, 1);
-				if (Read == Size && FAILED(D3DXCreateTextureFromFileInMemory(TheRenderManager->device, Data.data(), Size, &Map)))
+				if (Read == Size && FAILED(D3DXCreateTextureFromFileInMemory(dev, Data.data(), Size, &Map)))
 					Map = nullptr;
 			}
 		}
 		ThisCall(VTable[0], File, true);
+		if (Map) CachedDevice = dev;
 		return Map;
 	}
 
@@ -373,6 +417,8 @@ namespace GrassNormalMaps {
 	}
 
 	static IDirect3DTexture9* Find(const NiSourceTexture* Diffuse) {
+		IDirect3DDevice9* dev = TheRenderManager ? TheRenderManager->device : nullptr;
+		if (CachedDevice && dev != CachedDevice) ReleaseAll();
 		const char* Name = Diffuse->ddsPath1;
 		if (!Name || !*Name) return nullptr;
 		auto Known = ByTexture.find(Diffuse);

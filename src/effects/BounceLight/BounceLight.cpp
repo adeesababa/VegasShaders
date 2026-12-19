@@ -64,22 +64,85 @@ void BounceLightEffect::RegisterConstants() {
 void BounceLightEffect::RegisterTextures() {
 }
 
+void BounceLightOnDeviceLost() {
+	BounceLightEffect* bl = TheShaderManager ? TheShaderManager->Effects.BounceLight : nullptr;
+	if (!bl) return;
+	auto dropPair = [](IDirect3DTexture9*& tex, IDirect3DSurface9*& surf) {
+		if (surf) { surf->Release(); surf = nullptr; }
+		if (tex) { tex->Release(); tex = nullptr; }
+	};
+	for (int i = 0; i < 2; i++) {
+		dropPair(bl->halfTexture[i], bl->halfSurface[i]);
+		dropPair(bl->quarterTexture[i], bl->quarterSurface[i]);
+		dropPair(bl->halfHistory[i], bl->halfHistorySurface[i]);
+		dropPair(bl->quarterHistory[i], bl->quarterHistorySurface[i]);
+		dropPair(bl->spillSteadyTexture[i], bl->spillSteadySurface[i]);
+		for (int q = 0; q < 2; q++) dropPair(bl->spillMemoryTexture[q][i], bl->spillMemorySurface[q][i]);
+	}
+	dropPair(bl->halfPrepTexture, bl->halfPrepSurface);
+	dropPair(bl->quarterPrepTexture, bl->quarterPrepSurface);
+	for (int i = 0; i < BounceLightEffect::SpillLevels; i++) dropPair(bl->spillTexture[i], bl->spillSurface[i]);
+	bl->halfTried = false;
+	bl->quarterTried = false;
+	bl->halfHistoryTried = false;
+	bl->quarterHistoryTried = false;
+	bl->spillTried = false;
+	bl->lastValid = false;
+	bl->historyValid = false;
+	bl->spillMemoryValid = false;
+	bl->spillSteadyValid = false;
+	bl->deferredReady = false;
+	bl->deferredTexture = nullptr;
+	DxvkCompute::Drop(bl->extPrepare.Pipeline); bl->extPrepare.Tried = false;
+	DxvkCompute::Drop(bl->extGather.Pipeline); bl->extGather.Tried = false;
+	DxvkCompute::Drop(bl->extBlur.Pipeline); bl->extBlur.Tried = false;
+	DxvkCompute::Drop(bl->extCombine.Pipeline); bl->extCombine.Tried = false;
+	DxvkCompute::Drop(bl->extUniforms.Buffer); bl->extUniforms.Size = 0; bl->extUniforms.Tried = false;
+	bl->ExtFailed = false;
+}
+
 void BounceLightEffect::EnsureBuffers(bool quarter) {
-	if (quarter && !quarterTried) {
-		quarterTried = true;
+	auto dropPair = [](IDirect3DTexture9*& tex, IDirect3DSurface9*& surf) {
+		if (surf) { surf->Release(); surf = nullptr; }
+		if (tex) { tex->Release(); tex = nullptr; }
+	};
+	if (quarter) {
 		const int width = MaxQuality::Reduced(TheRenderManager->width, 4);
 		const int height = MaxQuality::Reduced(TheRenderManager->height, 4);
-		TheTextureManager->InitTexture("NVR_BounceBufferQuarter0", &quarterTexture[0], &quarterSurface[0], width, height, D3DFMT_A16B16G16R16F);
-		TheTextureManager->InitTexture("NVR_BounceBufferQuarter1", &quarterTexture[1], &quarterSurface[1], width, height, D3DFMT_A16B16G16R16F);
-		TheTextureManager->InitTexture("NVR_BouncePrepQuarter", &quarterPrepTexture, &quarterPrepSurface, width, height, D3DFMT_A32B32G32R32F);
+		bool mismatch = false;
+		if (quarterSurface[0]) {
+			D3DSURFACE_DESC d = {};
+			if (FAILED(quarterSurface[0]->GetDesc(&d)) || (int)d.Width != width || (int)d.Height != height) mismatch = true;
+		}
+		if (!quarterTried || mismatch) {
+			quarterTried = true;
+			dropPair(quarterTexture[0], quarterSurface[0]);
+			dropPair(quarterTexture[1], quarterSurface[1]);
+			dropPair(quarterPrepTexture, quarterPrepSurface);
+			TheTextureManager->InitTexture("NVR_BounceBufferQuarter0", &quarterTexture[0], &quarterSurface[0], width, height, D3DFMT_A16B16G16R16F);
+			TheTextureManager->InitTexture("NVR_BounceBufferQuarter1", &quarterTexture[1], &quarterSurface[1], width, height, D3DFMT_A16B16G16R16F);
+			TheTextureManager->InitTexture("NVR_BouncePrepQuarter", &quarterPrepTexture, &quarterPrepSurface, width, height, D3DFMT_A32B32G32R32F);
+			if (mismatch) lastValid = historyValid = false;
+		}
 	}
-	if (!quarter && !halfTried) {
-		halfTried = true;
+	if (!quarter) {
 		const int width = MaxQuality::Reduced(TheRenderManager->width, 2);
 		const int height = MaxQuality::Reduced(TheRenderManager->height, 2);
-		TheTextureManager->InitTexture("NVR_BounceBuffer0", &halfTexture[0], &halfSurface[0], width, height, D3DFMT_A16B16G16R16F);
-		TheTextureManager->InitTexture("NVR_BounceBuffer1", &halfTexture[1], &halfSurface[1], width, height, D3DFMT_A16B16G16R16F);
-		TheTextureManager->InitTexture("NVR_BouncePrep", &halfPrepTexture, &halfPrepSurface, width, height, D3DFMT_A32B32G32R32F);
+		bool mismatch = false;
+		if (halfSurface[0]) {
+			D3DSURFACE_DESC d = {};
+			if (FAILED(halfSurface[0]->GetDesc(&d)) || (int)d.Width != width || (int)d.Height != height) mismatch = true;
+		}
+		if (!halfTried || mismatch) {
+			halfTried = true;
+			dropPair(halfTexture[0], halfSurface[0]);
+			dropPair(halfTexture[1], halfSurface[1]);
+			dropPair(halfPrepTexture, halfPrepSurface);
+			TheTextureManager->InitTexture("NVR_BounceBuffer0", &halfTexture[0], &halfSurface[0], width, height, D3DFMT_A16B16G16R16F);
+			TheTextureManager->InitTexture("NVR_BounceBuffer1", &halfTexture[1], &halfSurface[1], width, height, D3DFMT_A16B16G16R16F);
+			TheTextureManager->InitTexture("NVR_BouncePrep", &halfPrepTexture, &halfPrepSurface, width, height, D3DFMT_A32B32G32R32F);
+			if (mismatch) lastValid = historyValid = false;
+		}
 	}
 }
 
@@ -87,15 +150,25 @@ void BounceLightEffect::EnsureBuffers(bool quarter) {
 // other; about 1.8 MB each at a quarter of 1440p, 7.4 MB at half), cleared so nothing undefined is ever read back.
 void BounceLightEffect::EnsureHistory(bool quarter) {
 	bool& tried = quarter ? quarterHistoryTried : halfHistoryTried;
-	if (tried) return;
-	tried = true;
 	const int width = quarter ? MaxQuality::Reduced(TheRenderManager->width, 4) : MaxQuality::Reduced(TheRenderManager->width, 2);
 	const int height = quarter ? MaxQuality::Reduced(TheRenderManager->height, 4) : MaxQuality::Reduced(TheRenderManager->height, 2);
 	IDirect3DTexture9** textures = quarter ? quarterHistory : halfHistory;
 	IDirect3DSurface9** surfaces = quarter ? quarterHistorySurface : halfHistorySurface;
+	bool mismatch = false;
+	if (surfaces[0]) {
+		D3DSURFACE_DESC d = {};
+		if (FAILED(surfaces[0]->GetDesc(&d)) || (int)d.Width != width || (int)d.Height != height) mismatch = true;
+	}
+	if (tried && !mismatch) return;
+	tried = true;
+	for (int i = 0; i < 2; i++) {
+		if (surfaces[i]) { surfaces[i]->Release(); surfaces[i] = nullptr; }
+		if (textures[i]) { textures[i]->Release(); textures[i] = nullptr; }
+	}
 	TheTextureManager->InitTexture(quarter ? "NVR_BounceHistoryQuarter0" : "NVR_BounceHistory0", &textures[0], &surfaces[0], width, height, D3DFMT_A16B16G16R16F);
 	TheTextureManager->InitTexture(quarter ? "NVR_BounceHistoryQuarter1" : "NVR_BounceHistory1", &textures[1], &surfaces[1], width, height, D3DFMT_A16B16G16R16F);
 	for (int i = 0; i < 2; i++) if (surfaces[i]) TheRenderManager->device->ColorFill(surfaces[i], NULL, D3DCOLOR_ARGB(0, 0, 0, 0));
+	if (mismatch) historyValid = false;
 }
 
 // The game's colours are display-encoded (sRGB); the bounce works in linear light.

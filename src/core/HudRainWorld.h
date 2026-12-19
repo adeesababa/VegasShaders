@@ -292,7 +292,7 @@ namespace HudRainWorld {
 			: static_cast<IDirect3DBaseTexture9*>(CapturedNormals::Texture);
 		const bool hasPayload = CapturedNormals::PayloadCompiled && CapturedNormals::MaterialPayloadSurface != nullptr && CapturedNormals::PayloadDrawn;
 		if (!CapturedNormals::PayloadDummySurf && !hasPayload) {
-			d->CreateRenderTarget(1, 1, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &CapturedNormals::PayloadDummySurf, NULL);
+			d->CreateRenderTarget(1, 1, D3DFMT_A8B8G8R8, D3DMULTISAMPLE_NONE, 0, FALSE, &CapturedNormals::PayloadDummySurf, NULL);
 		}
 		IDirect3DSurface9* payloadBind = hasPayload ? CapturedNormals::MaterialPayloadSurface : CapturedNormals::PayloadDummySurf;
 		NVR_EXT_RESOURCE_BINDING bindings[] = {

@@ -59,7 +59,7 @@ void main() {
     vec3 vp = vec3((s.x * 2.0 - 1.0) * cb.P.x, (1.0 - s.y * 2.0) * cb.P.y, 1.0) * z;
     if (vm) vp.xy *= cb.Q.x;
     const float d = length(vp);
-    const float distTol = vm ? (d * max(cb.G.x, 0.12) + max(cb.G.y, 4.0)) : (d * cb.G.x + cb.G.y);
+    const float distTol = vm ? (d * max(cb.G.x, 0.12) + max(cb.G.y, 4.0)) : (c.b > d ? (d * 0.0012 + 0.04) : (d * 0.004 + 0.20));
     const bool vmValid = vm && abs(c.b - d) <= distTol;
 
     const vec3 vs = MulView3x3(OctDecode(c.rg));

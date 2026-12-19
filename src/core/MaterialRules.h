@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -377,7 +378,7 @@ namespace MaterialRules {
 		static bool Number(const std::string& s, float& out) {
 			char* end = nullptr;
 			out = (float)strtod(s.c_str(), &end);
-			return end && end != s.c_str() && *end == 0;
+			return end && end != s.c_str() && *end == 0 && !std::isnan(out) && !std::isinf(out);
 		}
 
 		bool ReadLine(const std::vector<std::string>& words, std::string& error) {

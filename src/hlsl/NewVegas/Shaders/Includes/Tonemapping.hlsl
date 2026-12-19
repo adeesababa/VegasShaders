@@ -496,8 +496,9 @@ float3 GT7UCSToRGB(float3 ictcp)
 }
 #endif
 
-// Luminance (I or Jz) of the peak, the reference for the chroma fade. Constant, folded by the compiler.
+// Luminance (I or Jz) of the peak and toe transition, constants folded by the compiler.
 static const float GT7_PEAK_UCS = GT7RGBToUCS(GT7_PEAK.xxx).x;
+static const float GT7_MID_UCS = GT7RGBToUCS(GT7_MID.xxx).x;
 
 // Input: linear Rec.709 (the scene colour after Exposure). Output: linear Rec.709 in [0, 1].
 // highlightSaturation: 1 = reference chroma fade; scales the fade start/end.
@@ -511,8 +512,12 @@ float3 GT7ToneMap(float3 color, float highlightSaturation)
     const float3 skewedUcs = GT7RGBToUCS(skewedRgb);
 
     // Keep the curve's luminance, take the chroma from the original, fading it out near peak.
+    // In the shadow toe (below GT7_MID_UCS where skewedUcs.x < ucs.x), scale chroma proportionally
+    // with the darkened luminance so deep shadows don't inflate low-light chromaticity.
     const float fadeScale = max(highlightSaturation, 0.05);
-    const float chromaScale = 1.0 - smoothstep(GT7_FADE_START * fadeScale, GT7_FADE_END * fadeScale, ucs.x / GT7_PEAK_UCS);
+    float chromaScale = 1.0 - smoothstep(GT7_FADE_START * fadeScale, GT7_FADE_END * fadeScale, ucs.x / GT7_PEAK_UCS);
+    if (ucs.x < GT7_MID_UCS && skewedUcs.x < ucs.x)
+        chromaScale = min(chromaScale, max(skewedUcs.x, 0.0) / max(ucs.x, 1e-5));
     const float3 scaledRgb = GT7UCSToRGB(float3(skewedUcs.x, ucs.yz * chromaScale));
 
     const float3 blended = lerp(skewedRgb, scaledRgb, GT7_BLEND_RATIO);
@@ -580,13 +585,13 @@ float3 tonemap(float3 hdr)
         return max(0.0, Lottes(min(CMAX, hdr), TESR_LotteData.x, TESR_LotteData.y, TESR_LotteData.z, TESR_HDRBloomData.w, TESR_LotteData.w));
     }
     else if (mode == 3)
-        return tmReinhardExtended(hdr, TESR_HDRBloomData.w);
+        return max(0.0, tmReinhardExtended(max(0.0, hdr), TESR_HDRBloomData.w));
     else if (mode == 4)
         return tmReinhardJodie(hdr);
     else if (mode == 5)
-        return ACESFilm(hdr);
+        return max(0.0, ACESFilm(max(0.0, hdr)));
     else if (mode == 6)
-        return ACESFitted(hdr);
+        return max(0.0, ACESFitted(max(0.0, hdr)));
     else if (mode == 7) {
         hdr = max(0.0, hdr);	// UNOFFICIAL 2026-10-16: like 1, 2 and 8 (the curve's denominator reaches 0 near -0.12)
         return tmUncharted2(hdr, TESR_LotteData.y, TESR_HDRBloomData.w);
@@ -596,9 +601,9 @@ float3 tonemap(float3 hdr)
         return max(0.0, tmUchimura(min(CMAX, hdr), TESR_LotteData.x, TESR_LotteData.y, TESR_LotteData.z, TESR_HDRBloomData.w, TESR_LotteData.w));
     }
     else if (mode == 9)
-        return agx(hdr);
+        return max(0.0, agx(max(0.0, hdr)));
     else if (mode == 10)
-        return tmDice(min(CMAX, hdr), TESR_LotteData.x, TESR_LotteData.y, TESR_HDRBloomData.w, TESR_LotteData.w);
+        return max(0.0, tmDice(min(CMAX, max(0.0, hdr)), TESR_LotteData.x, TESR_LotteData.y, TESR_HDRBloomData.w, TESR_LotteData.w));
     else if (mode == 11)
         return GT7ToneMap(min(CMAX, hdr), TESR_ToneMapping.x);	// GT7 (Polyphony Digital); TESR_ToneMapping.x: HighlightSaturation
     else

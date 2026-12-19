@@ -9,8 +9,8 @@
 // Shader files: Data\Shaders\VegasShaders\Compute\<Name>.spv (built from the .comp next to them
 // in src\hlsl\NewVegas\Compute with glslangValidator -V --target-env vulkan1.1).
 //
-// Fail once: the first failure of any step (no extension, a file missing, a refused pipeline) is
-// logged once and the compute paths stay off for the rest of the session.
+// Global failure (`Failed`) is reserved for a missing or broken DXVK extension; individual
+// shader/buffer/sampler creation failures log cleanly and return null for that caller only.
 
 #include "NvrDxvkExt.h"
 
@@ -31,7 +31,7 @@ public:
 	// Helpers; null on failure (logged). The sampler heap is set 0, binding 0 in every NVR .comp and .frag.
 	static ID3D9NvrExtPipeline*	CreatePipeline(const char* Name, const NVR_EXT_BINDING_DESC* Bindings, UINT Count, UINT PushSize, bool UsesSamplers);
 	// A full-screen pass: <Name>.spv is the fragment shader (built-in vertex shader, uv at location 0).
-	// UNOFFICIAL 2026-10-26 FailAll false (debugging tools): a missing file or refused pipeline is only logged; the other paths stay on.
+	// Individual pipeline creation failures only log and return null so other passes keep running (FailAll retained for ABI compatibility).
 	static ID3D9NvrExtPipeline*	CreateGraphicsPipeline(const char* Name, const NVR_EXT_BINDING_DESC* Bindings, UINT Count, UINT PushSize, bool UsesSamplers, UINT TargetCount = 1, NVR_EXT_BLEND Blend = NVR_EXT_BLEND_NONE, bool FailAll = true);
 	// The samplers every pass uses (made once): the effects' LINEAR/CLAMP and POINT/CLAMP states.
 	static ID3D9NvrExtSampler*	LinearClamp();
@@ -175,7 +175,7 @@ public:
 	static float				DisplaceMaxStrength();
 	static bool					DisplaceObjectsActive();
 
-	// Marks every compute path off for the session (logged once with the reason).
+	// Marks compute paths off for the session (reserved for a missing/broken DXVK extension; logged once with the reason).
 	static void					Fail(const char* Reason);
 
 	static void					UnregisterPipeline(ID3D9NvrExtPipeline* Pipeline);
@@ -183,6 +183,7 @@ public:
 	template<class T> static void Drop(T*& Object) { if (Object) { Object->Release(); Object = nullptr; } }
 
 private:
+	static void					ResetDeviceState();
 	static ID3D9NvrExt*			Ext;
 	static NVR_EXT_INFO			ExtInfo;
 	static bool					Failed;

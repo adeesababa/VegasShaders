@@ -11,10 +11,13 @@ layout(set = 1, binding = 2) uniform texture2D t_spec;                   // Defe
 layout(set = 1, binding = 3, rgba16f) uniform readonly  image2D i_scene;   // Scene RT0
 layout(set = 1, binding = 4, rgba16f) uniform writeonly image2D i_scatter; // SkinScattering scatter/distance target
 layout(set = 1, binding = 5, rgba16f) uniform writeonly image2D i_albedo;  // SkinScattering albedo/luma target
+layout(set = 1, binding = 6) uniform texture2D t_linearDepth;              // DeferredDepth::LinearTexture (linear viewZ, or dummy)
 
 layout(push_constant) uniform Push {
-    ivec4 rect;   // xy = minX, minY, zw = width, height
-    vec4  params; // x = gamma, y = frameLinear (0/1), z = hasSpec (0/1), w = invGamma
+    ivec4 rect;        // xy = minX, minY, zw = width, height
+    vec4  params;      // x = gamma, y = frameLinear (0/1), z = hasSpec (0/1), w = invGamma
+    vec4  depthView;   // xy = 1/vpW, 1/vpH, zw = tanX, tanY
+    vec4  depthOrigin; // xy = vpX, vpY, z = hasLinearDepth (0/1), w = unused
 } pc;
 
 void main() {
@@ -25,6 +28,16 @@ void main() {
     const vec4 n = texelFetch(t_normals, px, 0);
     const vec4 a4 = texelFetch(t_albedo, px, 0);
     if (min(n.a - 3.5, a4.a - 0.5) < 0.0) return;
+    if (pc.depthOrigin.z > 0.5) {
+        const float sceneZ = texelFetch(t_linearDepth, px, 0).x;
+        if (sceneZ > 1.0e-4) {
+            const vec2 uv = (vec2(px) - pc.depthOrigin.xy + 0.5) * pc.depthView.xy;
+            const vec2 ndc = uv * 2.0 - 1.0;
+            const float rayLen = sqrt(1.0 + (ndc.x * pc.depthView.z) * (ndc.x * pc.depthView.z) + (ndc.y * pc.depthView.w) * (ndc.y * pc.depthView.w));
+            const float storedZ = n.b / rayLen;
+            if (max(storedZ * (1.0 - 0.0012) - 0.04, 1.0) > sceneZ) return;
+        }
+    }
 
     const vec3 f = max(imageLoad(i_scene, px).rgb, vec3(0.0));
     const float gamma = pc.params.x;

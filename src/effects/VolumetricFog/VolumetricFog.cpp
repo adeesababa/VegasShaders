@@ -29,6 +29,10 @@ namespace {
 		if (texture && !told) { told = true; Logger::Log("UNOFFICIAL MsaaEdgeFix: the volumetric light's grid applied in the fog takes each pixel's sky share (%s)", path); }
 		return texture;
 	}
+
+	// Cached 3D fog density noise texture (reset in ReleaseResources so device reset never leaves a dangling pointer).
+	IDirect3DBaseTexture9* s_fogNoiseTexture = nullptr;
+	bool s_fogNoiseLoaded = false;
 }
 
 // UNOFFICIAL 2026-10-17 Skylighting v2: the quarter-resolution sky visibility on stage 12 (NVR_SkyVis), point sampled (the shader
@@ -193,13 +197,15 @@ void VolumetricFogEffect::UpdateConstants() {
 	// values the shaders get, and the world's fog property the game would have drawn with), 120 frames after arriving (settled values).
 	if (cell != fogWallCell) { fogWallCell = cell; fogWallFrames = 0; }
 	if (!TheShaderManager->GameState.isExterior && cell && ++fogWallFrames == 120) {
-		const Sky* sky = Tes->sky;
+		const Sky* sky = Tes ? Tes->sky : nullptr;
 		const ShadowSceneNode* worldNode = BSShaderManager::GetShadowSceneNode(0);
 		const BSFogProperty* fog = worldNode ? worldNode->fogProperty : nullptr;
 		const D3DXVECTOR4& data = TheShaderManager->ShaderConst.fogData;
 		Logger::Log("UNOFFICIAL FogWall: interior %08X: far plane (clip) %.0f; the sky's fog near %.0f, far %.0f, power %.2f, colour %.3f %.3f %.3f; "
 			"TESR_FogData near %.0f, far %.0f, power %.2f; the world's fog property start %.0f, end %.0f, power %.2f, colour %.3f %.3f %.3f; GameFogFloor %.2f",
-			cell->refID, TheRenderManager->CameraData.y, sky->fogNearPlane, sky->fogFarPlane, sky->fogPower, sky->fogColor.r, sky->fogColor.g, sky->fogColor.b,
+			cell->refID, TheRenderManager->CameraData.y,
+			sky ? sky->fogNearPlane : 0.0f, sky ? sky->fogFarPlane : 0.0f, sky ? sky->fogPower : 0.0f,
+			sky ? sky->fogColor.r : 0.0f, sky ? sky->fogColor.g : 0.0f, sky ? sky->fogColor.b : 0.0f,
 			data.x, data.y, data.w, fog ? fog->fStartDistance : 0.0f, fog ? fog->fEndDistance : 0.0f, fog ? fog->fPower : 0.0f,
 			fog ? fog->m_kColor.r : 0.0f, fog ? fog->m_kColor.g : 0.0f, fog ? fog->m_kColor.b : 0.0f, Constants.Sun.z);
 	}
@@ -563,7 +569,10 @@ void VolumetricFogEffect::SetLampHaze(IDirect3DDevice9* Device) {
 	lampShadowTexture = nullptr;	// UNOFFICIAL 2026-11-12 LampHazeShadows (set below, only while a lamp carries a tile code)
 	if (!(lampHaze > 0.0f) || lampHazeMaxLamps <= 0 || TheShaderManager->GameState.isExterior || IsLegacy() || IsClassic()) return;
 	ShaderManager* sm = TheShaderManager;
-	const float radiusMult = (std::max)(sm->Effects.ShadowsExteriors->Settings.Interiors.LightRadiusMult, 0.01f);
+	if (!sm) return;
+	const float radiusMult = sm->Effects.ShadowsExteriors
+		? (std::max)(sm->Effects.ShadowsExteriors->Settings.Interiors.LightRadiusMult, 0.01f)
+		: 1.0f;
 	const D3DXVECTOR4 camera = TheRenderManager->CameraPosition;
 	const D3DXMATRIX& view = TheRenderManager->InvViewMatrix;
 	const D3DXVECTOR3 forward(view._31, view._32, view._33);
@@ -650,6 +659,9 @@ void VolumetricFogEffect::RegisterTextures() {
 void VolumetricFogEffect::ReleaseResources() {
 	if (lampTexture) { lampTexture->Release(); lampTexture = nullptr; }
 	lampShadowTexture = nullptr;
+	s_fogNoiseTexture = nullptr;
+	s_fogNoiseLoaded = false;
+	noiseTexture = nullptr;
 	DxvkCompute::Drop(extEstimate.Pipeline); extEstimate.Tried = false;
 	DxvkCompute::Drop(extApply.Pipeline); extApply.Tried = false;
 	for (auto& kv : extVariants) { DxvkCompute::Drop(kv.second.Pipeline); kv.second.Tried = false; }
@@ -911,11 +923,14 @@ bool VolumetricFogEffect::RenderDedicated(IDirect3DDevice9* Device, IDirect3DSur
 	D3DXVECTOR4 layout((float)reduced.Width / original.Width,
 		(float)reduced.Height / original.Height, 1.0f / reduced.Width, 1.0f / reduced.Height);
 	IDirect3DSurface9* depthSurface = nullptr;
+	IDirect3DSurface9* oldTarget1 = nullptr;
 	DWORD oldWriteMask1 = 0xF;
 	HRESULT result = Device->GetRenderState(D3DRS_COLORWRITEENABLE1, &oldWriteMask1);
+	if (SUCCEEDED(result)) Device->GetRenderTarget(1, &oldTarget1);	// D3DERR_NOTFOUND when unbound -> oldTarget1 stays nullptr
 	if (SUCCEEDED(result)) result = Device->GetDepthStencilSurface(&depthSurface);
 	if (SUCCEEDED(result)) result = Device->SetDepthStencilSurface(nullptr);
 	if (FAILED(result)) {
+		if (oldTarget1) oldTarget1->Release();
 		if (depthSurface) depthSurface->Release();
 		dedicatedFogFailed = true;
 		return false;
@@ -939,8 +954,11 @@ bool VolumetricFogEffect::RenderDedicated(IDirect3DDevice9* Device, IDirect3DSur
 		}
 	}
 	// UNOFFICIAL froxel grid: on stage 11 while this draws, with the flags that make the fog read it.
+	// Stage 11 is shared with indoor LampHazeShadows (bound by Render's LampShadowBinding): keep them strictly mutually exclusive so
+	// neither ever clobbers or unbinds the other's texture on stage 11.
 	D3DXHANDLE gridHandle = ParameterHandle(paramGridFlags, "NVR_FogGridFlags");
-	const bool grid = gridTexture && gridHandle;
+	const bool lampShadowBound = Constants.Lamps.x > 0.0f && lampShadowTexture != nullptr;
+	const bool grid = gridTexture && gridHandle && !lampShadowBound;
 	IDirect3DBaseTexture9* skyCoverage = grid ? FogSkyCoverage("D3D9") : nullptr;	// UNOFFICIAL 2026-11-05 MsaaEdgeFix (stage 15)
 	if (gridHandle) {
 		D3DXVECTOR4 gridFlags(grid ? 1.0f : 0.0f, grid && !VlOwnComposite() ? 1.0f : 0.0f, skyCoverage ? 1.0f : 0.0f, 0.0f);	// (y: rtvol2 VlOwnComposite)
@@ -1024,8 +1042,9 @@ bool VolumetricFogEffect::RenderDedicated(IDirect3DDevice9* Device, IDirect3DSur
 		Effect->SetVector(gridHandle, &off);
 	}
 	Device->SetTexture(0, TheTextureManager->SourceTexture);
-	Device->SetRenderTarget(1, nullptr);
+	Device->SetRenderTarget(1, oldTarget1);
 	Device->SetRenderTarget(0, RenderTarget);
+	if (oldTarget1) oldTarget1->Release();
 	Device->SetRenderState(D3DRS_COLORWRITEENABLE1, oldWriteMask1);
 	Device->SetViewport(&original);
 	Device->SetDepthStencilSurface(depthSurface);
@@ -1123,18 +1142,16 @@ void VolumetricFogEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Re
 			for (const auto& s : states) TheRenderManager->SetSamplerState(11, (D3DSAMPLERSTATETYPE)s[0], s[1]);
 		}
 		~LampShadowBinding() { if (bound) { device->SetTexture(11, nullptr); TheRenderManager->renderState->NoteDeviceTexture(11, nullptr); } }
-	} lampShadowBinding(Device, Constants.Lamps.x > 0.0f ? lampShadowTexture : nullptr);
+	} lampShadowBinding(Device, (Constants.Lamps.x > 0.0f && !gridTexture) ? lampShadowTexture : nullptr);
 
 	// UNOFFICIAL: the fog's density noise, a 3D texture on stage 9 (NVR_FogNoise in the effect), for every path below;
 	// taken off again when this returns, so nothing drawn later finds it there.
-	static IDirect3DBaseTexture9* noise = nullptr;
-	static bool noiseLoaded = false;
-	if (!noiseLoaded) {
-		noiseLoaded = true;
-		noise = TheTextureManager->GetFileTexture("Data\\Textures\\Effects\\NoiseVolume.dds", TextureRecord::TextureRecordType::VolumeBuffer);
-		if (!noise) Logger::Log("[ERROR] VolumetricFog: Textures\\Effects\\NoiseVolume.dds is missing: the fog's patches are off.");
+	if (!s_fogNoiseLoaded) {
+		s_fogNoiseLoaded = true;
+		s_fogNoiseTexture = TheTextureManager->GetFileTexture("Data\\Textures\\Effects\\NoiseVolume.dds", TextureRecord::TextureRecordType::VolumeBuffer);
+		if (!s_fogNoiseTexture) Logger::Log("[ERROR] VolumetricFog: Textures\\Effects\\NoiseVolume.dds is missing: the fog's patches are off.");
 	}
-	noiseTexture = noise;	// (the Vulkan passes')
+	noiseTexture = s_fogNoiseTexture;	// (the Vulkan passes')
 	struct NoiseBinding {
 		IDirect3DDevice9* device;
 		NoiseBinding(IDirect3DDevice9* d, IDirect3DBaseTexture9* t) : device(d) {
@@ -1145,7 +1162,7 @@ void VolumetricFogEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Re
 			for (const auto& s : states) TheRenderManager->SetSamplerState(9, (D3DSAMPLERSTATETYPE)s[0], s[1]);
 		}
 		~NoiseBinding() { device->SetTexture(9, nullptr); TheRenderManager->renderState->NoteDeviceTexture(9, nullptr); }
-	} noiseBinding(Device, noise);
+	} noiseBinding(Device, s_fogNoiseTexture);
 
 	// UNOFFICIAL physical sky (VolumetricFog.fx.hlsl PhysicalFogSky): the sky's table on stage 10 (NVR_FogSkyView) while it is
 	// drawn this frame; taken off again when this returns.

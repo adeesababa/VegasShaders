@@ -260,6 +260,77 @@ namespace BloodFluid {
 	inline float LevelScale = 1.0f;	// [Shaders.BloodFluid.Main] BrightnessExterior / BrightnessInterior, read each frame; multiplies the level where colours go to the GPU
 	inline float SheenScale = 1.0f;	// [Shaders.BloodFluid.Main] SheenExterior / SheenInterior, read each frame: the pools' wet sheen (BloodApply only)
 
+	struct CachedSettings {
+		UInt32 rev = 0xFFFFFFFFu;
+		bool   enabled = false;
+		bool   hideVanillaDecals = false;
+		bool   bMovie = false;
+		bool   dragSmears = false;
+		bool   geysersOn = false;
+		bool   wallSplatsOn = false;
+		bool   footprintsOn = false;
+		bool   gibBurstsOn = false;
+		bool   lensSplatsOn = false;
+		bool   geyserDebug = false;
+		int    debugView = 0;
+		float  strength = 0.0f;
+		float  maxDist = 1500.0f;
+		float  gibAmount = 1.0f;
+		float  brightnessExt = 1.0f;
+		float  brightnessInt = 1.0f;
+		float  sheenExt = 1.0f;
+		float  sheenInt = 1.0f;
+		float  poolVolRaw = 1.0f;
+		float  dryTime = 60.0f;
+		float  dismemberBoostRaw = 1.0f;
+		float  geyserStrRaw = 1.0f;
+		float  wallSplatScale = 1.0f;
+		float  spreadSpeedRaw = 1.0f;
+		float  viscosity = 1.0f;
+		float  meniscus = 1.0f;
+	};
+	inline CachedSettings Settings = {};
+
+	inline const CachedSettings& RefreshCachedSettings() {
+		if (!TheSettingManager) return Settings;
+		const UInt32 rev = TheSettingManager->SettingsRevision;
+		if (Settings.rev == rev) return Settings;
+		Settings.rev = rev;
+		auto readOptF = [](const char* key, float lo, float hi, float defVal) {
+			SettingManager::Configuration::ConfigNode node;
+			return TheSettingManager->Config.FillNode(&node, "Shaders.BloodFluid.Main", key)
+				? std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", key), lo, hi)
+				: defVal;
+		};
+		Settings.enabled           = TheSettingManager->GetSettingI("Shaders.BloodFluid.Status", "Enabled") != 0;
+		Settings.hideVanillaDecals = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "HideVanillaDecals") != 0;
+		Settings.bMovie            = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "BMovieMode") != 0;
+		Settings.dragSmears        = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "DragSmears") != 0;
+		Settings.geysersOn         = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "Geysers") != 0;
+		Settings.wallSplatsOn      = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "WallSplats") != 0;
+		Settings.footprintsOn      = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "Footprints") != 0;
+		Settings.gibBurstsOn       = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "GibBursts") != 0;
+		Settings.lensSplatsOn      = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "LensSplats") != 0;
+		Settings.geyserDebug       = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "GeyserDebug") != 0;
+		Settings.debugView         = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "DebugView");
+		Settings.strength          = (std::max)(0.0f, TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "Strength"));
+		Settings.maxDist           = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "Distance"), 300.0f, 5000.0f);
+		Settings.gibAmount         = readOptF("GibAmount", 0.25f, 2.5f, 1.0f);
+		Settings.brightnessExt     = readOptF("BrightnessExterior", 0.0f, 4.0f, 1.0f);
+		Settings.brightnessInt     = readOptF("BrightnessInterior", 0.0f, 4.0f, 1.0f);
+		Settings.sheenExt          = readOptF("SheenExterior", 0.0f, 4.0f, 1.0f);
+		Settings.sheenInt          = readOptF("SheenInterior", 0.0f, 4.0f, 1.0f);
+		Settings.poolVolRaw        = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "PoolVolume"), 0.1f, 4.0f);
+		Settings.dryTime           = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "DryTime"), 15.0f, 300.0f);
+		Settings.dismemberBoostRaw = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "DismemberBoost"), 0.0f, 4.0f);
+		Settings.geyserStrRaw      = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "GeyserStrength"), 0.0f, 3.0f);
+		Settings.wallSplatScale    = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "WallSplatSize"), 0.2f, 3.0f);
+		Settings.spreadSpeedRaw    = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "SpreadSpeed"), 0.1f, 4.0f);
+		Settings.viscosity         = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "Viscosity"), 0.2f, 4.0f);
+		Settings.meniscus          = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "Meniscus"), 0.0f, 3.0f);
+		return Settings;
+	}
+
 	// Copies all 4 floats (hue + level): every source and destination must be a 4-float blood colour.
 	inline void CopyBloodColor(float dst[4], const float src[4]) {
 		dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3];
@@ -1854,6 +1925,23 @@ namespace BloodFluid {
 		}
 	}
 
+	inline void PushBloodBlob(const BloodBlobState& bb) {
+		constexpr size_t kMaxBloodBlobs = 320;
+		if (BloodBlobs.size() < kMaxBloodBlobs) {
+			BloodBlobs.push_back(bb);
+		} else {
+			size_t oldest = 0;
+			double oldestBorn = BloodBlobs[0].bornAt;
+			for (size_t i = 1; i < BloodBlobs.size(); i++) {
+				if (BloodBlobs[i].bornAt < oldestBorn) {
+					oldestBorn = BloodBlobs[i].bornAt;
+					oldest = i;
+				}
+			}
+			BloodBlobs[oldest] = bb;
+		}
+	}
+
 	inline void SpawnLensDroplets(const float* origin, const float* playerPos, UInt32 seedBase, int dropCount, bool bMovie, double now, const float* bloodCol = nullptr, UInt32 ownerRefID = 0) {
 		const float* col = bloodCol ? bloodCol : kDefaultBloodColor;
 		const float dx = origin[0] - playerPos[0], dy = origin[1] - playerPos[1], dz = origin[2] - playerPos[2];
@@ -1887,9 +1975,7 @@ namespace BloodFluid {
 	struct GibStyle { UInt32 seed; float energy, lobeAng, lobe, mist, dur, amount; };
 	inline UInt32 GibEventCounter = 0;
 	inline float GibAmountSetting() {
-		SettingManager::Configuration::ConfigNode node;
-		return TheSettingManager->Config.FillNode(&node, "Shaders.BloodFluid.Main", "GibAmount") ?
-			std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "GibAmount"), 0.25f, 2.5f) : 1.0f;
+		return RefreshCachedSettings().gibAmount;
 	}
 	inline GibStyle MakeGibStyle(UInt32 seedBase, double now) {
 		GibStyle g;
@@ -2139,7 +2225,6 @@ namespace BloodFluid {
 			// Ballistic blood blobs tracked on CPU: skewed 3-tier sizes landing as crisp ground spatters & irregular pools
 			const int blobCount = GibCount(bMovie ? 34 : 22, st, 85);
 			for (int i = 0; i < blobCount; i++) {
-				if (BloodBlobs.size() >= 320) BloodBlobs.erase(BloodBlobs.begin());	// (2026-12-12) was 128: one gib throws up to 85, the next erased the last one's
 				const UInt32 h = seedBase * 137u + (UInt32)i * 251u;
 				const float ang = GibAngle(st, h);
 				const float szU = Hash01(h + 5u);
@@ -2191,7 +2276,7 @@ namespace BloodFluid {
 				bb.spaceKey = spaceKey;
 				bb.bornAt = now;
 				CopyBloodColor(bb.color, col);
-				BloodBlobs.push_back(bb);
+				PushBloodBlob(bb);
 			}
 		}
 
@@ -2449,31 +2534,24 @@ namespace BloodFluid {
 		LastCamPos[0] = camPos[0]; LastCamPos[1] = camPos[1]; LastCamPos[2] = camPos[2];
 		HasLastCam = true;
 
-		outBMovie = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "BMovieMode") != 0;
-		{	// (2026-12-09, round 7, owner: brighter outside than inside, wants separate sliders and lower) brightness and sheen, each
-			// with its own exterior and interior value; a missing key (an older toml) is 1
-			auto readF = [](const char* key, float lo, float hi) {
-				SettingManager::Configuration::ConfigNode node;
-				return TheSettingManager->Config.FillNode(&node, "Shaders.BloodFluid.Main", key) ?
-					std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", key), lo, hi) : 1.0f;
-			};
-			LevelScale = readF(isExterior ? "BrightnessExterior" : "BrightnessInterior", 0.0f, 4.0f);
-			SheenScale = readF(isExterior ? "SheenExterior" : "SheenInterior", 0.0f, 4.0f);
-		}
+		const CachedSettings& cfg = RefreshCachedSettings();
+		outBMovie = cfg.bMovie;
+		LevelScale = isExterior ? cfg.brightnessExt : cfg.brightnessInt;
+		SheenScale = isExterior ? cfg.sheenExt : cfg.sheenInt;
 		const float bMovieMult = outBMovie ? 1.85f : 1.0f;
 
-		const float poolVol = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "PoolVolume"), 0.1f, 4.0f) * bMovieMult;
+		const float poolVol = cfg.poolVolRaw * bMovieMult;
 		outPoolVol = poolVol;
-		const float dryTime = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "DryTime"), 15.0f, 300.0f);
-		const bool dragSmears = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "DragSmears") != 0;
-		const float dismemberBoost = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "DismemberBoost"), 0.0f, 4.0f) * bMovieMult;
-		const bool geysersOn = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "Geysers") != 0;
-		const float geyserStr = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "GeyserStrength"), 0.0f, 3.0f) * (outBMovie ? 1.45f : 1.0f);
-		const bool wallSplatsOn = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "WallSplats") != 0;
-		const float wallSplatScale = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "WallSplatSize"), 0.2f, 3.0f);
-		const bool footprintsOn = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "Footprints") != 0;
-		const bool gibBurstsOn = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "GibBursts") != 0;
-		const bool lensSplatsOn = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "LensSplats") != 0;
+		const float dryTime = cfg.dryTime;
+		const bool dragSmears = cfg.dragSmears;
+		const float dismemberBoost = cfg.dismemberBoostRaw * bMovieMult;
+		const bool geysersOn = cfg.geysersOn;
+		const float geyserStr = cfg.geyserStrRaw * (outBMovie ? 1.45f : 1.0f);
+		const bool wallSplatsOn = cfg.wallSplatsOn;
+		const float wallSplatScale = cfg.wallSplatScale;
+		const bool footprintsOn = cfg.footprintsOn;
+		const bool gibBurstsOn = cfg.gibBurstsOn;
+		const bool lensSplatsOn = cfg.lensSplatsOn;
 
 		float playerPos[3] = { camPos[0], camPos[1], camPos[2] };
 		float playerYaw = 0.0f;
@@ -2482,11 +2560,25 @@ namespace BloodFluid {
 		RawActor actors[96];
 		const int count = ReadActors(actors, 96, now);
 
+		// Only scan world blood decals when at least one bleeding dead actor still has an unresolved blood color.
+		bool anyNeedsDecalColor = false;
+		if (count > 0 && dt > 1e-5f) {
+			for (int i = 0; i < count; i++) {
+				const RawActor& a = actors[i];
+				if (a.hasFormBloodColor || a.isGlowing || !a.bleeds || a.lifeState == 0) continue;
+				auto bit = Bodies.find(a.refID);
+				if (bit == Bodies.end() || !bit->second.hasBloodColor) {
+					anyNeedsDecalColor = true;
+					break;
+				}
+			}
+		}
 		BloodDecalSample decals[256];
-		const int decalCount = (count > 0 && dt > 1e-5f) ? ReadBloodDecals(decals, 256) : 0;
+		const int decalCount = anyNeedsDecalColor ? ReadBloodDecals(decals, 256) : 0;
 
-		std::unordered_map<UInt32, const RawActor*> actorById;
-		actorById.reserve((size_t)count);
+		static std::unordered_map<UInt32, const RawActor*> actorById;
+		actorById.clear();
+		if (actorById.bucket_count() < (size_t)count) actorById.reserve((size_t)count);
 		for (int i = 0; i < count; i++) actorById[actors[i].refID] = &actors[i];
 
 		const float maxDistSq = maxDist * maxDist;
@@ -2518,7 +2610,7 @@ namespace BloodFluid {
 						colourFrom = "the colour remembered for its kind";
 					}
 				}
-				if (a.bleeds && a.lifeState != 0 && decalCount > 0) {
+				if (!b.hasBloodColor && a.bleeds && a.lifeState != 0 && decalCount > 0) {
 					// UNOFFICIAL 2026-12-09 (decal colour): red blood takes the game's decal too (hue and level), not only non-red.
 					// A non-red decal still wins (as before: a green creature finds its own); a red one is taken only by an actor whose
 					// blood is red so far and that is not an insect, so a neighbour's red decal never turns green blood red.
@@ -2740,7 +2832,7 @@ namespace BloodFluid {
 				}
 			}
 			if (needNewPatch) {
-				b.patchSlot = AllocatePatch(a.spine[0], a.spine[1], a.groundZ, a.groundSlope[0], a.groundSlope[1], curSpaceKey, now, camPos, camFwd, true, b.bloodColor);
+				b.patchSlot = FindOrAllocPatchAt(a.spine[0], a.spine[1], a.groundZ, a.groundSlope[0], a.groundSlope[1], 18.0f, curSpaceKey, now, camPos, camFwd, true, b.bloodColor);
 			}
 			if (b.patchSlot < 0) continue;
 
@@ -2821,7 +2913,7 @@ namespace BloodFluid {
 		}
 
 		// Update active 3D pulsing arterial geysers & feed floor landing patches
-		const bool geyserDebug = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "GeyserDebug") != 0;
+		const bool geyserDebug = cfg.geyserDebug;
 		for (auto it = Geysers.begin(); it != Geysers.end();) {
 			const double ageD = now - it->startAt;
 			if (!geysersOn || geyserStr <= 0.05f || ageD >= it->duration || ageD < 0.0) {
@@ -3164,92 +3256,97 @@ namespace BloodFluid {
 		}
 
 		// Step ballistic total-gib blood blobs and gradually ooze fluid puddles where each blob strikes the ground
-		for (auto it = BloodBlobs.begin(); it != BloodBlobs.end();) {
-			if (!gibBurstsOn || it->spaceKey != curSpaceKey || now < it->bornAt) {
-				it = BloodBlobs.erase(it);
+		for (size_t bi = 0; bi < BloodBlobs.size();) {
+			BloodBlobState& blob = BloodBlobs[bi];
+			auto removeBlob = [&]() {
+				BloodBlobs[bi] = BloodBlobs.back();
+				BloodBlobs.pop_back();
+			};
+			if (!gibBurstsOn || blob.spaceKey != curSpaceKey || now < blob.bornAt) {
+				removeBlob();
 				continue;
 			}
-			if (it->landedAt < 0.0) {
-				if ((now - it->bornAt) > 3.5) {
-					it = BloodBlobs.erase(it);
+			if (blob.landedAt < 0.0) {
+				if ((now - blob.bornAt) > 3.5) {
+					removeBlob();
 					continue;
 				}
 				if (dt > 1e-4f && dt < 0.25f) {
-					it->vel[2] += kGravityZ * dt;
-					it->pos[0] += it->vel[0] * dt;
-					it->pos[1] += it->vel[1] * dt;
-					it->pos[2] += it->vel[2] * dt;
-					const float slopeOff = std::clamp(it->slopeX * (it->pos[0] - it->refX) + it->slopeY * (it->pos[1] - it->refY), -18.0f, 10.0f);
-					const float floorZ = it->groundZ + slopeOff;
-					if (it->pos[2] <= floorZ && it->vel[2] < 0.0f) {
-						if (it->addSpatter) {
-							const float hSpd = sqrtf(it->vel[0] * it->vel[0] + it->vel[1] * it->vel[1]);
+					blob.vel[2] += kGravityZ * dt;
+					blob.pos[0] += blob.vel[0] * dt;
+					blob.pos[1] += blob.vel[1] * dt;
+					blob.pos[2] += blob.vel[2] * dt;
+					const float slopeOff = std::clamp(blob.slopeX * (blob.pos[0] - blob.refX) + blob.slopeY * (blob.pos[1] - blob.refY), -18.0f, 10.0f);
+					const float floorZ = blob.groundZ + slopeOff;
+					if (blob.pos[2] <= floorZ && blob.vel[2] < 0.0f) {
+						if (blob.addSpatter) {
+							const float hSpd = sqrtf(blob.vel[0] * blob.vel[0] + blob.vel[1] * blob.vel[1]);
 							SplatState fs = {};
-							fs.ownerRefID = it->ownerRefID;
+							fs.ownerRefID = blob.ownerRefID;
 							fs.bornAt = now;
 							fs.spaceKey = curSpaceKey;
-							fs.origin[0] = it->pos[0];
-							fs.origin[1] = it->pos[1];
+							fs.origin[0] = blob.pos[0];
+							fs.origin[1] = blob.pos[1];
 							fs.origin[2] = floorZ;
 							if (hSpd > 2.0f) {
-								fs.dir[0] = it->vel[0] / hSpd;
-								fs.dir[1] = it->vel[1] / hSpd;
+								fs.dir[0] = blob.vel[0] / hSpd;
+								fs.dir[1] = blob.vel[1] / hSpd;
 							} else {
-								const float ra = Hash01((UInt32)(it->seed * 173.0f)) * 6.28318f;
+								const float ra = Hash01((UInt32)(blob.seed * 173.0f)) * 6.28318f;
 								fs.dir[0] = cosf(ra); fs.dir[1] = sinf(ra);
 							}
 							fs.dir[2] = 0.0f;
 							const float rScale = outBMovie ? 1.15f : 1.0f;
-							fs.radius = (it->spatterOnly ? it->radius * 2.00f : it->radius * 1.15f) * rScale;
-							fs.reach = std::clamp(1.05f + hSpd / (fabsf(it->vel[2]) + 60.0f) * 1.15f, 1.05f, 2.55f);
-							fs.seed = it->seed;
-							fs.strength = it->spatterOnly ? 1.25f : 1.10f;
+							fs.radius = (blob.spatterOnly ? blob.radius * 2.00f : blob.radius * 1.15f) * rScale;
+							fs.reach = std::clamp(1.05f + hSpd / (fabsf(blob.vel[2]) + 60.0f) * 1.15f, 1.05f, 2.55f);
+							fs.seed = blob.seed;
+							fs.strength = blob.spatterOnly ? 1.25f : 1.10f;
 							fs.maxDrip = -1.0f; // floor spatter sentinel
-							CopyBloodColor(fs.color, it->color);
+							CopyBloodColor(fs.color, blob.color);
 							PushSplat(fs);
 						}
-						if (it->spatterOnly) {
-							it = BloodBlobs.erase(it);
+						if (blob.spatterOnly) {
+							removeBlob();
 							continue;
 						}
-						const int slot = FindOrAllocPatchAt(it->pos[0], it->pos[1], floorZ, it->slopeX, it->slopeY, 8.0f, curSpaceKey, now, camPos, camFwd, false, it->color);
+						const int slot = FindOrAllocPatchAt(blob.pos[0], blob.pos[1], floorZ, blob.slopeX, blob.slopeY, 8.0f, curSpaceKey, now, camPos, camFwd, false, blob.color);
 						if (slot < 0) {
-							it = BloodBlobs.erase(it);
+							removeBlob();
 							continue;
 						}
-						it->landedAt = now;
-						it->patchSlot = slot;
-						it->pos[2] = floorZ;
-						it->vel[0] = std::clamp(it->vel[0] * 0.14f, -18.0f, 18.0f);
-						it->vel[1] = std::clamp(it->vel[1] * 0.14f, -18.0f, 18.0f);
-						it->vel[2] = 0.0f;
-						it->spreadDur = std::clamp(0.75f + it->radius * 0.035f, 0.85f, 1.55f);
+						blob.landedAt = now;
+						blob.patchSlot = slot;
+						blob.pos[2] = floorZ;
+						blob.vel[0] = std::clamp(blob.vel[0] * 0.14f, -18.0f, 18.0f);
+						blob.vel[1] = std::clamp(blob.vel[1] * 0.14f, -18.0f, 18.0f);
+						blob.vel[2] = 0.0f;
+						blob.spreadDur = std::clamp(0.75f + blob.radius * 0.035f, 0.85f, 1.55f);
 						Patches[slot].lastEmitAt = now;
-						AddWetZone(it->pos[0], it->pos[1], floorZ, it->radius * 2.5f, now + dryTime * 0.85, slot, curSpaceKey, it->color);
+						AddWetZone(blob.pos[0], blob.pos[1], floorZ, blob.radius * 2.5f, now + dryTime * 0.85, slot, curSpaceKey, blob.color);
 					}
 				}
 			}
-			if (it->landedAt >= 0.0) {
-				const float landedAge = (float)(now - it->landedAt);
-				if (landedAge >= it->spreadDur || it->patchSlot < 0 || !Patches[it->patchSlot].active || Patches[it->patchSlot].spaceKey != curSpaceKey) {
-					it = BloodBlobs.erase(it);
+			if (blob.landedAt >= 0.0) {
+				const float landedAge = (float)(now - blob.landedAt);
+				if (landedAge >= blob.spreadDur || blob.patchSlot < 0 || !Patches[blob.patchSlot].active || Patches[blob.patchSlot].spaceKey != curSpaceKey) {
+					removeBlob();
 					continue;
 				}
 				if (dt > 1e-4f && dt < 0.25f && (int)outEmitters.size() < kMaxEmitters) {
-					const float u = std::clamp(landedAge / (std::max)(it->spreadDur, 0.1f), 0.0f, 1.0f);
+					const float u = std::clamp(landedAge / (std::max)(blob.spreadDur, 0.1f), 0.0f, 1.0f);
 					const float decay = (1.0f - u) * (1.0f - u);
-					Patches[it->patchSlot].lastEmitAt = now;
+					Patches[blob.patchSlot].lastEmitAt = now;
 					GpuEmitter be = {};
-					be.posRad[0] = it->pos[0]; be.posRad[1] = it->pos[1]; be.posRad[2] = it->pos[2];
-					be.posRad[3] = it->radius * (0.38f + 0.34f * u);
-					be.velRate[0] = it->vel[0] * (1.0f - u);
-					be.velRate[1] = it->vel[1] * (1.0f - u);
-					be.velRate[2] = (it->volume * 0.48f) * poolVol * decay;
-					be.velRate[3] = (float)it->patchSlot;
+					be.posRad[0] = blob.pos[0]; be.posRad[1] = blob.pos[1]; be.posRad[2] = blob.pos[2];
+					be.posRad[3] = blob.radius * (0.38f + 0.34f * u);
+					be.velRate[0] = blob.vel[0] * (1.0f - u);
+					be.velRate[1] = blob.vel[1] * (1.0f - u);
+					be.velRate[2] = (blob.volume * 0.48f) * poolVol * decay;
+					be.velRate[3] = (float)blob.patchSlot;
 					outEmitters.push_back(be);
 				}
 			}
-			++it;
+			bi++;
 		}
 
 		// Update dripping camera-lens droplets
@@ -3504,10 +3601,12 @@ namespace BloodFluid {
 	inline bool HideVanillaDecalsActive = false;
 
 	inline void SyncHideVanillaDecals() {
-		HideVanillaDecalsActive = TheSettingManager &&
-			!TheSettingManager->GameLoading &&
-			TheSettingManager->GetSettingI("Shaders.BloodFluid.Status", "Enabled") != 0 &&
-			TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "HideVanillaDecals") != 0;
+		if (!TheSettingManager || TheSettingManager->GameLoading) {
+			HideVanillaDecalsActive = false;
+			return;
+		}
+		const CachedSettings& cfg = RefreshCachedSettings();
+		HideVanillaDecalsActive = cfg.enabled && cfg.hideVanillaDecals;
 	}
 
 	inline const NiSourceTexture* ReadPassDecalTexture(void* pass, bool inDecalGroup) {
@@ -3664,10 +3763,11 @@ namespace BloodFluid {
 		if (!CapturedNormals::AlbedoTexture || !CapturedNormals::AlbedoSurface ||
 			!CapturedNormals::MaterialTexture || !CapturedNormals::MaterialSurface || !CapturedNormals::Texture) return;
 		if (!TheShaderManager || !TheRenderManager) return;
-		if (TheSettingManager->GetSettingI("Shaders.BloodFluid.Status", "Enabled") == 0) return;
+		const CachedSettings& cfg = RefreshCachedSettings();
+		if (!cfg.enabled) return;
 
-		const float strength = (std::max)(0.0f, TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "Strength"));
-		const int debugView = TheSettingManager->GetSettingI("Shaders.BloodFluid.Main", "DebugView");
+		const float strength = cfg.strength;
+		const int debugView = cfg.debugView;
 		if (strength <= 1.0e-4f && debugView == 0) return;
 
 		const double realNow = TheFrameRateManager ? TheFrameRateManager->Time : 0.0;
@@ -3757,13 +3857,18 @@ namespace BloodFluid {
 		};
 		const float* camFwd = (DeferredDepth::Ready() && _finite(DeferredDepth::Frame[2].x)) ? &DeferredDepth::Frame[2].x : nullptr;
 		const auto& gs = TheShaderManager->GameState;
-		const float maxDist = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "Distance"), 300.0f, 5000.0f);
+		const float maxDist = cfg.maxDist;
 
-		std::vector<int> activeSlots;
-		std::vector<GpuEmitter> emitters;
-		std::vector<GpuWake> wakes;
-		std::vector<GpuSplat> splats;
-		std::vector<GpuFootprint> footprints;
+		static std::vector<int> activeSlots;
+		static std::vector<GpuEmitter> emitters;
+		static std::vector<GpuWake> wakes;
+		static std::vector<GpuSplat> splats;
+		static std::vector<GpuFootprint> footprints;
+		activeSlots.clear();
+		emitters.clear();
+		wakes.clear();
+		splats.clear();
+		footprints.clear();
 		bool bMovie = false;
 		float poolVol = 1.0f;
 		UpdateSimulation(now, dt, camPos, camFwd, gs.isExterior, maxDist, activeSlots, emitters, wakes,
@@ -3868,7 +3973,12 @@ namespace BloodFluid {
 			: 1.0f;
 		if (gs.isExterior) {
 			const D3DXVECTOR4& sd = TheShaderManager->ShaderConst.SunDir;
-			PendingJets.sunDir[0] = sd.x; PendingJets.sunDir[1] = sd.y; PendingJets.sunDir[2] = sd.z; PendingJets.sunDir[3] = 1.0f;
+			const float sdLenSq = sd.x * sd.x + sd.y * sd.y + sd.z * sd.z;
+			if (sdLenSq > 1.0e-5f) {
+				PendingJets.sunDir[0] = sd.x; PendingJets.sunDir[1] = sd.y; PendingJets.sunDir[2] = sd.z; PendingJets.sunDir[3] = 1.0f;
+			} else {
+				PendingJets.sunDir[2] = 1.0f; PendingJets.sunDir[3] = 0.0f;
+			}
 			const D3DXVECTOR4& sc = TheShaderManager->ShaderConst.sunColor;
 			D3DXVECTOR3 sunLin = RtLightUnits::DecodeColor(sc.x, sc.y, sc.z, RtLightUnits::LightScale());
 			if (pbrData[2] > 0.01f) {
@@ -3941,8 +4051,9 @@ namespace BloodFluid {
 				copyConst(linScales, "TESR_LinearScales", sizeof(linScales));
 				const float linScaleLight = linScales[0] > 0.01f ? linScales[0] : 1.0f;
 				struct ScoredLamp { float score; const ManyLamps::ActiveLamp* lamp; };
-				std::vector<ScoredLamp> scored;
-				scored.reserve(lampSrc.size());
+				static std::vector<ScoredLamp> scored;
+				scored.clear();
+				if (scored.capacity() < lampSrc.size()) scored.reserve(lampSrc.size());
 				for (const ManyLamps::ActiveLamp& L : lampSrc) {
 					if (L.reach <= 1.0f) continue;
 					const float lum = 0.2126f * L.colour[0] + 0.7152f * L.colour[1] + 0.0722f * L.colour[2];
@@ -4109,9 +4220,9 @@ namespace BloodFluid {
 
 			if (simCount > 0 && dt > 1e-4f) {
 				SimConstants simCb = {};
-				const float spreadSpeed = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "SpreadSpeed"), 0.1f, 4.0f) * (bMovie ? 1.35f : 1.0f);
-				const float viscosity = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "Viscosity"), 0.2f, 4.0f);
-				const float dryTime = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "DryTime"), 15.0f, 300.0f);
+				const float spreadSpeed = cfg.spreadSpeedRaw * (bMovie ? 1.35f : 1.0f);
+				const float viscosity = cfg.viscosity;
+				const float dryTime = cfg.dryTime;
 
 				simCb.simParams[0] = (std::min)(dt, 0.05f) / 2.0f;
 				simCb.simParams[1] = spreadSpeed * 38.0f;
@@ -4168,8 +4279,8 @@ namespace BloodFluid {
 			IDirect3DBaseTexture9* spatterAtlas = TheTextureManager
 				? TheTextureManager->GetFileTexture("Data\\Textures\\Effects\\BloodSpatterAtlas.dds", TextureRecord::TextureRecordType::PlanarBuffer)
 				: nullptr;
-			const float meniscus = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "Meniscus"), 0.0f, 3.0f);
-			const float dryTime = std::clamp(TheSettingManager->GetSettingF("Shaders.BloodFluid.Main", "DryTime"), 15.0f, 300.0f);
+			const float meniscus = cfg.meniscus;
+			const float dryTime = cfg.dryTime;
 			appCb.params[0] = strength;
 			appCb.params[1] = meniscus;
 			appCb.params[2] = maxDist * 0.72f;
@@ -4203,7 +4314,7 @@ namespace BloodFluid {
 			if (SUCCEEDED(ext->UpdateBuffer(ApplyUbo, 0, sizeof(appCb), &appCb))) {
 				const bool hasPayload = CapturedNormals::PayloadCompiled && CapturedNormals::MaterialPayloadSurface != nullptr && CapturedNormals::PayloadDrawn;
 				if (!CapturedNormals::PayloadDummySurf && !hasPayload) {
-					d->CreateRenderTarget(1, 1, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &CapturedNormals::PayloadDummySurf, NULL);
+					d->CreateRenderTarget(1, 1, D3DFMT_A8B8G8R8, D3DMULTISAMPLE_NONE, 0, FALSE, &CapturedNormals::PayloadDummySurf, NULL);
 				}
 				IDirect3DSurface9* payloadBind = hasPayload ? CapturedNormals::MaterialPayloadSurface : CapturedNormals::PayloadDummySurf;
 				NVR_EXT_RESOURCE_BINDING bindings[] = {

@@ -274,7 +274,8 @@ bool GBufferRecordAt(float2 uv) {
 	float z = readDepthLod(uv);
 	[branch] if (c.a <= 0.99 || z >= farZ * 0.99) return false;
 	float d = length(ViewPosition(uv, z));
-	return abs(c.b - d) <= d * TESR_ReflectionsGBuffer.y + TESR_ReflectionsGBuffer.z;
+	float distTol = c.b > d ? (d * 0.0012f + 0.04f) : (d * 0.004f + 0.20f);
+	return abs(c.b - d) <= distTol;
 }
 float4 GBufferMaterial(float2 uv) {
 	float4 m = tex2Dlod(NVR_ReflectionsMaterial, float4(uv, 0, 0));

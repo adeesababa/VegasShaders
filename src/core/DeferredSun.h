@@ -218,7 +218,7 @@ namespace DeferredSun {
 		UInt32 revision = 0;
 		bool enabled = false, shadows = true, landCrackShadow = true, authoredHighlight = true;
 		bool matchSunDisc = false, highlightFade = true, specFadeLive = true, grassShadowFix = false;
-		bool physicalSun = true, physicalSunArc = true, sssEnabled = true;
+		bool physicalSun = true, physicalSunArc = true, sssEnabled = true, pbrV2 = false;
 		int debugView = 0, nvrDxvkDeferred = 1, smithMode = 0, realSunPath = 0;
 		float sunSheen = 0.0f, sunSheenRoughness = 0.78f;
 		bool shadowDetailEnabled = true;
@@ -253,6 +253,7 @@ namespace DeferredSun {
 			gSettings.grassShadowFix = TheSettingManager->GetSettingI("Shaders.Grass.Main", "ShadowFix") != 0;
 			gSettings.nvrDxvkDeferred = TheSettingManager->GetSettingI("Main.Main.Performance", "NvrDxvkDeferred");
 			gSettings.smithMode = TheSettingManager->GetSettingI("Shaders.PBR.Main", "SmithCorrelated");
+			gSettings.pbrV2 = TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0;
 			gSettings.sssEnabled = TheSettingManager->GetSettingI("Shaders.ShadowsExteriors.ScreenSpace", "Enabled") != 0;
 			const char* kShadowDetailSection = "Shaders.PBR.ShadowDetail";
 			{
@@ -527,7 +528,7 @@ namespace DeferredSun {
 	// Eliminates saving/restoring 224 pixel constants, 208 sampler states, 15 render states, DeferredFog::FrameCopy,
 	// and DEPTH output while supporting both full resolution and RenderScale < 1.0 natively.
 	inline bool TryApplyCompute(IDirect3DDevice9* d, IDirect3DSurface9* target, const D3DSURFACE_DESC& t, bool linearDepth, const NiDirectionalLight* sun) {
-		if (!ComputeEligible(true) || (!LinearScene::Linear && !Vm.on && DebugView != 0)) return false;
+		if (!ComputeEligible(true) || !(LinearScene::Linear || Vm.on)) return false;
 		const CachedSettings& cfg = SyncSettings();
 		// Storage image RMW requires single-sample FP16 (identity RGBA swizzle in DXVK NVR ext)
 		if (t.Format != D3DFMT_A16B16G16R16F || t.MultiSampleType != D3DMULTISAMPLE_NONE) return false;
@@ -793,8 +794,8 @@ namespace DeferredSun {
 		cb.dsCtrl[3] = FoliageCompiled && cfg.grassShadowFix ? 2.0f : 1.0f;
 		cb.dsDepth[0] = Vm.on ? Vm.depth[0] : proj._33;
 		cb.dsDepth[1] = Vm.on ? Vm.depth[1] : proj._43;
-		cb.dsDepth[2] = 0.004f;
-		cb.dsDepth[3] = 0.25f;
+		cb.dsDepth[2] = 0.0012f;
+		cb.dsDepth[3] = 0.04f;
 
 		const UInt32 frameNow = (UInt32)TheFrameRateManager->FrameNumber;
 		const bool landFresh = LandLight::ReadFrame && frameNow - LandLight::ReadFrame <= 4;
@@ -862,7 +863,7 @@ namespace DeferredSun {
 			if (crossFadeActive) flags |= 1u << 23u; // UNOFFICIAL 2026-11-27 SunFadeDeferred in compute
 			if (Vm.on) flags |= 1u << 24u;
 			// UNOFFICIAL 2026-12-01 PBR v2 ([Shaders.PBR.Main] PbrV2, live): kFlagPbrV2.
-			if (TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0) flags |= 1u << 25u;
+			if (cfg.pbrV2) flags |= 1u << 25u;
 		}
 		if (filmTex) flags |= 1u << 27u;	// kFlagWetFilm
 		if (sheenPuddleGate) flags |= 1u << 28u;	// kFlagSheenPuddleGate
@@ -1220,11 +1221,11 @@ namespace DeferredSun {
 			  // (2026-11-16 fast-restart) the clouds' strength for the foliage records' pixels (ForwardShadows on; 0 off), -1 = PlantShadows off
 			  sunColor[2], foliageW },
 			// w (2026-11-14, read only by the foliage branch, FD_FOLIAGE): 2 = [Shaders.Grass.Main] ShadowFix (the grass's lookup takes the world's up)
-			{ (float)DebugView, linearDepth ? 1.0f : 0.0f, Shadows ? 1.0f : 0.0f, FoliageCompiled && TheSettingManager->GetSettingI("Shaders.Grass.Main", "ShadowFix") ? 2.0f : 1.0f },
-			{ proj._33, proj._43, 0.01f, 2.0f } };
+			{ (float)DebugView, linearDepth ? 1.0f : 0.0f, Shadows ? 1.0f : 0.0f, FoliageCompiled && SyncSettings().grassShadowFix ? 2.0f : 1.0f },
+			{ proj._33, proj._43, 0.0012f, 0.04f } };
 		d->SetPixelShaderConstantF(6, own[0], 4);
 		if (Vm.on) {	// UNOFFICIAL 2026-11-15 DeferredFirstPerson: the first-person camera, its depth terms, the view model's sun map
-			const float depthVm[4] = { Vm.depth[0], Vm.depth[1], 0.01f, 2.0f };
+			const float depthVm[4] = { Vm.depth[0], Vm.depth[1], 0.0012f, 0.04f };
 			d->SetPixelShaderConstantF(0, &Vm.frame[0][0], 6);
 			d->SetPixelShaderConstantF(9, depthVm, 1);
 			d->SetPixelShaderConstantF(206, &Vm.charM[0][0], 4);

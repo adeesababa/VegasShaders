@@ -3,6 +3,7 @@
 // added the Sharpness and MipBias settings (fork commit a2a2333a). Off by default ([Shaders.TAA.Status] Enabled = false).
 
 #include <algorithm>
+#include <cmath>
 
 #include "TAA.h"
 #include "../../core/DxvkCompute.h"	// UNOFFICIAL 2026-10-25 (NVR DXVK)
@@ -115,6 +116,11 @@ void TAAEffect::UpdateSettings() {
 	{
 		static int loggedUpscaler = -1; static float loggedScale = -1.0f; static bool loggedEnabled = false;
 		if (FSRSettings.Upscaler != loggedUpscaler || FSRSettings.RenderScale != loggedScale || FSRSettings.Enabled != loggedEnabled) {
+			if (loggedUpscaler >= 0 && (FSRSettings.Upscaler != loggedUpscaler || fabsf(FSRSettings.RenderScale - loggedScale) > 1e-4f)) {
+				Up.Failed = false;
+				Up.FullDrawnInARow = 0u;
+				ResetRenderScaleGuard();
+			}
 			const char* upscalerLabel = !FSRSettings.Enabled ? "TAA's own resolve" :
 				FSRSettings.Upscaler == 1 ? "DLSS (helper; FSR 3.1 while it cannot run)" :
 				FSRSettings.Upscaler == 2 ? "FSR 3.1" : "Fast TSR";

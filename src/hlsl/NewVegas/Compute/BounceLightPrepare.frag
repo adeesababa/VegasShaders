@@ -14,7 +14,19 @@ layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 o_color;
 
 vec3 NormalLod(vec2 coord) {
-    return normalize(POINT_LOD(t_normals, coord).xyz * 2.0 - 1.0);
+    vec3 raw = POINT_LOD(t_normals, coord).xyz * 2.0 - 1.0;
+    float len2 = dot(raw, raw);
+    return len2 > 1.0e-10 ? raw * inversesqrt(len2) : vec3(0.0, 0.0, -1.0);
+}
+
+vec4 PackPrep(float linear01, vec3 normal, vec3 light) {
+    float d = (isnan(linear01) || isinf(linear01)) ? 1.0 : clamp(linear01, 0.0, 1.0);
+    vec3 n = (any(isnan(normal)) || any(isinf(normal))) ? vec3(0.0, 0.0, -1.0) : normal;
+    vec3 c = vec3(
+        (isnan(light.r) || isinf(light.r)) ? 0.0 : clamp(light.r, 0.0, 1.0),
+        (isnan(light.g) || isinf(light.g)) ? 0.0 : clamp(light.g, 0.0, 1.0),
+        (isnan(light.b) || isinf(light.b)) ? 0.0 : clamp(light.b, 0.0, 1.0));
+    return vec4(d, Pack2(OctEncode(n)), Pack2(sqrt(c.rg)), c.b);
 }
 
 void main() {
@@ -24,14 +36,14 @@ void main() {
     if (pc.pass_.x <= 0.5) {
         // Prepare. Capped so small bright glints (specular highlights, lamps) do not spray light around.
         vec3 light = min(linearize(LINEAR_LOD(t_source, ruv).rgb), vec3(1.0));
-        o_color = vec4(linear01, Pack2(OctEncode(normal)), Pack2(sqrt(light.rg)), light.b);
+        o_color = PackPrep(linear01, normal, light);
         return;
     }
     // PreparePlus: the bounce light this surface showed last frame is light it sends on as well.
     vec3 scene = linearize(LINEAR_LOD(t_source, ruv).rgb);
     vec3 light = min(scene, vec3(1.0));
     if (cb.bounceTemporal.y > 0.0) {
-        vec3 position = PositionFromLinear(uv, linear01);
+        vec3 position = PositionFromLinear(ruv * cb.renderScale.zw, linear01);
         vec3 last;
         float found = HistoryAt(t_history, LastFrame(position), DepthTolerance(position, normal), last);
         if (found > 0.0) {
@@ -40,5 +52,5 @@ void main() {
             light = min(light + (cb.bounceTemporal.y * saturate(found * 2.0) * Strength * 0.6 / peak) * last * scene, vec3(1.0));
         }
     }
-    o_color = vec4(linear01, Pack2(OctEncode(normal)), Pack2(sqrt(light.rg)), light.b);
+    o_color = PackPrep(linear01, normal, light);
 }

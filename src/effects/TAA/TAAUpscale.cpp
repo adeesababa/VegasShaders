@@ -58,6 +58,8 @@ namespace {
 	UInt32 V1DroppedInARow = 0;
 	bool GuardV2Off = false;
 	bool GuardNativeOnly = false;
+	const TESObjectCELL* GuardNativeCell = nullptr;
+	UInt32 GuardNativeCellTrips = 0u;
 
 	enum UpscaleSkipReason {
 		SkipSecondWorld, SkipTaaOff, SkipGame, SkipFailed, SkipExtension, SkipResz, SkipPipBoy, SkipCamera, SkipPort, SkipScissor,
@@ -271,19 +273,40 @@ namespace {
 
 	static const TESObjectCELL* sLastPlayerCell = nullptr;
 	static UInt32 sCellTransitionFrames = 0u;
+	static UInt32 sGuardQuietFrames = 0u;
 	static UInt32 sCellTransitionSeenFrame = 0xFFFFFFFFu;
+	static bool sWasLoading = false;
 
 	void UpdateCellTransitionGuard() {
 		const UInt32 frame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0u;
 		if (frame == sCellTransitionSeenFrame) return;
 		sCellTransitionSeenFrame = frame;
 		const TESObjectCELL* curCell = Player ? Player->parentCell : nullptr;
-		if (curCell != sLastPlayerCell) {
+		const bool loading = InterfaceManager && InterfaceManager->IsActive(Menu::kMenuType_Loading);
+		const bool gameCut = TheShaderManager && (TheShaderManager->GameState.isCameraCut || TheShaderManager->GameState.isCellChanged);
+		const bool cellChanged = curCell != sLastPlayerCell;
+		const bool loadTransition = loading != sWasLoading;
+		if (cellChanged) {
 			sLastPlayerCell = curCell;
 			sCellTransitionFrames = 5u;
+			if (GuardNativeOnly && curCell && curCell != GuardNativeCell && GuardNativeCellTrips < 3u) {
+				GuardNativeOnly = false;
+				GuardV2Off = false;
+				V2Off = false;
+				DroppedInARow = 0;
+				EarlyFlushInARow = 0;
+				V1DroppedInARow = 0;
+				Logger::Log("UNOFFICIAL RenderScaleGuard: player entered a new cell; clearing location-specific native 1.0x fallback (trip %u/3) to retry RenderScale.", GuardNativeCellTrips);
+			}
 		} else if (sCellTransitionFrames > 0u) {
 			sCellTransitionFrames--;
 		}
+		if (loading || loadTransition || cellChanged || gameCut) {
+			sGuardQuietFrames = 60u;
+		} else if (sGuardQuietFrames > 0u) {
+			sGuardQuietFrames--;
+		}
+		sWasLoading = loading;
 	}
 
 	bool IsGuardTransientFrame() {
@@ -293,8 +316,8 @@ namespace {
 		if (!fg || (GetWindowThreadProcessId(fg, &fgPid), fgPid != GetCurrentProcessId()) || IsIconic(fg))
 			return true;
 		if (!Player || !Player->parentCell) return true;
-		if (sCellTransitionFrames > 0u) return true;
-		if (TheShaderManager && TheShaderManager->GameState.OverlayIsOn && TESMain::IsMenuBackgroundReady()) return true;
+		if (sCellTransitionFrames > 0u || sGuardQuietFrames > 0u) return true;
+		if (TESMain::IsMenuBackgroundReady()) return true;
 		if (!InterfaceManager || !InterfaceManager->IsActive(Menu::kMenuType_None)) return true;
 		if (TheShaderManager && TheShaderManager->GameState.OverlayIsOn) return true;
 		return false;
@@ -323,18 +346,26 @@ void TAAEffect::ForceRenderScaleV1(const char* reason) {
 void TAAEffect::ForceRenderScaleNative(const char* reason) {
 	if (GuardNativeOnly) return;
 	GuardNativeOnly = true;
+	GuardNativeCell = Player ? Player->parentCell : nullptr;
+	GuardNativeCellTrips++;
 	const char* why = (reason && reason[0]) ? reason : "corner-box mismatch persisted in v1";
-	Logger::Log("[WARN] UNOFFICIAL RenderScaleGuard: forcing native resolution (1.0x) for this session: %s", why);
+	Logger::Log("[WARN] UNOFFICIAL RenderScaleGuard: forcing native resolution (1.0x) (trip %u/3): %s", GuardNativeCellTrips, why);
 	InstallCheck::Replace(InstallCheck::Level::Warning, "renderscale",
 		std::string("RenderScale disabled for this session (running at native 1.0x): ") + why,
 		"A RenderScale sub-rect mismatch persisted, so Vegas Shaders switched to native resolution (DLAA / FSR Native AA). Check Help > Install check for conflicting plugins and share the log if this happens with no post-process plugins.");
 }
 
 void TAAEffect::ResetRenderScaleGuard() {
+	V2Off = false;
+	DroppedInARow = 0;
 	GuardV2Off = false;
 	GuardNativeOnly = false;
+	GuardNativeCell = nullptr;
+	GuardNativeCellTrips = 0u;
 	EarlyFlushInARow = 0;
 	V1DroppedInARow = 0;
+	if (TAAEffect* taa = TheShaderManager ? TheShaderManager->Effects.TAA : nullptr)
+		taa->Up.FullDrawnInARow = 0u;
 }
 
 bool TAAEffect::RenderScaleGuardInfo(UINT& renderW, UINT& renderH, UINT& screenW, UINT& screenH, bool& isV2, float& scale, const char*& upscalerName) {
@@ -439,6 +470,13 @@ void TAAEffect::NoteDoFDepthDraw() {
 	target->Release();
 }
 
+void TAAEffect::NoteGpuWorldDraw(UINT width, UINT height) {
+	TAAEffect* taa = TheShaderManager ? TheShaderManager->Effects.TAA : nullptr;
+	if (!taa || !taa->Up.Active) return;
+	if (width == taa->Up.RenderWidth && height == taa->Up.RenderHeight)
+		taa->Up.DrawsSmall++;
+}
+
 void TAAEffect::NoteWorldDraw(bool firstPerson) {
 	if (IsInVanillaDoFDepthPass()) {
 		NoteDoFDepthDraw();
@@ -487,7 +525,8 @@ void TAAEffect::NoteWorldDraw(bool firstPerson) {
 		D3DVIEWPORT9 render = port;
 		render.Width = up.RenderWidth;
 		render.Height = up.RenderHeight;
-		TheRenderManager->device->SetViewport(&render);
+		if (SUCCEEDED(TheRenderManager->device->SetViewport(&render)))
+			up.DrawsSmall++;
 	}
 	else up.DrawsOther++;
 }
@@ -573,6 +612,7 @@ bool TAAEffect::UpscaleBegin(bool firstWorld) {
 	Up.Upscaled = false;
 	Up.SkippedTempThisFrame = false;
 	if (!FSRSettings.Enabled || FSRSettings.RenderScale >= 0.999f) { Up.HistoryValid = false; return false; }
+	UpdateCellTransitionGuard();
 	if (GuardNativeOnly) { Up.HistoryValid = false; return false; }
 	auto skip = [this](int reason) {
 		if (FSRSettings.RenderScale < 0.999f && !Up.Failed && !GuardNativeOnly &&
@@ -582,7 +622,6 @@ bool TAAEffect::UpscaleBegin(bool firstWorld) {
 		UpscaleSkip(reason);
 		return false;
 	};
-	UpdateCellTransitionGuard();
 	if (!Enabled || !Effect || !ShouldRender()) return skip(SkipTaaOff);
 	if (!TheSettingManager->SettingsMain.Main.RenderEffects || !Player || !Player->parentCell || sCellTransitionFrames > 0u || TheShaderManager->GameState.OverlayIsOn) return skip(SkipGame);
 	if (Up.Failed) return skip(SkipFailed);
@@ -872,10 +911,10 @@ bool TAAEffect::UpscaleRun(IDirect3DDevice9* Device, bool resolveDepth, bool has
 			CapturedNormals::MaterialData.x > 0.5f ? CapturedNormals::MaterialTexture : nullptr);	// 2026-12-08: + grass (ReactiveMask.h)
 	}
 
-	// Fast Compute TSR path when Upscaler == 0 (never hijacked into FSR 3.1)
+	// Fast Compute TSR path when Upscaler == 0 (never hijacked into FSR 3.1 unless TSR permanently fails or DebugView 3 needs motion)
 	if (FSRSettings.Upscaler == 0) {
-		if ((FSRSettings.DebugView == 1 || FSRSettings.DebugView == 2) && Settings.DebugView == 0) {
-			if (!UpscaleComposite(Device, nullptr)) { fail("the composite pass failed"); return false; }
+		auto bilinearFrame = [this, Device, renderWidth, renderHeight]() -> bool {
+			if (!UpscaleComposite(Device, nullptr)) return false;
 			Up.PrevView = TheRenderManager->viewMatrix;
 			Up.PrevProjection = D3DXVECTOR4(TheRenderManager->projMatrix._11, TheRenderManager->projMatrix._22, 0.0f, 0.0f);
 			Up.PrevCameraPosition = TheRenderManager->CameraPosition;
@@ -885,6 +924,10 @@ bool TAAEffect::UpscaleRun(IDirect3DDevice9* Device, bool resolveDepth, bool has
 			Up.HistoryValid = false;
 			Up.JitterIndex = (Up.JitterIndex + 1) % (std::max)(1, (int)Up.JitterPhases);
 			Up.Upscaled = true;
+			return true;
+		};
+		if ((FSRSettings.DebugView == 1 || FSRSettings.DebugView == 2) && Settings.DebugView == 0) {
+			if (!bilinearFrame()) { fail("the composite pass failed"); return false; }
 			return true;
 		}
 		if (FSRSettings.DebugView == 0 && Settings.DebugView == 0 && Up.Hdr && TsrEnsure(Device, Up.Width, Up.Height)) {
@@ -1010,8 +1053,18 @@ bool TAAEffect::UpscaleRun(IDirect3DDevice9* Device, bool resolveDepth, bool has
 				Tsr.Failed = true;
 			}
 		}
-		fail("Fast TSR could not run this frame");
-		return false;
+		// Never permanently latch Up.Failed on transient per-frame !Up.Hdr or DebugView != 0:
+		// fall through to FSR 3.1 for DebugView 3 (needs motion) or permanent TSR failure, else clean per-frame bilinear composite.
+		if (FSRSettings.DebugView == 3 || (Tsr.Failed && !Upscaler::Fsr31()->Failed())) {
+			static bool tsrFallbackLogged = false;
+			if (Tsr.Failed && !tsrFallbackLogged) {
+				tsrFallbackLogged = true;
+				Logger::Log("[WARN] UNOFFICIAL RenderScale: Fast TSR compute failed; falling back to FSR 3.1.");
+			}
+		}
+		else {
+			return bilinearFrame();
+		}
 	}
 
 	// 3. FSR's inputs: camera motion vectors and FSR's depth from the world's depth buffer.
@@ -1215,7 +1268,8 @@ void TAAEffect::UpscaleDeferredEarly(IDirect3DSurface9* GameSurface, bool hasVie
 			if (FAILED(device->GetDepthStencilSurface(&oldDepth))) oldDepth = nullptr;
 			device->SetDepthStencilSurface(Up.DepthStencil);
 			TheRenderManager->ResolveDepthBuffer(TheTextureManager->DepthTexture);
-			if (hasViewModel && UpscaleComposite(device, nullptr, TheTextureManager->DepthTextureViewModel, false, ViewModelMotion::JitteredThisFrame())) {
+			if (hasViewModel && TheTextureManager->DepthTextureViewModel &&
+				UpscaleComposite(device, nullptr, TheTextureManager->DepthTextureViewModel, false, ViewModelMotion::JitteredThisFrame())) {
 				device->SetDepthStencilSurface(Up.DepthStencil);
 				TheRenderManager->ResolveDepthBuffer(TheTextureManager->DepthTextureViewModel);
 			}
@@ -1235,7 +1289,11 @@ void TAAEffect::UpscaleDeferredEarly(IDirect3DSurface9* GameSurface, bool hasVie
 		Logger::Log("[WARN] UNOFFICIAL RenderScaleGuard: mid-frame ImageSpaceManager::RenderEffect (id=%u, caller=%s, hasViewModel=%d) touched the world target while RenderScale v2 was pending; flushed upscale early.",
 			effectId, modName, hasViewModel ? 1 : 0);
 	}
-	if (IsGuardTransientFrame()) {
+	const char* baseMod = modName;
+	for (const char* p = modName; *p; ++p)
+		if (*p == '\\' || *p == '/') baseMod = p + 1;
+	const bool isGameExe = _stricmp(baseMod, "FalloutNV.exe") == 0;
+	if (isGameExe || IsGuardTransientFrame()) {
 		EarlyFlushInARow = 0;
 	}
 	else {
@@ -1304,7 +1362,7 @@ void TAAEffect::UpscaleAfterEffects(IDirect3DSurface9* GameSurface) {
 			if (FAILED(device->GetDepthStencilSurface(&oldDepth))) oldDepth = nullptr;
 			device->SetDepthStencilSurface(Up.DepthStencil);
 			TheRenderManager->ResolveDepthBuffer(TheTextureManager->DepthTexture);
-			if ((needVmDirect || needDepth || needNormals || reshade) &&
+			if ((needVmDirect || needDepth || needNormals || reshade) && TheTextureManager->DepthTextureViewModel &&
 				UpscaleComposite(device, nullptr, TheTextureManager->DepthTextureViewModel, false, ViewModelMotion::JitteredThisFrame())) {
 				device->SetDepthStencilSurface(Up.DepthStencil);
 				TheRenderManager->ResolveDepthBuffer(TheTextureManager->DepthTextureViewModel);
@@ -1333,6 +1391,7 @@ void TAAEffect::UpscaleAfterRayReconstruction(IDirect3DDevice9* Device, IDirect3
 	if (!Up.Deferred) return;
 	Up.Deferred = false;
 	DroppedInARow = 0;	// (this frame's upscale ran: RR's)
+	EarlyFlushInARow = 0;
 	RenderRect::End();
 	RenderRect::RescaleRegistered(Device);
 	RenderRect::RescaleGameSurfaces(Device);
@@ -1364,7 +1423,7 @@ void TAAEffect::UpscaleAfterRayReconstruction(IDirect3DDevice9* Device, IDirect3
 			if (UpscaleComposite(Device, nullptr, nullptr, false, true)) {
 				Device->SetDepthStencilSurface(Up.DepthStencil);
 				TheRenderManager->ResolveDepthBuffer(TheTextureManager->DepthTexture);
-				if ((needVmDirect || needDepth || needNormals || reshade) &&
+				if ((needVmDirect || needDepth || needNormals || reshade) && TheTextureManager->DepthTextureViewModel &&
 					UpscaleComposite(Device, nullptr, TheTextureManager->DepthTextureViewModel, false, ViewModelMotion::JitteredThisFrame())) {
 					Device->SetDepthStencilSurface(Up.DepthStencil);
 					TheRenderManager->ResolveDepthBuffer(TheTextureManager->DepthTextureViewModel);
@@ -1430,4 +1489,43 @@ void TAAEffect::UpscaleFinish(bool ok, bool v2) {
 
 void TAAEffect::TsrReleaseResources() {
 	TsrRelease();
+}
+
+void TAAEffect::ReleaseUpscaleResources() {
+	TsrRelease();
+	Upscaler::Fsr31()->ReleaseResources();
+	Upscaler::Dlss()->ReleaseResources();
+	TAAEffect* taa = TheShaderManager ? TheShaderManager->Effects.TAA : nullptr;
+	if (!taa) return;
+	taa->UpscaleRestorePort();
+	taa->UpscaleReleaseTargets();
+	taa->Up.Active = false;
+	taa->Up.Deferred = false;
+	taa->Up.Upscaled = false;
+	taa->Up.AfterEffects = false;
+	taa->Up.HistoryValid = false;
+	RenderRect::End();
+	RenderScaleConstant = D3DXVECTOR4(1.0f, 1.0f, 1.0f, 1.0f);
+	FSRTexture* upTex[] = { &taa->Up.Input, &taa->Up.Motion, &taa->Up.Depth };
+	for (FSRTexture* t : upTex) {
+		if (t->Surface) { t->Surface->Release(); t->Surface = nullptr; }
+		if (t->Texture) { t->Texture->Release(); t->Texture = nullptr; }
+	}
+	taa->Up.InputFormat = D3DFMT_UNKNOWN;
+	if (taa->Up.CompositeStates) { taa->Up.CompositeStates->Release(); taa->Up.CompositeStates = nullptr; }
+	if (taa->Up.CompositePS) { taa->Up.CompositePS->Release(); taa->Up.CompositePS = nullptr; }
+	taa->Up.CompositeTried = false;
+	taa->FSRReleaseResources();
+	taa->NativeTaaReleaseResources();
+	taa->RRReleaseResources();
+	if (taa->Textures.ResolveSurface) { taa->Textures.ResolveSurface->Release(); taa->Textures.ResolveSurface = nullptr; }
+	if (taa->Textures.ResolveTexture) { taa->Textures.ResolveTexture->Release(); taa->Textures.ResolveTexture = nullptr; }
+	if (taa->Textures.HistorySurface) { taa->Textures.HistorySurface->Release(); taa->Textures.HistorySurface = nullptr; }
+	if (taa->Textures.HistoryTexture) { taa->Textures.HistoryTexture->Release(); taa->Textures.HistoryTexture = nullptr; }
+	taa->historyValid = false;
+	taa->texturesFailed = false;
+	taa->lastPathFSR = false;
+	taa->lastPathPreTonemap = false;
+	taa->preTonemapRanThisFrame = false;
+	taa->rrHistoryValid = false;
 }

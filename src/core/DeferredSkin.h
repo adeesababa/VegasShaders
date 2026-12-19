@@ -45,10 +45,21 @@ namespace DeferredSkin {
 
 	inline std::unordered_map<const void*, ShaderRecordPixel*> Records;	// NiD3DPixelShaderEx* -> its deferred skin record
 	inline std::unordered_set<IDirect3DPixelShader9*> Handles;
+	inline std::unordered_map<IDirect3DPixelShader9*, IDirect3DPixelShader9*> OwnedForwardBackups;
 	inline unsigned Loaded = 0, Refused = 0;
 	inline bool Live = false;
 	inline UInt32 LiveFrame = 0;
 	inline bool DrawnThisSpan = false;
+	inline UInt32 DrawnFrame = 0;
+
+	inline void ReleaseOwnedForwardBackups() {
+		for (auto& kv : OwnedForwardBackups) {
+			auto it = DeferredLamps::ForwardOf.find(kv.first);
+			if (it != DeferredLamps::ForwardOf.end() && it->second == kv.second) DeferredLamps::ForwardOf.erase(it);
+			if (kv.second) kv.second->Release();
+		}
+		OwnedForwardBackups.clear();
+	}
 	inline unsigned long long StatFrames = 0, StatBinds = 0, StatBlended = 0, StatFills = 0;
 
 	inline bool ComputeSssPreferred();	// (below)
@@ -106,8 +117,19 @@ namespace DeferredSkin {
 		DeferredRenderer::Pairs[record->ShaderHandle] = { record, forward && forward->ShaderHandle ? forward : nullptr, outdoor && outdoor->ShaderHandle ? outdoor : nullptr };
 		if (forward && forward->ShaderHandle) DeferredLamps::ForwardOf[record->ShaderHandle] = forward->ShaderHandle;
 		else if (standalone && shader->ShaderHandleBackup) {
-			((IDirect3DPixelShader9*)shader->ShaderHandleBackup)->AddRef();
-			DeferredLamps::ForwardOf[record->ShaderHandle] = (IDirect3DPixelShader9*)shader->ShaderHandleBackup;
+			IDirect3DPixelShader9* backup = (IDirect3DPixelShader9*)shader->ShaderHandleBackup;
+			auto prev = OwnedForwardBackups.find(record->ShaderHandle);
+			if (prev != OwnedForwardBackups.end()) {
+				if (prev->second != backup) {
+					if (prev->second) prev->second->Release();
+					backup->AddRef();
+					prev->second = backup;
+				}
+			} else {
+				backup->AddRef();
+				OwnedForwardBackups[record->ShaderHandle] = backup;
+			}
+			DeferredLamps::ForwardOf[record->ShaderHandle] = backup;
 		}
 		if (outdoor && outdoor->ShaderHandle) DeferredLamps::ForwardOfOutdoor[record->ShaderHandle] = outdoor->ShaderHandle;
 		// a lighting-free record's binds open DeferredSun's pass for the span (mode 2; DeferredSun::OnBind counts this set)
@@ -127,6 +149,7 @@ namespace DeferredSkin {
 	inline void Refresh() {
 		if (LiveFrame == DeferredRenderer::FrameId) return;
 		LiveFrame = DeferredRenderer::FrameId;
+		DrawnThisSpan = false;
 		// (+ the skin lamp pass loaded: the lamp pass compiled with FD_SKIN leaves the deferred skin's pixels to it)
 		// (2026-11-16 fd-fwdgroups) + [Main.Main.Quality] DeferredSkinLive (live, test only, default true): the one-launch A/B for the bench, the
 		// skin forward vs deferred with everything else deferred in both halves
@@ -153,6 +176,7 @@ namespace DeferredSkin {
 		if (DeferredRenderer::BlendedNow) { StatBlended++; return nullptr; }
 		StatBinds++;
 		DrawnThisSpan = true;
+		DrawnFrame = DeferredRenderer::FrameId;
 		return found->second;
 	}
 
@@ -214,7 +238,16 @@ namespace DeferredSkin {
 		FillFailed = false;
 		SpecThisFrame = false;
 		DrawnThisSpan = false;
+		DrawnFrame = 0;
 		DeferredLamps::SkinSpecSurface = nullptr;
+	}
+
+	inline void Clear() {
+		ReleaseResources();
+		ReleaseOwnedForwardBackups();
+		Records.clear();
+		Handles.clear();
+		Loaded = Refused = 0;
 	}
 
 	// A render target texture of the frame's size and format (made again when either changes).
@@ -308,7 +341,8 @@ namespace DeferredSkin {
 	inline void BeforePasses(IDirect3DDevice9* d) {
 		DeferredLamps::SkinSpecSurface = nullptr;
 		SpecThisFrame = false;
-		if (!DrawnThisSpan || SssMode() != 2) return;
+		if (!DrawnThisSpan || DrawnFrame != DeferredRenderer::FrameId) { DrawnThisSpan = false; return; }
+		if (SssMode() != 2) return;
 		IDirect3DSurface9* target = nullptr;
 		d->GetRenderTarget(0, &target);
 		if (!target) return;
@@ -551,7 +585,7 @@ namespace DeferredSkin {
 	// blurSurface / albedoSurface: the effect's draw surfaces; frameLinear: the frame holds linear light now (LinearScene), gamma: its decode.
 	// The share: 0 in v1; with v2's highlight target, enc(frame) - enc(frame - highlights x keep), as the forward skin record writes it.
 	// True = filled (the blur then has skin to take this frame).
-	struct ComputeFillPush { int rect[4]; float params[4]; };
+	struct ComputeFillPush { int rect[4]; float params[4]; float depthView[4]; float depthOrigin[4]; };
 
 	inline bool TryFillBlurCompute(IDirect3DDevice9* d, IDirect3DSurface9* target, const D3DSURFACE_DESC& t,
 		IDirect3DSurface9* blurSurface, IDirect3DSurface9* albedoSurface, float gamma, bool frameLinear, const RECT* bounds) {
@@ -567,6 +601,7 @@ namespace DeferredSkin {
 				{ 1, 3, NVR_EXT_BIND_STORAGE_IMAGE,  3, NVR_EXT_VIEW_2D, FALSE, 0 },
 				{ 1, 4, NVR_EXT_BIND_STORAGE_IMAGE,  4, NVR_EXT_VIEW_2D, TRUE,  0 },
 				{ 1, 5, NVR_EXT_BIND_STORAGE_IMAGE,  5, NVR_EXT_VIEW_2D, TRUE,  0 },
+				{ 1, 6, NVR_EXT_BIND_SAMPLED_IMAGE,  6, NVR_EXT_VIEW_2D, FALSE, 0 },
 			};
 			ComputeFillPipeline = DxvkCompute::CreatePipeline("DeferredSkinFill", kFillBindings, _countof(kFillBindings), sizeof(ComputeFillPush), false);
 			if (!ComputeFillPipeline) {
@@ -598,7 +633,10 @@ namespace DeferredSkin {
 		}
 		if (rx1 <= rx0 || ry1 <= ry0) return true; // Empty rect: ClearTarget already zeroed targets
 
+		const bool linearZ = DeferredDepth::LinearReady() && DeferredDepth::LinearTexture != nullptr &&
+			TheRenderManager && TheRenderManager->InvProjMatrix._11 != 0.0f && TheRenderManager->InvProjMatrix._22 != 0.0f;
 		IDirect3DBaseTexture9* specOrDummy = (SpecThisFrame && SpecTex) ? SpecTex : CapturedNormals::Texture;
+		IDirect3DBaseTexture9* depthOrDummy = linearZ ? (IDirect3DBaseTexture9*)DeferredDepth::LinearTexture : CapturedNormals::Texture;
 		NVR_EXT_RESOURCE_BINDING bindings[] = {
 			{ 0, NVR_EXT_BIND_SAMPLED_IMAGE, CapturedNormals::Texture,       0, 0, 0, FALSE },
 			{ 1, NVR_EXT_BIND_SAMPLED_IMAGE, CapturedNormals::AlbedoTexture, 0, 0, 0, FALSE },
@@ -606,11 +644,16 @@ namespace DeferredSkin {
 			{ 3, NVR_EXT_BIND_STORAGE_IMAGE, target,                         0, 0, 0, FALSE },
 			{ 4, NVR_EXT_BIND_STORAGE_IMAGE, blurSurface,                    0, 0, 0, FALSE },
 			{ 5, NVR_EXT_BIND_STORAGE_IMAGE, albedoSurface,                  0, 0, 0, FALSE },
+			{ 6, NVR_EXT_BIND_SAMPLED_IMAGE, depthOrDummy,                   0, 0, 0, FALSE },
 		};
 		const float invG = (gamma > 1.0f) ? (1.0f / gamma) : 1.0f;
+		const float tanX = linearZ ? fabsf(TheRenderManager->InvProjMatrix._11) : 1.0f;
+		const float tanY = linearZ ? fabsf(TheRenderManager->InvProjMatrix._22) : 1.0f;
 		ComputeFillPush push = {
 			{ rx0, ry0, rx1 - rx0, ry1 - ry0 },
-			{ gamma, frameLinear ? 1.0f : 0.0f, (SpecThisFrame && SpecTex) ? 1.0f : 0.0f, invG }
+			{ gamma, frameLinear ? 1.0f : 0.0f, (SpecThisFrame && SpecTex) ? 1.0f : 0.0f, invG },
+			{ 1.0f / (float)vp.Width, 1.0f / (float)vp.Height, tanX, tanY },
+			{ (float)vp.X, (float)vp.Y, linearZ ? 1.0f : 0.0f, 0.0f }
 		};
 		NVR_EXT_DISPATCH_DESC dispatch = {};
 		dispatch.pPipeline = ComputeFillPipeline;
@@ -638,7 +681,8 @@ namespace DeferredSkin {
 	}
 
 	inline bool FillBlurTargets(IDirect3DDevice9* d, IDirect3DSurface9* blurSurface, IDirect3DSurface9* albedoSurface, float gamma, bool frameLinear, const RECT* bounds = nullptr) {
-		if (!DrawnThisSpan || FillFailed || !blurSurface || !albedoSurface || !CapturedNormals::Texture || !CapturedNormals::AlbedoTexture) return false;
+		if (!DrawnThisSpan || DrawnFrame != DeferredRenderer::FrameId) { DrawnThisSpan = false; return false; }
+		if (FillFailed || !blurSurface || !albedoSurface || !CapturedNormals::Texture || !CapturedNormals::AlbedoTexture) return false;
 		if (bounds && (bounds->right <= bounds->left || bounds->bottom <= bounds->top)) return false;
 		IDirect3DSurface9* target = nullptr;
 		d->GetRenderTarget(0, &target);

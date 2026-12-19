@@ -86,6 +86,7 @@ public:
 	static bool			WorldDrawnSmall(UINT& renderWidth, UINT& renderHeight, D3DXVECTOR2& jitterUV);
 	static bool			SceneRenderRect(bool firstPerson, UINT targetW, UINT targetH, UINT& renderWidth, UINT& renderHeight);
 	static void			NoteWorldDraw(bool firstPerson = false);	// RenderPassStandard/SkinnedHook, world (and v2: first-person) passes: counts which viewport they drew with (a check)
+	static void			NoteGpuWorldDraw(UINT width, UINT height);	// GpuDrivenWorld: counts GPU-driven world draws rendered at the RenderScale viewport
 	static void			NoteDoFDepthDraw();
 	static D3DXVECTOR4	RenderScaleConstant;		// TESR_RenderScale: xy = render size / screen size while the low-resolution world draws, else 1
 	// UNOFFICIAL 2026-10-28: in an FSR / DLSS LowResEffects frame whose world was jittered, the jitter as a screen-uv offset (a pixel of the
@@ -155,6 +156,7 @@ public:
 	static void	ForceRenderScaleV1(const char* reason);
 	static void	ForceRenderScaleNative(const char* reason);
 	static void	ResetRenderScaleGuard();
+	static void	ReleaseUpscaleResources();
 	static bool	RenderScaleGuardInfo(UINT& renderW, UINT& renderH, UINT& screenW, UINT& screenH, bool& isV2, float& scale, const char*& upscalerName);
 	// UNOFFICIAL 2026-10-28: the texture mip bias the frame's first world scene was drawn with (SetMipBias in BeginJitter; 0 = none).
 	// The land's tessellation reads it to keep its height lookups at their own detail level ([Shaders.Terrain.Displacement] IgnoreMipBias).

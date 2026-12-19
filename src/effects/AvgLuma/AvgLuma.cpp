@@ -57,8 +57,9 @@ bool AvgLumaEffect::ComputeReady() {
 
 	computeWidth = TheRenderManager->width;
 	computeHeight = TheRenderManager->height;
-	computeGroupsX = (computeWidth + 15) / 16;
-	computeGroupsY = (computeHeight + 15) / 16;
+	// Phase 0 uses 16x16 threads with stride-2 sampling (32x32 screen pixels per workgroup).
+	computeGroupsX = (computeWidth + 31) / 32;
+	computeGroupsY = (computeHeight + 31) / 32;
 
 	computePipeline = DxvkCompute::CreatePipeline("AvgLuma", AvgLumaBindings, _countof(AvgLumaBindings), sizeof(ComputePush), true);
 	computePartials = DxvkCompute::CreateBuffer(computeGroupsX * computeGroupsY * 4, NVR_EXT_BUFFER_STORAGE, "AvgLuma partials");
@@ -118,10 +119,8 @@ bool AvgLumaEffect::RenderCompute(IDirect3DDevice9* Device) {
 	const bool rectActive = RenderRect::Active();
 	const UINT rw = RenderRect::Width(computeWidth);
 	const UINT rh = RenderRect::Height(computeHeight);
-	const UINT sw = (rw + 1) / 2;
-	const UINT sh = (rh + 1) / 2;
-	const UINT gx = (sw + 15) / 16;
-	const UINT gy = (sh + 15) / 16;
+	const UINT gx = (rw + 31) / 32;
+	const UINT gy = (rh + 31) / 32;
 	if (!rw || !rh || gx > computeGroupsX || gy > computeGroupsY) return false;
 
 	IDirect3DTexture9* color = TheTextureManager->RenderedTexture;		// the chain's current image (what the pass samples as TESR_RenderedBuffer)

@@ -82,7 +82,7 @@ bool nvrTryCapturedNormal(vec2 s, float z, float farZ, vec4 c, vec4 m, float vmR
     if (dot(fn, vp) > 0.0) fn = -fn;
     if (c.a <= 0.99 || z >= farZ * 0.99) return false;
     float d = length(vp);
-    float distTol = vm ? (d * max(tol.x, 0.12) + max(tol.y, 4.0)) : (d * tol.x + tol.y);
+    float distTol = vm ? (d * max(tol.x, 0.12) + max(tol.y, 4.0)) : (c.b > d ? (d * 0.0012 + 0.04) : (d * 0.004 + 0.20));
     if (abs(c.b - d) > distTol) return false;
     float grass = 0.0;
     if (row1.w > 0.5) {

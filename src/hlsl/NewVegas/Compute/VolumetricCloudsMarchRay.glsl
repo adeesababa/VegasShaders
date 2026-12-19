@@ -24,6 +24,8 @@ vec4 MarchRay(vec3 dir, float jitter, float stepScale, bool fixedExit, bool towe
     float tEnd = ShellDistance(dir.z, baseAbove + Thickness);
     if (dir.z < -0.15 || tStart > MaxDistance || Coverage <= 0.001 || Density <= 0.0001) return vec4(0.0, 0.0, 0.0, 1.0);
     tEnd = min(tEnd, tStart + 4.0 * Thickness + 8000.0);
+    tEnd = min(tEnd, MaxDistance);
+    if (tEnd <= tStart) return vec4(0.0, 0.0, 0.0, 1.0);
     float dt = (tEnd - tStart) / steps;
 
     vec3 light = normalize(cb.sunDirection.xyz);
